@@ -3412,6 +3412,7 @@ impl BattleSession {
                 &mut registered_owners,
             );
             mission.seed_battle_houses(&mut prepared);
+            houses::bind_plans(mission);
             prepared.configure_mission_sight(
                 rules.as_ref().is_some_and(|r| r.intel_share()),
                 mission.houses.passive_slots(mission),
@@ -3600,6 +3601,7 @@ impl BattleSession {
             }
         }
 
+        let mut sales = Vec::new();
         if let Some(mission) = mission.as_mut() {
             let object_tags = registerable_object_tags(&req.object_tags);
             mission.configure_world(req.rules.as_ref(), &object_tags);
@@ -3611,6 +3613,7 @@ impl BattleSession {
             mission.observe_types(rules.as_ref(), live_type_ids(prepared.units(), &unit_meta));
             prepared.clear_campaign_events();
             effects::ActionPass {
+                sales: &mut sales,
                 battle: &mut prepared,
                 rules: rules.as_mut(),
                 meta: &mut unit_meta,
@@ -3715,7 +3718,7 @@ impl BattleSession {
         self.sidebar_balance = sidebar_balance::Balance::default();
         self.battle = Some(prepared);
         self.packing.clear();
-        self.sales.clear();
+        self.sales = sales;
         self.sale_cues.clear();
         self.ground_marks = GroundMarks::default();
         self.visuals.clear();
@@ -4965,6 +4968,7 @@ impl BattleSession {
     fn mission_pass(&mut self) -> (effects::ActionPass<'_>, &mut Mission) {
         (
             effects::ActionPass {
+                sales: &mut self.sales,
                 battle: self.battle.as_mut().expect("active campaign"),
                 rules: self.rules.as_mut(),
                 meta: &mut self.unit_meta,
@@ -6799,13 +6803,7 @@ impl BattleSession {
             return;
         }
         let sale = plan.from_building && self.sales.iter().any(|order| order.id == plan.source);
-        let house = {
-            let Some(rules) = self.rules.as_ref() else {
-                return;
-            };
-            self.bindings.abilities().house_side_for(rules, plan.side)
-        };
-        let crew_key = self.bindings.abilities().crew_type_for_plan(&plan, house);
+        let crew_key = self.bindings.abilities().crew_type_for_plan(&plan);
         let eng_key = self.bindings.abilities().engineer_type();
         for i in 0..count {
             let use_eng = plan.last_is_engineer && i + 1 == count;

@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use super::factory;
 use super::field;
 use super::live::{LiveBattle, MissionHouses};
+use super::sale::{Sale, SaleOrder};
 use super::support::Support;
 use super::{Battle, Rules, Unit, UnitMeta, advance_next_id, configure_techno};
 use crate::mission::{Arrival, Mission, WorldEffect};
@@ -50,6 +51,7 @@ fn scripted_blast(warhead: Option<&WarheadProfile>, damage: i32) -> (Blast, Opti
 
 /// Disjoint live state borrowed for the duration of one trigger walk.
 pub(super) struct ActionPass<'a> {
+    pub sales: &'a mut Vec<Sale>,
     pub battle: &'a mut Battle,
     pub rules: Option<&'a mut Rules>,
     pub meta: &'a mut HashMap<u32, UnitMeta>,
@@ -70,6 +72,21 @@ impl ActionPass<'_> {
     pub fn advance(&mut self, mission: &mut Mission, changes: &mut Changes) {
         let tick = self.battle.tick_count();
         mission.advance_with(tick, &mut |m, arrivals| self.commit(m, arrivals, changes));
+        while let Some(owner) = mission.houses.take_fire_sale(tick) {
+            let ids = house_building_targets(self.battle, mission, &owner);
+            start_sales(
+                self.battle,
+                self.rules.as_deref(),
+                self.meta,
+                mission,
+                self.sales,
+                ids,
+                SaleOrder::FireSale,
+            );
+            let ids = hunt_targets(self.battle, mission, &owner);
+            mission.detach_orders(&ids);
+            self.battle.scenario_hunt(&ids);
+        }
         // House construction and recruit production advance once per step,
         // independently of the number of actions or nested reveals.
         let first = *self.next_id;
@@ -107,7 +124,8 @@ impl ActionPass<'_> {
         mission.roll_delays(self.battle);
         let prior_events = self.battle.campaign_events().len();
         let refresh = !arrivals.is_empty() || mission.roster_effect_pending();
-        let tech_changed = apply(
+        let tech_changed = apply_with_sales(
+            self.sales,
             self.battle,
             self.rules.as_deref_mut(),
             self.meta,
@@ -158,9 +176,33 @@ impl ActionPass<'_> {
     }
 }
 
+#[cfg(test)]
+fn apply(
+    battle: &mut Battle,
+    rules: Option<&mut Rules>,
+    meta: &mut HashMap<u32, UnitMeta>,
+    next_id: &mut u32,
+    mission: &mut Mission,
+    registered: &mut HashSet<u32>,
+    support: &mut Support,
+) -> bool {
+    apply_with_sales(
+        &mut Vec::new(),
+        battle,
+        rules,
+        meta,
+        next_id,
+        mission,
+        registered,
+        support,
+    )
+}
+
 /// Drain and apply queued mission effects in order.
 /// Returns true when at least one action-106 tech level actually changed.
-pub(super) fn apply(
+#[allow(clippy::too_many_arguments)]
+fn apply_with_sales(
+    sales: &mut Vec<Sale>,
     battle: &mut Battle,
     mut rules: Option<&mut Rules>,
     meta: &mut HashMap<u32, UnitMeta>,
@@ -245,11 +287,18 @@ pub(super) fn apply(
                 battle.scenario_hunt(&ids);
             }
             WorldEffect::Sell(ids) => {
-                finish_sale(battle, rules.as_deref(), meta, mission, &ids);
+                start_sales(
+                    battle,
+                    rules.as_deref(),
+                    meta,
+                    mission,
+                    sales,
+                    ids,
+                    SaleOrder::Tagged,
+                );
             }
             WorldEffect::FireSale { owner } => {
-                let ids = house_building_targets(battle, mission, &owner);
-                finish_sale(battle, rules.as_deref(), meta, mission, &ids);
+                mission.houses.request_fire_sale(owner);
             }
             WorldEffect::Evict(ids) => {
                 // Action 111: evacuate only; never sell or grant credits.
@@ -439,8 +488,43 @@ fn house_building_targets(battle: &Battle, mission: &Mission, owner: &str) -> Ve
     ids
 }
 
-/// Only sold player structures refund credits. Capture their ownership before removal.
-fn finish_sale(
+fn start_sales(
+    battle: &mut Battle,
+    rules: Option<&Rules>,
+    meta: &mut HashMap<u32, UnitMeta>,
+    mission: &mut Mission,
+    sales: &mut Vec<Sale>,
+    mut ids: Vec<u32>,
+    order: SaleOrder,
+) {
+    ids.sort_unstable();
+    ids.dedup();
+    ids.retain(|&id| {
+        let Some(t) = rules.and_then(|r| super::techno_for(meta, r, id)) else {
+            return true;
+        };
+        // Catalogs without either a reverse animation or a crew can settle immediately.
+        if t.construction.is_none()
+            && !rules
+                .and_then(|r| r.abilities(t.index))
+                .is_some_and(|a| a.crewed)
+        {
+            return true;
+        }
+        if battle.buildup(id).is_none()
+            && !battle.is_temporary_garrison(id)
+            && !battle.is_controlled(id)
+            && let Some(order) = Sale::begin(battle, id, t, order)
+        {
+            sales.push(order);
+        }
+        false
+    });
+    finish_sale(battle, rules, meta, mission, &ids);
+}
+
+/// Capture ownership before removal and refund only successfully sold buildings.
+pub(super) fn finish_sale(
     battle: &mut Battle,
     rules: Option<&Rules>,
     meta: &mut HashMap<u32, UnitMeta>,
@@ -450,35 +534,42 @@ fn finish_sale(
     if ids.is_empty() {
         return;
     }
-    let mut owned = Vec::new();
-    for &id in ids {
-        if super::unit_by_sorted_id(battle.units(), id)
-            .is_some_and(|u| u.side == SIDE_PLAYER && u.kind == KIND_BUILDING && u.hp > 0)
-        {
-            owned.push(id);
+    let mut quotes = Vec::new();
+    if let Some(rules) = rules {
+        for &id in ids {
+            let Some(u) = super::unit_by_sorted_id(battle.units(), id) else {
+                continue;
+            };
+            let Some(t) = super::techno_for(meta, rules, id) else {
+                continue;
+            };
+            let (plan, country) = battle
+                .mission_house(id)
+                .and_then(|slot| mission.houses.sale_account(slot))
+                .unzip();
+            let prices = factory::PriceBook::for_country(rules, country);
+            let local = u.side == SIDE_PLAYER;
+            let amount = if t.wall {
+                0
+            } else {
+                prices.refund(rules, t, local)
+            };
+            quotes.push((id, local, plan, amount));
         }
     }
-    owned.sort_unstable();
-    let mut owner = owned.into_iter().peekable();
-    let prices = factory::PriceBook::default();
-    let mut refund = 0u32;
-    // Both streams are ordered by id. The sale outcome also deduplicates mission tags.
+    quotes.sort_unstable_by_key(|q| q.0);
     for id in battle.scenario_sell(ids) {
-        while owner.peek().is_some_and(|&candidate| candidate < id) {
-            owner.next();
-        }
-        if owner.peek() == Some(&id)
-            && let Some(rules) = rules
-            && let Some(t) = super::techno_for(meta, rules, id)
-        {
-            refund = refund.saturating_add(prices.structure_refund(rules, t));
+        if let Ok(i) = quotes.binary_search_by_key(&id, |q| q.0) {
+            let (_, local, plan, amount) = quotes[i];
+            if local {
+                battle.grant(amount);
+            } else if let Some(plan) = plan.and_then(|i| mission.plans.get_mut(i)) {
+                plan.credits = plan.credits.saturating_add(amount);
+            }
         }
         battle.record_campaign_event(CampaignEvent::Sold { id });
         mission.forget_sale(id);
         meta.remove(&id);
-    }
-    if refund > 0 {
-        battle.grant(refund);
     }
 }
 

@@ -34,6 +34,8 @@ pub struct SurvivorPlan {
     pub x: i32,
     pub y: i32,
     pub side: u8,
+    /// The owner faction selected when the building was evacuated.
+    pub faction: u8,
     /// Count of ordinary crew infantry to spawn (≤5 buildings, ≤1 vehicles).
     pub crew_count: u8,
     /// When true, replace the last spawn with an engineer (construction yard).
@@ -186,6 +188,7 @@ pub fn survivor_count(refund: u32, divisor: u16, is_vehicle: bool) -> u8 {
 /// Side → crew divisor selector (0=GDI/allied, 1=Nod/soviet, 4=Third).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CrewTables {
+    pub escape_1000: u16,
     pub allied_divisor: u16,
     pub soviet_divisor: u16,
     pub third_divisor: u16,

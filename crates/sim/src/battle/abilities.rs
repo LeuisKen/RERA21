@@ -496,12 +496,18 @@ struct CrewArrival {
     owner: Option<u32>,
     kind: u16,
     cell: (i32, i32),
-    foundation: (i32, i32, i32, i32),
+    site: CrewSite,
     slot: u8,
     report: u16,
     hp: i32,
     mobility: u8,
     scatter: u8,
+}
+
+#[derive(Clone, Copy)]
+enum CrewSite {
+    Building(i32, i32, i32, i32),
+    Vehicle { deck: bool },
 }
 
 impl Abilities {
@@ -1423,6 +1429,35 @@ impl Battle {
             .replace(faction, quotes);
     }
 
+    /// A transport uses its passenger evacuation rules even when empty.
+    /// Only a crewed vehicle without seats rolls for a single wounded driver.
+    pub(super) fn record_vehicle_crew(&mut self, index: usize, [x, y, _]: [i32; 3], deck: bool) {
+        let unit = self.units[index];
+        if self.agents[index].lift[0] != 0
+            || !self.abilities.rows.get(index).is_some_and(|r| r.crewed)
+            || self.skirmish_eliminated(unit.side)
+        {
+            return;
+        }
+        let owner = self.controlling_house(index);
+        let Some(house) = owner
+            .and_then(|slot| self.abilities.mission_crew.get(&slot))
+            .or_else(|| self.abilities.crew_houses.get(usize::from(unit.side)))
+        else {
+            return;
+        };
+        let crew = self.abilities.globals.crew;
+        let kind = crew.crew_type_for_side(house.faction);
+        let roll = self.scenario_rng.range(0..=i32::MAX as u32 - 1);
+        if u64::from(roll) * 1000 >= u64::from(crew.escape_1000) * i32::MAX as u64 {
+            return;
+        }
+        let cell = ((x + 128).div_euclid(256), (y + 128).div_euclid(256));
+        self.ensure_occupancy();
+        self.occ_clear_unit_cells(index);
+        self.admit_crew(unit.side, owner, kind, cell, CrewSite::Vehicle { deck });
+    }
+
     /// The destruction pass visits the actual foundation in order. A zero
     /// initial budget skips it; exhausting it on a successful exit does not
     /// suppress the remaining ground damage. Sales have their own exit path.
@@ -1478,7 +1513,13 @@ impl Battle {
                     } else {
                         crew.crew_type_for_side(faction)
                     };
-                    if self.admit_crew(unit.side, owner, kind, (x, y), (unit.x, unit.y, w, h)) {
+                    if self.admit_crew(
+                        unit.side,
+                        owner,
+                        kind,
+                        (x, y),
+                        CrewSite::Building(unit.x, unit.y, w, h),
+                    ) {
                         remaining -= 1;
                     }
                 }
@@ -1498,7 +1539,7 @@ impl Battle {
         owner: Option<u32>,
         kind: u16,
         cell: (i32, i32),
-        foundation: (i32, i32, i32, i32),
+        site: CrewSite,
     ) -> bool {
         let Some(&Some(profile)) = self.abilities.crew_types.get(usize::from(kind)) else {
             return false;
@@ -1507,27 +1548,37 @@ impl Battle {
         let Some(c) = self.cell_index(cell.0, cell.1) else {
             return false;
         };
-        let mark = self.layer_mark(c, profile.mobility);
-        if !self.terrain_passable_at(c, profile.mobility)
-            || (mark != 0 && !self.mark_is_living_infantry(mark))
-        {
+        let deck = matches!(site, CrewSite::Vehicle { deck: true });
+        let mark = self.deck_mark(c, deck && self.high_deck_at(c));
+        let passable = if deck {
+            self.deck_allowed(c, profile.mobility)
+        } else {
+            self.terrain_passable_at(c, profile.mobility)
+        };
+        if !passable || (mark != 0 && !self.mark_is_living_infantry(mark)) {
             return false;
         }
         // Centre requests choose an open quadrant in this cell only. No
         // spiral to an adjacent cell, and no health/heading roll on failure.
-        let Some(slot) = self.choose_infantry_slot(0, cell, false, 0, false) else {
+        let Some(slot) = self.choose_infantry_slot(0, cell, deck, 0, false) else {
             return false;
         };
-        let hp =
-            self.scenario_rng
-                .range(5.min(profile.strength as u32)..=profile.strength as u32) as i32;
-        let scatter = self.scenario_rng.range(0..=4) as u8;
+        let strength = profile.strength as u32;
+        let limit = match site {
+            CrewSite::Vehicle { .. } => (strength / 2).max(1),
+            CrewSite::Building(..) => strength,
+        };
+        let hp = self.scenario_rng.range(5.min(limit)..=limit) as i32;
+        let scatter = match site {
+            CrewSite::Building(..) => self.scenario_rng.range(0..=4) as u8,
+            CrewSite::Vehicle { .. } => 0,
+        };
         self.abilities.crew_arrivals.push_back(CrewArrival {
             side,
             owner,
             kind,
             cell,
-            foundation,
+            site,
             slot,
             report,
             hp,
@@ -1554,14 +1605,19 @@ impl Battle {
             kind: KIND_INFANTRY,
             hp: a.hp,
         };
-        if !self.spawn_foot_at(unit, a.mobility, a.slot, false, Some(a.report)) {
+        let deck = matches!(a.site, CrewSite::Vehicle { deck: true });
+        if !self.spawn_foot_at(unit, a.mobility, a.slot, deck, Some(a.report)) {
             return None;
         }
         if let Some(slot) = a.owner {
             self.assign_mission_house(id, slot);
         }
         let ui = self.index_of(id)?;
-        self.scatter_survivor(ui, a.scatter, a.foundation);
+        if let CrewSite::Building(x, y, w, h) = a.site {
+            self.scatter_survivor(ui, a.scatter, (x, y, w, h));
+        } else if self.computer_controlled(ui) {
+            self.power_set_hunt(id, true);
+        }
         Some((a.kind, a.side))
     }
 
@@ -1595,8 +1651,10 @@ impl Battle {
             x: u.x,
             y: u.y,
             side: u.side,
+            faction: house_side,
             crew_count: count,
-            last_is_engineer: self.abilities.rows[ui].construction_yard,
+            last_is_engineer: self.abilities.rows[ui].construction_yard
+                && !self.computer_controlled(ui),
             from_building: u.kind == KIND_BASE,
             source: id,
         };

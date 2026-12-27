@@ -519,9 +519,8 @@ impl SessionAbilities {
 
     /// Resolve crew type index for a survivor plan's ordinary crew slot.
     /// Returned value is rules techno index + 1 (0 = unknown).
-    pub(super) fn crew_type_for_plan(&self, plan: &SurvivorPlan, house_side: u8) -> u16 {
-        let _ = plan;
-        self.globals.crew.crew_type_for_side(house_side)
+    pub(super) fn crew_type_for_plan(&self, plan: &SurvivorPlan) -> u16 {
+        self.globals.crew.crew_type_for_side(plan.faction)
     }
 
     pub(super) fn engineer_type(&self) -> u16 {
@@ -798,6 +797,7 @@ fn globals_from_general(g: &General, rules: &Rules) -> AbilityGlobals {
         mirage_len: g.mirage_disguises.len() as u32,
         infantry_disguise: [allied, soviet, third, third, third],
         crew: CrewTables {
+            escape_1000: g.crew.crew_escape,
             allied_divisor: g.crew.allied_survivor_divisor,
             soviet_divisor: g.crew.soviet_survivor_divisor,
             third_divisor: g.crew.third_survivor_divisor,

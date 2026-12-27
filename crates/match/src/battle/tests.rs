@@ -11313,3 +11313,79 @@ fn campaign_crate_pickup_delivers_tag_now_and_global_next_step() {
         );
     }
 }
+
+fn base_operations_setup() -> serde_json::Value {
+    json!({
+        "op":"start","profileId":"yuri","width":32,"height":16,"blocked":[],"campaign":true,
+        "rules": {
+            "General":[["BuildupTime",".01"],["SovietCrew","Guard"],["SovietSurvivorDivisor","250"],
+                       ["RepairRate",".016"],["RepairStep","8"],["RepairPercent","15%"]],
+            "IQ":[["RepairSell","2"]],"AI":[["CreditReserve","100"]],
+            "Countries":[["0","North"],["1","South"]],
+            "North":[["Side","GDI"]],"South":[["Side","Nod"]],
+            "BuildingTypes":[["0","Post"]],"InfantryTypes":[["0","Guard"]],
+            "Guard":[["Strength","125"],["Sight","3"],["Speed","4"],["Primary","Rifle"]],
+            "Rifle":[["Damage","5"],["Range","3"],["ROF","10"],["Warhead","Rounds"]],
+            "Rounds":[["Verses","100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%"]],
+            "Post":[["Strength","750"],["Cost","600"],["Crewed","yes"],["BuildupFrames","4"],["Repairable","yes"]]
+        },
+        "types":{"1":"Guard","2":"Guard","3":"Post","4":"Post"},
+        "owners":{"1":"Local","2":"Blue","3":"Blue","4":"Gold"},
+        "objectTags":{"3":"tag"},
+        "units":[
+            {"id":1,"side":0,"kind":0,"x":2,"y":2,"hp":100},
+            {"id":2,"side":1,"kind":0,"x":24,"y":4,"hp":100},
+            {"id":3,"side":1,"kind":2,"x":22,"y":7,"hp":800},
+            {"id":4,"side":1,"kind":2,"x":26,"y":7,"hp":800}],
+        "scenario":{
+            "Basic":[["Player","Local"]],
+            "Houses":[["0","Local"],["1","Blue"],["2","Gold"]],
+            "Local":[["Country","North"]],
+            "Blue":[["Country","South"],["Allies","Blue,Gold"],["Credits","10"],["IQ","2"]],
+            "Gold":[["Country","South"],["Allies","Blue,Gold"],["Credits","10"],["IQ","1"]]
+        }
+    })
+}
+
+#[test]
+fn scripted_sale_keeps_the_site_then_releases_crew_and_credits_to_the_original_house() {
+    for (action, fire) in [("1,60,0,0,0,0,0,0,A", false), ("1,9,0,1,0,0,0,0,A", true)] {
+        let mut req = base_operations_setup();
+        req["scenario"]["Tags"] = json!([["tag", "0,Sale,sell"]]);
+        req["scenario"]["Triggers"] = json!([["sell", "Blue,<none>,Sell,0,1,1,1,0"]]);
+        req["scenario"]["Events"] = json!([["sell", "1,8,0,0"]]);
+        req["scenario"]["Actions"] = json!([["sell", action]]);
+        let mut session = BattleSession::new();
+        let result = handle(&mut session, &req);
+        assert!(matches!(result, BattleResponse::State { .. }), "{result:?}");
+        let blue = session.campaign_house_slot("Blue").unwrap();
+        let local = session.battle.as_ref().unwrap().credits();
+        assert_eq!(session.sale_animation(3), Some(false));
+        assert_eq!(session.sale_animation(4), None);
+        assert_eq!(session.battle.as_ref().unwrap().units().len(), 4);
+        handle(&mut session, &json!({"op":"step","ticks":2}));
+        assert_eq!(session.sale_animation(3), Some(true));
+        let b = session.battle.as_ref().unwrap();
+        assert_eq!(b.units().len(), 6);
+        assert_eq!(b.mission_house(5), Some(blue));
+        assert_eq!(b.mission_house(6), Some(blue));
+        assert_eq!(session.unit_meta[&5].type_id.as_deref(), Some("Guard"));
+        assert_eq!(session.mission.as_ref().unwrap().plans[1].credits, 1000);
+        handle(&mut session, &json!({"op":"step","ticks":6}));
+        let b = session.battle.as_ref().unwrap();
+        assert!(unit_by_sorted_id(b.units(), 3).is_none());
+        assert!(unit_by_sorted_id(b.units(), 4).is_some());
+        assert_eq!(session.mission.as_ref().unwrap().plans[1].credits, 1600);
+        assert_eq!(session.mission.as_ref().unwrap().plans[2].credits, 1000);
+        assert_eq!(b.credits(), local);
+        assert!(session.drain_sale_cues().next().is_none());
+        for _ in 0..12 {
+            assert!(matches!(
+                handle(&mut session, &json!({"op":"step","ticks":8})),
+                BattleResponse::State { .. }
+            ));
+        }
+        let b = session.battle.as_ref().unwrap();
+        assert_eq!(unit_by_sorted_id(b.units(), 2).unwrap().x < 24, fire);
+    }
+}

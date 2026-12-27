@@ -121,17 +121,67 @@ impl PlanRules {
                 })
                 .collect();
         }
+        let names = [
+            "AlliedBaseDefenses",
+            "SovietBaseDefenses",
+            "ThirdBaseDefenses",
+        ];
+        let mut defenses = names.map(ai);
+        // An authored list (even an empty one) selects the weighted format.
+        // Older catalogs mark individual buildings and group them by role.
+        let legacy = names.iter().all(|key| lookup.value("AI", key).is_none());
+        let air = ai("BuildAA");
+        let armor = ai("BuildDefense");
+        let powered = ai("BuildPDefense");
+        let infantry = ai("BuildDummy");
         let mut ordered = Vec::new();
         let mut seen = vec![false; entries.len()];
         for (_, id) in buildings {
             let Some(i) = index(id) else { continue };
-            if !seen[usize::from(i)]
-                && lookup
-                    .value(id.trim(), "AIBuildThis")
+            if std::mem::replace(&mut seen[usize::from(i)], true) {
+                continue;
+            }
+            let flag = |key| {
+                lookup
+                    .value(id.trim(), key)
                     .is_some_and(|v| parse_bool(v, false))
-            {
+            };
+            if flag("AIBuildThis") {
                 ordered.push(i);
-                seen[usize::from(i)] = true;
+            }
+            if !legacy || !flag("IsBaseDefense") {
+                continue;
+            }
+            let e = &mut entries[usize::from(i)];
+            if ["AntiAirValue", "AntiArmorValue", "AntiInfantryValue"]
+                .iter()
+                .all(|key| lookup.value(id.trim(), key).is_none())
+            {
+                e.defense = [
+                    i32::from(air.contains(&i)),
+                    i32::from(armor.contains(&i) || powered.contains(&i)),
+                    i32::from(infantry.contains(&i)),
+                ];
+                if e.defense == [0; 3] {
+                    // A marked gun outside the role tables can cover only
+                    // the domains its weapons can actually target.
+                    use rera21_sim::battle::{TARGETS_AIR, TARGETS_GROUND};
+                    let t = map_get_normalized(types, id.trim())?;
+                    let targets = t
+                        .primary
+                        .iter()
+                        .chain(&t.secondary)
+                        .fold(0, |m, w| m | w.targets);
+                    let ground = i32::from(targets & TARGETS_GROUND != 0);
+                    e.defense = [i32::from(targets & TARGETS_AIR != 0), ground, ground];
+                }
+            }
+            for (side, list) in defenses.iter_mut().enumerate() {
+                if e.side.is_none_or(|owner| usize::from(owner) == side)
+                    && e.defense.iter().any(|&v| v > 0)
+                {
+                    list.push(i);
+                }
             }
         }
         Some(Self {
@@ -141,12 +191,7 @@ impl PlanRules {
             groups: GROUPS.map(|(_, key, _)| ai(key)),
             production: GROUPS.map(|(_, _, key)| lookup.value("General", key).map(list)),
             yards: ai("BuildConst"),
-            defenses: [
-                "AlliedBaseDefenses",
-                "SovietBaseDefenses",
-                "ThirdBaseDefenses",
-            ]
-            .map(ai),
+            defenses,
             prediction_fudge: parse_difficulty_triple(
                 lookup.value("AI", "AIForcePredictionFudge"),
                 [0; 3],

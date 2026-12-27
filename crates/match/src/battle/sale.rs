@@ -2,8 +2,8 @@
 //! The second mission visit evacuates the building. Only the final visit pays.
 
 use super::{
-    BattleResponse, BattleSession, CampaignEvent, KIND_BASE, SIDE_PLAYER, Techno, techno_for,
-    unit_by_sorted_id,
+    Battle, BattleResponse, BattleSession, CampaignEvent, KIND_BASE, SIDE_PLAYER, Techno,
+    techno_for, unit_by_sorted_id,
 };
 
 const REVERSE_VISIT: u32 = 2;
@@ -12,8 +12,46 @@ const REVERSE_VISIT: u32 = 2;
 pub(super) struct Sale {
     pub(super) id: u32,
     type_index: u16,
+    side: u8,
+    owner: Option<u32>,
+    kind: SaleOrder,
     reverse_at: u32,
     finish_at: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SaleOrder {
+    Player,
+    Tagged,
+    FireSale,
+}
+
+impl Sale {
+    pub(super) fn begin(
+        battle: &mut Battle,
+        id: u32,
+        t: &Techno,
+        order: SaleOrder,
+    ) -> Option<Self> {
+        let side = unit_by_sorted_id(battle.units(), id)?.side;
+        let duration = REVERSE_VISIT.saturating_add(t.construction.map_or(1, |c| c.active_ticks()));
+        // The footprint stays reserved through the last simulation visit.
+        if !battle.begin_buildup(id, duration) {
+            return None;
+        }
+        battle.set_garrison_sale_pending(id, true);
+        battle.set_auto_repair(id, false);
+        let now = battle.tick_count();
+        Some(Sale {
+            id,
+            type_index: t.index,
+            side,
+            owner: battle.mission_house(id),
+            kind: order,
+            reverse_at: now.saturating_add(REVERSE_VISIT),
+            finish_at: now.saturating_add(duration),
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -57,31 +95,20 @@ impl BattleSession {
             Ok(t) => t,
             Err(code) => return BattleResponse::error(code),
         };
-        let type_index = t.index;
-        let sequence = t.construction;
-        let battle = self.battle.as_mut().unwrap();
-        if let Some(control) = sequence {
-            let duration = REVERSE_VISIT.saturating_add(control.active_ticks());
-            // Removal runs after the simulation visit. The site must stay
-            // unavailable through that visit, including its power and weapons.
-            if !battle.begin_buildup(id, duration) {
+        if t.construction.is_some() {
+            let rules = self.rules.as_ref().unwrap();
+            let t = rules.get_by_index(t.index).unwrap();
+            let battle = self.battle.as_mut().unwrap();
+            let Some(sale) = Sale::begin(battle, id, t, SaleOrder::Player) else {
                 return BattleResponse::error("invalid_target");
-            }
-            battle.set_garrison_sale_pending(id, true);
-            battle.set_auto_repair(id, false);
-            let now = battle.tick_count();
-            self.sales.push(Sale {
-                id,
-                type_index,
-                reverse_at: now.saturating_add(REVERSE_VISIT),
-                finish_at: now.saturating_add(duration),
-            });
+            };
+            self.sales.push(sale);
             self.factory
                 .refresh_morph(battle, self.rules.as_ref().unwrap(), &self.unit_meta);
         } else {
             // Rules-only hosts without a bound body sequence have no reverse frames.
-            self.evacuate_sale(id);
-            if let Err(code) = self.complete_sale(id) {
+            self.evacuate_sale(id, SaleOrder::Player);
+            if let Err(code) = self.complete_sale(id, SaleOrder::Player) {
                 return BattleResponse::error(code);
             }
         }
@@ -103,7 +130,8 @@ impl BattleSession {
             let b = self.battle.as_mut().unwrap();
             let tick = b.tick_count();
             if !unit_by_sorted_id(b.units(), id)
-                .is_some_and(|u| u.hp > 0 && u.side == SIDE_PLAYER && u.kind == KIND_BASE)
+                .is_some_and(|u| u.hp > 0 && u.side == order.side && u.kind == KIND_BASE)
+                || b.mission_house(id) != order.owner
                 || b.is_controlled(id)
                 || !techno_for(&self.unit_meta, self.rules.as_ref().unwrap(), id)
                     .is_some_and(|t| t.index == order.type_index)
@@ -134,11 +162,11 @@ impl BattleSession {
                 continue;
             }
             if tick == order.reverse_at {
-                self.evacuate_sale(id);
+                self.evacuate_sale(id, order.kind);
             }
             if tick >= order.finish_at {
                 self.sales.remove(i);
-                let result = self.complete_sale(id);
+                let result = self.complete_sale(id, order.kind);
                 debug_assert!(result.is_ok(), "accepted sale failed at final visit");
             } else {
                 i += 1;
@@ -146,16 +174,30 @@ impl BattleSession {
         }
     }
 
-    fn evacuate_sale(&mut self, id: u32) {
+    fn evacuate_sale(&mut self, id: u32, order: SaleOrder) {
         let b = self.battle.as_mut().unwrap();
         let rules = self.rules.as_ref().unwrap();
         let t = techno_for(&self.unit_meta, rules, id).unwrap();
         let u = *unit_by_sorted_id(b.units(), id).unwrap();
         self.harvest.release_sold(b, id);
         let _ = b.exit_building(id);
-        let side = self.bindings.abilities().house_side_for(rules, SIDE_PLAYER);
-        b.queue_sale_crew(id, self.factory.structure_refund(rules, t), side);
-        if t.undeploys_into.is_empty() || t.foundation != Some((1, 1)) {
+        let abilities = self.bindings.abilities();
+        let country = abilities.unit_country(b, id, u.side);
+        let faction = country.and_then(|name| rules.country(name)).map_or_else(
+            || abilities.house_side_for(rules, u.side),
+            |country| country.side as u8,
+        );
+        let refund = if u.side == SIDE_PLAYER {
+            self.factory.structure_refund(rules, t)
+        } else {
+            super::factory::PriceBook::for_country(rules, country).refund(rules, t, false)
+        };
+        if !t.wall {
+            b.queue_sale_crew(id, refund, faction);
+        }
+        if order == SaleOrder::Player
+            && (t.undeploys_into.is_empty() || t.foundation != Some((1, 1)))
+        {
             self.sale_cues.push(SaleCue::Started {
                 tick: b.tick_count(),
                 id,
@@ -189,13 +231,30 @@ impl BattleSession {
         }
         self.next_id += 1;
         self.unit_meta.insert(id, new.meta());
-        self.finish_spawn_bind(id, &new.type_id, false);
+        let sale = self.sales.iter().find(|s| s.id == source)?;
+        if let (Some(slot), Some(mission)) = (sale.owner, self.mission.as_mut()) {
+            b.assign_mission_house(id, slot);
+            mission.register_crew_owner(id, slot);
+            self.registered_owners.insert(id);
+        }
+        self.finish_spawn_bind(id, &new.type_id, sale.kind == SaleOrder::FireSale);
         self.battle.as_mut()?.scatter_sale_crew(id, source);
         Some(id)
     }
 
-    fn complete_sale(&mut self, id: u32) -> Result<(), &'static str> {
+    fn complete_sale(&mut self, id: u32, order: SaleOrder) -> Result<(), &'static str> {
         let b = self.battle.as_mut().unwrap();
+        if order != SaleOrder::Player {
+            let mission = self.mission.as_mut().ok_or("invalid_request")?;
+            super::effects::finish_sale(
+                b,
+                self.rules.as_ref(),
+                &mut self.unit_meta,
+                mission,
+                &[id],
+            );
+            return Ok(());
+        }
         let rules = self.rules.as_ref().unwrap();
         let t = techno_for(&self.unit_meta, rules, id).ok_or("invalid_target")?;
         let (wall, insignificant, announce) =

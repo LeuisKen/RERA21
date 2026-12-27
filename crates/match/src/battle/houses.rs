@@ -65,6 +65,7 @@ pub(crate) struct Houses {
     last_frame: Option<u32>,
     order: Vec<usize>,
     power_visits: Vec<(u8, u32)>,
+    fire_sales: Vec<(u32, String)>,
 }
 
 fn entries<'a>(sections: &'a MissionSections, key: &str) -> &'a [(String, String)] {
@@ -154,28 +155,68 @@ pub(super) fn advance(battle: &mut Battle, mission: &mut Mission, rules: Option<
     if mission.houses.rows.is_empty() || mission.houses.last_frame == Some(frame) {
         return;
     }
-    let mut houses = std::mem::take(&mut mission.houses);
-    if houses.last_frame.is_none() || houses.plan_count != mission.plans.len() {
-        houses.plan_count = mission.plans.len();
-        for (index, house) in houses.rows.iter_mut().enumerate() {
-            house.plan = mission
-                .plans
-                .iter()
-                .position(|plan| plan.owner == house.name);
-            if let Some(slot) = mission.production_house_slot(&house.name) {
-                if slot >= houses.by_slot.len() {
-                    houses.by_slot.resize(slot + 1, None);
-                }
-                houses.by_slot[slot].get_or_insert(index);
-            }
-        }
+    if mission.houses.plan_count != mission.plans.len() {
+        bind_plans(mission);
     }
+    let mut houses = std::mem::take(&mut mission.houses);
     houses.last_frame = Some(frame);
     houses.update(battle, mission, rules, frame);
     mission.houses = houses;
 }
 
+/// Bind before the first object turn, including orders executed on map load.
+pub(super) fn bind_plans(mission: &mut Mission) {
+    let mut houses = std::mem::take(&mut mission.houses);
+    houses.plan_count = mission.plans.len();
+    for (index, house) in houses.rows.iter_mut().enumerate() {
+        house.plan = mission
+            .plans
+            .iter()
+            .position(|plan| plan.owner == house.name);
+        if let Some(slot) = mission.production_house_slot(&house.name) {
+            if slot >= houses.by_slot.len() {
+                houses.by_slot.resize(slot + 1, None);
+            }
+            houses.by_slot[slot].get_or_insert(index);
+        }
+    }
+    mission.houses = houses;
+}
+
 impl Houses {
+    /// A house liquidates on its next strategy visit. Resolve the roster
+    /// then, since buildings and teams can change hands in the meantime.
+    pub(super) fn request_fire_sale(&mut self, owner: String) {
+        if self
+            .fire_sales
+            .iter()
+            .any(|(_, name)| name.eq_ignore_ascii_case(&owner))
+        {
+            return;
+        }
+        let due = self
+            .rows
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case(&owner))
+            .and_then(|h| h.state.next_strategy_frame())
+            .unwrap_or(0);
+        self.fire_sales.push((due, owner));
+    }
+
+    pub(super) fn take_fire_sale(&mut self, tick: u32) -> Option<String> {
+        let i = self
+            .fire_sales
+            .iter()
+            .position(|(frame, _)| *frame <= tick)?;
+        Some(self.fire_sales.remove(i).1)
+    }
+
+    pub(super) fn sale_account(&self, slot: u32) -> Option<(usize, &str)> {
+        let index = (*self.by_slot.get(slot as usize)?)?;
+        let house = &self.rows[index];
+        Some((house.plan?, &house.country))
+    }
+
     pub(crate) fn automated(&self, owner: &str) -> bool {
         self.rows
             .iter()

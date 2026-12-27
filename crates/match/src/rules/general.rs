@@ -325,6 +325,7 @@ pub struct CrewGlobals {
     pub allied_survivor_divisor: u16,
     pub soviet_survivor_divisor: u16,
     pub third_survivor_divisor: u16,
+    /// Probability per destroyed crewed vehicle, in thousandths.
     pub crew_escape: u16,
     /// SurvivorRate as millipercent; missing → 0.
     pub survivor_rate_1000: u16,
@@ -1692,8 +1693,11 @@ fn parse_crew(lookup: &SectionIndex<'_>) -> CrewGlobals {
                 .unwrap_or(""),
         )
         .unwrap_or(0),
-        crew_escape: parse_u16_clamped(lookup.value("General", "CrewEscape").unwrap_or(""))
-            .unwrap_or(0),
+        crew_escape: parse_millipercent_u16(
+            lookup.value("General", "CrewEscape").unwrap_or(""),
+            0,
+            1000,
+        ),
         survivor_rate_1000: parse_millipercent_u16(
             lookup.value("General", "SurvivorRate").unwrap_or(""),
             0,
