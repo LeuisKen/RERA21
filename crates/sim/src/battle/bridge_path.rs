@@ -184,6 +184,18 @@ impl Battle {
         self.terrain_passable_at(cell, mode)
     }
 
+    /// Matching coordinates do not finish a move from underneath the road.
+    pub(super) fn below_hover_goal(&self, ui: usize) -> bool {
+        let u = self.units[ui];
+        self.is_hovercraft(ui)
+            && !self.agents[ui].path_outside
+            && self.agents[ui].motion.flags & FLAG_ON_BRIDGE == 0
+            && matches!(self.agents[ui].order, super::Order::Move {x,y} if (x,y)==(u.x,u.y))
+            && self
+                .cell_index(u.x, u.y)
+                .is_some_and(|cell| self.high_deck_at(cell))
+    }
+
     /// Resolve the destination layer before the formation checks occupancy.
     /// The path search still validates every edge, including entry and exit.
     pub(super) fn move_surface(
@@ -230,7 +242,9 @@ impl Battle {
             return ground.then_some((cell, false));
         }
         let deck_open = tile.bridge_land.is_some() && self.deck_allowed(cell, mode) && open(true);
-        if !tile.is_high_bridge() {
+        // A hovercraft can travel on either floor, but a bridge destination
+        // selects the road. Transit edges still consider both layers.
+        if !tile.is_high_bridge() || mover.is_some_and(|(ui, _)| self.is_hovercraft(ui)) {
             return deck_open.then_some((cell, true));
         }
         if !deck_open {

@@ -1498,3 +1498,39 @@ fn terrain_cost_matches_weighted_ceil() {
     assert_eq!(super::terrain_cost(500), 2000);
     assert_eq!(super::terrain_cost(700), 1429);
 }
+
+#[test]
+fn hover_sentries_keep_their_map_positions_behind_cliffs_and_below_spans() {
+    use crate::battle::{LocomotorKind, MOBILITY_AMPHIBIOUS};
+    use crate::map::terrain::Grid;
+    for span in [false, true] {
+        let mut b = Battle::new(
+            12,
+            12,
+            vec![u(1, SIDE_PLAYER, KIND_TANK, 5, 5)],
+            open_map(12, 12),
+        );
+        b.set_campaign(true);
+        if span {
+            let pieces = (1..=9).map(|y| (5, y, 25, 9)).collect::<Vec<_>>();
+            b.field_seed_bridges(&pieces, 1000);
+        } else {
+            let mut grid = Grid::default();
+            grid.resize(12, 12);
+            grid.get_mut(6, 6).unwrap().z = 4;
+            assert!(b.bind_terrain(grid));
+        }
+        assert!(b.set_mobility(1, MOBILITY_AMPHIBIOUS));
+        assert!(b.configure_locomotor(1, LocomotorKind::Hover));
+        for _ in 0..200 {
+            b.tick();
+            assert_eq!(b.agents[0].order, Order::Idle);
+            assert_eq!((b.units[0].x, b.units[0].y), (5, 5));
+        }
+        // Switching only the locomotor restores the regular idle search.
+        assert!(b.configure_locomotor(1, LocomotorKind::Drive));
+        b.tick = 256;
+        b.reposition_obscured_vehicles();
+        assert!(matches!(b.agents[0].order, Order::Move { .. }));
+    }
+}

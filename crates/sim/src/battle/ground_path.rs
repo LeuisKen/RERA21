@@ -71,6 +71,8 @@ pub(super) struct MoverFacts {
     walker_side: Option<u8>,
     /// One-based occupancy mark, valid only for the current entry search.
     facility: u32,
+    /// Require the upper node at the destination only, never on intermediate edges.
+    deck_goal: bool,
 }
 
 /// N,E,S,W then NE,SE,SW,NW. The one-based rank is the direction bias.
@@ -589,13 +591,13 @@ impl Battle {
     ) -> Option<(i32, i32)> {
         self.ground_path.following = None;
         self.ground_path.next_floor = None;
-        if start == goal {
+        let ui = self.index_of(id);
+        if start == goal && !ui.is_some_and(|i| self.below_hover_goal(i)) {
             return None;
         }
         if !self.in_bounds(start.0, start.1) || !self.in_bounds(goal.0, goal.1) {
             return None;
         }
-        let ui = self.index_of(id);
         let mode = ui.map_or(MOBILITY_LAND, |i| self.agents[i].mobility);
         if mode == MOBILITY_FLY {
             // Fly keeps the legacy 4-neighbour branch; this helper is ground-only.
@@ -638,6 +640,14 @@ impl Battle {
             let goal_bridge = self
                 .move_surface(goal.0, goal.1, mode, Some(id))
                 .is_some_and(|(_, deck)| deck);
+            mover.deck_goal = best_effort
+                && ui.is_some_and(|i| self.is_hovercraft(i) && !self.agents[i].path_outside)
+                && self
+                    .cell_index(goal.0, goal.1)
+                    .is_some_and(|cell| self.high_deck_at(cell));
+            if mover.deck_goal && !goal_bridge {
+                return None;
+            }
             let _ = self.ensure_islands(&mover);
             let width = self
                 .ground_path
@@ -651,9 +661,11 @@ impl Battle {
             if let (Some(a), Some(b)) = (a, b) {
                 // A destination cell with a high span can belong to two islands.
                 if a != b
-                    && TerrainGrid::island_at(ids, width, goal.0, goal.1, !goal_bridge) != Some(a)
+                    && (mover.deck_goal
+                        || TerrainGrid::island_at(ids, width, goal.0, goal.1, !goal_bridge)
+                            != Some(a))
                 {
-                    if !best_effort {
+                    if mover.deck_goal || !best_effort {
                         return None;
                     }
                     island_sealed = true;
@@ -674,7 +686,13 @@ impl Battle {
         } else {
             None
         };
-        self.ground_astar_step(start, goal, &mover, best_effort, corridor)
+        self.ground_astar_step(
+            start,
+            goal,
+            &mover,
+            best_effort && !mover.deck_goal,
+            corridor,
+        )
     }
 
     #[inline]
@@ -708,6 +726,7 @@ impl Battle {
             crush_walls: self.path_wall_pass(ui),
             sub,
             facility: 0,
+            deck_goal: false,
             walker_side: ui
                 .filter(|&i| infantry && self.is_walking_infantry(i))
                 .map(|i| self.units[i].side),
@@ -772,7 +791,7 @@ impl Battle {
             prev_i = ni;
             from_bridge = arrive;
             if x == goal.0 && y == goal.1 {
-                return first;
+                return first.filter(|_| !mover.deck_goal || arrive);
             }
         }
     }
@@ -816,7 +835,7 @@ impl Battle {
 
     /// Whether the goal cell is standable on at least one deck for this mover.
     fn ground_goal_standable(&mut self, goal_i: usize, mover: &MoverFacts) -> bool {
-        if self.ground_fact_standable(goal_i, false, mover) {
+        if !mover.deck_goal && self.ground_fact_standable(goal_i, false, mover) {
             return true;
         }
         let (gx, gy) = self.cell_xy(goal_i);
@@ -874,7 +893,7 @@ impl Battle {
 
         // Seed every standable goal deck (dual) / the single cell (legacy).
         if dual {
-            if self.ground_fact_standable(goal_i, false, mover) {
+            if !mover.deck_goal && self.ground_fact_standable(goal_i, false, mover) {
                 let node = pack_deck(goal_i, false);
                 self.ground_path.seen[node] = stamp;
                 self.bfs_queue.push_back(node as i32);
@@ -1070,8 +1089,7 @@ impl Battle {
             }
             let (cur_cell, cur_bridge) = if dual { unpack_deck(cur) } else { (cur, false) };
             if dual {
-                if cur_cell == goal_i {
-                    // Prefer matching goal deck when the goal cell is reached.
+                if cur_cell == goal_i && (!mover.deck_goal || cur_bridge) {
                     found = true;
                     found_node = cur;
                     break;

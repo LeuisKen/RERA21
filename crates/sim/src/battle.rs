@@ -3049,7 +3049,7 @@ impl Battle {
             };
             let ux = self.units[ui].x;
             let uy = self.units[ui].y;
-            if ux == gx && uy == gy {
+            if ux == gx && uy == gy && !self.below_hover_goal(ui) {
                 if matches!(self.agents[ui].order, Order::Move { .. })
                     && !matches!(
                         self.agents[ui].maneuver,
@@ -3806,8 +3806,10 @@ impl Battle {
         const WALL_PROFILES: usize = crate::map::terrain::WallPass::All as usize + 1;
         const PROFILES: usize =
             (crate::map::terrain::SpeedClass::Winged as usize + 1) * 2 * WALL_PROFILES;
-        let mut rings: [Option<rings::Rings>; 5 * PROFILES + 1] =
-            [const { None }; 5 * PROFILES + 1];
+        // Hover drives can share speed tables with other amphibious units,
+        // but always choose the same floor regardless of approach.
+        let mut rings: [Option<rings::Rings>; 6 * PROFILES + 1] =
+            [const { None }; 6 * PROFILES + 1];
         let detailed = self.terrain_grid().is_some();
         let high_goal = self
             .cell_index(x, y)
@@ -3836,8 +3838,10 @@ impl Battle {
                 && self
                     .move_surface_at(x, y, mode, mover)
                     .is_some_and(|(_, deck)| deck);
+            let hover = mover.is_some_and(|(ui, _)| self.is_hovercraft(ui));
             let slot = match mode {
-                MOBILITY_FLY => 5 * PROFILES,
+                MOBILITY_FLY => 6 * PROFILES,
+                _ if hover => 5 * PROFILES + profile,
                 MOBILITY_WATER => 4 * PROFILES + profile,
                 MOBILITY_AMPHIBIOUS => (2 + elevated as usize) * PROFILES + profile,
                 _ => elevated as usize * PROFILES + profile,
@@ -3850,6 +3854,19 @@ impl Battle {
                     return false;
                 };
                 upper = deck && self.high_deck_at(i);
+                // Keep the group on the clicked level. Adjacent land at a
+                // bridge entrance can still take a slot beside the deck.
+                if hover
+                    && upper != elevated
+                    && let Some(grid) = self.terrain_grid()
+                    && let Some(center) = grid.get(x, y)
+                    && center
+                        .height(elevated)
+                        .abs_diff(grid.cells()[i].height(deck))
+                        >= 2
+                {
+                    return false;
+                }
                 let claimed = if upper {
                     upper_claims.contains(&i)
                 } else {
@@ -3967,10 +3984,11 @@ impl Battle {
         } else {
             goal
         };
-        if sx == goal.0 && sy == goal.1 {
+        let mover = self.index_of(self_id);
+        if (sx, sy) == goal && !mover.is_some_and(|ui| self.below_hover_goal(ui)) {
             return None;
         }
-        if let Some(ui) = self.index_of(self_id)
+        if let Some(ui) = mover
             && self.uses_ground_edges(ui, sx, sy)
         {
             return self.ground_step((sx, sy), goal, self_id);
