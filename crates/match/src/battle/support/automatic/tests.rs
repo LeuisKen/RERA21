@@ -132,14 +132,15 @@ fn weapon_choice_uses_difficulty_and_honors_live_authority_and_charge() {
     let sections = catalog();
     let rules = Rules::new(&sections);
     let mut sw = Support::new(Some(&sections), 0);
-    assert_eq!(
-        sw.strategy.strike(&mut b, &meta, 1.into(), 0, 0),
-        Some((6, 7))
-    );
-    assert_eq!(
-        sw.strategy.strike(&mut b, &meta, 1.into(), 0, 1),
-        Some((3, 4))
-    );
+    let aim = Aim::seat(&b, 1, Some(0), None);
+    assert_eq!(sw.strategy.strike(&mut b, &meta, aim, 0), Some((6, 7)));
+    assert_eq!(sw.strategy.strike(&mut b, &meta, aim, 1), Some((3, 4)));
+    let assigned = Aim {
+        owner: (1, Some(4)).into(),
+        quarry: 9,
+        ..aim
+    };
+    assert_eq!(sw.strategy.strike(&mut b, &meta, assigned, 0), Some((3, 4)));
     sw.sync_grid(&b, &meta, |s| s != 1);
     sw.tick(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut 8));
     sw.fire_strategy(
@@ -240,15 +241,17 @@ fn cluster_counts_share_cells_and_ignore_allied_and_wrong_kinds() {
     let rules = Rules::new(&catalog());
     let mut strategy = Strategy::default();
     let powers = powers::Powers::default();
+    let aim = Aim::seat(&b, 1, None, Some((11, 3)));
     assert_eq!(
-        strategy.crowded(&b, &rules, &HashMap::new(), &powers, 1.into(), true),
+        strategy.crowded(&b, &rules, &HashMap::new(), &powers, aim, true),
         Some((6, 6))
     );
-    assert_eq!(strategy.rally(&mut b, 1, Some((11, 3))), Some((13, 5)));
+    assert_eq!(strategy.rally(&mut b, aim), Some((13, 5)));
     b.set_preferred_target_cell(1, Some((4, 4)));
-    assert_eq!(strategy.rally(&mut b, 1, None), Some((4, 4)));
+    let aim = Aim::seat(&b, 1, None, None);
+    assert_eq!(strategy.rally(&mut b, aim), Some((4, 4)));
     assert_eq!(
-        strategy.crowded(&b, &rules, &HashMap::new(), &powers, 1.into(), true),
+        strategy.crowded(&b, &rules, &HashMap::new(), &powers, aim, true),
         None
     );
 }

@@ -7047,7 +7047,7 @@ impl BattleSession {
         if let Some(mission) = &self.mission {
             for (side, house, level) in mission.houses.power_visits(live.battle.tick_count()) {
                 self.support
-                    .fire_campaign_strategy(&mut live, side, house, level);
+                    .fire_campaign_strategy(&mut live, mission, side, house, level);
             }
         }
         self.support.tick(&mut live);

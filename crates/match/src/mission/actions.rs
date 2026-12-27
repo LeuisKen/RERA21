@@ -214,6 +214,10 @@ impl Mission {
         self.observe_ambient(centi);
     }
 
+    pub(crate) fn designated_enemy(&self, house: &str) -> Option<u32> {
+        self.house_slot(self.recruits.ai().anger_of(house)?)
+    }
+
     pub(crate) fn preferred_target_cell(&self, house: &str) -> Option<u32> {
         self.acts.preferred_cell.get(&normalize(house)).copied()
     }
