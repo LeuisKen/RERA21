@@ -6,6 +6,24 @@ use super::{
 };
 use std::collections::BTreeMap;
 
+/// INI mission names are shared by campaign and skirmish recruitment.
+pub(crate) const RECRUIT_MISSIONS: [(&str, rera21_sim::battle::RecruitMission); 11] = {
+    use rera21_sim::battle::RecruitMission::*;
+    [
+        ("Sleep", Sleep),
+        ("Hunt", Hunt),
+        ("Sticky", Sticky),
+        ("Area Guard", AreaGuard),
+        ("Guard", Guard),
+        ("Enter", Enter),
+        ("Move", Move),
+        ("Attack", Attack),
+        ("Unload", Unload),
+        ("Harvest", Harvest),
+        ("Capture", Capture),
+    ]
+};
+
 const GROUPS: [(&str, &str, &str); 6] = [
     ("POWER", "BuildPower", "PrerequisitePower"),
     ("FACTORY", "BuildWeapons", "PrerequisiteFactory"),
@@ -311,6 +329,7 @@ pub(crate) struct TeamRecipe {
     pub tech: i32,
     pub defending: bool,
     pub aggressive: bool,
+    pub reinforce: bool,
 }
 
 /// Numerical change-script and change-team arguments address directory slots.
@@ -325,6 +344,7 @@ pub(crate) struct Programs {
     pub stray_256: u32,
     pub relaxed_stray_256: u32,
     pub dissolve_delay: u32,
+    pub blocked_missions: u32,
 }
 
 impl Programs {
@@ -368,6 +388,7 @@ impl Programs {
                     .map(str::to_owned),
                 max: key("Max").and_then(parse_i32_floor).unwrap_or(-1),
                 tech: key("TechLevel").and_then(parse_i32_floor).unwrap_or(0),
+                reinforce: key("Reinforce").is_some_and(|v| parse_bool(v, false)),
                 aggressive: key("Aggressive").is_some_and(|v| parse_bool(v, false)),
                 defending: key("IsBaseDefense").is_some_and(|v| parse_bool(v, false)),
             });
@@ -380,6 +401,14 @@ impl Programs {
             (cells * 256.0).clamp(0.0, u32::MAX as f64) as u32
         };
         Self {
+            blocked_missions: RECRUIT_MISSIONS
+                .iter()
+                .filter(|(name, _)| {
+                    lookup
+                        .value(name, "Recruitable")
+                        .is_some_and(|v| !parse_bool(v, true))
+                })
+                .fold(0, |mask, (_, mission)| mask | 1 << *mission as u32),
             stray_256: radius("Stray", 2.0),
             relaxed_stray_256: radius("RelaxedStray", 3.0),
             actions,

@@ -2,6 +2,7 @@
 //! completed task force starts its own script and retains its team slot until
 //! the route ends or the last member is lost.
 mod commands;
+mod replacements;
 use super::super::{Battle, Rules, StrategyShare, UnitMeta, live_unit};
 use super::{ForceMember, Formation, TriggerEngine};
 use crate::rules::ai_plan::Programs;
@@ -28,16 +29,18 @@ pub(in crate::battle::opponent) struct TeamOwner<'a> {
 }
 
 impl Support {
-    pub(super) fn accept(&mut self, name: &str, id: u32) {
+    pub(super) fn accept(&mut self, name: &str, id: u32) -> bool {
         if self.assigned.iter().any(|&(unit, _)| unit == id) {
-            return;
+            return true;
         }
         if let Some((i, row)) = self.force.iter_mut().enumerate().find(|(_, row)| {
             row.count > 0 && row.type_id().is_some_and(|t| t.eq_ignore_ascii_case(name))
         }) {
             row.count -= 1;
             self.assigned.push((id, i));
+            return true;
         }
+        false
     }
     pub(super) fn repair_roster(&mut self, alive: impl Fn(u32) -> bool) -> bool {
         let before = self.assigned.len();
@@ -71,6 +74,7 @@ pub(super) struct Route {
     phase: Phase,
     success: bool,
     detach: Vec<u32>,
+    vacancies: Option<Box<replacements::Vacancies>>,
     #[cfg(test)]
     pub(super) attack: Option<(u32, usize)>,
     #[cfg(test)]
@@ -91,7 +95,9 @@ impl TriggerEngine {
         }
         self.deployed
             .iter()
-            .find(|team| team.ids.contains(&id))
+            .find(|team| {
+                team.ids.contains(&id) || team.route.as_ref().is_some_and(|route| route.exiting(id))
+            })
             .map(|team| team.team)
     }
 
@@ -273,6 +279,7 @@ impl TriggerEngine {
                 phase: Phase::Ready,
                 success: false,
                 detach: Vec::new(),
+                vacancies: None,
                 #[cfg(test)]
                 attack: None,
                 #[cfg(test)]
@@ -322,30 +329,45 @@ impl TriggerEngine {
         changed
     }
 
-    pub(in crate::battle::opponent) fn run_scripts(&mut self, ctx: &mut ScriptContext<'_>) {
+    /// Returns true when a team changed the outstanding factory requests.
+    pub(in crate::battle::opponent) fn run_scripts(&mut self, ctx: &mut ScriptContext<'_>) -> bool {
         let side = ctx.side;
         if self.deployed.is_empty() || !ctx.b.ai_team_active(side) {
-            return;
+            return false;
         }
+        let mut changed = false;
         let mut index = 0;
         while index < self.deployed.len() {
             let group = &mut self.deployed[index];
-            let Some(route) = group.route.as_mut() else {
+            let Some(route) = group.route.as_ref() else {
                 index += 1;
                 continue;
             };
+            let count = group.ids.len();
             group.ids.retain(|&id| {
                 live_unit(ctx.b, id).is_some_and(|u| u.side == side) || ctx.b.is_carried(id)
             });
+            let lost = group.ids.len() != count;
+            if !group.ids.is_empty() && (lost || route.vacancies.is_some()) {
+                changed |= self.replace_members(index, ctx, lost);
+            }
+            let group = &mut self.deployed[index];
+            let route = group.route.as_mut().unwrap();
+            let waiting = route.waiting_for_members();
             let responding = group.defending
                 && !self.responders.is_empty()
                 && group.ids.iter().any(|id| self.responders.contains_key(id));
-            if responding
-                || (!group.ids.is_empty() && route.step(ctx, &mut group.team, &mut group.ids))
+            let old_team = group.team;
+            if !group.ids.is_empty()
+                && (waiting || responding || route.step(ctx, &mut group.team, &mut group.ids))
             {
+                if group.team != old_team {
+                    changed |= route.vacancies.take().is_some();
+                }
                 index += 1;
                 continue;
             }
+            changed |= route.vacancies.is_some();
             let outcome = (route.source, route.success);
             let retired = self.deployed.remove(index);
             self.retire(retired.defending);
@@ -353,6 +375,7 @@ impl TriggerEngine {
                 self.update_weight(slot, success);
             }
         }
+        changed
     }
 }
 
