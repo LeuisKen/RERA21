@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::bindings::SessionBindings;
 use super::factory::{self, Factory};
 use super::{Battle, Rules, Techno, UnitMeta, configure_techno};
 
@@ -553,19 +554,68 @@ pub(crate) struct ScriptDeploy<'a> {
     rules: &'a Rules,
     factory: &'a mut Factory,
     meta: &'a mut HashMap<u32, UnitMeta>,
+    bindings: &'a mut SessionBindings,
 }
 
 impl<'a> ScriptDeploy<'a> {
-    /// Borrow the live rules, player factory, and unit meta for script Deploy attempts.
+    /// Borrow the session state shared by scripted vehicle changes.
     pub(super) fn new(
         rules: &'a Rules,
         factory: &'a mut Factory,
         meta: &'a mut HashMap<u32, UnitMeta>,
+        bindings: &'a mut SessionBindings,
     ) -> Self {
         Self {
             rules,
             factory,
             meta,
+            bindings,
+        }
+    }
+
+    /// Supply trucks change form in place. Preserve the live hull, movement
+    /// and damage while changing its catalog entry, sight and crew profile.
+    pub(crate) fn set_truck_load(
+        &mut self,
+        battle: &mut Battle,
+        side: u8,
+        members: &[u32],
+        loaded: bool,
+    ) {
+        let (from, to) = if loaded {
+            ("TRUCKA", "TRUCKB")
+        } else {
+            ("TRUCKB", "TRUCKA")
+        };
+        let Some(target) = self
+            .rules
+            .get(to)
+            .filter(|t| t.kind == KIND_VEHICLE && !self.rules.aircraft_type(t.index))
+        else {
+            return;
+        };
+        let spec = super::techno_to_spec(target);
+        for &id in members {
+            let Some(meta) = self.meta.get_mut(&id) else {
+                continue;
+            };
+            let Some(current) = meta.type_id.as_mut() else {
+                continue;
+            };
+            if !current.eq_ignore_ascii_case(from)
+                || !super::unit_by_sorted_id(battle.units(), id)
+                    .is_some_and(|u| u.kind == KIND_VEHICLE && u.side == side && u.hp > 0)
+                || battle.is_controlled(id)
+            {
+                continue;
+            }
+            if battle.configure_catalog_unit(id, Some(target.index), spec) {
+                current.clone_from(&target.id);
+                meta.max_hp = Some(spec.max_hp);
+                meta.sight = Some(target.sight);
+                self.bindings
+                    .bind_unit(battle, Some(self.rules), self.meta, id);
+            }
         }
     }
 

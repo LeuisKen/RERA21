@@ -439,9 +439,10 @@ impl Support {
             }
             let def = &self.catalog[idx];
             let kind = def.kind;
-            if (def.is_powered && !powered)
+            let gift = self.gifts.get(&(owner, idx));
+            if (!powered && def.requires_power(gift == Some(&true)))
                 || matches!(kind, IronCurtain | ChronoSphere | ChronoWarp)
-                || (!self.gifts.contains_key(&(owner, idx))
+                || (gift.is_none()
                     && super::grant_host(live.battle, live.meta, &self.building_grants, idx, owner)
                         .is_none())
             {

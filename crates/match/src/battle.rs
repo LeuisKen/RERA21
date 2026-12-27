@@ -3653,7 +3653,12 @@ impl BattleSession {
             if prepared.winner().is_none() {
                 match rules.as_ref() {
                     Some(rules_ref) => {
-                        let deploy = ScriptDeploy::new(rules_ref, &mut factory, &mut unit_meta);
+                        let deploy = ScriptDeploy::new(
+                            rules_ref,
+                            &mut factory,
+                            &mut unit_meta,
+                            &mut session_bindings,
+                        );
                         mission.tick_teams_with_deploy(&mut prepared, Some(deploy));
                     }
                     None => mission.tick_teams_with_deploy(&mut prepared, None),
@@ -4960,7 +4965,12 @@ impl BattleSession {
                 self.mission.as_mut(),
                 self.rules.as_ref(),
             ) {
-                let deploy = ScriptDeploy::new(rules, &mut self.factory, &mut self.unit_meta);
+                let deploy = ScriptDeploy::new(
+                    rules,
+                    &mut self.factory,
+                    &mut self.unit_meta,
+                    &mut self.bindings,
+                );
                 // Live Support so IronCurtain / ChronoSphere use real charges.
                 mission.tick_teams_with_support(battle, Some(deploy), Some(&mut self.support));
             } else if let (Some(battle), Some(mission)) =
@@ -6670,10 +6680,8 @@ impl BattleSession {
         {
             self.harvest.refresh_map_ore(battle, &ore_cells);
         }
-        // ICBM crate sides: gift MultiMissile when the catalog exposes that rules index.
-        // Probe known SuperWeaponTypes positions; gift_by_index no-ops unknown indices.
         for side in self.bindings.drain_icbm_gifts() {
-            gift_icbm_missile(&mut self.support, side);
+            self.support.gift_icbm_missile(side);
         }
         // Mutation / survivor / delayed births once per tick (no twin immediate spawn).
         self.drain_ability_spawns();
@@ -8737,16 +8745,6 @@ fn spawn_bound_arrivals(
             *live.next_id = live.next_id.saturating_add(1);
         }
     }
-}
-
-/// Gift MultiMissile / Nuke to `side` after an ICBM crate pickup.
-///
-/// Support only exposes [`support::Support::gift_by_index`]; without a kind→index
-/// lookup we must not guess (would grant Chrono/Iron instead of Nuke). When the
-/// catalog later exposes `gift_by_kind(MultiMissile)`, wire it here. Until then
-/// the side is drained so the field buffer does not grow.
-fn gift_icbm_missile(support: &mut support::Support, side: u8) {
-    let _ = (support, side);
 }
 
 /// Bump `next_id` past any id already present in the battle, cargo, or meta map.

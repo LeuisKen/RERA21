@@ -92,8 +92,7 @@ pub(super) struct ScriptFx<'a> {
     pub house_pop_index: &'a HashMap<String, usize>,
     pub player_keys: &'a HashSet<String>,
     pub ally_keys: &'a HashSet<String>,
-    /// Vehicle DeploysInto morph context from the mission outer layer.
-    /// Absent in this file's constructions; other stations wire real Rules/Factory/meta.
+    /// Live vehicle types and bindings for deployment and cargo changes.
     pub deploy: Option<crate::battle::ScriptDeploy<'a>>,
     /// Live Support catalog for real IronCurtain / ChronoSphere team fires.
     pub support: Option<&'a mut crate::battle::support::Support>,
@@ -2023,8 +2022,17 @@ impl Teams {
                 }
                 true
             }
-            // The loaded and empty pictures of the supply truck are not drawn.
             ACT_TRUCK_LOAD | ACT_TRUCK_UNLOAD => {
+                if let Some(deploy) = fx.deploy.as_mut()
+                    && self.load_bound_members(group_id)
+                {
+                    deploy.set_truck_load(
+                        battle,
+                        side,
+                        &self.scratch_members,
+                        action.kind == ACT_TRUCK_LOAD,
+                    );
+                }
                 if let Some(g) = self.groups.get_mut(&group_id) {
                     g.index = index.saturating_add(1);
                     g.phase = Phase::Ready;

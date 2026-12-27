@@ -312,3 +312,143 @@ fn campaign_nuclear_launch_needs_an_enemy_and_uses_the_charged_houses_own_silo()
     assert_eq!(live.battle.units()[0].hp, 800);
     assert_eq!(live.battle.units()[2].hp, 800);
 }
+
+#[test]
+fn icbm_pickup_grants_a_single_ready_payload_to_the_collector() {
+    use crate::battle::support::{PowerCue, PowerKind};
+    use rera21_sim::battle::{KIND_INFANTRY, PowerupKind};
+
+    let (mut b, _, mut sections) = battlefield();
+    sections.insert(
+        "SuperWeaponTypes".into(),
+        ["Unknown", "Screen", "SiloStrike", "SecondStrike"]
+            .map(|name| (String::new(), name.into()))
+            .into(),
+    );
+    sections.insert("Screen".into(), vec![("Type".into(), "IronCurtain".into())]);
+    let missile = sections.get_mut("SiloStrike").unwrap();
+    missile.push(("SidebarImage".into(), "GiftIcon".into()));
+    missile.push(("ShowTimer".into(), "yes".into()));
+    sections.insert("SecondStrike".into(), sections["SiloStrike"].clone());
+    sections.insert(
+        "Powerups".into(),
+        vec![("ICBM".into(), "0,Flash,yes".into())],
+    );
+    let mut session = BattleSession::new();
+    session.support = Support::new(Some(&sections), 0);
+    session.rules = Some(Rules::new(&sections));
+    assert!(b.reinforce(Unit {
+        id: 4,
+        side: SIDE_PLAYER,
+        x: 5,
+        y: 5,
+        hp: 100,
+        kind: KIND_INFANTRY,
+    }));
+    session.next_id = 5;
+    session.bindings.open_with_context(
+        &mut b,
+        session.rules.as_ref(),
+        &session.unit_meta,
+        Default::default(),
+        Default::default(),
+        Default::default(),
+    );
+    session.battle = Some(b);
+    let pickup = |s: &mut BattleSession, id, x, y| {
+        let b = s.battle.as_mut().unwrap();
+        assert!(b.field_seed_crate(x, y, Some(PowerupKind::Icbm), false, None));
+        assert_eq!(b.field_pickup_crate(id), Some(PowerupKind::Icbm));
+        s.tick_session_bindings();
+        s.drive_support();
+    };
+    pickup(&mut session, 2, 10, 10);
+    assert!(session.support.view().is_none());
+    assert_eq!(session.drain_power_cues().count(), 0);
+    pickup(&mut session, 4, 5, 5);
+    pickup(&mut session, 4, 5, 5);
+    let battle = session.battle.as_ref().unwrap();
+    session
+        .support
+        .sync_grid(battle, &session.unit_meta, |_| false);
+    let view = session.support.view().unwrap();
+    assert_eq!(view.len(), 1);
+    let item = &view[0];
+    assert_eq!(item.key, "SiloStrike");
+    assert_eq!(item.icon, "GiftIcon");
+    assert_eq!(item.kind, "nuke");
+    assert!(item.ready && !item.paused && item.remaining == 0);
+    assert_eq!(
+        session.drain_power_cues().collect::<Vec<_>>(),
+        [PowerCue::Ready(PowerKind::MultiMissile)]
+    );
+    assert_eq!(session.tactical_clocks().count(), 2);
+    let mut live = LiveBattle::new(
+        session.battle.as_mut().unwrap(),
+        session.rules.as_ref().unwrap(),
+        &mut session.unit_meta,
+        &mut session.next_id,
+    );
+    assert!(!session.support.activate("SecondStrike", 10, 10, &mut live));
+    assert!(session.support.activate(&item.key, 10, 10, &mut live));
+    assert!(!session.support.activate(&item.key, 10, 10, &mut live));
+    session.drive_support();
+    assert_eq!(session.nuclear_samples().next().unwrap().image, "DOWN");
+    assert!(session.support.view().is_none());
+    assert_eq!(session.tactical_clocks().next().unwrap().side, SIDE_ENEMY);
+}
+
+#[test]
+fn icbm_preserves_silo_charge_and_normal_launch() {
+    let (mut b, mut meta, mut sections) = battlefield();
+    sections
+        .get_mut("SiloStrike")
+        .unwrap()
+        .push(("RechargeTime".into(), "0.1".into()));
+    let rules = Rules::new(&sections);
+    let mut support = Support::new(Some(&sections), 0);
+    support.sync(&b, &meta, true);
+    let mut next = 4;
+    let mut live = LiveBattle::new(&mut b, &rules, &mut meta, &mut next);
+    support.tick(&mut live);
+    let before = support.view().unwrap();
+    assert!(before[0].remaining > 0);
+    support.gift_icbm_missile(SIDE_PLAYER);
+    assert_eq!(support.view().unwrap(), before);
+    for _ in 0..before[0].remaining {
+        support.tick(&mut live);
+    }
+    support.gift_icbm_missile(SIDE_PLAYER);
+    assert!(support.activate("SiloStrike", 10, 10, &mut live));
+    let after = support.view().unwrap();
+    assert!(!after[0].ready);
+    assert_eq!(after[0].remaining, before[0].total);
+    support.tick(&mut live);
+    assert_eq!(support.powers.nuclear_samples().next().unwrap().image, "UP");
+}
+
+#[test]
+fn icbm_skips_missing_types_and_leaves_other_grants_alone() {
+    let (_, _, mut sections) = battlefield();
+    sections.insert("Screen".into(), vec![("Type".into(), "IronCurtain".into())]);
+    sections.insert(
+        "SuperWeaponTypes".into(),
+        vec![("1".into(), "Screen".into())],
+    );
+    let mut support = Support::new(Some(&sections), 0);
+    support.gift_icbm_missile(SIDE_PLAYER);
+    assert!(support.view().is_none());
+
+    sections
+        .get_mut("SuperWeaponTypes")
+        .unwrap()
+        .push(("2".into(), "SiloStrike".into()));
+    let mut support = Support::new(Some(&sections), 0);
+    assert!(support.gift_by_index(SIDE_PLAYER, 0, false));
+    let screen = support.view().unwrap();
+    support.gift_icbm_missile(SIDE_PLAYER);
+    let both = support.view().unwrap();
+    assert_eq!(both.len(), 2);
+    assert_eq!(both[0], screen[0]);
+    assert!(both[1].ready);
+}
