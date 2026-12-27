@@ -1,7 +1,7 @@
 //! House decisions for charged support powers, in rules-list order.
 use super::{
-    Battle, GRANT_KEY_CAP, HashMap, KIND_BASE, PowerKind, Rules, Support, UnitMeta, entry_value,
-    lookup_type, parse_bool, parse_i32_floor, powers,
+    Battle, GRANT_KEY_CAP, HashMap, KIND_BASE, PowerKind, PowerOwner, Rules, Support, UnitMeta,
+    entry_value, lookup_type, parse_bool, parse_i32_floor, powers,
 };
 use crate::battle::live::LiveBattle;
 use crate::battle::{SkirmishSeat, opponent::difficulty_row};
@@ -183,10 +183,11 @@ impl Strategy {
         &mut self,
         b: &mut Battle,
         meta: &HashMap<u32, UnitMeta>,
-        side: u8,
+        owner: PowerOwner,
         enemy: u8,
         level: usize,
     ) -> Option<Cell> {
+        let side = owner.side;
         if let Some(cell) = b.preferred_target_cell(side) {
             return Some(cell);
         }
@@ -198,7 +199,7 @@ impl Strategy {
         self.candidates.clear();
         for ui in 0..b.units().len() {
             let u = &b.units()[ui];
-            let eligible = u.side == enemy;
+            let eligible = u.side == enemy && owner.house.is_none_or(|h| b.mission_enemy_at(h, ui));
             let at = b.support_location(ui);
             let score = if b.is_cloaked(u.id) {
                 b.next_ai_choice(0..=best + 10)
@@ -233,9 +234,10 @@ impl Strategy {
         rules: &Rules,
         meta: &HashMap<u32, UnitMeta>,
         effects: &powers::Powers,
-        side: u8,
+        owner: PowerOwner,
         mutate: bool,
     ) -> Option<Cell> {
+        let side = owner.side;
         if b.preferred_target_cell(side).is_some() {
             return None;
         }
@@ -249,8 +251,10 @@ impl Strategy {
         self.counts.clear();
         for (ui, u) in b.units().iter().enumerate() {
             if !eligible(u.kind)
-                || u.side == side
-                || b.orders_allied(side, u.side)
+                || match owner.house {
+                    Some(slot) => !b.mission_enemy_at(slot, ui),
+                    None => u.side == side || b.orders_allied(side, u.side),
+                }
                 || b.support_location(ui).is_none()
             {
                 continue;
@@ -351,8 +355,6 @@ impl Support {
         rally: Option<Cell>,
         powered: bool,
     ) {
-        let rules = live.rules;
-        use PowerKind::*;
         if self.owned.is_empty() || !live.battle.ai_team_active(side) {
             return;
         }
@@ -362,8 +364,74 @@ impl Support {
                 && !live.battle.skirmish_eliminated(s)
                 && !live.battle.orders_allied(side, s)
         });
+        self.fire_ready(live, side.into(), level, enemy, rally, powered);
+    }
+
+    pub(in crate::battle) fn fire_campaign_strategy(
+        &mut self,
+        live: &mut LiveBattle<'_>,
+        side: u8,
+        house: u32,
+        level: usize,
+    ) {
+        let owner = PowerOwner::from((side, Some(house)));
+        if owner.house.is_none()
+            || !self
+                .owned
+                .range((owner, 0)..=(owner, usize::MAX))
+                .any(|(&(_, idx), c)| {
+                    c.ready
+                        && !c.paused
+                        && c.remaining == 0
+                        && !matches!(
+                            self.catalog[idx].kind,
+                            PowerKind::IronCurtain
+                                | PowerKind::ChronoSphere
+                                | PowerKind::ChronoWarp
+                        )
+                })
+        {
+            return;
+        }
+
+        // A mission has no skirmish base record. Use the chosen enemy's
+        // first surviving base as a landing seed, or a mobile contact.
+        let b = &*live.battle;
+        let preferred = b
+            .campaign_anger(side)
+            .unwrap_or(rera21_sim::battle::SIDE_PLAYER);
+        let target = b
+            .units()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, u)| {
+                if u.hp <= 0 || !b.mission_enemy_at(house, i) {
+                    return None;
+                }
+                let cell = b.support_location(i)?;
+                Some(((u.side != preferred, u.kind != KIND_BASE), u.side, cell))
+            })
+            .min_by_key(|t| t.0);
+        let Some((_, enemy, seed)) = target else {
+            return;
+        };
+        self.fire_ready(live, owner, level, Some(enemy), Some(seed), true);
+    }
+
+    fn fire_ready(
+        &mut self,
+        live: &mut LiveBattle<'_>,
+        owner: PowerOwner,
+        level: usize,
+        enemy: Option<u8>,
+        rally: Option<Cell>,
+        powered: bool,
+    ) {
+        use PowerKind::*;
+        let rules = live.rules;
+        let side = owner.side;
         for idx in 0..self.catalog.len() {
-            let Some(c) = self.owned.get(&(side, idx)) else {
+            let Some(c) = self.owned.get(&(owner, idx)) else {
                 continue;
             };
             if !c.ready || c.paused || c.remaining != 0 {
@@ -373,17 +441,18 @@ impl Support {
             let kind = def.kind;
             if (def.is_powered && !powered)
                 || matches!(kind, IronCurtain | ChronoSphere | ChronoWarp)
-                || (!self.gifts.contains_key(&(side, idx))
-                    && super::grant_host(live.battle, live.meta, &self.building_grants, idx, side)
+                || (!self.gifts.contains_key(&(owner, idx))
+                    && super::grant_host(live.battle, live.meta, &self.building_grants, idx, owner)
                         .is_none())
             {
                 continue;
             }
             let cell = match kind {
                 LightningStorm if self.powers.storm_owner().is_some() => None,
-                MultiMissile | LightningStorm => {
-                    enemy.and_then(|e| self.strategy.strike(live.battle, live.meta, side, e, level))
-                }
+                MultiMissile | LightningStorm => enemy.and_then(|e| {
+                    self.strategy
+                        .strike(live.battle, live.meta, owner, e, level)
+                }),
                 ParaDrop | AmerParaDrop | SpyPlane | PsychicReveal => {
                     self.strategy.rally(live.battle, side, rally)
                 }
@@ -393,7 +462,7 @@ impl Support {
                     rules,
                     live.meta,
                     &self.powers,
-                    side,
+                    owner,
                     kind == GeneticConverter,
                 ),
                 ForceShield => self.strategy.protection(side, live.battle.tick_count()),
@@ -403,7 +472,7 @@ impl Support {
                 && (x, y) != (0, 0)
                 && live.battle.power_in_bounds(x, y)
             {
-                self.activate_index(side, idx, x, y, live);
+                self.activate_index(owner, idx, x, y, live);
             }
         }
     }

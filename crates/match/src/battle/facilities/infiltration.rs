@@ -52,6 +52,7 @@ pub struct InfiltrationCue {
     pub y: i32,
     pub spy: u8,
     pub victim: u8,
+    pub victim_house: Option<u32>,
     pub kind: InfiltrationKind,
 }
 
@@ -243,6 +244,7 @@ pub(super) fn apply_infiltrated(
         y,
         spy: spy_side,
         victim,
+        victim_house: battle.mission_house(building),
         kind,
     });
 }

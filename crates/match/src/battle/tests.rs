@@ -6930,6 +6930,71 @@ fn support_rejects_no_session_lock_end_bounds_fog_grant_and_cooldown() {
 }
 
 #[test]
+fn campaign_support_fires_on_house_strategy_visits_with_independent_clocks() {
+    let mut body = para_support_start("0.1");
+    body["campaign"] = json!(true);
+    body["width"] = json!(40);
+    body["height"] = json!(40);
+    body["scenario"] = json!({
+        "Basic":[["Player","Blue"]],
+        "Houses":[["0","Blue"],["1","Amber"],["2","Gold"]],
+        "Blue":[["Country","North"],["IQ","5"]],
+        "Amber":[["Country","South"],["IQ","4"]],
+        "Gold":[["Country","South"],["IQ","5"]]
+    });
+    body["rules"]["Countries"] = json!([["0", "North"], ["1", "South"]]);
+    body["rules"]["North"] = json!([["Side", "GDI"]]);
+    body["rules"]["South"] = json!([["Side", "Nod"]]);
+    body["rules"]["ParaDrop"] = json!([
+        ["Type", "PsychicReveal"],
+        ["RechargeTime", "0.1"],
+        ["ShowTimer", "yes"],
+        ["IsPowered", "no"]
+    ]);
+    body["types"] = json!({"1":"GAPAD","2":"GAPAD","3":"GAPAD"});
+    body["owners"] = json!({"1":"Blue","2":"Amber","3":"Gold"});
+    body["units"] = json!([
+        {"id":1,"side":0,"kind":2,"x":5,"y":5,"hp":800},
+        {"id":2,"side":1,"kind":2,"x":30,"y":25,"hp":800},
+        {"id":3,"side":1,"kind":2,"x":30,"y":30,"hp":800}
+    ]);
+    for minimum in [4, 5] {
+        body["rules"]["IQ"] = json!([["SuperWeapons", minimum.to_string()], ["MaxIQLevels", "5"]]);
+        let mut session = BattleSession::new();
+        let open = handle(&mut session, &body);
+        assert!(matches!(open, BattleResponse::State { .. }), "{open:?}");
+        let clocks = |s: &BattleSession| {
+            s.tactical_clocks()
+                .filter(|c| c.weapon.is_some())
+                .map(|c| (c.house.unwrap(), c.remaining))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let blue = session.campaign_house_slot("Blue").unwrap();
+        let amber = session.campaign_house_slot("Amber").unwrap();
+        let gold = session.campaign_house_slot("Gold").unwrap();
+        for _ in 0..12 {
+            handle(&mut session, &json!({"op":"step","ticks":8}));
+        }
+        let ready = clocks(&session);
+        assert_eq!(ready.len(), 3);
+        assert!(ready.values().all(|&v| v == 0));
+        for _ in 0..4 {
+            handle(&mut session, &json!({"op":"step","ticks":8}));
+        }
+        let fired = clocks(&session);
+        assert_eq!(fired[&blue], 0);
+        assert_eq!(fired[&amber] > 0, minimum == 4);
+        assert!(fired[&gold] > 0);
+        for _ in 0..14 {
+            handle(&mut session, &json!({"op":"step","ticks":8}));
+        }
+        let again = clocks(&session);
+        assert!(again[&gold] > 0);
+        assert_eq!(again[&amber] > 0, minimum == 4);
+    }
+}
+
+#[test]
 fn campaign_129_132_133_open_and_normal_turn_charge() {
     // Open: AnyEvent → 132 overlay + 129 at 90% on player-owned ParaDrop (rules index 0).
     let mut session = BattleSession::new();

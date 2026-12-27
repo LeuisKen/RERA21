@@ -3349,7 +3349,6 @@ impl BattleSession {
             environment.ambient_step_1000,
             environment.dominator.ambient,
         );
-        support.sync(&prepared, &unit_meta, factory.control_powered());
 
         // Field + bridges before first mission observe so event 31 can seed at tick 0.
         let seat_pairs: Vec<(u8, u8)> =
@@ -3411,6 +3410,7 @@ impl BattleSession {
                 mission.houses.passive_slots(mission),
             );
             if let Some(rules) = rules.as_ref() {
+                support.bind_house_factions(mission, rules);
                 abilities.bind_campaign_crew(
                     &mut prepared,
                     rules,
@@ -3419,6 +3419,7 @@ impl BattleSession {
                 );
             }
         }
+        support.sync(&prepared, &unit_meta, factory.control_powered());
         if !req.campaign {
             // Every skirmish seat starts allied with this one of the passive
             // map owners. The other stays open to direct attacks.
@@ -5918,7 +5919,7 @@ impl BattleSession {
         let effects = self.facilities.take_infiltrate_effects();
         for cue in effects.cues {
             if let InfiltrationKind::SuperWeapon(rule) = cue.kind {
-                self.support.sabotage(cue.victim, rule);
+                self.support.sabotage((cue.victim, cue.victim_house), rule);
             }
             if cue.spy == SIDE_PLAYER || cue.victim == SIDE_PLAYER {
                 self.infiltration_cues.push(cue);
@@ -6925,12 +6926,14 @@ impl BattleSession {
                     .is_none_or(|o| o.grid_online())
             }
         });
-        self.support.tick(&mut LiveBattle::new(
-            battle,
-            rules,
-            &mut self.unit_meta,
-            &mut self.next_id,
-        ));
+        let mut live = LiveBattle::new(battle, rules, &mut self.unit_meta, &mut self.next_id);
+        if let Some(mission) = &self.mission {
+            for (side, house, level) in mission.houses.power_visits(live.battle.tick_count()) {
+                self.support
+                    .fire_campaign_strategy(&mut live, side, house, level);
+            }
+        }
+        self.support.tick(&mut live);
         for (side, id) in self.support.drain_captures() {
             if self.settlement.players().seat(side).is_ai() {
                 battle.power_set_hunt(id, true);

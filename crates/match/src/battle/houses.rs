@@ -22,6 +22,7 @@ pub(crate) struct Houses {
     difficulty: usize,
     last_frame: Option<u32>,
     order: Vec<usize>,
+    power_visits: Vec<(u8, u32)>,
 }
 
 fn entries<'a>(sections: &'a MissionSections, key: &str) -> &'a [(String, String)] {
@@ -162,6 +163,7 @@ impl Houses {
         rules: Option<&Rules>,
         frame: u32,
     ) {
+        self.power_visits.clear();
         let rows = mission.recruit_production_rows();
         self.order.clear();
         self.order.extend(0..rows.len());
@@ -212,13 +214,19 @@ impl Houses {
             }
         }
         for house in &mut self.rows {
-            if house.state.next_strategy_frame().is_none() {
+            let Some(due) = house.state.next_strategy_frame() else {
                 continue;
+            };
+            let plan = house.plan.and_then(|i| mission.plans.get(i));
+            if frame >= due
+                && let Some(plan) = plan
+                && let Some(threshold) = rules.and_then(|r| r.general.skirmish_ai.iq_super_weapons)
+                && plan.iq >= threshold
+                && let Some(slot) = mission.production_house_slot(&house.name)
+            {
+                self.power_visits.push((plan.side, slot as u32));
             }
-            let credits = house
-                .plan
-                .and_then(|i| mission.plans.get(i))
-                .map_or(0, |p| p.credits);
+            let credits = plan.map_or(0, |p| p.credits);
             for lane in &mut house.needs {
                 lane.sort_unstable_by_key(|need| {
                     mission
@@ -251,6 +259,15 @@ impl Houses {
                 }
             }
         }
+    }
+
+    /// Reuse the house strategy clock. The economy pass precedes effect settlement.
+    pub(super) fn power_visits(&self, tick: u32) -> impl Iterator<Item = (u8, u32, usize)> + '_ {
+        let current = self.last_frame.is_some_and(|frame| frame + 1 == tick);
+        self.power_visits
+            .iter()
+            .filter(move |_| current)
+            .map(|&(side, slot)| (side, slot, self.difficulty))
     }
 
     pub(super) fn production_row(&self, index: usize) -> usize {

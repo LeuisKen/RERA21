@@ -1013,16 +1013,6 @@ impl Mission {
             let e = power.entry(slot).or_insert(0);
             *e = e.saturating_add(add);
         }
-        // Cache side gates once (at most 3 sides) instead of per-house Support queries.
-        let mut side_gates: [(bool, bool); 3] = [(false, false); 3];
-        if let Some(support) = support {
-            for side in 0u8..3 {
-                let iron = support.team_super_gate(side, true);
-                let chrono = support.team_super_gate(side, false);
-                side_gates[side as usize] =
-                    (iron.nearly || iron.ready, chrono.nearly || chrono.ready);
-            }
-        }
         let houses: Vec<(String, usize)> = self
             .recruits
             .house_order_keys()
@@ -1033,15 +1023,12 @@ impl Mission {
         for (name, slot) in houses {
             let mut obs = self.recruits.ai().obs_snapshot(&name);
             obs.power_surplus = power.get(&slot).copied().unwrap_or(0);
-            if support.is_some() {
-                let side = self.side_of(&name) as usize;
-                let (iron, chrono) = if side < 3 {
-                    side_gates[side]
-                } else {
-                    (false, false)
-                };
-                obs.iron_nearly = iron;
-                obs.chrono_nearly = chrono;
+            if let Some(support) = support {
+                let owner = (self.side_of(&name), Some(slot as u32));
+                let iron = support.team_super_gate(owner, true);
+                let chrono = support.team_super_gate(owner, false);
+                obs.iron_nearly = iron.nearly || iron.ready;
+                obs.chrono_nearly = chrono.nearly || chrono.ready;
             } else {
                 // No live Support → never pretend supers are nearly ready.
                 obs.iron_nearly = false;

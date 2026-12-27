@@ -109,17 +109,40 @@ pub(crate) struct TeamSuperGate {
     pub nearly: bool,
 }
 
-/// A power that a side holds in this step.
+/// Campaign computers sharing a tactical side have separate power grids,
+/// charges and scripts. Local input and skirmish seats address their side.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct PowerOwner {
+    side: u8,
+    house: Option<u32>,
+}
+
+impl From<u8> for PowerOwner {
+    fn from(side: u8) -> Self {
+        Self { side, house: None }
+    }
+}
+
+impl From<(u8, Option<u32>)> for PowerOwner {
+    fn from((side, house): (u8, Option<u32>)) -> Self {
+        Self {
+            side,
+            house: house.filter(|_| side != SIDE_PLAYER),
+        }
+    }
+}
+
+/// A power held by a house in this step.
 #[derive(Clone, Copy)]
 struct Grant {
-    key: (u8, usize),
+    key: (PowerOwner, usize),
     house: Option<u32>,
     /// Power state of that house, where it is known apart from its side.
     online: Option<bool>,
 }
 
 struct Housing {
-    key: (u8, usize),
+    key: (PowerOwner, usize),
     limit: u32,
     open: bool,
     transition: Option<u32>,
@@ -147,18 +170,19 @@ pub(crate) struct Support {
     by_rule: HashMap<u32, usize>,
     /// Indices that have a rules section (actions 129/132/133 resolve against these).
     known_rules: HashSet<u32>,
-    /// Trigger 132/133 overlays keyed by `(house_side, rules_index)`.
+    /// Trigger 132/133 overlays keyed by `(owner, rules_index)`.
     /// Baseline: each House owns its own SuperWeapon.rechargeTimeOverride.
-    overrides: BTreeMap<(u8, u32), u32>,
-    /// Gifted / scripted ownership without a mounting building: `(side, catalog_idx)`.
+    overrides: BTreeMap<(PowerOwner, u32), u32>,
+    /// Gifted / scripted ownership without a mounting building: `(owner, catalog_idx)`.
     /// `true` = one-time (ready immediately; removed after fire).
-    gifts: BTreeMap<(u8, usize), bool>,
+    gifts: BTreeMap<(PowerOwner, usize), bool>,
     /// Lowercased building type → catalog indices from SuperWeapon / SuperWeapon2.
     building_grants: HashMap<String, Vec<usize>>,
     /// A captured airfield supplies the squad of its current owner.
     squad_faction: HashMap<u8, u8>,
-    /// Owned charges keyed by `(side, catalog_index)` (BTree → stable order).
-    owned: BTreeMap<(u8, usize), Charge>,
+    house_faction: HashMap<u32, u8>,
+    /// Owned charges keyed by `(owner, catalog_index)` (BTree → stable order).
+    owned: BTreeMap<(PowerOwner, usize), Charge>,
     flights: Flights,
     powers: Powers,
     globals: PowerGlobals,
@@ -176,7 +200,7 @@ pub(crate) struct Support {
     pub(super) cues: Vec<PowerCue>,
     housings: BTreeMap<u32, Housing>,
     /// ChronoSphere source pending a ChronoWarp / second click: (catalog_idx, x, y, side).
-    pending_chrono: Option<(usize, i32, i32, u8)>,
+    pending_chrono: Option<(usize, i32, i32, PowerOwner)>,
     /// Catalog index of ChronoWarp (post-click), if any.
     chrono_warp_idx: Option<usize>,
     /// Sorted distinct grants, reused across ticks in side and catalog order.
@@ -203,17 +227,17 @@ impl super::BattleSession {
         let powers = support
             .owned
             .iter()
-            .filter_map(move |(&(side, idx), charge)| {
+            .filter_map(move |(&(owner, idx), charge)| {
                 let def = &support.catalog[idx];
                 if !def.show_timer
                     || (self.mission.is_some()
                         && charge.paused
-                        && charge.remaining == support.full_total(side, idx))
+                        && charge.remaining == support.full_total(owner, idx))
                 {
                     return None;
                 }
                 Some(TacticalClock {
-                    side,
+                    side: owner.side,
                     house: charge.house,
                     order: charge.order,
                     weapon: Some(&def.key),
@@ -326,6 +350,18 @@ impl Support {
         }
     }
 
+    pub(super) fn bind_house_factions(&mut self, mission: &super::Mission, rules: &Rules) {
+        for (name, country) in mission.houses.countries() {
+            if let Some(slot) = mission.house_slot(name)
+                && let Some(country) = rules.country(country)
+                && let Some(faction) =
+                    (0..=2).find(|&i| crate::rules::faction_side(i) == Some(country.side))
+            {
+                self.house_faction.insert(slot, faction);
+            }
+        }
+    }
+
     pub(super) fn discharge_clouds(&mut self, battle: &mut Battle, rules: &Rules) {
         if self.powers.storm_owner().is_some() {
             self.powers
@@ -413,7 +449,12 @@ impl Support {
     }
 
     /// Live charge gate for TeamType IronCurtain (55) / ChronoAttack (56/57).
-    pub(crate) fn team_super_gate(&self, side: u8, iron: bool) -> TeamSuperGate {
+    pub(crate) fn team_super_gate(
+        &self,
+        owner: impl Into<PowerOwner>,
+        iron: bool,
+    ) -> TeamSuperGate {
+        let owner = owner.into();
         let want = if iron {
             PowerKind::IronCurtain
         } else {
@@ -421,7 +462,7 @@ impl Support {
         };
         let mut found: Option<(usize, &Charge)> = None;
         for (&(s, idx), charge) in &self.owned {
-            if s != side {
+            if s != owner {
                 continue;
             }
             if self.catalog.get(idx).is_some_and(|d| d.kind == want) {
@@ -436,7 +477,7 @@ impl Support {
                 nearly: false,
             };
         };
-        let total = self.full_total(side, cat);
+        let total = self.full_total(owner, cat);
         let ready = !charge.paused && charge.ready && charge.remaining == 0;
         let nearly = if ready || total == 0 {
             false
@@ -452,9 +493,9 @@ impl Support {
         }
     }
 
-    fn team_weapon_idx(&self, side: u8, want: PowerKind) -> Option<usize> {
+    fn team_weapon_idx(&self, owner: PowerOwner, want: PowerKind) -> Option<usize> {
         for &(s, idx) in self.owned.keys() {
-            if s == side && self.catalog.get(idx).is_some_and(|d| d.kind == want) {
+            if s == owner && self.catalog.get(idx).is_some_and(|d| d.kind == want) {
                 return Some(idx);
             }
         }
@@ -462,17 +503,24 @@ impl Support {
     }
 
     /// Team IronCurtainTeam (55): fire real IronCurtain at team center when ready.
-    pub(crate) fn team_iron_curtain(&mut self, side: u8, x: i32, y: i32) -> TeamSuperStep {
-        let gate = self.team_super_gate(side, true);
+    pub(crate) fn team_iron_curtain(
+        &mut self,
+        owner: impl Into<PowerOwner>,
+        x: i32,
+        y: i32,
+    ) -> TeamSuperStep {
+        let owner = owner.into();
+        let gate = self.team_super_gate(owner, true);
         if !gate.present {
             return TeamSuperStep::Skipped;
         }
         if gate.ready {
-            let Some(idx) = self.team_weapon_idx(side, PowerKind::IronCurtain) else {
+            let Some(idx) = self.team_weapon_idx(owner, PowerKind::IronCurtain) else {
                 return TeamSuperStep::Skipped;
             };
-            self.powers.add_iron(IronCurtainEffect::new(side, x, y));
-            self.reset_charge(side, idx);
+            self.powers
+                .add_iron(IronCurtainEffect::new(owner.side, x, y));
+            self.reset_charge(owner, idx);
             return TeamSuperStep::Fired;
         }
         if gate.nearly {
@@ -484,24 +532,25 @@ impl Support {
     /// Team ChronoAttack (56/57): fire real ChronoSphere source→dest when combat-ready.
     pub(crate) fn team_chronoshift(
         &mut self,
-        side: u8,
+        owner: impl Into<PowerOwner>,
         sx: i32,
         sy: i32,
         dx: i32,
         dy: i32,
     ) -> TeamSuperStep {
-        let gate = self.team_super_gate(side, false);
+        let owner = owner.into();
+        let gate = self.team_super_gate(owner, false);
         if !gate.present {
             return TeamSuperStep::Skipped;
         }
         if gate.ready {
-            let Some(idx) = self.team_weapon_idx(side, PowerKind::ChronoSphere) else {
+            let Some(idx) = self.team_weapon_idx(owner, PowerKind::ChronoSphere) else {
                 return TeamSuperStep::Skipped;
             };
-            self.commit_chrono(side, idx, sx, sy, dx, dy);
+            self.commit_chrono(owner, idx, sx, sy, dx, dy);
             if self
                 .pending_chrono
-                .is_some_and(|(_, _, _, owner)| owner == side)
+                .is_some_and(|(_, _, _, pending)| pending == owner)
             {
                 self.pending_chrono = None;
             }
@@ -590,14 +639,15 @@ impl Support {
                 continue;
             }
             let house = battle.mission_house(unit.id);
+            let owner = PowerOwner::from((unit.side, house));
             let online = battle.mission_grid_online(unit.id);
             self.sync_granted.extend(indices.iter().map(|&idx| Grant {
-                key: (unit.side, idx),
+                key: (owner, idx),
                 house,
                 online,
             }));
             if let Some((idx, Some(limit))) = primary {
-                let key = (unit.side, idx);
+                let key = (owner, idx);
                 // A scenario building precedes the weapon of its house. It
                 // stands open until the countdown exists and then closes.
                 let open = self.catalog[idx].total < 15;
@@ -620,14 +670,20 @@ impl Support {
         self.sync_granted
             .extend(self.gifts.keys().map(|&key| Grant {
                 key,
-                house: None,
+                house: key.0.house,
                 online: None,
             }));
-        // Houses of one side share the charge. It follows the first one with a
-        // building, or the first with power if some of them have none.
+        // Multiple hosts grant a single charge per owner. A physical host
+        // supplies the grid status even when a script grants the same weapon.
         self.sync_granted.sort_unstable_by_key(|grant| {
             let dark = grant.online == Some(false);
-            (grant.key, grant.house.is_none(), dark, grant.house)
+            (
+                grant.key,
+                grant.online.is_none(),
+                grant.house.is_none(),
+                dark,
+                grant.house,
+            )
         });
         self.sync_granted.dedup_by_key(|grant| grant.key);
         let granted = &self.sync_granted;
@@ -635,18 +691,18 @@ impl Support {
             .retain(|key, _| granted.binary_search_by_key(key, |grant| grant.key).is_ok());
 
         for &Grant {
-            key: (side, idx),
+            key: (owner, idx),
             house,
             online,
         } in granted
         {
-            let side_powered = online.unwrap_or_else(|| powered(side));
+            let side_powered = online.unwrap_or_else(|| powered(owner.side));
             if idx >= self.catalog.len() {
                 continue;
             }
             let is_powered = self.catalog[idx].is_powered;
-            let total = self.full_total(side, idx);
-            let key = (side, idx);
+            let total = self.full_total(owner, idx);
+            let key = (owner, idx);
             let gift_ready = self.gifts.get(&key).copied().unwrap_or(false);
             match self.owned.get_mut(&key) {
                 Some(charge) => {
@@ -689,7 +745,7 @@ impl Support {
                 }
             }
         }
-        for (&(side, idx), charge) in &mut self.owned {
+        for (&(owner, idx), charge) in &mut self.owned {
             if !charge.timer {
                 continue;
             }
@@ -698,7 +754,7 @@ impl Support {
             }
             if !charge.paused && !charge.ready && charge.remaining == 0 {
                 charge.ready = true;
-                if side == SIDE_PLAYER {
+                if owner.side == SIDE_PLAYER {
                     self.cues.push(PowerCue::Ready(self.catalog[idx].kind));
                 }
             }
@@ -749,27 +805,34 @@ impl Support {
 
     /// Campaign actions 129 / 132 / 133 for the trigger house `side`.
     /// 132/133 overlays are House-isolated; unknown index → no-op.
-    pub(super) fn apply_charge_action(&mut self, kind: u32, rule_index: u32, value: i32, side: u8) {
+    pub(super) fn apply_charge_action(
+        &mut self,
+        kind: u32,
+        rule_index: u32,
+        value: i32,
+        owner: impl Into<PowerOwner>,
+    ) {
+        let owner = owner.into();
         if !self.known_rules.contains(&rule_index) {
             return;
         }
         match kind {
             129 => {
-                self.set_charge_percentage(side, rule_index, value);
+                self.set_charge_percentage(owner, rule_index, value);
             }
             132 => {
-                self.set_recharge_time(side, rule_index, value);
+                self.set_recharge_time(owner, rule_index, value);
             }
             133 => {
-                self.reset_recharge_time(side, rule_index);
+                self.reset_recharge_time(owner, rule_index);
             }
             _ => {}
         }
     }
 
     /// Action 132: overlay full recharge ticks for `side` (or clear when `frames < 0`).
-    fn set_recharge_time(&mut self, side: u8, rule_index: u32, frames: i32) {
-        let key = (side, rule_index);
+    fn set_recharge_time(&mut self, owner: PowerOwner, rule_index: u32, frames: i32) {
+        let key = (owner, rule_index);
         if frames < 0 {
             self.overrides.remove(&key);
         } else {
@@ -779,26 +842,26 @@ impl Support {
     }
 
     /// Action 133: drop this House's recharge overlay; remaining charge stays put.
-    fn reset_recharge_time(&mut self, side: u8, rule_index: u32) {
-        self.overrides.remove(&(side, rule_index));
+    fn reset_recharge_time(&mut self, owner: PowerOwner, rule_index: u32) {
+        self.overrides.remove(&(owner, rule_index));
     }
 
     /// Action 129: set remaining from integer percent of current full recharge.
-    fn set_charge_percentage(&mut self, side: u8, rule_index: u32, percent: i32) {
+    fn set_charge_percentage(&mut self, owner: PowerOwner, rule_index: u32, percent: i32) {
         if !(0..=100).contains(&percent) {
             return;
         }
         let Some(&idx) = self.by_rule.get(&rule_index) else {
             return;
         };
-        let total = self.full_total(side, idx);
-        let Some(charge) = self.owned.get_mut(&(side, idx)) else {
+        let total = self.full_total(owner, idx);
+        let Some(charge) = self.owned.get_mut(&(owner, idx)) else {
             return;
         };
         let remaining = remaining_from_percent(total, percent as u32);
         charge.remaining = remaining;
         if remaining == 0 {
-            if !charge.ready && side == SIDE_PLAYER && !charge.paused {
+            if !charge.ready && owner.side == SIDE_PLAYER && !charge.paused {
                 self.cues.push(PowerCue::Ready(self.catalog[idx].kind));
             }
             charge.ready = true;
@@ -807,24 +870,30 @@ impl Support {
         charge.timer = true;
     }
 
-    fn full_total(&self, side: u8, catalog_idx: usize) -> u32 {
+    fn full_total(&self, owner: PowerOwner, catalog_idx: usize) -> u32 {
         let def = &self.catalog[catalog_idx];
         self.overrides
-            .get(&(side, def.rules_index))
+            .get(&(owner, def.rules_index))
             .copied()
             .unwrap_or(def.total)
     }
 
     /// Script gift (action AddSuperWeapon): grant by rules index without a building.
     /// `one_time` → ready immediately and removed from gifts after fire.
-    pub(super) fn gift_by_index(&mut self, side: u8, rule_index: u32, one_time: bool) -> bool {
+    pub(super) fn gift_by_index(
+        &mut self,
+        owner: impl Into<PowerOwner>,
+        rule_index: u32,
+        one_time: bool,
+    ) -> bool {
+        let owner = owner.into();
         let Some(&idx) = self.by_rule.get(&rule_index) else {
             return false;
         };
-        self.gifts.insert((side, idx), one_time);
-        let total = self.full_total(side, idx);
-        let key = (side, idx);
-        if one_time && side == SIDE_PLAYER && self.owned.get(&key).is_none_or(|c| !c.ready) {
+        self.gifts.insert((owner, idx), one_time);
+        let total = self.full_total(owner, idx);
+        let key = (owner, idx);
+        if one_time && owner.side == SIDE_PLAYER && self.owned.get(&key).is_none_or(|c| !c.ready) {
             self.cues.push(PowerCue::Ready(self.catalog[idx].kind));
         }
         match self.owned.get_mut(&key) {
@@ -839,7 +908,7 @@ impl Support {
                 self.owned.insert(
                     key,
                     Charge {
-                        house: None,
+                        house: owner.house,
                         order: self.grant_order,
                         remaining: if one_time { 0 } else { total },
                         ready: one_time,
@@ -869,7 +938,7 @@ impl Support {
 
     pub(super) fn ready_sphere(&self, key: &str) -> Option<usize> {
         let &idx = self.by_id.get(&key.to_ascii_lowercase())?;
-        let charge = self.owned.get(&(SIDE_PLAYER, idx))?;
+        let charge = self.owned.get(&(SIDE_PLAYER.into(), idx))?;
         (self.catalog[idx].kind == PowerKind::ChronoSphere
             && charge.ready
             && !charge.paused
@@ -881,7 +950,7 @@ impl Support {
         let [x, y] = source;
         let [dx, dy] = target;
         self.pending_chrono = None;
-        self.commit_chrono(SIDE_PLAYER, idx, x, y, dx, dy);
+        self.commit_chrono(SIDE_PLAYER.into(), idx, x, y, dx, dy);
     }
 
     /// Fire a ready owned support at `(x, y)` for the player side.
@@ -908,12 +977,12 @@ impl Support {
         let Some(&idx) = self.by_id.get(&key.to_ascii_lowercase()) else {
             return false;
         };
-        self.activate_index(side, idx, x, y, live)
+        self.activate_index(side.into(), idx, x, y, live)
     }
 
     fn activate_index(
         &mut self,
-        side: u8,
+        owner: PowerOwner,
         idx: usize,
         x: i32,
         y: i32,
@@ -923,29 +992,29 @@ impl Support {
 
         // ChronoWarp post-click completes a pending ChronoSphere source.
         if kind == PowerKind::ChronoWarp {
-            return self.complete_chrono(side, x, y);
+            return self.complete_chrono(owner, x, y);
         }
         // ChronoSphere: first click parks source; second click (same key) or Warp finishes.
         if kind == PowerKind::ChronoSphere {
             if let Some((src_idx, sx, sy, sside)) = self.pending_chrono
                 && src_idx == idx
-                && sside == side
+                && sside == owner
             {
                 self.pending_chrono = None;
-                self.commit_chrono(side, idx, sx, sy, x, y);
+                self.commit_chrono(owner, idx, sx, sy, x, y);
                 return true;
             }
-            let Some(charge) = self.owned.get(&(side, idx)) else {
+            let Some(charge) = self.owned.get(&(owner, idx)) else {
                 return false;
             };
             if charge.paused || !charge.ready || charge.remaining != 0 {
                 return false;
             }
-            self.pending_chrono = Some((idx, x, y, side));
+            self.pending_chrono = Some((idx, x, y, owner));
             return true;
         }
 
-        let Some(charge) = self.owned.get(&(side, idx)) else {
+        let Some(charge) = self.owned.get(&(owner, idx)) else {
             return false;
         };
         if charge.paused || !charge.ready || charge.remaining != 0 {
@@ -959,9 +1028,9 @@ impl Support {
         }
 
         let launched = if kind.is_paradrop() {
-            self.launch_paradrop(side, idx, x, y, live, false)
+            self.launch_paradrop(owner, idx, x, y, live, false)
         } else {
-            self.launch_effect(side, idx, x, y, live, false)
+            self.launch_effect(owner, idx, x, y, live, false)
         };
         if !launched {
             return false;
@@ -969,7 +1038,7 @@ impl Support {
         if self.catalog[idx].alert_defenders {
             self.strategy.alert(live.battle, live.meta, (x, y));
         }
-        self.reset_charge(side, idx);
+        self.reset_charge(owner, idx);
         true
     }
 
@@ -1008,42 +1077,43 @@ impl Support {
             return true;
         }
         if kind.is_paradrop() {
-            return self.launch_paradrop(side, idx, x, y, live, true);
+            return self.launch_paradrop(side.into(), idx, x, y, live, true);
         }
         if (kind == PowerKind::PsychicDominator && self.powers.dominator_busy())
             || (kind == PowerKind::LightningStorm && self.powers.storm_owner().is_some())
         {
             return false;
         }
-        self.launch_effect(side, idx, x, y, live, true)
+        self.launch_effect(side.into(), idx, x, y, live, true)
     }
 
-    pub(super) fn sabotage(&mut self, side: u8, rule: u32) {
+    pub(super) fn sabotage(&mut self, owner: impl Into<PowerOwner>, rule: u32) {
+        let owner = owner.into();
         if let Some(&idx) = self.by_rule.get(&rule) {
-            self.restart_charge(side, idx);
+            self.restart_charge(owner, idx);
         }
     }
 
-    fn restart_charge(&mut self, side: u8, idx: usize) {
-        let total = self.full_total(side, idx);
-        if let Some(charge) = self.owned.get_mut(&(side, idx)) {
+    fn restart_charge(&mut self, owner: PowerOwner, idx: usize) {
+        let total = self.full_total(owner, idx);
+        if let Some(charge) = self.owned.get_mut(&(owner, idx)) {
             charge.remaining = total;
             charge.ready = false;
         }
     }
 
-    fn reset_charge(&mut self, side: u8, idx: usize) {
-        self.restart_charge(side, idx);
+    fn reset_charge(&mut self, owner: PowerOwner, idx: usize) {
+        self.restart_charge(owner, idx);
         // One-time gifts drop after fire (baseline remove + re-add from building).
-        if self.gifts.get(&(side, idx)).copied().unwrap_or(false) {
-            self.gifts.remove(&(side, idx));
-            self.owned.remove(&(side, idx));
+        if self.gifts.get(&(owner, idx)).copied().unwrap_or(false) {
+            self.gifts.remove(&(owner, idx));
+            self.owned.remove(&(owner, idx));
         }
     }
 
     fn launch_paradrop(
         &mut self,
-        side: u8,
+        owner: PowerOwner,
         idx: usize,
         x: i32,
         y: i32,
@@ -1051,29 +1121,31 @@ impl Support {
         forced: bool,
     ) -> bool {
         let rules = live.rules;
-        let host = grant_host(live.battle, live.meta, &self.building_grants, idx, side);
-        if host.is_none() && !forced && !self.gifts.contains_key(&(side, idx)) {
+        let host = grant_host(live.battle, live.meta, &self.building_grants, idx, owner);
+        if host.is_none() && !forced && !self.gifts.contains_key(&(owner, idx)) {
             return false;
         }
         let para = &rules.general.paradrop;
         let infantry = if self.catalog[idx].kind == PowerKind::AmerParaDrop {
             &para.amer[..]
         } else {
-            let Some(&faction) = self
-                .squad_faction
-                .get(&side)
+            let Some(&faction) = owner
+                .house
+                .and_then(|h| self.house_faction.get(&h))
+                .or_else(|| self.squad_faction.get(&owner.side))
                 .or_else(|| self.squad_faction.get(&SIDE_PLAYER))
             else {
                 return false;
             };
             para.squad_for_faction(faction)
         };
-        self.flights.launch_for(side, host, (x, y), infantry, live)
+        self.flights
+            .launch_for(owner.side, host, (x, y), infantry, live)
     }
 
     fn launch_effect(
         &mut self,
-        side: u8,
+        owner: PowerOwner,
         idx: usize,
         x: i32,
         y: i32,
@@ -1081,17 +1153,18 @@ impl Support {
         scripted: bool,
     ) -> bool {
         let rules = live.rules;
+        let side = owner.side;
         match self.catalog[idx].kind {
             PowerKind::MultiMissile => {
                 let Some(missile) = self.catalog[idx].missile.as_ref() else {
                     return false;
                 };
                 // A one-shot grant or scripted strike drops the payload itself.
-                let direct = scripted || self.gifts.get(&(side, idx)) == Some(&true);
+                let direct = scripted || self.gifts.get(&(owner, idx)) == Some(&true);
                 let silo = if direct {
                     None
                 } else {
-                    let found = launch_silo(live.battle, live.meta, side, &self.nuke_silos);
+                    let found = launch_silo(live.battle, live.meta, owner, &self.nuke_silos);
                     if found.is_none() {
                         return false;
                     }
@@ -1153,14 +1226,14 @@ impl Support {
         }
     }
 
-    fn complete_chrono(&mut self, side: u8, x2: i32, y2: i32) -> bool {
+    fn complete_chrono(&mut self, owner: PowerOwner, x2: i32, y2: i32) -> bool {
         let Some((src_idx, x, y, sside)) = self.pending_chrono else {
             return false;
         };
-        if sside != side {
+        if sside != owner {
             return false;
         }
-        let Some(charge) = self.owned.get(&(side, src_idx)) else {
+        let Some(charge) = self.owned.get(&(owner, src_idx)) else {
             return false;
         };
         if charge.paused || !charge.ready || charge.remaining != 0 {
@@ -1168,20 +1241,20 @@ impl Support {
         }
         // Warp itself need not be owned/ready in stock; PreDependent gates UI.
         self.pending_chrono = None;
-        self.commit_chrono(side, src_idx, x, y, x2, y2);
+        self.commit_chrono(owner, src_idx, x, y, x2, y2);
         true
     }
 
-    fn commit_chrono(&mut self, side: u8, idx: usize, x: i32, y: i32, x2: i32, y2: i32) {
+    fn commit_chrono(&mut self, owner: PowerOwner, idx: usize, x: i32, y: i32, x2: i32, y2: i32) {
         let delay = self.globals.chrono.delay;
         self.powers
-            .add_chrono(ChronoEffect::new(side, x, y, x2, y2, delay));
-        self.reset_charge(side, idx);
-        // Also reset ChronoWarp charge when present for this side.
+            .add_chrono(ChronoEffect::new(owner.side, x, y, x2, y2, delay));
+        self.reset_charge(owner, idx);
+        // Also reset ChronoWarp charge when present for this owner.
         if let Some(w) = self.chrono_warp_idx
-            && self.owned.contains_key(&(side, w))
+            && self.owned.contains_key(&(owner, w))
         {
-            self.reset_charge(side, w);
+            self.reset_charge(owner, w);
         }
     }
 
@@ -1189,8 +1262,8 @@ impl Support {
     /// AI charges are tracked but omitted from the local HUD snapshot.
     pub(super) fn view(&self) -> Option<Box<[SupportView]>> {
         let mut out = Vec::new();
-        for (&(side, idx), charge) in &self.owned {
-            if side != SIDE_PLAYER {
+        for (&(owner, idx), charge) in &self.owned {
+            if owner.side != SIDE_PLAYER {
                 continue;
             }
             let def = &self.catalog[idx];
@@ -1199,7 +1272,7 @@ impl Support {
                 kind: def.kind.view_kind(),
                 icon: def.icon.clone(),
                 remaining: charge.remaining,
-                total: self.full_total(side, idx),
+                total: self.full_total(owner, idx),
                 ready: charge.ready && !charge.paused,
                 paused: charge.paused,
             });
@@ -1215,7 +1288,7 @@ impl Support {
     pub(super) fn ready_keys(&self, side: u8, out: &mut Vec<String>) {
         out.clear();
         for (&(s, idx), charge) in &self.owned {
-            if s != side || charge.paused || !charge.ready || charge.remaining != 0 {
+            if s.side != side || charge.paused || !charge.ready || charge.remaining != 0 {
                 continue;
             }
             out.push(self.catalog[idx].key.clone());
@@ -1555,12 +1628,20 @@ fn grant_host(
     meta: &HashMap<u32, UnitMeta>,
     building_grants: &HashMap<String, Vec<usize>>,
     idx: usize,
-    side: u8,
+    owner: PowerOwner,
 ) -> Option<u32> {
     let mut best = None;
     let mut lower = [0u8; GRANT_KEY_CAP];
     for unit in battle.units() {
-        if unit.hp <= 0 || unit.kind != KIND_BASE || unit.side != side {
+        if unit.hp <= 0
+            || unit.kind != KIND_BASE
+            || unit.side != owner.side
+            || owner.house.is_some_and(|slot| {
+                battle.mission_house(unit.id) != Some(slot)
+                    || battle.buildup(unit.id).is_some()
+                    || !battle.is_building_turned_on(unit.id)
+            })
+        {
             continue;
         }
         if battle.is_controlled(unit.id) {

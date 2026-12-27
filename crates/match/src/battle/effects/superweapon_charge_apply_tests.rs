@@ -99,12 +99,14 @@ fn apply_charge_actions_cover_overlay_reset_and_reject_bad_side() {
         rule_index: 0,
         value: 4500,
         side: SIDE_PLAYER,
+        house: None,
     });
     mission.push_effect_for_test(WorldEffect::SuperWeaponCharge {
         kind: 129,
         rule_index: 0,
         value: 90,
         side: SIDE_PLAYER,
+        house: None,
     });
     assert!(!apply(
         &mut battle,
@@ -124,6 +126,7 @@ fn apply_charge_actions_cover_overlay_reset_and_reject_bad_side() {
         rule_index: 0,
         value: 0,
         side: 1,
+        house: None,
     });
     assert!(!apply(
         &mut battle,
@@ -141,6 +144,7 @@ fn apply_charge_actions_cover_overlay_reset_and_reject_bad_side() {
         rule_index: 0,
         value: 0,
         side: SIDE_PLAYER,
+        house: None,
     });
     assert!(!apply(
         &mut battle,

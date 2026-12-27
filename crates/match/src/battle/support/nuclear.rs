@@ -212,14 +212,19 @@ impl BattleSession {
 pub(super) fn launch_silo(
     battle: &Battle,
     meta: &HashMap<u32, UnitMeta>,
-    side: u8,
+    owner: super::PowerOwner,
     silos: &HashMap<String, bool>,
 ) -> Option<(u32, (i32, i32))> {
     let silo = battle
         .units()
         .iter()
         .filter(|u| {
-            u.side == side
+            u.side == owner.side
+                && owner.house.is_none_or(|h| {
+                    battle.mission_house(u.id) == Some(h)
+                        && battle.buildup(u.id).is_none()
+                        && battle.is_building_turned_on(u.id)
+                })
                 && u.hp > 0
                 && u.kind == KIND_BASE
                 && !battle.is_controlled(u.id)
