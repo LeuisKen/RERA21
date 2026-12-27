@@ -77,8 +77,6 @@ pub struct SessionBindings {
     pub(super) grant_scratch: Vec<CrateGrant>,
     /// Reused gas-event drain (clears sim buffer; presentation optional).
     gas_scratch: Vec<GasParticleView>,
-    /// ICBM crate sides pending Support gift (drained once per tick).
-    icbm_pending: Vec<u8>,
 }
 
 impl SessionBindings {
@@ -328,17 +326,12 @@ impl SessionBindings {
             .settle_after_sim(battle, meta, rules, grid_powered);
     }
 
-    /// Drain ICBM crate sides queued during the last settle.
-    pub fn drain_icbm_gifts(&mut self) -> Vec<u8> {
-        core::mem::take(&mut self.icbm_pending)
-    }
-
     fn drain_field_side_effects(&mut self, battle: &mut Battle, sink: &mut FieldSink<'_>) {
         // Grants were produced by the single `tick_field` inside Battle::tick.
         self.grant_scratch.clear();
         battle.field_drain_crate_grants(&mut self.grant_scratch);
         for &g in &self.grant_scratch {
-            apply_crate_grant(sink, &mut self.icbm_pending, g);
+            apply_crate_grant(sink, g);
         }
         // Clear gas pulses so the sim buffer cannot grow unbounded.
         self.gas_scratch.clear();
@@ -391,7 +384,7 @@ impl SessionBindings {
 }
 
 /// Apply one crate grant to the session sink (picker side only).
-fn apply_crate_grant(sink: &mut FieldSink<'_>, icbm: &mut Vec<u8>, g: CrateGrant) {
+fn apply_crate_grant(sink: &mut FieldSink<'_>, g: CrateGrant) {
     match g.kind {
         PowerupKind::Money => {
             (sink.add_credits)(g.side, g.data.max(0));
@@ -416,12 +409,8 @@ fn apply_crate_grant(sink: &mut FieldSink<'_>, icbm: &mut Vec<u8>, g: CrateGrant
                 }
             }
         }
-        PowerupKind::Icbm => {
-            if !icbm.contains(&g.side) {
-                icbm.push(g.side);
-            }
-        }
-        PowerupKind::Unit => {} // Placement follows the field drain, before frame collection.
+        // The session resolves the picker's house and settles these after the drain.
+        PowerupKind::Icbm | PowerupKind::Unit => {}
         PowerupKind::Veteran
         | PowerupKind::Cloak
         | PowerupKind::Invulnerability

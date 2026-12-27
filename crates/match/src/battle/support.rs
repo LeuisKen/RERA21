@@ -890,15 +890,16 @@ impl Support {
 
     /// A crate grants the first missile in catalog order. An existing charge,
     /// including a silo still counting down, keeps its timer and ownership.
-    pub(super) fn gift_icbm_missile(&mut self, side: u8) {
+    pub(super) fn gift_icbm_missile(&mut self, owner: impl Into<PowerOwner>) {
+        let owner = owner.into();
         if let Some((idx, missile)) = self
             .catalog
             .iter()
             .enumerate()
             .find(|(_, def)| def.kind == PowerKind::MultiMissile)
-            && !self.owned.contains_key(&(side, idx))
+            && !self.owned.contains_key(&(owner, idx))
         {
-            self.gift_by_index(side, missile.rules_index, true);
+            self.gift_by_index(owner, missile.rules_index, true);
         }
     }
 

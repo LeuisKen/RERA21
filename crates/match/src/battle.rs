@@ -6705,8 +6705,16 @@ impl BattleSession {
             if let Some(seat) = self.settlement.players_mut().seat_mut(grant.side) {
                 seat.crates_picked = seat.crates_picked.saturating_add(1);
             }
-            if grant.kind == PowerupKind::Unit {
-                self.award_crate_vehicle(grant);
+            match grant.kind {
+                PowerupKind::Unit => self.award_crate_vehicle(grant),
+                PowerupKind::Icbm => {
+                    let house = self
+                        .battle
+                        .as_ref()
+                        .and_then(|b| b.mission_house(grant.picker));
+                    self.support.gift_icbm_missile((grant.side, house));
+                }
+                _ => {}
             }
         }
         self.bindings.grant_scratch.clear();
@@ -6734,9 +6742,6 @@ impl BattleSession {
             && let Some(battle) = self.battle.as_mut()
         {
             self.harvest.refresh_map_ore(battle, &ore_cells);
-        }
-        for side in self.bindings.drain_icbm_gifts() {
-            self.support.gift_icbm_missile(side);
         }
         // Mutation / survivor / delayed births once per tick (no twin immediate spawn).
         self.drain_ability_spawns();

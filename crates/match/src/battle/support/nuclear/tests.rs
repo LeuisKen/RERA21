@@ -452,3 +452,19 @@ fn icbm_skips_missing_types_and_leaves_other_grants_alone() {
     assert_eq!(both[0], screen[0]);
     assert!(both[1].ready);
 }
+
+#[test]
+fn missile_pickups_do_not_merge_campaign_houses_on_the_same_side() {
+    let (_, _, sections) = battlefield();
+    let mut support = Support::new(Some(&sections), 0);
+    for house in [4, 5, 4] {
+        support.gift_icbm_missile((SIDE_ENEMY, Some(house)));
+    }
+    assert_eq!(support.owned.len(), 2);
+    assert!(support.view().is_none());
+    for house in [4, 5] {
+        let owner = (SIDE_ENEMY, Some(house)).into();
+        assert!(support.owned[&(owner, 0)].ready);
+        assert_eq!(support.gifts.get(&(owner, 0)), Some(&true));
+    }
+}
