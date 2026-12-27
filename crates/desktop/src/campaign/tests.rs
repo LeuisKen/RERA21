@@ -616,3 +616,21 @@ fn facing_mod_256_preserves_raw_map_byte() {
     assert_eq!(facing_byte(257), 1);
     assert_eq!(facing_byte(-1), 255);
 }
+
+#[test]
+fn repair_permission_follows_structure_rows_through_skips_and_sorting() {
+    let map = ini(r#"
+[Basic]
+Player=Greece
+[Structures]
+42=Russians,GAPOWR,128,7,2,0,None,1,0,1,0,0,None,None,None,0,1
+3=invalid
+17=Greece,GACNST,256,1,1,0,None,1,0,1,0,0,None,None,None,1,0
+65=Russians,GAPOWR,128,7,7,0,None,1,0,1,0,0,None,None,None,1,0
+"#);
+    let mut req = base_req(tiny_rules());
+    populate_core(&mut req, &map, 12, 12, |_, _| SURFACE_LAND).unwrap();
+    assert_eq!(req.units.len(), 3);
+    let disabled = req.units.iter().find(|u| (u.x, u.y) == (7, 2)).unwrap();
+    assert_eq!(req.map_repair_disabled, [disabled.id]);
+}

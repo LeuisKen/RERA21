@@ -704,6 +704,8 @@ struct Agent {
     common_ally: bool,
     /// Map ownership alone does not commission a facility requiring an engineer.
     commissioned: bool,
+    computer_repair_disabled: bool,
+    computer_repairing: bool,
     scan: targeting::PassiveScan,
     area_slot: Option<u8>,
     area_pending: bool,
@@ -840,6 +842,8 @@ fn idle_agent() -> Agent {
         house: None,
         common_ally: false,
         commissioned: false,
+        computer_repair_disabled: false,
+        computer_repairing: false,
         scan: targeting::PassiveScan::new(0),
         report_variant: 0,
         catalog_index: None,

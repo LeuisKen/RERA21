@@ -419,6 +419,8 @@ pub(super) struct Abilities {
     pub rows: Vec<UnitAbility>,
     /// Stable ids survive factory insertions and transport removals later in the step.
     disguise_visits: Vec<u32>,
+    /// Reused during the object pass, in unit ID order.
+    pub(super) repair_sites: Vec<(u32, u8, Option<u32>)>,
     /// Fast rejection for matches without any infantry uniforms.
     has_uniforms: bool,
     pub globals: AbilityGlobals,
@@ -1913,6 +1915,7 @@ impl Battle {
 
     fn tick_unit_abilities(&mut self) {
         self.abilities.disguise_visits.clear();
+        self.abilities.repair_sites.clear();
         let n = self.units.len().min(self.abilities.rows.len());
         for ui in 0..n {
             if self.units[ui].hp <= 0 {
@@ -1920,6 +1923,19 @@ impl Battle {
             }
             self.sample_promotion(ui);
             let id = self.units[ui].id;
+            let u = self.units[ui];
+            if u.kind == super::KIND_BASE
+                && u.side != super::SIDE_PLAYER
+                && !self.agents[ui].computer_repair_disabled
+            {
+                if u.hp < self.unit_max_hp(ui) {
+                    self.abilities
+                        .repair_sites
+                        .push((id, u.side, self.controlling_house(ui)));
+                } else {
+                    self.agents[ui].computer_repairing = false;
+                }
+            }
             let state = &self.abilities.rows[ui].disguise;
             if self.units[ui].kind == KIND_TANK && state.can_disguise && !state.perma {
                 self.abilities.disguise_visits.push(id);

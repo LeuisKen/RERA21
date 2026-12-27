@@ -273,11 +273,13 @@ where
         .section("Structures")
         .filter(|_| campaign)
         .unwrap_or_default();
+    let mut repair_disabled = vec![false; structures.len()];
     for (row, (_, value)) in structures.iter().enumerate() {
         let fields = split_fields(value);
         if fields.len() <= 15 {
             continue;
         }
+        repair_disabled[row] = parse_i32(&fields[15]) == 0;
         consider(
             &mut candidates,
             Some(row),
@@ -317,6 +319,7 @@ where
     let mut occupied_deck = HashSet::new();
     let mut bridge_units = Vec::new();
     let mut map_health = HashMap::new();
+    req.map_repair_disabled.clear();
     let mut map_veterancy = Vec::new();
     let mut map_recruitment = Vec::new();
     let mut placements = Vec::with_capacity(candidates.len());
@@ -465,6 +468,9 @@ where
             flash_until: 0,
         });
         placements.push((c.section, c.order, id, c.facing));
+        if c.kind == KIND_BASE && repair_disabled[c.order] {
+            req.map_repair_disabled.push(id);
+        }
         if campaign && c.recruitment != Recruitment::default() {
             map_recruitment.push((id, c.recruitment));
         }
