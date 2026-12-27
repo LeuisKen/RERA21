@@ -404,3 +404,93 @@ fn alive_same_turn_house_flip_is_not_a_loss() {
     assert!(!mission.loss_matches(1, 16, 1));
     assert!(!mission.loss_matches(2, 16, 1));
 }
+
+#[test]
+fn unscored_workers_keep_ownership_without_blocking_house_clear_checks() {
+    use crate::mission::PopCheck;
+    let mut mission = mission_with("1,56,0,1");
+    let rules = sections(&[
+        (
+            "InfantryTypes",
+            &[("0", "CREW"), ("1", "SCOUT"), ("2", "HELPER")],
+        ),
+        ("CREW", &[("DontScore", "yes"), ("Slaved", "yes")]),
+        ("SCOUT", &[("Insignificant", "yes")]),
+        ("HELPER", &[("Slaved", "yes")]),
+        ("VehicleTypes", &[("0", "RAIDER")]),
+        ("RAIDER", &[("DontScore", "yes"), ("Naval", "yes")]),
+    ]);
+    mission.losses.configure(Some(&rules));
+    mission.register_owner(1, "Soviets");
+    for (name, kind, clear, land_clear) in [
+        ("crew", KIND_INFANTRY, true, true),
+        ("SCOUT", KIND_INFANTRY, false, true),
+        ("HELPER", KIND_INFANTRY, false, false),
+        ("RAIDER", KIND_TANK, true, true),
+    ] {
+        let b = battle(vec![unit(1, 1, kind, 4, 5)]);
+        mission.observe_population_iter(b.units().iter(), 0, |_| Some(name));
+        mission.observe_losses(&b, |_| Some(name));
+        assert_eq!(
+            mission.house_population_cleared(1, PopCheck::Units),
+            clear,
+            "{name}"
+        );
+        assert_eq!(
+            mission.house_population_cleared(1, PopCheck::All),
+            clear,
+            "{name}"
+        );
+        assert_eq!(mission.loss_matches(0, 56, 1), land_clear, "{name}");
+        assert!(mission.loss_matches(0, 55, 1), "{name}");
+        assert!(mission.known_owner_differs(1, "Greece"));
+    }
+}
+
+#[test]
+fn deployed_gatherers_contribute_to_the_land_tally_even_without_crew() {
+    use crate::mission::PopCheck;
+    let mut mission = mission_with("1,56,0,1");
+    let rules = sections(&[
+        ("VehicleTypes", &[("0", "TRUCK"), ("1", "MCV")]),
+        (
+            "BuildingTypes",
+            &[("0", "MINE"), ("1", "YARD"), ("2", "PROP"), ("3", "POST")],
+        ),
+        ("TRUCK", &[("ResourceGatherer", "yes")]),
+        ("MINE", &[("UndeploysInto", "truck"), ("Foundation", "2x2")]),
+        ("YARD", &[("UndeploysInto", "MCV"), ("Foundation", "4x4")]),
+        ("PROP", &[("DontScore", "yes")]),
+        ("POST", &[("UndeploysInto", "MCV"), ("Foundation", "1x1")]),
+    ]);
+    mission.losses.configure(Some(&rules));
+    mission.register_owner(1, "Soviets");
+    let b = battle(vec![unit(1, 1, KIND_BASE, 4, 5)]);
+    for (name, building_clear, land_clear) in [
+        ("MINE", true, false),
+        ("YARD", false, true),
+        ("PROP", true, true),
+        ("POST", true, false),
+        ("UNKNOWN", false, true),
+    ] {
+        mission.observe_population_iter(b.units().iter(), 0, |_| Some(name));
+        mission.observe_losses(&b, |_| Some(name));
+        assert!(
+            mission.house_population_cleared(1, PopCheck::Units),
+            "{name}"
+        );
+        assert_eq!(
+            mission.house_population_cleared(1, PopCheck::Buildings),
+            building_clear,
+            "{name}"
+        );
+        assert_eq!(
+            mission.house_population_cleared(1, PopCheck::All),
+            building_clear,
+            "{name}"
+        );
+        assert_eq!(mission.loss_matches(0, 56, 1), land_clear, "{name}");
+        mission.refresh_stock(b.units().iter(), |_| Some(name));
+        assert_eq!(mission.loss_matches(0, 56, 1), land_clear, "{name}");
+    }
+}

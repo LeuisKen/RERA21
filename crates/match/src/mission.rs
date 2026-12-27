@@ -1467,12 +1467,11 @@ impl Mission {
                 continue;
             };
             if unit.kind == KIND_BASE {
-                pop.has_buildings = true;
+                if !pop.has_buildings {
+                    pop.has_buildings = self.losses.counts_building(resolve(unit.id));
+                }
             } else if !pop.has_units {
-                // Aircraft and vehicles share a snapshot kind. Use the rules
-                // category, never current altitude or air targeting flags.
-                pop.has_units = unit.kind == rera21_sim::battle::KIND_INFANTRY
-                    || !self.losses.is_aircraft(resolve(unit.id));
+                pop.has_units = self.losses.counts_unit(resolve(unit.id));
             }
         }
     }

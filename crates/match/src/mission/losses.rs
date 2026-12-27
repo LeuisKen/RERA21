@@ -21,6 +21,12 @@ enum TypeRole {
     Land,
     Naval,
     Air,
+    /// A building whose mobile form counts towards the land force.
+    Deployed,
+    /// Insignificant objects still belong to the owner's unit roster.
+    Insignificant,
+    /// DontScore excludes this type from both sets of counters.
+    Unscored,
 }
 
 #[derive(Clone, Copy)]
@@ -49,7 +55,7 @@ pub(super) struct Losses {
     prev: HashMap<u32, Tracked>,
     /// Scratch alive map; swapped with `prev` each observe.
     next: HashMap<u32, Tracked>,
-    /// Normalized type id → role from rules lists + `Naval`.
+    /// Normalized type id → stock role, resolved once from the active rules.
     roles: HashMap<String, TypeRole>,
     /// Reused only when a type id needs ASCII uppercasing for role lookup.
     scratch: String,
@@ -61,10 +67,21 @@ pub(super) struct Losses {
 }
 
 impl Losses {
-    pub(super) fn is_aircraft(&mut self, raw: Option<&str>) -> bool {
-        raw.is_some_and(|id| {
-            lookup_role(&self.roles, &mut self.scratch, id.trim()) == Some(TypeRole::Air)
-        })
+    fn role(&mut self, raw: Option<&str>) -> Option<TypeRole> {
+        raw.and_then(|id| lookup_role(&self.roles, &mut self.scratch, id.trim()))
+    }
+
+    /// Events 9 and 11 use the house's infantry and vehicle lists.
+    /// Keep an unknown unit present rather than prematurely clearing its house.
+    pub(super) fn counts_unit(&mut self, raw: Option<&str>) -> bool {
+        !matches!(self.role(raw), Some(TypeRole::Air | TypeRole::Unscored))
+    }
+
+    pub(super) fn counts_building(&mut self, raw: Option<&str>) -> bool {
+        !matches!(
+            self.role(raw),
+            Some(TypeRole::Insignificant | TypeRole::Unscored | TypeRole::Deployed)
+        )
     }
 
     fn reset_stock(&mut self) {
@@ -72,6 +89,14 @@ impl Losses {
             h.has_naval = false;
             h.has_land = false;
             h.has_unknown = false;
+        }
+    }
+
+    fn note_building(&mut self, owner: usize, raw: Option<&str>) {
+        if self.role(raw) == Some(TypeRole::Deployed)
+            && let Some(house) = self.houses.get_mut(owner)
+        {
+            house.has_land = true;
         }
     }
 
@@ -83,7 +108,13 @@ impl Losses {
             None => house.has_unknown = true,
             Some(TypeRole::Naval) => house.has_naval = true,
             Some(TypeRole::Land) => house.has_land = true,
-            Some(TypeRole::Air | TypeRole::Building) => {}
+            Some(
+                TypeRole::Air
+                | TypeRole::Building
+                | TypeRole::Insignificant
+                | TypeRole::Unscored
+                | TypeRole::Deployed,
+            ) => {}
         }
     }
 
@@ -96,8 +127,8 @@ impl Losses {
         let index = SectionIndex::new(rules);
         ingest_types(&index, "BuildingTypes", TypeRole::Building, &mut self.roles);
         ingest_types(&index, "AircraftTypes", TypeRole::Air, &mut self.roles);
-        ingest_infantry_or_vehicle(&index, "InfantryTypes", &mut self.roles);
-        ingest_infantry_or_vehicle(&index, "VehicleTypes", &mut self.roles);
+        ingest_types(&index, "InfantryTypes", TypeRole::Land, &mut self.roles);
+        ingest_types(&index, "VehicleTypes", TypeRole::Land, &mut self.roles);
     }
 }
 
@@ -291,8 +322,12 @@ impl Mission {
             return;
         };
         self.losses.next.insert(id, Tracked { owner, building });
-        if need_clear && !building {
-            self.losses.note_stock(owner, resolve(id));
+        if need_clear {
+            if building {
+                self.losses.note_building(owner, resolve(id));
+            } else {
+                self.losses.note_stock(owner, resolve(id));
+            }
         }
     }
 
@@ -307,10 +342,12 @@ impl Mission {
         }
         self.losses.reset_stock();
         for u in units {
-            if u.kind != KIND_BASE
-                && let Some(&owner) = self.owner_by_unit.get(&u.id)
-            {
-                self.losses.note_stock(owner, resolve(u.id));
+            if let Some(&owner) = self.owner_by_unit.get(&u.id) {
+                if u.kind == KIND_BASE {
+                    self.losses.note_building(owner, resolve(u.id));
+                } else {
+                    self.losses.note_stock(owner, resolve(u.id));
+                }
             }
         }
     }
@@ -351,41 +388,31 @@ fn ingest_types(
         if name.is_empty() {
             continue;
         }
-        roles.entry(name).or_insert(role);
+        let fields = index.get(&name).unwrap_or_default();
+        let flag = |key| entry(fields, key).is_some_and(parse_bool_flag);
+        let stock = match role {
+            TypeRole::Air => TypeRole::Air,
+            _ if flag("DontScore") => TypeRole::Unscored,
+            _ if flag("Insignificant") => TypeRole::Insignificant,
+            TypeRole::Building if deployed_land_unit(index, fields) => TypeRole::Deployed,
+            TypeRole::Land if flag("Naval") => TypeRole::Naval,
+            _ => role,
+        };
+        roles.entry(name).or_insert(stock);
     }
 }
 
-fn ingest_infantry_or_vehicle(
-    index: &SectionIndex<'_>,
-    list: &str,
-    roles: &mut HashMap<String, TypeRole>,
-) {
-    let Some(entries) = index.get(list) else {
-        return;
+/// A one-cell deployable or a deployed resource gatherer contributes to the
+/// land-force tally. A regular yard that can pack into a vehicle stays a building.
+fn deployed_land_unit(index: &SectionIndex<'_>, fields: &[(String, String)]) -> bool {
+    let Some(mobile) = entry(fields, "UndeploysInto").filter(|name| !is_none(name)) else {
+        return false;
     };
-    for (key, value) in entries {
-        if key.trim().parse::<i64>().is_err() {
-            continue;
-        }
-        if is_none(value) {
-            continue;
-        }
-        let name = normalize(value);
-        if name.is_empty() {
-            continue;
-        }
-        let naval = index
-            .get(&name)
-            .and_then(|e| entry(e, "Naval"))
-            .map(parse_bool_flag)
-            .unwrap_or(false);
-        let role = if naval {
-            TypeRole::Naval
-        } else {
-            TypeRole::Land
-        };
-        roles.entry(name).or_insert(role);
-    }
+    entry(fields, "Foundation").and_then(crate::rules::parse_foundation_size) == Some((1, 1))
+        || index
+            .get(mobile)
+            .and_then(|fields| entry(fields, "ResourceGatherer"))
+            .is_some_and(parse_bool_flag)
 }
 
 struct SectionIndex<'a> {
