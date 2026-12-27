@@ -59,7 +59,7 @@ struct Master {
     nodes: Vec<SlaveNode>,
     regen_at: Vec<u32>,
     initialized: bool,
-    kick_left: u32,
+    guard_elapsed: u32,
     pending_hunt: bool,
     parking: Option<(i32, i32)>,
     morph_ready: bool,
@@ -176,6 +176,11 @@ impl SlaveYard {
                     let Some(spec) = slave_master_spec(rules, role.index) else {
                         continue;
                     };
+                    // Area Guard requests a parking search on its first visit.
+                    // A regular Guard only wakes after SlaveMinerKickFrameDelay.
+                    let area_search = unit.kind == KIND_TANK
+                        && b.recruit_mission(unit.id, false)
+                            == Some(rera21_sim::battle::RecruitMission::AreaGuard);
                     slot.insert(Master {
                         side: unit.side,
                         slave_type: spec.slave_type,
@@ -185,7 +190,11 @@ impl SlaveYard {
                         nodes: Vec::new(),
                         regen_at: Vec::new(),
                         initialized: false,
-                        kick_left: 0,
+                        guard_elapsed: if area_search {
+                            rules.general.slave_miner.kick_frame_delay
+                        } else {
+                            0
+                        },
                         // Seed the automatic search only when the product enters
                         // the yard. An intervening player order can then cancel it.
                         pending_hunt: unit.kind == KIND_TANK && b.awaiting_factory_exit(unit.id),
@@ -245,7 +254,7 @@ impl SlaveYard {
                 master.pending_hunt = false;
                 master.parking = None;
                 master.morph_ready = false;
-                master.kick_left = 0;
+                master.guard_elapsed = 0;
             }
             let Some(&master_id) = self.slave_of.get(&id) else {
                 continue;
@@ -280,7 +289,7 @@ impl SlaveYard {
             let accepted = super::super::deploy::morph_crew(b, rules, factory, meta, id);
             master.pending_hunt = packing && accepted;
             master.parking = None;
-            master.kick_left = 0;
+            master.guard_elapsed = 0;
         }
     }
 
@@ -480,8 +489,8 @@ impl SlaveYard {
         };
         let config = &rules.general.slave_miner;
         let scan = std::mem::take(&mut master.pending_hunt);
-        if !scan && master.kick_left < config.kick_frame_delay {
-            master.kick_left += 1;
+        if !scan && master.guard_elapsed < config.kick_frame_delay {
+            master.guard_elapsed += 1;
             return;
         }
         let short = i32::from(config.short_scan);
@@ -490,7 +499,7 @@ impl SlaveYard {
         } else {
             i32::from(config.long_scan)
         };
-        master.kick_left = 0;
+        master.guard_elapsed = 0;
         let Some(ore) = find_ore_in_radius(pass.field, pass.sight_of(unit.side), mx, my, radius)
         else {
             return;
@@ -1188,6 +1197,23 @@ mod tests {
             assert!(!b.awaiting_factory_exit(9));
         }
     }
+
+    #[test]
+    fn placed_area_guard_searches_on_the_first_visit_while_guard_waits() {
+        for area in [true, false] {
+            let (mut b, mut rules, meta, mut harvest) = mobile_depot(SIDE_ENEMY, false);
+            rules.general.slave_miner.kick_frame_delay = 150;
+            if area {
+                b.scenario_area_guard(9);
+            }
+            b.tick();
+            harvest.tick(&mut b, &rules, &meta);
+            let master = &harvest.slaves.masters[&9];
+            assert_eq!(master.parking.is_some(), area);
+            assert!(!master.morph_ready);
+        }
+    }
+
     #[test]
     fn campaign_crew_drives_deploys_and_pays_the_master_house() {
         use crate::battle::factory::Factory;
