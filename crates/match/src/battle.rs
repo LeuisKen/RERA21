@@ -48,6 +48,7 @@ mod map_view;
 pub use map_view::MapView;
 mod opening;
 mod opponent;
+pub(crate) use opponent::under_strength;
 mod orders;
 mod reinforcement;
 mod score;

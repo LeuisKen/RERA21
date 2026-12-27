@@ -1262,7 +1262,7 @@ impl Mission {
         self.refresh_house_ai_combat(battle, support.as_deref());
         self.refresh_house_ai_credits();
         self.fold_recruit_under_construction();
-        self.scripted.rebuild_active_counts();
+        self.scripted.rebuild_active_counts(battle);
         self.recruits.run_after_house_order(
             battle,
             &mut self.scripted,

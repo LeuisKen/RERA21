@@ -264,6 +264,7 @@ enum Phase {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Assembly {
     Filling,
+    Replacing,
     Joined,
     Regroup,
     Ready,
@@ -271,6 +272,7 @@ enum Assembly {
 
 struct Group {
     assembly: Assembly,
+    lost_member: bool,
     /// Normalized TeamType id — not ScriptType; shared scripts stay distinct.
     team: String,
     /// Dense TeamType index for O(1) active counts (House×TeamType key).
@@ -322,6 +324,7 @@ pub(super) struct Teams {
     pending_tags: Vec<(u32, u32, u32)>,
     /// Live non-done group counts by dense TeamType index (capacity reused).
     active_by_team: Vec<u32>,
+    pub(super) losses: Vec<(u32, u32)>,
     waypoints: HashMap<u32, (i32, i32)>,
     stray: u32,
     patrol_scan: u32,
@@ -452,6 +455,7 @@ impl Teams {
             team_order,
             pending_tags: Vec::new(),
             active_by_team,
+            losses: Vec::new(),
             waypoints,
             stray: 2 * 256,
             patrol_scan: patrol_interval(None),
@@ -536,6 +540,7 @@ impl Teams {
             id,
             Group {
                 assembly: Assembly::Ready,
+                lost_member: false,
                 team: key,
                 team_idx,
                 side,
@@ -607,8 +612,31 @@ impl Teams {
         if g.done || !g.in_transit || self.busy(id) {
             return;
         }
+        self.join_line(group, id, battle, false);
+    }
+
+    /// A replacement inherits only the current order. During a guard line
+    /// it must first travel to the survivors, not the original team waypoint.
+    pub(super) fn join_line(
+        &mut self,
+        group: u32,
+        id: u32,
+        battle: &mut Battle,
+        replacement: bool,
+    ) {
+        let Some(g) = self.groups.get(&group) else {
+            return;
+        };
         let (side, phase) = (g.side, g.phase);
+        let rally = (replacement
+            && (matches!(phase, Phase::Guarding { .. }) || g.assembly == Assembly::Replacing))
+            .then(|| battle.script_team_center(&g.members))
+            .flatten();
         self.attach(group, id);
+        if let Some([x, y]) = rally {
+            battle.script_move(side, &[id], x / 256, y / 256);
+            return;
+        }
         match phase {
             Phase::AwaitingLanding => {
                 if let Some(g) = self.groups.get_mut(&group) {
@@ -702,6 +730,32 @@ impl Teams {
         }
     }
 
+    pub(super) fn hold_for_replacements(
+        &mut self,
+        group: u32,
+        battle: &mut Battle,
+        hold: bool,
+        complete: bool,
+    ) {
+        let Some(g) = self.groups.get_mut(&group) else {
+            return;
+        };
+        if g.assembly == Assembly::Replacing {
+            if complete {
+                g.assembly = Assembly::Ready;
+                match &mut g.phase {
+                    Phase::Moving { issued, .. }
+                    | Phase::Patrolling { issued, .. }
+                    | Phase::Attacking { issued, .. } => *issued = false,
+                    _ => {}
+                }
+            }
+        } else if hold && !complete {
+            battle.script_stop(g.side, &g.members);
+            g.assembly = Assembly::Replacing;
+        }
+    }
+
     /// Whether `id` is still bound to a live script group.
     pub(super) fn busy(&self, id: u32) -> bool {
         self.unit_group.contains_key(&id)
@@ -743,11 +797,18 @@ impl Teams {
     }
 
     /// Rebuild dense active counts from live groups (call once per recruit pass).
-    pub(super) fn rebuild_active_counts(&mut self) {
+    pub(super) fn rebuild_active_counts(&mut self, battle: &Battle) {
+        // Reconcile casualties before the recruitment pass, while a replacement
+        // can still join in the same tick. Group order breaks simultaneous losses.
+        self.prune_members(battle);
         self.active_by_team.fill(0);
-        for g in self.groups.values() {
-            if g.done {
+        self.losses.clear();
+        for (&group, g) in &mut self.groups {
+            if !g.alive() {
                 continue;
+            }
+            if !g.in_transit && std::mem::take(&mut g.lost_member) {
+                self.losses.push((group, g.team_idx));
             }
             if let Some(c) = self.active_by_team.get_mut(g.team_idx as usize) {
                 *c = c.saturating_add(1);
@@ -921,6 +982,7 @@ impl Teams {
                 return;
             }
             if let Some(old) = self.groups.get_mut(&prev) {
+                old.lost_member = true;
                 old.members.retain(|&m| m != id);
                 old.deploy_retry.retain(|&m| m != id);
             }
@@ -951,6 +1013,7 @@ impl Teams {
                 continue;
             };
             if let Some(g) = self.groups.get_mut(&group) {
+                g.lost_member = true;
                 g.members.retain(|&m| m != id);
                 g.deploy_retry.retain(|&m| m != id);
             }
@@ -982,6 +1045,7 @@ impl Teams {
             deploy: None,
             support: None,
         };
+        self.prune_members(battle);
         self.tick_with_targets(battle, locals, &empty, &mut fx);
     }
 
@@ -992,7 +1056,6 @@ impl Teams {
         ordinals: &HashMap<u32, usize>,
         fx: &mut ScriptFx<'_>,
     ) {
-        self.prune_members(battle);
         self.tick_facility_seeks(battle);
         self.scratch_ids.clear();
         self.scratch_ids
@@ -1071,6 +1134,7 @@ impl Teams {
             if let Some(gid) = self.unit_group.remove(&id)
                 && let Some(g) = self.groups.get_mut(&gid)
             {
+                g.lost_member = true;
                 g.members.retain(|&m| m != id);
                 g.deploy_retry.retain(|&m| m != id);
             }
@@ -1158,6 +1222,12 @@ impl Teams {
         // roster, then gather within the configured radius before line zero.
         if let Some(g) = self.groups.get_mut(&group_id) {
             match g.assembly {
+                Assembly::Replacing => {
+                    if let Phase::Guarding { end_tick } = &mut g.phase {
+                        *end_tick = end_tick.saturating_add(1);
+                    }
+                    return false;
+                }
                 Assembly::Filling => return false,
                 // Membership changed during this visit. Recount before the
                 // next visit's gathering orders. The script has its own turn.
@@ -2844,6 +2914,7 @@ impl Teams {
             new_id,
             Group {
                 assembly: Assembly::Ready,
+                lost_member: false,
                 team: team_key,
                 team_idx,
                 side,
