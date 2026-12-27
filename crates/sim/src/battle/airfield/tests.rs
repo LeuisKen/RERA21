@@ -69,6 +69,7 @@ fn battle(distance: i32) -> Battle {
     assert!(b.configure_fixed_wing(
         2,
         FixedWingProfile {
+            landing: Default::default(),
             attitude: Default::default(),
             speed: 14,
             turn_step32: 135,
@@ -191,12 +192,16 @@ fn creation_free_pose_and_reserved_pad_use_their_own_heading_units() {
     f.leg = Leg::Egress { remaining: 3 };
     f.approach = Some((9 * CELL, 10 * CELL));
     let position = (9 * CELL, 10 * CELL);
-    b.turn_airframe(&mut f, position, None, 0);
+    let still = FixedWingProfile {
+        turn_step32: 0,
+        ..rule
+    };
+    b.turn_airframe(&mut f, position, None, &still);
     assert_eq!(f.mount.raw(), 5 << 13);
     b.seed_airport_heading(1, 64);
     f.leg = Leg::Returning;
     f.home = Some(b.airfield.airports[&1].slots[0]);
-    b.turn_airframe(&mut f, position, None, 0);
+    b.turn_airframe(&mut f, position, None, &still);
     assert_eq!(f.mount.raw(), 64 << 8);
 }
 

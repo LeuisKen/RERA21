@@ -966,6 +966,7 @@ impl Teams {
             if !self.scratch_members.is_empty() {
                 let members = std::mem::take(&mut self.scratch_members);
                 battle.script_stop(g.side, &members);
+                battle.dismiss_aircraft(&members);
                 for &uid in &members {
                     self.unit_group.remove(&uid);
                 }
@@ -1028,6 +1029,7 @@ impl Teams {
                 if !self.scratch_members.is_empty() {
                     let members = std::mem::take(&mut self.scratch_members);
                     battle.script_stop(g.side, &members);
+                    battle.dismiss_aircraft(&members);
                     for &uid in &members {
                         self.unit_group.remove(&uid);
                     }
@@ -1179,10 +1181,11 @@ impl Teams {
         }
         let doomed = std::mem::take(&mut self.scratch_ids);
         for &gid in &doomed {
-            if let Some(g) = self.groups.remove(&gid)
-                && g.weight_on_drop
-            {
-                self.push_team_outcome(g.team, g.succeeded);
+            if let Some(g) = self.groups.remove(&gid) {
+                battle.dismiss_aircraft(&g.members);
+                if g.weight_on_drop {
+                    self.push_team_outcome(g.team, g.succeeded);
+                }
             }
         }
         self.scratch_ids = doomed;
@@ -1442,6 +1445,8 @@ impl Teams {
                     group.index = index.saturating_add(1);
                     group.phase = Phase::Ready;
                     return true;
+                } else {
+                    send_fighters_back(battle, side, members, (x, y), self.stray);
                 }
                 group.phase = Phase::Patrolling {
                     x,
@@ -1570,6 +1575,9 @@ impl Teams {
                     self.scripts[script_idx].actions[index].kind,
                     ACT_FOLLOW_FRIENDLIES | ACT_SCOUT | ACT_MOVE_TO_SHROUD
                 );
+                if shared {
+                    send_fighters_back(battle, side, members, (x, y), self.stray);
+                }
                 let arrived = !in_transit
                     && if shared {
                         team_arrived(battle, members, (x, y), self.stray)
@@ -3270,15 +3278,29 @@ fn team_all_idle(battle: &Battle, members: &[u32]) -> bool {
     true
 }
 
-/// A line that sends the whole team to one cell ends when every member rests
-/// or, if it hovers all the time, has come close enough.
+/// A line that sends the whole team to one cell ends when every member has
+/// arrived there.
 fn team_arrived(battle: &Battle, members: &[u32], goal: (i32, i32), stray: u32) -> bool {
     !members.is_empty()
-        && members.iter().all(|&id| {
-            battle.is_carried(id)
-                || battle.script_move_settled(id)
-                || battle.script_hover_arrived(id, goal, stray)
-        })
+        && members
+            .iter()
+            .all(|&id| battle.is_carried(id) || battle.script_arrived(id, goal, stray))
+}
+
+/// A fighter goes home from the waypoint, which does not complete the line.
+/// It flies there again until it is lost.
+fn send_fighters_back(
+    battle: &mut Battle,
+    side: u8,
+    members: &[u32],
+    goal: (i32, i32),
+    stray: u32,
+) {
+    for &id in members {
+        if battle.script_flight_home(id) && !battle.script_arrived(id, goal, stray) {
+            battle.script_move(side, &[id], goal.0, goal.1);
+        }
+    }
 }
 
 fn team_all_body_idle(battle: &Battle, members: &[u32]) -> bool {

@@ -31,6 +31,7 @@ fn launch(coast: bool) -> Battle {
     assert!(b.start_deck_flight(
         3,
         FixedWingProfile {
+            landing: Default::default(),
             attitude: Default::default(),
             speed: 12,
             turn_step32: 135,
@@ -108,7 +109,7 @@ fn water_formation_scans_before_sampling_each_move_visit() {
     let deck = (9 * CELL, 9 * CELL);
     for point in [(9 * CELL, 8 * CELL), (9 * CELL, 10 * CELL)] {
         let state = b.airfield.aircraft[&3].state;
-        assert_eq!(state.deck_move_goal(), Some(point));
+        assert_eq!(state.move_goal(), Some(point));
         assert!(b.airfield.deck_claims.contains(&(point, 3)));
         b.tick = state.enter_check;
         // The requested point and the first surrounding ring.
@@ -117,7 +118,7 @@ fn water_formation_scans_before_sampling_each_move_visit() {
         let revisit = b.tick + 14 + expected.range(0..=2) + 2;
         assert!(b.advance_fixed_wing(i));
         let f = b.airfield.aircraft[&3].state;
-        assert_eq!(f.deck_move_goal(), Some(deck));
+        assert_eq!(f.move_goal(), Some(deck));
         assert_eq!(f.enter_check, revisit);
         assert_eq!(b.scenario_rng, expected);
         assert_eq!(b.airfield.deck_claims.len(), 1);
@@ -139,13 +140,13 @@ fn clear_formation_point_is_kept_until_the_order_changes() {
     expected.range(0..=2);
     assert!(b.advance_fixed_wing(i));
     assert_eq!(
-        b.airfield.aircraft[&3].state.deck_move_goal(),
+        b.airfield.aircraft[&3].state.move_goal(),
         Some((9 * CELL, 8 * CELL))
     );
     assert_eq!(b.scenario_rng, expected);
-    assert!(!b.deck_waypoint_open(4, 9, 8, None));
+    assert!(!b.waypoint_open(4, 9, 8, None));
     b.assemble_deck_flight(3);
-    assert!(b.deck_waypoint_open(4, 9, 8, None));
+    assert!(b.waypoint_open(4, 9, 8, None));
     assert!(b.begin_crash(3, 4));
     assert!(b.airfield.deck_claims.is_empty());
 }
@@ -203,14 +204,14 @@ fn a_moving_deck_is_available_only_beneath_the_hull() {
     let near = (8 * CELL, 10 * CELL);
     let reserved = (9 * CELL, 9 * CELL);
     let expected = b.scenario_rng.clone();
-    assert_eq!(b.deck_waypoint(3, near), near);
+    assert_eq!(b.landing_waypoint(3, near), near);
     assert_eq!(b.scenario_rng, expected);
-    assert!(!b.deck_waypoint_open(3, 9, 9, Some((8, 10))));
-    assert_eq!(b.deck_waypoint(3, (8 * CELL, 11 * CELL)), near);
+    assert!(!b.waypoint_open(3, 9, 9, Some((8, 10))));
+    assert_eq!(b.landing_waypoint(3, (8 * CELL, 11 * CELL)), near);
     b.agents[i].move_cooldown = 3;
-    assert_eq!(b.deck_waypoint(3, (9 * CELL, 10 * CELL)), reserved);
+    assert_eq!(b.landing_waypoint(3, (9 * CELL, 10 * CELL)), reserved);
     let expected = b.scenario_rng.clone();
-    assert_eq!(b.deck_waypoint(3, reserved), reserved);
+    assert_eq!(b.landing_waypoint(3, reserved), reserved);
     assert_eq!(b.scenario_rng, expected);
 }
 
@@ -227,15 +228,15 @@ fn only_eligible_platforms_replace_water_as_a_landing_surface() {
     };
     assert!(b.reinforce_as(ship, MOBILITY_WATER));
     b.ensure_occupancy();
-    assert!(!b.deck_waypoint_open(3, 13, 12, None));
+    assert!(!b.waypoint_open(3, 13, 12, None));
     assert!(b.configure_wing(4, 2));
-    assert!(b.deck_waypoint_open(3, 13, 12, None));
+    assert!(b.waypoint_open(3, 13, 12, None));
     assert_eq!(
-        b.deck_waypoint(3, (13 * CELL, 11 * CELL)),
+        b.landing_waypoint(3, (13 * CELL, 11 * CELL)),
         (13 * CELL, 12 * CELL)
     );
     assert!(b.configure_wing(4, 0));
-    assert!(!b.deck_waypoint_open(3, 13, 12, None));
+    assert!(!b.waypoint_open(3, 13, 12, None));
 }
 
 #[test]
@@ -254,6 +255,7 @@ fn reservations_survive_another_owners_removal_and_clear_on_crash() {
         assert!(b.configure_fixed_wing(
             id,
             FixedWingProfile {
+                landing: Default::default(),
                 attitude: Default::default(),
                 speed: 12,
                 turn_step32: 135,
@@ -269,12 +271,12 @@ fn reservations_survive_another_owners_removal_and_clear_on_crash() {
         b.airfield.aircraft.get_mut(&id).unwrap().state.leg = Leg::Deck(DeckPhase::Clear(0));
         b.route_deck_egress(id, (8, 16), 20);
     }
-    assert!(!b.deck_waypoint_open(1, 8, 16, None));
+    assert!(!b.waypoint_open(1, 8, 16, None));
     b.airfield.forget(2);
-    assert!(b.deck_waypoint_open(1, 8, 16, None));
-    assert!(!b.deck_waypoint_open(3, 8, 16, None));
+    assert!(b.waypoint_open(1, 8, 16, None));
+    assert!(!b.waypoint_open(3, 8, 16, None));
     assert!(b.begin_crash(1, 5));
-    assert!(b.deck_waypoint_open(3, 8, 16, None));
+    assert!(b.waypoint_open(3, 8, 16, None));
     assert!(b.airfield.deck_claims.is_empty());
 }
 
@@ -290,9 +292,9 @@ fn a_move_from_the_map_edge_checks_ground_and_only_draws_for_a_search() {
     b.set_surfaces(water, vec![false; 24 * 24]);
     let landing = (9 * CELL, 12 * CELL);
     let mut expected = b.scenario_rng.clone();
-    assert_eq!(b.deck_waypoint(1, landing), landing);
+    assert_eq!(b.landing_waypoint(1, landing), landing);
     assert_eq!(b.scenario_rng, expected);
-    assert_eq!(b.deck_waypoint(1, (3 * CELL, 12 * CELL)), landing);
+    assert_eq!(b.landing_waypoint(1, (3 * CELL, 12 * CELL)), landing);
     for _ in 0..=6 {
         expected.range(0..=7);
     }

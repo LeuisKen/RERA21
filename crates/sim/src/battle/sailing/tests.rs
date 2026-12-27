@@ -588,6 +588,7 @@ fn a_deck_launch_and_formation_use_the_hull_before_the_track_handoff() {
     assert!(b.start_deck_flight(
         2,
         crate::battle::FixedWingProfile {
+            landing: Default::default(),
             attitude: Default::default(),
             speed: 12,
             turn_step32: 135,

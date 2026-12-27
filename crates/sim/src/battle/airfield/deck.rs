@@ -36,7 +36,8 @@ impl DeckPhase {
 }
 
 impl super::Flight {
-    fn deck_move_goal(&self) -> Option<(i32, i32)> {
+    /// The point that this flight keeps free for itself.
+    pub(super) fn move_goal(&self) -> Option<(i32, i32)> {
         match self.leg {
             Leg::Deck(
                 DeckPhase::Forming
@@ -44,7 +45,7 @@ impl super::Flight {
                 | DeckPhase::Settling
                 | DeckPhase::Egress(_),
             ) => self.approach,
-            _ => None,
+            _ => self.waypoint_center(),
         }
     }
 
@@ -91,7 +92,12 @@ impl super::Flight {
 }
 
 impl super::AirTraffic {
-    fn update_deck_claim(&mut self, id: u32, old: Option<(i32, i32)>, new: Option<(i32, i32)>) {
+    pub(super) fn update_deck_claim(
+        &mut self,
+        id: u32,
+        old: Option<(i32, i32)>,
+        new: Option<(i32, i32)>,
+    ) {
         if old == new {
             return;
         }
@@ -106,7 +112,7 @@ impl super::AirTraffic {
     pub(in crate::battle) fn release_deck_claim(&mut self, id: u32) {
         if !self.deck_claims.is_empty()
             && let Some(craft) = self.aircraft.get(&id)
-            && let Some(point) = craft.state.deck_move_goal()
+            && let Some(point) = craft.state.move_goal()
         {
             self.deck_claims.remove(&(point, id));
         }
@@ -147,7 +153,7 @@ impl Battle {
             .body_yaw32(host.id)
             .map_or_else(Heading::default, Heading::from_yaw);
         let f = &mut self.airfield.aircraft.get_mut(&id).unwrap().state;
-        let prior = f.deck_move_goal();
+        let prior = f.move_goal();
         f.deck_pose = None;
         f.leg = Leg::Deck(DeckPhase::Forming);
         // The launch inherits the deck's heading. The hold points, in
@@ -169,7 +175,7 @@ impl Battle {
         f.lift = 1;
         self.agents[i].motion.air_height = f.height;
         self.agents[i].order = Order::Idle;
-        let next = f.deck_move_goal();
+        let next = f.move_goal();
         self.airfield.update_deck_claim(id, prior, next);
         true
     }
@@ -201,7 +207,7 @@ impl Battle {
         let Some(a) = self.airfield.aircraft.get_mut(&id) else {
             return;
         };
-        let prior = a.state.deck_move_goal();
+        let prior = a.state.move_goal();
         if a.state.leg == Leg::Deck(DeckPhase::Forming) {
             a.state.leg = Leg::Deck(DeckPhase::Assembling);
             a.state.lift = 1;
@@ -306,7 +312,7 @@ impl Battle {
     /// A sortie can share a launch platform or a parked sortie. The deck
     /// supplies the landing surface even when the underlying cell is water.
     /// An ordinary destination requires free ground and an unclaimed column.
-    fn deck_waypoint_open(&self, id: u32, x: i32, y: i32, home: Option<(i32, i32)>) -> bool {
+    fn waypoint_open(&self, id: u32, x: i32, y: i32, home: Option<(i32, i32)>) -> bool {
         let Some(cell) = self.cell_index(x, y) else {
             return false;
         };
@@ -344,7 +350,7 @@ impl Battle {
             .all(|&(_, owner)| owner == id)
     }
 
-    fn deck_waypoint(&mut self, id: u32, requested: (i32, i32)) -> (i32, i32) {
+    pub(super) fn landing_waypoint(&mut self, id: u32, requested: (i32, i32)) -> (i32, i32) {
         let (x, y) = (requested.0 / CELL, requested.1 / CELL);
         // A ship reserves its next path cell before the hull crosses the
         // boundary. Sample the flight's own deck once for the entire search.
@@ -353,7 +359,7 @@ impl Battle {
             .and_then(|host| self.index_of(host))
             .filter(|&i| self.units[i].hp > 0 && self.agents[i].wing_slots != 0)
             .map(|i| Self::deck_cell(self.object_center_256(i)));
-        if self.deck_waypoint_open(id, x, y, home) {
+        if self.waypoint_open(id, x, y, home) {
             return requested;
         }
         // The air mission examines eight bearings per ring, including
@@ -369,7 +375,7 @@ impl Battle {
                     continue;
                 }
                 previous = Some(point);
-                if self.deck_waypoint_open(id, point.0, point.1, home) {
+                if self.waypoint_open(id, point.0, point.1, home) {
                     return (point.0 * CELL, point.1 * CELL);
                 }
             }
@@ -383,7 +389,7 @@ impl Battle {
         if self.tick >= f.enter_check
             && let Some(goal) = f.approach
         {
-            f.approach = Some(self.deck_waypoint(id, goal));
+            f.approach = Some(self.landing_waypoint(id, goal));
             // Subsequent formation searches also traverse the two dispatch visits.
             f.enter_check = self.next_deck_move().saturating_add(2);
         }
@@ -406,7 +412,7 @@ impl Battle {
         let Leg::Deck(phase) = a.state.leg else {
             return false;
         };
-        let prior = a.state.deck_move_goal();
+        let prior = a.state.move_goal();
         match phase {
             DeckPhase::Docked => return true,
             DeckPhase::Clear(_) | DeckPhase::Egress(_) | DeckPhase::Returning => return false,
@@ -440,7 +446,7 @@ impl Battle {
         };
         let a = &self.airfield.aircraft[&unit.id];
         let (rule, mut f) = (a.rule, a.state);
-        let prior = f.deck_move_goal();
+        let prior = f.move_goal();
         let px = unit.x * CELL + i32::from(f.offset.0);
         let py = unit.y * CELL + i32::from(f.offset.1);
         f.previous_position = [px, py, f.height as i32];
@@ -649,13 +655,13 @@ impl Battle {
         }
         f.leg = Leg::Deck(phase);
         self.airfield
-            .update_deck_claim(unit.id, prior, f.deck_move_goal());
+            .update_deck_claim(unit.id, prior, f.move_goal());
         self.agents[i].motion.air_height = f.height;
         self.airfield.aircraft.get_mut(&unit.id).unwrap().state = f;
     }
 }
 
-fn center_step(dx: i32, dy: i32) -> (i32, i32) {
+pub(super) fn center_step(dx: i32, dy: i32) -> (i32, i32) {
     const STEP: i32 = 5;
     if separation(dx, dy) <= STEP {
         (dx, dy)
@@ -664,7 +670,7 @@ fn center_step(dx: i32, dy: i32) -> (i32, i32) {
     }
 }
 
-fn can_bank(course: u16, desired: u16, distance: i32) -> bool {
+pub(super) fn can_bank(course: u16, desired: u16, distance: i32) -> bool {
     const EIGHTH_TURN: u16 = 1 << 13;
     distance > 3 * CELL || (course.wrapping_sub(desired) as i16).unsigned_abs() <= EIGHTH_TURN
 }

@@ -2407,6 +2407,65 @@ fn team_tag_once_all_keeps_instances_and_static_objects_independent() {
     }
 }
 
+/// The loss has no source, so only the event for a loss by an attacker does
+/// not run. All others run in the step of the fall.
+#[test]
+fn a_fighter_that_falls_without_an_airfield_runs_the_triggers_of_its_tag() {
+    use rera21_sim::battle::{FixedWingProfile, MOBILITY_FLY};
+    let kinds = [7, 29, 48, 41];
+    let ids = ["a", "b", "c", "d"];
+    let tags = ids.map(|id| format!("0,Loss,{id}"));
+    let events = kinds.map(|kind| format!("1,{kind},0,0"));
+    let tags: Vec<_> = ids.into_iter().zip(tags.iter().map(|v| &**v)).collect();
+    let events: Vec<_> = ids.into_iter().zip(events.iter().map(|v| &**v)).collect();
+    let triggers = ids.map(|id| (id, "Red,<none>,Watch,0,1,1,1,0"));
+    let mut m = Mission::new(&sections(&[
+        ("Tags", &tags),
+        ("Triggers", &triggers),
+        ("Events", &events),
+    ]));
+    let bound = (1..).zip(ids);
+    let bound = bound.map(|(id, tag): (u32, _)| (id.to_string(), tag.to_owned()));
+    m.world.configure(None, &bound.collect());
+    let mut b = battle(
+        (1..=4)
+            .map(|id| unit(id, SIDE_ENEMY, KIND_TANK, 2, id as i32))
+            .collect(),
+    );
+    b.set_campaign(true);
+    for id in 1..=4 {
+        assert!(b.set_mobility(id, MOBILITY_FLY));
+        assert!(b.configure_craft(id, 1, 1, true));
+        assert!(b.configure_fixed_wing(
+            id,
+            FixedWingProfile {
+                speed: 14,
+                turn_step32: 135,
+                flight_level: 1500,
+                ammo: 1,
+                initial_ammo: 1,
+                reload_ticks: 6,
+                attack_rate_ticks: 14,
+                slowdown_distance: 500,
+                attitude: Default::default(),
+                landing: Default::default(),
+            },
+            None
+        ));
+        b.script_move(SIDE_ENEMY, &[id], 7, id as i32);
+    }
+    for tick in 0..400 {
+        b.tick();
+        m.observe_world(&b, |_| Some(("Plane", true)));
+        m.advance(tick);
+        b.clear_campaign_events();
+        let runs: Vec<_> = m.triggers.iter().map(|t| t.execution_count).collect();
+        let fallen = |id: u32| u32::from(b.units().iter().all(|u| u.id != id));
+        assert_eq!(runs, [0, fallen(2), fallen(3), fallen(4)]);
+    }
+    assert!(b.units().is_empty());
+}
+
 #[test]
 fn team_tag_transport_filter_checks_passengers_not_unit_category() {
     let data = sections(&[
