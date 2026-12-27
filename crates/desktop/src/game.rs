@@ -1795,15 +1795,8 @@ impl Game {
         let spot = self.hud.radar_spot(land, x, y)?;
         let cell = Some(spot.cell).filter(|&(x, y)| land.in_playable(x, y));
         let mut input = self.input.clone();
-        let request = input.order_on_map(
-            spot.unit,
-            cell,
-            shift,
-            ctrl,
-            state,
-            self.session.as_ref()?,
-            land,
-        )?;
+        let request =
+            input.order_on_map(spot.unit, cell, shift, ctrl, state, self.session.as_ref()?)?;
         Some((input, request))
     }
 
@@ -1995,7 +1988,7 @@ impl Game {
             };
             let cell = surface.map(|c| c.xy);
             let intent = self.input.release(
-                x, y, shift, ctrl, state, poses, surface, session, land, sprite_hit,
+                x, y, shift, ctrl, state, poses, surface, session, sprite_hit,
             );
             if self.cfg.frames.is_some() {
                 let kind = match &intent {
