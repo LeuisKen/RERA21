@@ -12,6 +12,7 @@ use std::mem;
 
 use super::super::factory;
 use super::super::factory::catalog::{P_BUILDING, producer_slot};
+use super::super::gatherers::starts_in_vain;
 use super::super::houses::CampaignCharge;
 use super::super::live::{LiveBattle, MissionHouses};
 use super::create_building;
@@ -21,6 +22,9 @@ use crate::rules::Techno;
 
 const KIND_BUILDING: u8 = 2;
 const RETRY_TICKS: u32 = 15;
+/// A factory starts with more than ten credits and collects the price while it
+/// works. No factory keeps money back for another one.
+const START_FUNDS: u32 = 11;
 
 /// Advance enabled non-player base plans once per tick (including tick 0).
 pub(super) fn update(
@@ -38,8 +42,8 @@ pub(super) fn update(
     mission.expire_ion_storm_lighting(tick, battle);
     // Actions 71–73 / 142–144: rate/step + ambient/RGB targets → field.
     mission.apply_pending_lighting(battle);
-    crate::battle::houses::advance(battle, mission, rules);
     let Some(rules) = rules else {
+        crate::battle::houses::advance(battle, mission, None, meta);
         return;
     };
     let live = &mut LiveBattle::new(battle, rules, meta, next_id);
@@ -47,9 +51,11 @@ pub(super) fn update(
         mission,
         registered,
     };
+    // Factories deliver during the units' turn, before the houses decide.
+    complete_recruit_jobs(live, houses, factory, tick);
+    crate::battle::houses::advance(live.battle, houses.mission, Some(rules), live.meta);
     update_base_plans(live, houses, tick);
     deliver_free_units(live, houses);
-    complete_recruit_jobs(live, houses, factory, tick);
     enqueue_recruit_needs(live.battle, rules, live.meta, houses.mission, tick);
 }
 
@@ -224,6 +230,7 @@ fn complete_recruit_jobs(
             lane,
         ) {
             job.charge.cancel(&mut houses.mission.plans[index].credits);
+            houses.mission.houses.finished(job.house_slot, job.type_idx);
             return false;
         }
         let plan = &mut houses.mission.plans[index];
@@ -231,6 +238,8 @@ fn complete_recruit_jobs(
             return true;
         }
         let side = plan.side;
+        // The house is free to decide again even if the exit is blocked.
+        houses.mission.houses.finished(job.house_slot, job.type_idx);
         let base = houses.mission.recruit_base(job.house_slot);
         let Some(id) =
             factory.release_campaign_product(live, product, side, job.producer_id, lane, base)
@@ -240,6 +249,12 @@ fn complete_recruit_jobs(
         };
         houses.mission.plans[index].credits -= job.charge.unpaid();
         houses.assign(live.battle, id, &job.owner);
+        if starts_in_vain(rules, product) {
+            let mission = &mut *houses.mission;
+            mission
+                .houses
+                .note_ore_shortage(live.battle, rules, live.meta, job.house_slot);
+        }
         false
     });
     houses.mission.recruit_jobs = jobs;
@@ -252,20 +267,28 @@ fn enqueue_recruit_needs(
     mission: &mut Mission,
     tick: u32,
 ) {
-    let n_rows = mission.recruit_production_row_count();
-    if n_rows == 0 || !production_turn(tick) {
+    let turn = production_turn(tick);
+    let gatherers: Vec<_> = mission.houses.ordered_gatherers(turn).collect();
+    let n_rows = if turn {
+        mission.recruit_production_row_count()
+    } else {
+        0
+    };
+    if n_rows == 0 && gatherers.is_empty() {
         return;
     }
-    mission.recruit_budget_scratch.clear();
-    mission
-        .recruit_budget_scratch
-        .extend(mission.plans.iter().map(|plan| plan.credits));
     mission.recruit_busy_scratch.clear();
-    for job in &mission.recruit_jobs {
-        mission.recruit_busy_scratch.push(job.producer_id);
-        if let Some(i) = plan_index_of(mission, &job.owner) {
-            let budget = &mut mission.recruit_budget_scratch[i];
-            *budget = budget.saturating_sub(job.charge.unpaid());
+    let busy = mission.recruit_jobs.iter().map(|job| job.producer_id);
+    mission.recruit_busy_scratch.extend(busy);
+    for (house_slot, type_idx) in gatherers {
+        // The house can decide before its production begins. The order then
+        // starts in the same step as the production.
+        if !mission.recruit_production_begun(house_slot) {
+            continue;
+        }
+        let order = (house_slot, type_idx);
+        if !start_product(battle, rules, meta, mission, order, tick) {
+            mission.houses.postpone_gatherer(house_slot);
         }
     }
     for ri in 0..n_rows {
@@ -287,51 +310,68 @@ fn enqueue_recruit_needs(
         {
             continue;
         }
-        let Some(owner) = mission.recruit_house_for_slot(house_slot) else {
-            continue;
-        };
-        let Some(i) = plan_index_of(mission, owner) else {
-            continue;
-        };
-        if mission.plans[i].side == 0 || mission.recruit_budget_scratch[i] < product.cost {
-            continue;
-        }
-        // A class runs one queue per house. Multiple producers speed up its clock.
-        let lane = factory::campaign_slot(rules, product);
-        if mission.recruit_jobs.iter().any(|job| {
-            job.house_slot == house_slot
-                && rules
-                    .get(&job.type_id)
-                    .and_then(|p| factory::campaign_slot(rules, p))
-                    == lane
-        }) {
-            continue;
-        }
-        let Some(site) = find_product_producer_free(
-            battle,
-            meta,
-            mission,
-            owner,
-            rules,
-            product,
-            &mission.recruit_busy_scratch,
-        ) else {
-            continue;
-        };
-        let job = UnitProdJob {
-            owner: owner.to_owned(),
-            type_id: product.id.clone(),
-            house_slot,
-            type_idx,
-            producer_id: site.id,
-            charge: site.charge(rules, product, tick),
-            retry: 0,
-        };
-        mission.recruit_busy_scratch.push(site.id);
-        mission.recruit_budget_scratch[i] -= product.cost;
-        mission.houses.started(house_slot, type_idx);
-        mission.recruit_jobs.push(job);
+        start_product(battle, rules, meta, mission, (house_slot, type_idx), tick);
     }
+}
+
+/// Start the product that a house has decided on, given as house slot and type
+/// index. Returns whether a factory has taken the order.
+fn start_product(
+    battle: &Battle,
+    rules: &Rules,
+    meta: &HashMap<u32, UnitMeta>,
+    mission: &mut Mission,
+    (house_slot, type_idx): (u32, u32),
+    tick: u32,
+) -> bool {
+    let name = mission.recruit_type_name(type_idx);
+    let Some(product) = name.and_then(|name| rules.get(name)) else {
+        return false;
+    };
+    let Some(owner) = mission.recruit_house_for_slot(house_slot) else {
+        return false;
+    };
+    let Some(i) = plan_index_of(mission, owner) else {
+        return false;
+    };
+    if mission.plans[i].side == 0 || mission.plans[i].credits < START_FUNDS {
+        return false;
+    }
+    // A class runs one queue per house. Multiple producers speed up its clock.
+    let lane = factory::campaign_slot(rules, product);
+    if mission.recruit_jobs.iter().any(|job| {
+        job.house_slot == house_slot
+            && rules
+                .get(&job.type_id)
+                .and_then(|p| factory::campaign_slot(rules, p))
+                == lane
+    }) {
+        return false;
+    }
+    let Some(site) = find_product_producer_free(
+        battle,
+        meta,
+        mission,
+        owner,
+        rules,
+        product,
+        &mission.recruit_busy_scratch,
+    ) else {
+        return false;
+    };
+    let job = UnitProdJob {
+        owner: owner.to_owned(),
+        type_id: product.id.clone(),
+        house_slot,
+        type_idx,
+        producer_id: site.id,
+        charge: site.charge(rules, product, tick),
+        retry: 0,
+    };
+    mission.recruit_busy_scratch.push(site.id);
+    mission.houses.started(house_slot, type_idx);
+    mission.recruit_jobs.push(job);
+    true
 }
 
 fn plan_index_of(mission: &Mission, owner: &str) -> Option<usize> {

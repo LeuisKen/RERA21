@@ -296,9 +296,14 @@ impl PlanRules {
     }
 
     pub(crate) fn allows(&self, id: u16, faction: u8) -> bool {
+        self.allows_side(id, Some(faction))
+    }
+
+    /// A country outside the three sides can only plan types without a side.
+    pub(crate) fn allows_side(&self, id: u16, side: Option<u8>) -> bool {
         self.entries[usize::from(id)]
             .side
-            .is_none_or(|side| side == faction)
+            .is_none_or(|planned| Some(planned) == side)
     }
 
     /// Planning only considers the house's own progression. Production may

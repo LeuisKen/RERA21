@@ -2137,37 +2137,6 @@ fn two_ais_same_or_different_faction_and_spawn_own_side() {
 }
 
 #[test]
-fn difficulty_scales_harvester_quota_from_rules_arrays() {
-    // Rules.ini General defaults (难/中/易): HarvestersPerRefinery=2,2,1; AISlaveMinerNumber=4,3,2.
-    const PER: [u32; 3] = [2, 2, 1];
-    const SLAVE: [u32; 3] = [4, 3, 2];
-
-    assert_eq!(difficulty_row(3), 0);
-    assert_eq!(difficulty_row(2), 1);
-    assert_eq!(difficulty_row(1), 2);
-
-    // Standard miner + refinery both resolve: destinations × per-row.
-    assert_eq!(configured_harvester_quota(3, true, 2, PER, SLAVE), 4);
-    assert_eq!(configured_harvester_quota(2, true, 2, PER, SLAVE), 4);
-    assert_eq!(configured_harvester_quota(1, true, 2, PER, SLAVE), 2);
-    assert_eq!(configured_harvester_quota(3, true, 1, PER, SLAVE), 2);
-    assert_eq!(configured_harvester_quota(1, true, 3, PER, SLAVE), 3);
-    assert_eq!(configured_harvester_quota(2, true, 0, PER, SLAVE), 0);
-    assert_eq!(configured_harvester_quota(2, true, 1, PER, SLAVE), 2);
-
-    // Missing standard miner and/or refinery: AISlaveMinerNumber only.
-    assert_eq!(configured_harvester_quota(3, false, 3, PER, SLAVE), 4);
-    assert_eq!(configured_harvester_quota(2, false, 3, PER, SLAVE), 3);
-    assert_eq!(configured_harvester_quota(1, false, 3, PER, SLAVE), 2);
-    assert_eq!(configured_harvester_quota(3, false, 0, PER, SLAVE), 4);
-    assert_eq!(configured_harvester_quota(2, false, 0, PER, SLAVE), 3);
-    assert_eq!(configured_harvester_quota(1, false, 0, PER, SLAVE), 2);
-    assert_eq!(configured_harvester_quota(3, false, 1, PER, SLAVE), 4);
-    assert_eq!(configured_harvester_quota(2, false, 1, PER, SLAVE), 3);
-    assert_eq!(configured_harvester_quota(1, false, 1, PER, SLAVE), 2);
-}
-
-#[test]
 fn miner_recovery_accounts_for_refunds_only_after_selling() {
     let rules = allied_rules();
     let (mut b, mut meta, mut next) = skirmish_with_yards("GACNST", 1000);
@@ -2365,7 +2334,7 @@ fn recovery_refunds_all_factories_after_the_sale() {
 }
 
 #[test]
-fn ra2_scalar_quota_replaces_and_tops_up_without_bypassing_iq_or_busy_miners() {
+fn ra2_scalar_quota_replaces_and_tops_up_while_other_miners_work() {
     let mut input = training_sections();
     let general = input.get_mut("General").unwrap();
     general
@@ -2395,25 +2364,14 @@ fn ra2_scalar_quota_replaces_and_tops_up_without_bypassing_iq_or_busy_miners() {
         SIDE_ENEMY,
     )
     .unwrap();
-    assert!(!can_queue(&b, &meta, 1), "easy IQ remains below 2");
-    assert!(
-        can_queue(&b, &meta, 2),
-        "one free miner does not fill the quota"
-    );
-    assert!(can_queue(&b, &meta, 3));
-    b.ai_move_for(SIDE_ENEMY, &[first], 20, 8);
-    assert!(
-        !can_queue(&b, &meta, 2),
-        "busy miner still delays production"
-    );
-    for _ in 0..400 {
-        b.tick();
-        if b.order_idle(first) {
-            break;
-        }
+    for level in 1..=3 {
+        assert!(
+            can_queue(&b, &meta, level),
+            "one free miner does not fill the quota"
+        );
     }
-    assert!(b.order_idle(first));
-    assert!(can_queue(&b, &meta, 2));
+    b.ai_move_for(SIDE_ENEMY, &[first], 20, 8);
+    assert!(can_queue(&b, &meta, 2), "a working miner changes nothing");
     spawn_named_near(
         &mut b,
         &rules,
@@ -2429,30 +2387,56 @@ fn ra2_scalar_quota_replaces_and_tops_up_without_bypassing_iq_or_busy_miners() {
 
 #[test]
 fn configured_skirmish_queues_harvesters_to_difficulty_quota() {
-    // Same General defaults as difficulty_scales_harvester_quota_from_rules_arrays.
-    const PER: [u32; 3] = [2, 2, 1];
-    const SLAVE: [u32; 3] = [4, 3, 2];
     let rules = allied_rules();
     let (mut b, mut meta, mut next_id) = skirmish_with_yards("GACNST", 1000);
     assert!(b.set_skirmish_teams(&[(0, 0), (1, 0)]));
     seed_allied_army_base(&mut b, &rules, &mut meta, &mut next_id);
     // One living resource destination, hard row → want 2 gatherers; none present yet.
-    let (destinations, gatherers) = count_resource_marks(&b, &rules, &meta, SIDE_ENEMY);
-    assert_eq!(destinations, 1);
-    assert_eq!(gatherers, 0);
+    let fleet = ore_fleet(&b, &rules, &meta, SIDE_ENEMY);
+    assert_eq!((fleet.refineries, fleet.gatherers), (1, 0));
 
     let mut ai = Opponent::for_side(5_000, SIDE_ENEMY, 3);
     ai.refresh(&b, &rules, &meta);
     assert_eq!(ai.faction, 0);
     assert!(rules.standard_miner_for(ai.faction).is_some());
     assert!(rules.buildable_refinery_for(ai.faction).is_some());
-    let want = configured_harvester_quota(ai.level, true, destinations, PER, SLAVE);
-    assert_eq!(want, 2);
     assert!(ai.can_afford(&rules, "CMIN"));
     assert!(ai.try_queue_economy_harvester(&b, &rules, &meta));
     assert_eq!(ai.job.as_ref().map(|j| j.type_id.as_str()), Some("CMIN"));
-    let (_, living) = count_resource_marks(&b, &rules, &meta, SIDE_ENEMY);
-    assert!(living < want);
+
+    // One search in vain ends the replacements for good.
+    let mut ai = Opponent::for_side(5_000, SIDE_ENEMY, 3);
+    ai.refresh(&b, &rules, &meta);
+    ai.note_ore_shortage(&b, &rules, &meta);
+    assert!(!ai.try_queue_economy_harvester(&b, &rules, &meta));
+}
+
+#[test]
+fn gatherer_order_waits_for_a_war_factory_and_survives_the_free_harvester() {
+    let rules = allied_rules();
+    let (mut b, mut meta, mut next) = skirmish_with_yards("GACNST", 1000);
+    assert!(b.set_skirmish_teams(&[(0, 0), (1, 0)]));
+    seed_enemy_building(&mut b, &rules, &mut meta, &mut next, "GAREFN", (6, 5));
+    // The quota of an easy opponent is one harvester for one refinery.
+    let mut ai = Opponent::for_side(5_000, SIDE_ENEMY, 1);
+    ai.refresh(&b, &rules, &meta);
+    assert!(!ai.try_queue_economy_harvester(&b, &rules, &meta));
+    spawn_named_near(
+        &mut b,
+        &rules,
+        &mut meta,
+        &mut next,
+        "CMIN",
+        (14, 8),
+        SIDE_ENEMY,
+    )
+    .unwrap();
+    seed_enemy_building(&mut b, &rules, &mut meta, &mut next, "GAPILE", (10, 2));
+    seed_enemy_building(&mut b, &rules, &mut meta, &mut next, "GAWEAP", (10, 5));
+    ai.refresh(&b, &rules, &meta);
+    assert!(ai.try_queue_economy_harvester(&b, &rules, &meta));
+    assert_eq!(ai.job.take().unwrap().type_id, "CMIN");
+    assert!(!ai.try_queue_economy_harvester(&b, &rules, &meta));
 }
 
 #[test]
@@ -3504,9 +3488,8 @@ fn configured_custom_types_count_resource_marks_and_follow_list_order() {
     seed_enemy_building(&mut b, &rules, &mut meta, &mut next_id, "GAWEAP", (10, 5));
 
     // CUSTPAD carries both resource flags → one destination and one gatherer.
-    let (destinations, gatherers) = count_resource_marks(&b, &rules, &meta, SIDE_ENEMY);
-    assert_eq!(destinations, 1);
-    assert_eq!(gatherers, 1);
+    let fleet = ore_fleet(&b, &rules, &meta, SIDE_ENEMY);
+    assert_eq!((fleet.refineries, fleet.gatherers), (1, 1));
 
     let mut ai = Opponent::for_side(5_000, SIDE_ENEMY, 3);
     ai.refresh(&b, &rules, &meta);
@@ -3536,14 +3519,8 @@ fn configured_slave_miner_uses_undeploys_into_and_slave_quota() {
     seed_enemy_building(&mut b, &rules, &mut meta, &mut next_id, "YABRCK", (10, 2));
     seed_enemy_building(&mut b, &rules, &mut meta, &mut next_id, "YAWEAP", (10, 5));
 
-    let (destinations, gatherers) = count_resource_marks(&b, &rules, &meta, SIDE_ENEMY);
-    assert_eq!(destinations, 1);
-    assert_eq!(gatherers, 0);
-    // No owned standard miner → slave quota (hard=4), not destinations×per.
-    assert_eq!(
-        configured_harvester_quota(3, false, destinations, [2, 2, 1], [4, 3, 2]),
-        4
-    );
+    let fleet = ore_fleet(&b, &rules, &meta, SIDE_ENEMY);
+    assert_eq!((fleet.refineries, fleet.gatherers), (1, 0));
 
     let mut ai = Opponent::for_side(5_000, SIDE_ENEMY, 3);
     ai.refresh(&b, &rules, &meta);

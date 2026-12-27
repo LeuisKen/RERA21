@@ -41,6 +41,7 @@ pub use rera21_sim::battle::{
 pub use rera21_sim::battle::{DeathSequence, FieldSmudge};
 pub use rera21_sim::combat::debris;
 pub use smudges::{GroundEffect, GroundMarks};
+mod gatherers;
 mod harvest;
 mod home;
 mod live;
@@ -5962,6 +5963,16 @@ impl BattleSession {
             },
             self.vision.as_ref(),
         );
+        for (id, side) in self.harvest.drain_vain_searches() {
+            if let Some(mission) = self.mission.as_mut() {
+                if let Some(house) = battle.mission_house(id) {
+                    let meta = &self.unit_meta;
+                    mission.houses.note_ore_shortage(battle, rules, meta, house);
+                }
+            } else if let Some(seat) = self.opponents.iter_mut().find(|o| o.side() == side) {
+                seat.note_ore_shortage(battle, rules, &self.unit_meta);
+            }
+        }
         self.harvest
             .flush_crew_morphs(battle, rules, &mut self.factory, &mut self.unit_meta);
         // Facility cash / self-heal / spy settle + stolen-tech catalog updates.

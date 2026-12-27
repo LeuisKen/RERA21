@@ -21,13 +21,30 @@ pub struct Need {
     pub first_request: u32,
 }
 
+/// The next product of one factory class. The house decides again only after
+/// this product has left its factory.
+#[derive(Clone, Copy, Debug)]
+struct Choice {
+    product: u32,
+    stage: Stage,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Stage {
+    /// The choice ends when no team needs the product any more.
+    Requested,
+    /// The house lacks an ore gatherer. The order stands until delivery.
+    Gatherer,
+    InProduction,
+}
+
 #[derive(Debug)]
 pub struct CampaignHouse {
     automated: bool,
     first_attack: u32,
     strategy_due: u32,
     low_funds: bool,
-    selected: [Option<u32>; 3],
+    selected: [Option<Choice>; 3],
 }
 
 impl CampaignHouse {
@@ -57,13 +74,34 @@ impl CampaignHouse {
     }
 
     pub fn choice(&self, class: FactoryClass) -> Option<u32> {
-        self.selected[class as usize]
+        self.selected[class as usize].map(|choice| choice.product)
     }
 
-    /// A factory accepted the job. Only the class that held it is released.
+    /// An ore gatherer that no factory has started yet.
+    pub fn ordered_gatherer(&self) -> Option<u32> {
+        self.selected[FactoryClass::Vehicle as usize]
+            .filter(|choice| choice.stage == Stage::Gatherer)
+            .map(|choice| choice.product)
+    }
+
+    /// Whether the house picks a new product of this class in this frame.
+    pub fn decides(&self, class: FactoryClass, frame: u32) -> bool {
+        self.automated && Self::production_turn(frame) && self.choice(class).is_none()
+    }
+
+    /// A factory accepted the job. The team may lose its need before delivery.
     pub fn started(&mut self, product: u32) {
+        for choice in self.selected.iter_mut().flatten() {
+            if choice.product == product {
+                choice.stage = Stage::InProduction;
+            }
+        }
+    }
+
+    /// The product leaves its factory, or the job is lost with the factory.
+    pub fn finished(&mut self, product: u32) {
         for choice in &mut self.selected {
-            if *choice == Some(product) {
+            if choice.is_some_and(|choice| choice.product == product) {
                 *choice = None;
             }
         }
@@ -76,12 +114,15 @@ impl CampaignHouse {
 
     /// Called after the units' turn. Frame zero is the first completed turn.
     /// Resolve strategy, then the three independent production slots in order.
+    /// A `gatherer` that the house lacks goes before the vehicles of all teams
+    /// and needs no random value.
     pub fn advance(
         &mut self,
         battle: &mut Battle,
         frame: u32,
         credits: u32,
         fill_earliest_percent: u8,
+        gatherer: Option<u32>,
         demand: [&[Need]; 3],
     ) {
         if !self.automated {
@@ -91,16 +132,27 @@ impl CampaignHouse {
             self.low_funds = credits < 25;
             self.strategy_due = frame.saturating_add(105 + battle.scenario_rng.range(1..=7));
         }
-        for (choice, needs) in self.selected.iter_mut().zip(demand) {
-            if let Some(id) = *choice {
-                if needs.iter().any(|need| need.product == id) {
+        let gatherers = [gatherer, None, None];
+        for ((choice, needs), gatherer) in self.selected.iter_mut().zip(demand).zip(gatherers) {
+            if let Some(held) = *choice {
+                if held.stage != Stage::Requested
+                    || needs.iter().any(|need| need.product == held.product)
+                {
                     continue;
                 }
                 *choice = None;
             }
-            if Self::production_turn(frame) {
-                *choice = choose(&mut battle.scenario_rng, fill_earliest_percent, needs);
+            if !Self::production_turn(frame) {
+                continue;
             }
+            let (product, stage) = match gatherer {
+                Some(product) => (Some(product), Stage::Gatherer),
+                None => (
+                    choose(&mut battle.scenario_rng, fill_earliest_percent, needs),
+                    Stage::Requested,
+                ),
+            };
+            *choice = product.map(|product| Choice { product, stage });
         }
     }
 }
@@ -149,26 +201,26 @@ mod tests {
             (257, 882)
         );
         let mut expected = b.scenario_rng.clone();
-        human.advance(&mut b, 0, 0, 100, [&[]; 3]);
+        human.advance(&mut b, 0, 0, 100, None, [&[]; 3]);
         assert_eq!(human.next_strategy_frame(), None);
         assert_eq!(b.scenario_rng, expected);
         let due = 105 + expected.range(1..=7);
-        cpu.advance(&mut b, 0, 24, 100, [&[]; 3]);
+        cpu.advance(&mut b, 0, 24, 100, None, [&[]; 3]);
         assert_eq!(cpu.next_strategy_frame(), Some(due));
         assert!(cpu.low_funds());
         for frame in 1..=8 {
-            cpu.advance(&mut b, frame, 25, 100, [&[]; 3]);
+            cpu.advance(&mut b, frame, 25, 100, None, [&[]; 3]);
         }
         for _ in 0..6 {
             expected.range(0..=PROBABILITY_MAX);
         }
         assert_eq!(b.scenario_rng, expected);
-        cpu.advance(&mut b, due, 25, 100, [&[]; 3]);
+        cpu.advance(&mut b, due, 25, 100, None, [&[]; 3]);
         assert!(!cpu.low_funds());
     }
 
     #[test]
-    fn selected_product_survives_until_accepted_or_cancelled() {
+    fn chosen_product_holds_its_class_until_delivery_or_a_lost_need() {
         let mut b = scene();
         let mut cpu = CampaignHouse::new(&mut b, true, |n| n);
         let needs = [
@@ -183,20 +235,62 @@ mod tests {
                 first_request: 1,
             },
         ];
-        cpu.advance(&mut b, 0, 500, 100, [&needs, &[], &[]]);
+        cpu.advance(&mut b, 0, 500, 100, None, [&needs, &[], &[]]);
         assert_eq!(cpu.choice(FactoryClass::Vehicle), Some(15));
         let mut expected = b.scenario_rng.clone();
-        cpu.advance(&mut b, 8, 500, 0, [&needs, &[], &[]]);
+        cpu.advance(&mut b, 8, 500, 0, None, [&needs, &[], &[]]);
         for _ in 0..2 {
             expected.range(0..=PROBABILITY_MAX);
         }
         assert_eq!(b.scenario_rng, expected);
         assert_eq!(cpu.choice(FactoryClass::Vehicle), Some(15));
+        // The unit in production covers the last need of the team.
         cpu.started(15);
+        cpu.advance(&mut b, 16, 500, 0, None, [&needs[..1], &[], &[]]);
+        assert_eq!(cpu.choice(FactoryClass::Vehicle), Some(15));
+        assert!(!cpu.decides(FactoryClass::Vehicle, 24));
+        cpu.finished(15);
         assert_eq!(cpu.choice(FactoryClass::Vehicle), None);
-        cpu.advance(&mut b, 16, 500, 0, [&needs[..1], &[], &[]]);
+        assert!(cpu.decides(FactoryClass::Vehicle, 24));
+        assert!(!cpu.decides(FactoryClass::Vehicle, 25));
+        cpu.advance(&mut b, 24, 500, 0, None, [&needs[..1], &[], &[]]);
         assert_eq!(cpu.choice(FactoryClass::Vehicle), Some(10));
-        cpu.advance(&mut b, 17, 500, 0, [&[], &[], &[]]);
+        cpu.advance(&mut b, 25, 500, 0, None, [&[], &[], &[]]);
         assert_eq!(cpu.choice(FactoryClass::Vehicle), None);
+    }
+
+    #[test]
+    fn missing_gatherer_precedes_team_vehicles_without_a_random_draw() {
+        let mut b = scene();
+        let mut cpu = CampaignHouse::new(&mut b, true, |n| n);
+        let tank = [Need {
+            product: 10,
+            quantity: 3,
+            first_request: 0,
+        }];
+        cpu.advance(&mut b, 1, 500, 100, Some(7), [&tank, &[], &[]]);
+        assert_eq!(
+            cpu.choice(FactoryClass::Vehicle),
+            None,
+            "not a decision frame"
+        );
+        let mut expected = b.scenario_rng.clone();
+        cpu.advance(&mut b, 8, 500, 100, Some(7), [&tank, &tank, &[]]);
+        for _ in 0..2 {
+            expected.range(0..=PROBABILITY_MAX);
+        }
+        assert_eq!(b.scenario_rng, expected);
+        assert_eq!(cpu.choice(FactoryClass::Vehicle), Some(7));
+        assert_eq!(cpu.choice(FactoryClass::Infantry), Some(10));
+        // The order stands when the house no longer lacks a gatherer.
+        cpu.advance(&mut b, 16, 500, 100, None, [&tank, &tank, &[]]);
+        assert_eq!(cpu.choice(FactoryClass::Vehicle), Some(7));
+        assert_eq!(cpu.ordered_gatherer(), Some(7));
+        cpu.started(7);
+        assert_eq!(cpu.ordered_gatherer(), None);
+        assert_eq!(cpu.choice(FactoryClass::Vehicle), Some(7));
+        cpu.finished(7);
+        cpu.advance(&mut b, 24, 500, 100, None, [&tank, &tank, &[]]);
+        assert_eq!(cpu.choice(FactoryClass::Vehicle), Some(10));
     }
 }

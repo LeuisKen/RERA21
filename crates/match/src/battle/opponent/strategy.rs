@@ -7,6 +7,8 @@
 //! roster / hits) prepared once per tick — this module stays pure; seat code
 //! supplies already-indexed inputs and asserts side bounds.
 
+use crate::battle::gatherers::DEFAULT_IQ_HARVESTER;
+
 /// Production bias after a factory exit (0 build-first … 3 credit-starved).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
 #[repr(u8)]
@@ -269,9 +271,6 @@ pub(super) fn opening_grant(coefficient_percent: u32, starting_credits: u32) -> 
     (scaled / 100) as u32
 }
 
-/// Default `[IQ] Harvester` threshold.
-pub(super) const DEFAULT_IQ_HARVESTER: u8 = 2;
-
 /// Default General.AIHateDelays hard / medium / easy.
 pub(super) const DEFAULT_HATE_DELAYS: [u32; 3] = [30, 50, 70];
 
@@ -292,6 +291,9 @@ pub(super) struct AiRuleKit {
     pub defense_delay: u32,
     pub credit_cutoff: u32,
     pub credit_reserve: u32,
+    /// Every skirmish opponent plays with `[IQ] MaxIQLevels`. Its difficulty
+    /// only selects the row of the difficulty lists.
+    pub iq: u8,
     pub iq_harvester: u8,
     pub opening_percent: [u32; 3],
     pub max_tech: i32,
@@ -308,6 +310,7 @@ impl Default for AiRuleKit {
             defense_delay: 225,
             credit_cutoff: DEFAULT_CREDIT_CUTOFF,
             credit_reserve: 1000,
+            iq: 5,
             iq_harvester: DEFAULT_IQ_HARVESTER,
             opening_percent: DEFAULT_OPENING_PERCENT,
             max_tech: 10,
@@ -334,15 +337,6 @@ impl AiRuleKit {
         self.opening_percent[Self::row(level)]
     }
 
-    /// House IQ derived from skirmish difficulty (hard≥production, easy below harvester).
-    pub(super) fn house_iq(level: u8) -> u8 {
-        match level {
-            3 => 5,
-            1 => 1,
-            _ => 3,
-        }
-    }
-
     /// The build plan only has an upper limit. A negative level takes a building
     /// away from human players and leaves it in the plan.
     pub(super) fn plans_tech(&self, tech_level: i32) -> bool {
@@ -353,8 +347,8 @@ impl AiRuleKit {
         tech_level >= 0 && tech_level <= self.max_tech
     }
 
-    pub(super) fn allows_harvester(&self, level: u8) -> bool {
-        Self::house_iq(level) >= self.iq_harvester
+    pub(super) fn allows_harvester(&self) -> bool {
+        self.iq >= self.iq_harvester
     }
 
     pub(super) fn bind_loaded(&mut self, general: &crate::rules::General) {
@@ -373,6 +367,7 @@ impl AiRuleKit {
         self.credit_reserve = ai.credit_reserve.unwrap_or(fallback.credit_reserve);
         self.defense_response = ai.defense_response.unwrap_or(fallback.defense_response);
         self.defense_delay = ai.defense_delay.unwrap_or(fallback.defense_delay);
+        self.iq = ai.iq_max.unwrap_or(fallback.iq);
         self.iq_harvester = ai.iq_harvester.unwrap_or(fallback.iq_harvester);
     }
 

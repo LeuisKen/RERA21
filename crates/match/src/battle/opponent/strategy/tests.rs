@@ -129,8 +129,9 @@ fn house_strategy_notes_and_liquidates() {
 #[test]
 fn ai_rule_kit_difficulty_gates() {
     let kit = AiRuleKit::default();
-    assert!(kit.allows_harvester(2));
-    assert!(!kit.allows_harvester(1));
+    assert!(kit.allows_harvester());
+    let kit_below = AiRuleKit { iq: 1, ..kit };
+    assert!(!kit_below.allows_harvester());
     assert!(kit.admits_tech(10));
     assert!(!kit.admits_tech(11));
     assert_eq!(kit.fill_earliest_percent(3), 10);

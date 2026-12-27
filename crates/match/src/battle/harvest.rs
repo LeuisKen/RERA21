@@ -405,6 +405,8 @@ pub(super) struct Harvest {
     scratch_ids: Vec<u32>,
     /// Stale dock reservations collected before clearing the corresponding miners.
     scratch_sync: Vec<(u32, i32, i32, u8)>,
+    /// Computer miners, with their sides, that found no ore in this pass.
+    vain_searches: Vec<(u32, u8)>,
 }
 
 impl Default for Harvest {
@@ -462,7 +464,13 @@ impl Harvest {
             miners: BTreeMap::new(),
             scratch_ids: Vec::new(),
             scratch_sync: Vec::new(),
+            vain_searches: Vec::new(),
         }
+    }
+
+    /// An empty miner that finds no ore tells its house that ore is short.
+    pub(super) fn drain_vain_searches(&mut self) -> impl Iterator<Item = (u32, u8)> + '_ {
+        self.vain_searches.drain(..)
     }
 
     /// Tag gem cells that currently hold stock; others are ignored.
@@ -1495,6 +1503,9 @@ impl Harvest {
             }
             // No ready same-owner dock: keep cargo and wait (never credit prior owner).
             return false;
+        }
+        if step.side != SIDE_PLAYER {
+            self.vain_searches.push((step.id, step.side));
         }
 
         // Releasing the reservation still leaves the empty truck on the
