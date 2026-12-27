@@ -706,6 +706,7 @@ impl Teams {
                 issued: true,
                 ..
             } if target_alive(battle, target) => battle.script_attack(side, &[id], target),
+            Phase::Guarding { .. } => battle.script_stop(side, &[id]),
             Phase::Assigning { mission, .. } => battle.script_assign(side, &[id], mission),
             _ => {}
         }
@@ -1530,6 +1531,11 @@ impl Teams {
                 return false;
             }
             Phase::Guarding { end_tick } => {
+                // The membership can change during the countdown. Regroup
+                // the current members without restarting the script clock.
+                if self.load_bound_members(group_id) && self.scratch_members.len() > 1 {
+                    battle.script_regroup(side, &self.scratch_members, self.stray);
+                }
                 // Expiry marks the line complete. Fetching another line is
                 // a distinct visit, with no new countdown on the successor.
                 if battle.tick_count() >= end_tick

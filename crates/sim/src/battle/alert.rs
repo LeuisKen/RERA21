@@ -239,6 +239,10 @@ impl Battle {
             return;
         }
         for ui in 0..self.units.len() {
+            let landing = self.agents[ui].landing_search;
+            if landing {
+                self.agents[ui].landing_search = false;
+            }
             if !self.agents[ui].hunting || self.parachuting_at(ui) {
                 continue;
             }
@@ -274,7 +278,7 @@ impl Battle {
                 continue;
             }
             let id = self.units[ui].id;
-            if self.tick % HUNT_RETRY_PERIOD != id % HUNT_RETRY_PERIOD {
+            if !landing && self.tick % HUNT_RETRY_PERIOD != id % HUNT_RETRY_PERIOD {
                 continue;
             }
             if let Some(target) = self.hunt_nearest_foe(ui) {

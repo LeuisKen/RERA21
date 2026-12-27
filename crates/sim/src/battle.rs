@@ -787,6 +787,8 @@ struct Agent {
     pub(super) sleeping: bool,
     /// Campaign hunt: map-wide seek driven by [`Battle::tick_hunters`].
     pub(super) hunting: bool,
+    /// First ground search waits for the team to receive the passenger.
+    landing_search: bool,
     /// A vehicle retains a firing position separately from the ordered object.
     /// Used by ground Hunt, directed fire and mobile repair, never by Guard.
     firing_goal: Option<(u16, u16)>,
@@ -896,6 +898,7 @@ fn idle_agent() -> Agent {
         lift: [0, 1, 1],
         sleeping: false,
         hunting: false,
+        landing_search: false,
         firing_goal: None,
         naval: NavalProfile::default(),
         wing_slots: 0,
@@ -2036,7 +2039,10 @@ impl Battle {
         }
         for (ui, (u, a)) in self.units.iter().zip(&self.agents).enumerate() {
             mix(u.id);
-            mix((u32::from(a.search_entered) << 16) | (u32::from(u.side) << 8) | u32::from(u.kind));
+            mix((u32::from(a.landing_search && a.hunting) << 17)
+                | (u32::from(a.search_entered) << 16)
+                | (u32::from(u.side) << 8)
+                | u32::from(u.kind));
             mix(u.x as u32);
             mix(u.y as u32);
             mix(u.hp as u32);

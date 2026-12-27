@@ -463,6 +463,25 @@ fn falling_computer_infantry_search_only_after_touchdown() {
 }
 
 #[test]
+fn falling_script_assignment_supersedes_only_an_uncommitted_search() {
+    for assigned_before_search in [true, false] {
+        let mut b = falling_infantry();
+        b.units[1].side = SIDE_ENEMY;
+        b.assign_drop_mission(2);
+        assert!(!b.advance_paratrooper(2, 0));
+        if !assigned_before_search {
+            b.tick();
+            assert!(matches!(b.agents[1].order, Order::Attack { target: 1 }));
+        }
+        b.script_assign(SIDE_ENEMY, &[2], 5);
+        assert_eq!(b.agents[1].hunting, !assigned_before_search);
+        if !assigned_before_search {
+            assert!(matches!(b.agents[1].order, Order::Attack { target: 1 }));
+        }
+    }
+}
+
+#[test]
 fn falling_mission_respects_map_control_and_later_orders() {
     let mut b = falling_infantry();
     b.units[1].side = SIDE_ALLY;

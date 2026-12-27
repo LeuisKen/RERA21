@@ -449,6 +449,65 @@ fn team_airlift_guard_clock_and_ground_readiness_are_independent() {
 }
 
 #[test]
+fn team_airlift_guard_takes_over_a_late_drop_without_resetting_the_clock() {
+    use rera21_sim::battle::{MOBILITY_LAND, TARGETS_GROUND, UnitSpec};
+    let mut teams = Teams::new(&sections(&[
+        ("ScriptTypes", &[("0", "sc")]),
+        ("sc", &[("0", "5,1"), ("1", "39,1")]),
+        ("TeamTypes", &[("0", "tm")]),
+        ("tm", &[("Script", "sc")]),
+    ]));
+    let group = teams.start_airlift("tm", SIDE_ENEMY);
+    let mut battle = campaign_battle(vec![
+        unit(1, SIDE_PLAYER, KIND_INFANTRY, 30, 30),
+        unit(2, SIDE_ENEMY, KIND_INFANTRY, 1, 1),
+    ]);
+    let mut locals = HashMap::new();
+    teams.tick(&mut battle, &mut locals);
+    battle.tick();
+    let mut reports = battle.board_airlift(2);
+    for id in [3, 4] {
+        assert!(
+            battle
+                .release_paratrooper(
+                    unit(id, SIDE_ENEMY, KIND_INFANTRY, id as i32, 4),
+                    MOBILITY_LAND,
+                    0,
+                    256,
+                    false,
+                    &mut reports
+                )
+                .is_some()
+        );
+        assert!(battle.configure(
+            id,
+            UnitSpec {
+                targets: TARGETS_GROUND,
+                range_256: 3 * 256,
+                damage: 10,
+                rof: 8,
+                verses: [1000; 11],
+                ..mobile_spec(6)
+            }
+        ));
+        battle.assign_drop_mission(id);
+        assert!(!battle.advance_paratrooper(id, 0));
+    }
+    teams.land_airlift_member(group, 3, &mut battle);
+    assert!(teams.finish_airlift(group));
+    teams.tick(&mut battle, &mut locals);
+    battle.tick();
+    assert!(battle.order_idle(3));
+    assert!(!battle.order_idle(4));
+    assert_eq!(
+        teams.groups[&group].phase,
+        Phase::Guarding {
+            end_tick: TICKS_PER_SECOND
+        }
+    );
+}
+
+#[test]
 fn team_airlift_staggered_landings_join_the_active_waypoint_individually() {
     let mut teams = Teams::new(&sections(&[
         ("Waypoints", &[("3", "4004")]),

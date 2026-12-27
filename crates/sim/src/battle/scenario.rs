@@ -211,6 +211,17 @@ impl Battle {
             if !matches!(self.agents[i].order, Order::Idle) {
                 continue;
             }
+            // A script may replace an uncommitted search, but not an
+            // existing target or route. Reissuing Hunt retains its timer.
+            if self.agents[i].hunting {
+                match mission {
+                    MISSION_HUNT => continue,
+                    MISSION_SLEEP | MISSION_WAIT | MISSION_STOP | MISSION_AREA_GUARD
+                    | MISSION_STICKY | MISSION_GUARD | MISSION_ATTACK | MISSION_AMBUSH
+                    | MISSION_ATTACK_MOVE => self.agents[i].hunting = false,
+                    _ => continue,
+                }
+            }
             self.assign_mission_at(i, mission, foe);
         }
     }

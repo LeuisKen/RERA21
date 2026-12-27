@@ -477,7 +477,11 @@ impl Battle {
             a.scan.visit = self.tick.saturating_add(1);
         }
         if a.hunting && a.order == Order::Idle {
-            self.begin_hunt(i);
+            if self.campaign {
+                a.landing_search = true;
+            } else {
+                self.begin_hunt(i);
+            }
         }
         self.finish_deploy_landing(i);
         let Unit { x, y, .. } = self.units[i];
