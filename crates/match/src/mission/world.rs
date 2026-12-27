@@ -1447,6 +1447,7 @@ impl Mission {
         );
         self.refresh_stock(live(), &resolve);
         self.observe_types(rules, live().filter_map(|u| resolve(u.id)));
+        self.count_retiring_infantry(battle, rules);
         self.world.building_counts.clear();
         self.world.building_ordinals.clear();
         for u in battle.units() {

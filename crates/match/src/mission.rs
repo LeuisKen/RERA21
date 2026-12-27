@@ -1500,16 +1500,20 @@ impl Mission {
             return;
         }
         for tid in live {
-            let key;
-            let tid = if tid.as_bytes().iter().any(u8::is_ascii_lowercase) {
-                key = normalize(tid);
-                &key
-            } else {
-                tid.trim()
-            };
-            if let Some(obs) = self.tech_types.get_mut(tid) {
-                obs.count = obs.count.saturating_add(1);
-            }
+            self.note_type(tid);
+        }
+    }
+
+    fn note_type(&mut self, tid: &str) {
+        let key;
+        let tid = if tid.as_bytes().iter().any(u8::is_ascii_lowercase) {
+            key = normalize(tid);
+            &key
+        } else {
+            tid.trim()
+        };
+        if let Some(obs) = self.tech_types.get_mut(tid) {
+            obs.count = obs.count.saturating_add(1);
         }
     }
 

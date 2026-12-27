@@ -44,6 +44,7 @@ mod home_base;
 pub use home_base::{BaseSite, HomeBase, mean_cell};
 mod damage_response;
 mod idle;
+mod infantry_end;
 mod infantry_fire;
 mod infantry_scatter;
 mod ingress;
@@ -1070,6 +1071,7 @@ pub struct Battle {
     // Presentation data only. Never consumed by targeting or random streams.
     combat_visuals: Vec<CombatVisual>,
     wrecks: Vec<jumpjet::Wreck>,
+    infantry_ends: infantry_end::InfantryEnds,
     sinking: Vec<SinkingHull>,
     death_payloads: BTreeMap<(u16, u8), [Option<CrashPayload>; 2]>,
     deployment_cues: Vec<DeploymentCue>,
@@ -1229,6 +1231,7 @@ impl Battle {
             shot_buf: Vec::new(),
             combat_visuals: Vec::new(),
             wrecks: Vec::new(),
+            infantry_ends: Default::default(),
             sinking: Vec::new(),
             death_payloads: BTreeMap::new(),
             deployment_cues: Vec::new(),
@@ -1842,6 +1845,7 @@ impl Battle {
                         sequence,
                     }
                 } else {
+                    self.start_infantry_end(ui, infantry_code, position, deck);
                     CombatVisualKind::InfantryDeath {
                         code: infantry_code,
                         position,

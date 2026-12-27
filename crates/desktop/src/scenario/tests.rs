@@ -619,6 +619,9 @@ fn infantry_deploy_timing_follows_body_sequence_and_survives_start_serialization
     art.insert(
         "ACTIONS".into(),
         vec![
+            ("Die1".into(), "112,8,0".into()),
+            ("Die2".into(), "120,6,0".into()),
+            ("WetDie2".into(), "126,10,0".into()),
             ("Deploy".into(), "300,15,0".into()),
             ("Undeploy".into(), "276,2,2".into()),
             ("DeployedFire".into(), "315,6,6".into()),
@@ -635,6 +638,7 @@ fn infantry_deploy_timing_follows_body_sequence_and_survives_start_serialization
         ..StartRequest::default()
     };
     let req: StartRequest = serde_json::from_slice(&serde_json::to_vec(&req).unwrap()).unwrap();
+    assert_eq!(req.infantry_deploy_timing["SENTRY"].death, [8, 6, 8, 10]);
     let mut data = rera21_match::rules::Rules::new(req.rules.as_ref().unwrap());
     data.bind_infantry_deploy_timing(&req.infantry_deploy_timing);
     let sentry = data.get("SENTRY").unwrap();

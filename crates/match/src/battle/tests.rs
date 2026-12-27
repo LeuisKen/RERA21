@@ -11115,6 +11115,100 @@ fn start_step_action_106_tech_level_reaches_rules() {
     );
 }
 
+fn infantry_stock_after_strike(
+    owners: &[u32],
+    code: u8,
+    frames: u16,
+    condition: &str,
+) -> Vec<Vec<u32>> {
+    let mut units = Vec::new();
+    let mut types = json!({});
+    let mut names = json!({});
+    for (i, &side) in owners.iter().enumerate() {
+        let id = i + 1;
+        units.push(json!({"id":id,"side":side,"kind":0,"hp":100,"x":id,"y":3}));
+        types[id.to_string()] = json!(if side == 0 { "Troop" } else { "Scout" });
+        names[id.to_string()] = json!(if side == 0 { "Greece" } else { "Soviets" });
+    }
+    let request = json!({
+        "op":"start", "profileId":"ra2", "campaign":true, "width":24, "height":16,
+        "blocked":[], "units":units, "types":types, "owners":names,
+        "infantryDeployTiming":{"Troop":{"deploy":0,"undeploy":0,"fire":0,"death":[9,frames,9,frames]}},
+        "rules":{
+            "InfantryTypes":[["0","Scout"],["1","Troop"]],
+            "Troop":[["Strength","100"],["Speed","4"]],
+            "Scout":[["Strength","100"],["Speed","4"]],
+            "CombatDamage":[["C4Warhead","Direct"]],
+            "Direct":[["InfDeath",code.to_string()],["Verses","100%"]]
+        },
+        "scenario":{
+            "Basic":[["Player","Greece"]], "Houses":[["0","Greece"],["1","Soviets"]],
+            "Greece":[["Country","Greeks"]], "Soviets":[["Country","Russians"]],
+            "Tags":[["ta","0,Kill,kill"],["tb","0,Detect,detect"]],
+            "Triggers":[["kill","Greece,<none>,Kill,0,1,1,1,0"],["detect","Greece,<none>,Detect,0,1,1,1,0"]],
+            "Events":[["kill","1,13,0,1"],["detect",format!("1,{condition}")]],
+            "Actions":[["kill","1,119,0,0,0,0,0,0,A"],["detect","1,68,0,0,0,0,0,0,A"]]
+        }
+    });
+    let mut session = BattleSession::new();
+    let start = handle(&mut session, &request);
+    assert!(
+        matches!(start, BattleResponse::State { winner: None, .. }),
+        "{start:?}"
+    );
+    let mut stock = Vec::new();
+    for tick in 1..40 {
+        let BattleResponse::State { winner, units, .. } = session.step(1, &[]) else {
+            panic!("expected battle step");
+        };
+        if tick >= 15 {
+            assert!(units.iter().all(|u| u.side != 0 || u.hp == 0));
+            stock.push(
+                session
+                    .battle
+                    .as_ref()
+                    .unwrap()
+                    .retiring_infantry()
+                    .map(|(id, _)| id)
+                    .collect(),
+            );
+        }
+        if let Some(side) = winner {
+            assert_eq!(side, 1);
+            return stock;
+        }
+    }
+    panic!("missing loss after stock cleared: {stock:?}");
+}
+
+#[test]
+fn campaign_infantry_house_and_type_counts_follow_the_lethal_body_sequence() {
+    for condition in ["9,0,0", "11,0,0", "56,0,0", "61,2,0,Troop"] {
+        let stock = infantry_stock_after_strike(&[0; 8], 2, 5, condition);
+        assert_eq!(stock.len(), 9, "{condition} {stock:?}");
+        assert!(stock[..5].iter().all(|units| units.len() == 8));
+        assert_eq!(stock[5], [2, 4, 6, 8]);
+        assert_eq!(stock[6], [4, 8]);
+        assert_eq!(stock[7], [8]);
+        assert!(stock[8].is_empty());
+    }
+}
+
+#[test]
+fn campaign_infantry_removal_skips_only_an_adjacent_visit() {
+    for (code, frames, deadline) in [(1, 5, 9), (2, 5, 5), (2, 15, 15), (2, 0, 0), (3, 5, 0)] {
+        for owners in [&[0][..], &[0, 1, 0][..]] {
+            let stock = infantry_stock_after_strike(owners, code, frames, "11,0,0");
+            assert_eq!(
+                stock.len(),
+                deadline + 1,
+                "code {code}, {frames}, {owners:?} {stock:?}"
+            );
+            assert!(stock.last().unwrap().is_empty());
+        }
+    }
+}
+
 #[test]
 fn campaign_clear_after_observe_preserves_new_sale_and_player_sold() {
     // Sellable player building + enemy filler so campaign does not auto-end.

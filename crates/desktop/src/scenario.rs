@@ -1642,7 +1642,15 @@ fn merge_weapon_mounts(
                         .find(|(k, _)| k.eq_ignore_ascii_case(action))?;
                     strip.split(',').nth(1)?.trim().parse::<u16>().ok()
                 };
+                let first = frames("Die1").unwrap_or_default();
+                let second = frames("Die2").unwrap_or_default();
                 let timing = InfantryDeployTiming {
+                    death: [
+                        first,
+                        second,
+                        frames("WetDie1").unwrap_or(first),
+                        frames("WetDie2").unwrap_or(second),
+                    ],
                     deploy: frames("Deploy").unwrap_or_default(),
                     undeploy: frames("Undeploy").unwrap_or_default(),
                     fire: frames("DeployedFire")
