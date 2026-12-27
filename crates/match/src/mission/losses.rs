@@ -296,6 +296,33 @@ impl Mission {
         }
     }
 
+    /// Infantry leave house and type stock when their own body strip ends.
+    /// A separate effect such as an explosion does not hold an infantry slot.
+    pub(crate) fn count_retiring_infantry(
+        &mut self,
+        battle: &Battle,
+        rules: Option<&crate::rules::Rules>,
+    ) {
+        for (id, key) in battle.retiring_infantry() {
+            let raw = rules
+                .and_then(|r| r.get_by_index(key.checked_sub(1)?))
+                .map(|t| t.id.as_str());
+            if let Some(&owner) = self.owner_by_unit.get(&id) {
+                if let Some(pop) = self.house_pops.get_mut(owner) {
+                    pop.has_units = true;
+                }
+                if self.losses.need_clear {
+                    self.losses.note_stock(owner, raw);
+                }
+            }
+            if !self.tech_types.is_empty()
+                && let Some(tid) = raw
+            {
+                self.note_type(tid);
+            }
+        }
+    }
+
     /// Update level checks after an action, leaving cumulative loss history intact.
     pub(super) fn refresh_stock<'a, 'b>(
         &mut self,

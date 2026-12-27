@@ -3623,6 +3623,12 @@ impl BattleSession {
         if let Some(mission) = mission.as_mut() {
             let object_tags = registerable_object_tags(&req.object_tags);
             mission.configure_world(req.rules.as_ref(), &object_tags);
+            for (id, timing) in &req.infantry_deploy_timing {
+                prepared.set_infantry_end_frames(
+                    session_bindings.abilities.type_key_of(id),
+                    timing.death,
+                );
+            }
             mission.observe_population_iter(prepared.units().iter(), prepared.credits(), |id| {
                 unit_meta.get(&id)?.type_id.as_deref()
             });
@@ -4960,6 +4966,7 @@ impl BattleSession {
                 |x, y| vision.is_some_and(|v| v.is_explored(x, y)),
             );
             mission.observe_types(rules, live_type_ids(units, unit_meta));
+            mission.count_retiring_infantry(battle, rules);
             // New events emitted by actions belong to the next observe window.
             battle.clear_campaign_events();
         }

@@ -33,6 +33,7 @@ impl Battle {
         }
         self.begin_wound_tick();
         self.tick = self.tick.saturating_add(1);
+        self.advance_infantry_ends();
         self.order_bank.vacated_ground.clear();
         self.target_watch_ready = false;
         self.shot_buf.clear();

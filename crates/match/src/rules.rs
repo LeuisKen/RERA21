@@ -50,6 +50,9 @@ pub struct InfantryDeployTiming {
     pub deploy: u16,
     pub undeploy: u16,
     pub fire: u16,
+    /// Die1, Die2, WetDie1 and WetDie2. A missing sequence leaves no body.
+    #[serde(default)]
+    pub death: [u16; 4],
 }
 
 const MAX_TECHNOS: usize = u16::MAX as usize;
