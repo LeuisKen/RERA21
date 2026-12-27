@@ -4,6 +4,32 @@
 use super::{Battle, KIND_BASE, Order};
 
 impl Battle {
+    /// Campaign allies can have their own economy even though they do not
+    /// occupy a skirmish combat seat. Passive scenery never runs a mine.
+    pub fn mining_side(&self, side: u8) -> bool {
+        if self.campaign {
+            matches!(
+                side,
+                super::SIDE_PLAYER | super::SIDE_ENEMY | super::SIDE_ALLY
+            )
+        } else {
+            self.is_combatant(side)
+        }
+    }
+
+    /// Work orders share automatic pathfinding in both modes. Keep the
+    /// skirmish strategy API and the campaign team-script API separate.
+    pub fn move_computer_worker(&mut self, side: u8, id: u32, x: i32, y: i32) {
+        if side == super::SIDE_PLAYER
+            || self.winner.is_some()
+            || !self.mining_side(side)
+            || self.is_controlled(id)
+        {
+            return;
+        }
+        self.issue_side_move(side, &[id], x, y, super::MoveSource::Automatic);
+    }
+
     /// Contact is negotiated between object centres, before choosing a
     /// berth. The cell already reserved by a moving worker is not its centre.
     pub fn refinery_in_range(&self, worker: u32, refinery: u32, cells: u32) -> bool {

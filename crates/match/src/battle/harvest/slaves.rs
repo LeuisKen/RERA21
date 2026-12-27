@@ -68,13 +68,20 @@ struct Master {
 /// What the crews share during one economy pass.
 pub(super) struct OrePass<'a> {
     pub field: &'a mut OreField,
-    /// Unload credits of the computer players, by raw side.
-    pub income: &'a mut [u32; 256],
+    pub docks: &'a super::DockBook,
+    pub income: super::OreIncome<'a>,
     /// What the player has explored.
     pub vision: Option<&'a VisionState>,
 }
 
 impl<'a> OrePass<'a> {
+    fn deposit(&mut self, b: &mut Battle, rules: &Rules, master: &Unit, raw: u32) {
+        let amount = self
+            .docks
+            .settle_purifiers(rules, master.side, master.id, raw);
+        self.income.credit(b, master.id, master.side, amount);
+    }
+
     /// Computer houses do not use the human seat's exploration plane.
     fn sight_of(&self, side: u8) -> Option<&'a VisionState> {
         self.vision.filter(|_| side == SIDE_PLAYER)
@@ -443,7 +450,7 @@ impl SlaveYard {
             };
             if chebyshev(su.x, su.y, mx, my) <= 1 && b.store_worker(master_id, node.unit_id) {
                 let value = settle_slave_cargo(rules, node.ore_loads, node.gem_loads, node.cargo);
-                credit_side(b, pass.income, unit.side, value);
+                pass.deposit(b, rules, unit, value);
                 node.cargo = 0;
                 node.ore_loads = 0;
                 node.gem_loads = 0;
@@ -581,7 +588,7 @@ impl SlaveYard {
                     && b.store_worker(master_id, snap.slave_id)
                 {
                     let gained = settle_slave_cargo(rules, snap.ore_l, snap.gem_l, snap.cargo);
-                    credit_side(b, pass.income, snap.side, gained);
+                    pass.deposit(b, rules, master_unit, gained);
                     if let Some(master) = self.masters.get_mut(&master_id)
                         && let Some(node) = master.nodes.get_mut(ni)
                     {
@@ -814,6 +821,9 @@ fn spawn_slave(live: &mut LiveBattle<'_>, master: &mut Master, master_unit: &Uni
     );
     let _ = configure_techno(live.battle, id, techno);
     live.battle.set_worker(id, true);
+    if let Some(slot) = live.battle.mission_house(master_unit.id) {
+        live.battle.assign_mission_house(id, slot);
+    }
     *live.next_id = live.next_id.saturating_add(1);
 
     let ability = rules.abilities(techno.index);
@@ -982,25 +992,11 @@ fn settle_slave_cargo(rules: &Rules, ore_loads: u32, gem_loads: u32, cargo: u32)
     total
 }
 
-fn credit_side(b: &mut Battle, income: &mut [u32; 256], side: u8, amount: u32) {
-    if amount == 0 {
-        return;
-    }
-    if side == SIDE_PLAYER {
-        b.grant(amount);
-    } else {
-        let slot = usize::from(side);
-        if slot < income.len() {
-            income[slot] = income[slot].saturating_add(amount);
-        }
-    }
-}
-
 fn issue_move(b: &mut Battle, side: u8, id: u32, x: i32, y: i32) {
     if side == SIDE_PLAYER {
         b.move_to(&[id], x, y);
     } else {
-        b.ai_move_for(side, &[id], x, y);
+        b.move_computer_worker(side, id, x, y);
     }
 }
 
@@ -1048,7 +1044,13 @@ mod tests {
                     ("Foundation".into(), "2x2".into()),
                 ],
             ),
-            ("CREW".into(), vec![("Strength".into(), "50".into())]),
+            (
+                "CREW".into(),
+                vec![
+                    ("Strength".into(), "50".into()),
+                    ("Speed".into(), "4".into()),
+                ],
+            ),
         ]));
         let factory = Unit {
             id: 4,
@@ -1147,7 +1149,10 @@ mod tests {
                     &rules,
                     &mut meta,
                     &mut next_id,
-                    &mut income,
+                    super::super::OreIncome {
+                        sides: &mut income,
+                        mission: None,
+                    },
                     Some(&sight),
                 );
                 // The door may close before the final exit stride is complete.
@@ -1182,5 +1187,49 @@ mod tests {
             }
             assert!(!b.awaiting_factory_exit(9));
         }
+    }
+    #[test]
+    fn campaign_crew_drives_deploys_and_pays_the_master_house() {
+        use crate::battle::factory::Factory;
+        use crate::battle::harvest::OreIncome;
+        use crate::mission::Mission;
+        let (mut b, rules, mut meta, mut harvest) = mobile_depot(SIDE_ENEMY, false);
+        let map = serde_json::from_value(serde_json::json!({
+            "Houses": [["0","Mine"],["1","Other"]],
+            "Mine": [["Credits","1"]],
+            "Other": [["Credits","2"]]
+        }))
+        .unwrap();
+        let mut mission = Mission::new(&map);
+        mission.bind_battle_owner(&mut b, 9, "Mine");
+        let mut sides = [0; 256];
+        let mut next = 10;
+        let mut factory = Factory::default();
+        for _ in 0..900 {
+            b.tick();
+            crate::battle::deploy::finish_unfolds(&mut b, &rules, &mut factory, &mut meta);
+            harvest.tick_with_slaves(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next,
+                OreIncome {
+                    sides: &mut sides,
+                    mission: Some(&mut mission),
+                },
+                None,
+            );
+            harvest.flush_crew_morphs(&mut b, &rules, &mut factory, &mut meta);
+            if mission.plans[0].credits > 100 {
+                break;
+            }
+        }
+        let master = unit_by_sorted_id(b.units(), 9).unwrap();
+        assert!(master.x > 7);
+        assert_eq!(master.kind, KIND_BASE);
+        assert_eq!(harvest.slaves.masters[&9].nodes.len(), 2);
+        assert_eq!(mission.plans[1].credits, 200);
+        assert!(mission.plans[0].credits > 100);
+        assert_eq!(sides, [0; 256]);
     }
 }

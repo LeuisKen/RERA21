@@ -951,6 +951,17 @@ impl Mission {
             .map(|(_, name)| name.as_str())
     }
 
+    /// Credit the house controlling the deposit at unload time, including
+    /// inactive plans. Multiple map houses can share one tactical side.
+    pub(crate) fn deposit_ore(&mut self, slot: u32, amount: u32) {
+        if let Some(plan) = self.plans.iter_mut().find(|plan| {
+            plan.side != SIDE_PLAYER
+                && self.house_pop_index.get(&plan.owner) == Some(&(slot as usize))
+        }) {
+            plan.credits = plan.credits.saturating_add(amount);
+        }
+    }
+
     /// Fold player / base-plan credits into House AI observations before picks.
     /// Power / super-ready are refreshed by [`Self::refresh_house_ai_combat`].
     /// Index walk over house_order — no per-tick name Vec clone.

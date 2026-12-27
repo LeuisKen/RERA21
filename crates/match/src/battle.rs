@@ -5837,7 +5837,10 @@ impl BattleSession {
             rules,
             &mut self.unit_meta,
             &mut self.next_id,
-            &mut income,
+            harvest::OreIncome {
+                sides: &mut income,
+                mission: self.mission.as_mut(),
+            },
             self.vision.as_ref(),
         );
         self.harvest

@@ -1,8 +1,7 @@
 //! Ore harvest / return-to-refinery state machine (GatherOre + ReturnOre).
 //!
-//! Player miners use `Battle::move_to` + `Battle::grant`. Computer miners use
-//! `Battle::ai_move_for` + `set_worker`, share one ore map / depleted set, dock
-//! at same-side refineries, and accumulate unload income by raw side.
+//! Miners share one ore map and dock at their owning house's refineries.
+//! Players, skirmish seats and named campaign houses have separate ledgers.
 //!
 //! Return mode is rules-driven: `Teleporter` + `ChronoHarvTooFarDistance` for
 //! chrono recall (forced DockOrder pads skip the distance ceiling), else ground
@@ -45,6 +44,31 @@ use self::slaves::{OrePass, SlaveYard};
 
 use super::live::LiveBattle;
 use super::{Battle, Rules, UnitMeta};
+
+/// The two computer ledgers are mutually exclusive. Retain the worker
+/// identity until settlement, before another house can take control.
+pub(super) struct OreIncome<'a> {
+    pub sides: &'a mut [u32; 256],
+    pub mission: Option<&'a mut crate::mission::Mission>,
+}
+
+impl OreIncome<'_> {
+    fn credit(&mut self, b: &mut Battle, id: u32, side: u8, amount: u32) {
+        if amount == 0 {
+            return;
+        }
+        if side == SIDE_PLAYER {
+            b.grant(amount);
+        } else if let Some(mission) = self.mission.as_deref_mut() {
+            if let Some(slot) = b.mission_house(id) {
+                mission.deposit_ore(slot, amount);
+            }
+        } else {
+            let total = &mut self.sides[usize::from(side)];
+            *total = total.saturating_add(amount);
+        }
+    }
+}
 
 /// Re-issue move orders at most this often (matches classic 15-tick harvest pacing).
 const MOVE_PERIOD: u32 = 15;
@@ -468,14 +492,14 @@ impl Harvest {
 
     /// One economy pass over every miner and slave crew. New slaves enter `meta`
     /// and take ids from `next_id`. Player miners pay the player ledger. Computer
-    /// miners add their unload credits to `income` by raw side.
+    /// miners pay the controlling house or skirmish seat.
     pub(super) fn tick_with_slaves(
         &mut self,
         b: &mut Battle,
         rules: &Rules,
         meta: &mut HashMap<u32, UnitMeta>,
         next_id: &mut u32,
-        income: &mut [u32; 256],
+        mut income: OreIncome<'_>,
         vision: Option<&super::VisionState>,
     ) {
         let tick = self.prepare(b, rules, meta);
@@ -496,7 +520,7 @@ impl Harvest {
         self.scratch_ids.extend(
             self.miners
                 .iter()
-                .filter(|(_, m)| m.side != SIDE_PLAYER && b.is_combatant(m.side))
+                .filter(|(_, m)| m.side != SIDE_PLAYER && b.mining_side(m.side))
                 .map(|(&id, _)| id),
         );
         for i in 0..self.scratch_ids.len() {
@@ -506,14 +530,12 @@ impl Harvest {
                 continue;
             }
             let side = self.miners.get(&id).map(|m| m.side).unwrap_or(SIDE_ENEMY);
-            let slot = usize::from(side);
-            if slot < income.len() {
-                income[slot] = income[slot].saturating_add(gained);
-            }
+            income.credit(b, id, side, gained);
         }
         self.docks.flush_pass_releases();
         let mut pass = OrePass {
             field: &mut self.field,
+            docks: &self.docks,
             income,
             vision,
         };
@@ -721,7 +743,7 @@ impl Harvest {
             let side = unit.side;
             if unit.hp <= 0
                 || self.miners.get(&id).is_none_or(|m| m.side != side)
-                || (side != SIDE_PLAYER && !b.is_combatant(side))
+                || (side != SIDE_PLAYER && !b.mining_side(side))
             {
                 continue;
             }
@@ -1036,7 +1058,7 @@ impl Harvest {
                 continue;
             }
             let unit = b.units()[slot];
-            if !include(unit.id, unit.side) || !b.is_combatant(unit.side) {
+            if !include(unit.id, unit.side) || !b.mining_side(unit.side) {
                 continue;
             }
             if let std::collections::btree_map::Entry::Vacant(entry) = self.miners.entry(unit.id) {
@@ -1137,8 +1159,7 @@ impl Harvest {
                 continue;
             };
             let side = unit.side;
-            if unit.hp <= 0 || side != miner.side || (side != SIDE_PLAYER && !b.is_combatant(side))
-            {
+            if unit.hp <= 0 || side != miner.side || (side != SIDE_PLAYER && !b.mining_side(side)) {
                 continue;
             }
             if b.in_chrono_transition(id) {
@@ -2300,7 +2321,7 @@ impl Harvest {
             return 0;
         }
         let stored = miner.loads;
-        let mut amount = self.docks.settle_purifiers(rules, side, raw);
+        let mut amount = self.docks.settle_purifiers(rules, side, id, raw);
         miner.take_bail(kind, raw);
         if exact {
             miner.clock =
@@ -2309,7 +2330,8 @@ impl Harvest {
         if !exact {
             // Abstract economies without a map berth settle all classes at once.
             while let Some((next, credits)) = miner.next_bail() {
-                amount = amount.saturating_add(self.docks.settle_purifiers(rules, side, credits));
+                amount =
+                    amount.saturating_add(self.docks.settle_purifiers(rules, side, id, credits));
                 miner.take_bail(next, credits);
             }
         }
@@ -2355,7 +2377,7 @@ impl Harvest {
             }
             b.move_to(&[id], x, y);
         } else {
-            b.ai_move_for(side, &[id], x, y);
+            b.move_computer_worker(side, id, x, y);
         }
     }
 
@@ -2508,7 +2530,17 @@ impl Harvest {
     fn tick(&mut self, b: &mut Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>) -> [u32; 256] {
         let mut next_id = b.units().iter().map(|u| u.id).max().unwrap_or(0) + 1;
         let mut income = [0; 256];
-        self.tick_with_slaves(b, rules, &mut meta.clone(), &mut next_id, &mut income, None);
+        self.tick_with_slaves(
+            b,
+            rules,
+            &mut meta.clone(),
+            &mut next_id,
+            OreIncome {
+                sides: &mut income,
+                mission: None,
+            },
+            None,
+        );
         income
     }
 }

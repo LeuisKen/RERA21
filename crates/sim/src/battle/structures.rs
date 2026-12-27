@@ -1,6 +1,6 @@
 //! Structure footprint reservation and sell/remove for kind-2 anchors.
 //! Occupancy is painted into `Battle::occ` so BFS, reinforce, and placement share one grid.
-//! Player mobile-base deploy/undeploy uses [`Battle::morph_unit`]; skirmish AI expand uses
+//! Player mobile-base deploy/undeploy uses [`Battle::morph_unit`]; AI expand uses
 //! [`Battle::deploy_ai_base`] / [`Battle::can_deploy_ai_at`]; campaign TeamType Deploy uses
 //! [`Battle::script_deploy_vehicle`] (shared occupancy commit).
 
@@ -667,9 +667,9 @@ impl Battle {
         true
     }
 
-    /// Expand a living skirmish-AI vehicle into a kind-2 base at its deployment pivot.
+    /// Expand a living computer vehicle into a kind-2 base at its deployment pivot.
     ///
-    /// Only registered non-player combat seats after [`Battle::set_skirmish_teams`]. Requires an
+    /// Campaign workers and registered skirmish computers only. Requires an
     /// idle, on-map (not limbo cargo) own tank. Does not forge owners or teleport: placement is
     /// always derived from the unit's current coordinates. Failures leave state unchanged.
     pub fn deploy_ai_base(&mut self, side: u8, id: u32, hp: i32, w: i32, h: i32) -> bool {
@@ -747,9 +747,11 @@ impl Battle {
         self.can_build_ignoring(x, y, w, h, Some(id))
     }
 
-    /// Registered non-player combat seat after skirmish configuration.
+    /// An economic vehicle can deploy for a campaign computer as well as a skirmish seat.
     fn ai_deploy_seat_ok(&self, side: u8) -> bool {
-        self.skirmish_configured() && side != SIDE_PLAYER && self.is_combatant(side)
+        (self.campaign || self.skirmish_configured())
+            && side != SIDE_PLAYER
+            && self.mining_side(side)
     }
 
     /// Live footprint check for both the deploy cursor and the vehicle order.
