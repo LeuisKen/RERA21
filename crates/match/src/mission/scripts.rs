@@ -457,6 +457,10 @@ impl Teams {
         }
     }
 
+    pub(super) fn enable_house_sites(&mut self) {
+        self.rallies.get_or_insert_with(rally::Rallies::new);
+    }
+
     pub(super) fn new(sections: &super::Sections) -> Self {
         let index = SectionIndex::new(sections);
         let waypoints = super::waypoint_cells(index.get("Waypoints"));

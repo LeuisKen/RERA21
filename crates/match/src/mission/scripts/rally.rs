@@ -141,6 +141,21 @@ impl Rallies {
         }
     }
 
+    pub(in crate::mission) fn observe_base(
+        &self,
+        slot: usize,
+        scored: bool,
+        obs: &mut super::super::recruit::HouseObs,
+    ) {
+        if let Some(house) = self.houses.get(slot) {
+            obs.base = house
+                .alternate
+                .filter(|&at| at != (0, 0))
+                .or(house.centre.filter(|_| scored));
+            obs.rival = house.rival;
+        }
+    }
+
     pub(in crate::mission) fn alternate(&mut self, owner: usize, cell: Option<Cell>) {
         if let Some(house) = self.houses.get_mut(owner) {
             house.alternate = cell;

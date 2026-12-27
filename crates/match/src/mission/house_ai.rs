@@ -23,6 +23,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+#[path = "house_ai/route.rs"]
+mod route;
+
 use super::Sections;
 use rera21_sim::battle::Battle;
 
@@ -173,6 +176,7 @@ struct TeamMeta {
     house: String,
     max: i32,
     base_defense: bool,
+    route: route::Route,
 }
 
 struct HouseSettings {
@@ -196,6 +200,8 @@ pub(crate) struct HouseObs {
     /// Alive / pending AI teams owned by this house.
     pub team_total: u32,
     pub team_defense: u32,
+    pub base: Option<(i32, i32)>,
+    pub rival: Option<usize>,
 }
 
 /// One weighted CreateTeam pick for the recruiter.
@@ -713,7 +719,14 @@ impl HouseAi {
             }
 
             let house_slot = house_slots.get(index).copied().map(|s| s as u32);
-            let enemy = self.resolve_enemy(house_key, house_order);
+            let rival = obs
+                .rival
+                .and_then(|slot| house_slots.iter().position(|&id| id == slot))
+                .and_then(|i| house_order.get(i));
+            let enemy = rival
+                .cloned()
+                .or_else(|| self.resolve_enemy(house_key, house_order));
+            let destination = enemy.as_ref().and_then(|name| self.obs.get(name));
             let enemy_slot = enemy.as_ref().and_then(|e| {
                 house_order
                     .iter()
@@ -761,6 +774,16 @@ impl HouseAi {
                 {
                     continue;
                 }
+                // The weighted choice is atomic. A blocked escort excludes
+                // the whole pick, before it consumes a draw or a team slot.
+                if let Some(target) = destination
+                    && [primary, secondary]
+                        .into_iter()
+                        .flatten()
+                        .any(|meta| !meta.route.allows(battle, obs.base, target.base))
+                {
+                    continue;
+                }
                 if !self.team_available(trigger, house_key) {
                     continue;
                 }
@@ -784,6 +807,22 @@ impl HouseAi {
             }
         }
         &self.picks
+    }
+
+    pub(super) fn bind_route<'a>(
+        &mut self,
+        team: &str,
+        members: impl Iterator<Item = (&'a str, bool, i32)>,
+    ) {
+        if let Some(meta) = self.teams.get_mut(team)
+            && !meta.base_defense
+        {
+            meta.route = route::Route::compile(members);
+        }
+    }
+
+    pub(in crate::mission) fn uses_regions(&self) -> bool {
+        !self.triggers.is_empty()
     }
 
     fn load_teams(&mut self, index: &SectionIndex<'_>) {
@@ -817,6 +856,7 @@ impl HouseAi {
                     house,
                     max,
                     base_defense,
+                    route: route::Route::default(),
                 },
             );
         }

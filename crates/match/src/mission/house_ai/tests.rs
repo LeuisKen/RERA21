@@ -535,3 +535,67 @@ fn switches_off_until_ai_triggers_begin() {
     ai.next_tick.insert("SOVIETS".into(), 0);
     assert!(ai.pick(&mut battle, 10_000, &houses, &slots).is_empty());
 }
+
+#[test]
+fn a_blocked_secondary_excludes_the_whole_pick_and_obeys_scenario_overrides() {
+    let row =
+        trigger_csv("escort", "North", -1, "<none>").replace(",<none>,1,1,1", ",strike,1,1,1");
+    let rules = sections(&[("vehicle", &[("MovementZone", "Destroyer"), ("Naval", "no")])]);
+    for (naval, seats, target, expected) in [
+        ("no", "0", None, 0),
+        ("yes", "0", None, 2),
+        ("yes", "4", None, 0),
+        ("no", "0", Some((2, 0)), 2),
+    ] {
+        let map = sections(&[
+            ("TeamTypes", &[("0", "escort"), ("1", "strike")]),
+            (
+                "escort",
+                &[
+                    ("House", "North"),
+                    ("IsBaseDefense", "yes"),
+                    ("TaskForce", "tf"),
+                ],
+            ),
+            ("strike", &[("House", "North"), ("TaskForce", "tf")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "2,vehicle")]),
+            ("vehicle", &[("Naval", naval), ("Passengers", seats)]),
+            ("AITriggerTypes", &[("T", &row)]),
+            ("AITriggerTypesEnable", &[("T", "yes")]),
+        ]);
+        let mut rec = super::super::Recruiter::with_rules(&map, Some(&rules));
+        let ai = rec.ai_mut();
+        let mut battle = Battle::new(4, 1, vec![], vec![false; 4]);
+        ai.set_use_min_defense(false);
+        ai.set_ai_triggers("North", true);
+        ai.observe_house(
+            "NORTH",
+            HouseObs {
+                base: Some((1, 0)),
+                rival: Some(2),
+                ..Default::default()
+            },
+        );
+        ai.observe_house(
+            "DECOY",
+            HouseObs {
+                base: Some((3, 0)),
+                ..Default::default()
+            },
+        );
+        ai.observe_house(
+            "SOUTH",
+            HouseObs {
+                base: target,
+                ..Default::default()
+            },
+        );
+        let houses = ["NORTH".into(), "DECOY".into(), "SOUTH".into()];
+        assert_eq!(
+            ai.pick(&mut battle, 0, &houses, &[0, 1, 2]).len(),
+            expected,
+            "{naval} {seats} {target:?}"
+        );
+    }
+}

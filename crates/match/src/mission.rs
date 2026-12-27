@@ -681,7 +681,7 @@ impl Mission {
         let mut world = world::WorldEvents::new(sections, &by_id);
         world.index_team_tags(&triggers);
 
-        let mut recruits = recruit::Recruiter::new(sections);
+        let mut recruits = recruit::Recruiter::with_rules(sections, rules);
         recruits.set_ai_difficulty(recruit::AiDifficulty::from_mask_label(difficulty));
         let mut acts = actions::State::default();
         if let Some(raw) = index
@@ -702,6 +702,9 @@ impl Mission {
             }
         }
         let mut scripted = scripts::Teams::new(sections);
+        if recruits.ai().uses_regions() {
+            scripted.enable_house_sites();
+        }
         if let Some(book) = scripted.rallies.as_mut() {
             book.bind_order(index.get("Houses").unwrap_or_default(), &house_pop_index);
             book.begin(house_pops.len());
@@ -806,10 +809,6 @@ impl Mission {
         mission
             .world
             .bind_house_slots(&mission.house_by_id, &mission.house_pop_index);
-        mission.recruits = recruit::Recruiter::with_rules(sections, rule_sections);
-        mission
-            .recruits
-            .set_ai_difficulty(recruit::AiDifficulty::from_mask_label(difficulty));
         if let Some(rules) = rule_sections {
             mission.load_rule_type_caches(rules);
         }
@@ -1041,6 +1040,9 @@ impl Mission {
         for (name, slot) in houses {
             let mut obs = self.recruits.ai().obs_snapshot(&name);
             obs.power_surplus = power.get(&slot).copied().unwrap_or(0);
+            if let Some(book) = &self.scripted.rallies {
+                book.observe_base(slot, self.house_pops[slot].has_buildings, &mut obs);
+            }
             if let Some(support) = support {
                 let owner = (self.side_of(&name), Some(slot as u32));
                 let iron = support.team_super_gate(owner, true);

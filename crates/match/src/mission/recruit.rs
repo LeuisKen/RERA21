@@ -170,6 +170,7 @@ pub(super) struct Recruiter {
 }
 
 impl Recruiter {
+    #[cfg(test)]
     pub(super) fn new(sections: &Sections) -> Self {
         Self::with_rules(sections, None)
     }
@@ -198,7 +199,10 @@ impl Recruiter {
         }
 
         // House AI loads triggers next so condition objects share this type_index.
-        let ai = HouseAi::new(sections, rule_sections, &mut type_index, &mut type_names);
+        let mut ai = HouseAi::new(sections, rule_sections, &mut type_index, &mut type_names);
+        let rules = rule_sections
+            .filter(|_| ai.uses_regions())
+            .map(SectionIndex::new);
 
         let waypoints = super::waypoint_cells(index.get("Waypoints"));
         let mut aircraft_types = HashSet::new();
@@ -245,6 +249,24 @@ impl Recruiter {
                 };
                 if task_force.is_empty() {
                     continue;
+                }
+                if ai.uses_regions() {
+                    ai.bind_route(
+                        &key,
+                        task_force.iter().map(|member| {
+                            let name = &type_names[member.type_idx as usize];
+                            let field = |key: &str| {
+                                index
+                                    .last(name, key)
+                                    .or_else(|| rules.as_ref()?.last(name, key))
+                            };
+                            (
+                                field("MovementZone").unwrap_or("Normal"),
+                                field("Naval").is_some_and(parse_bool_flag),
+                                field("Passengers").and_then(parse_i32).unwrap_or(0),
+                            )
+                        }),
+                    );
                 }
                 let full = entry(entries, "Full").map(parse_bool_flag).unwrap_or(false);
                 let max = entry(entries, "Max").and_then(parse_i32).unwrap_or(-1);
@@ -1700,6 +1722,15 @@ impl<'a> SectionIndex<'a> {
             map.insert(normalize(name), entries.as_slice());
         }
         Self { map }
+    }
+
+    fn last(&self, normalized: &str, field: &str) -> Option<&'a str> {
+        self.map
+            .get(normalized)?
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(field))
+            .map(|(_, value)| value.as_str())
     }
 
     fn get(&self, name: &str) -> Option<&'a [(String, String)]> {

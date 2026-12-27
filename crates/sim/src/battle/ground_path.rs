@@ -285,6 +285,27 @@ impl Battle {
         )
     }
 
+    /// Compare the ground regions of two house centres before a team exists.
+    /// A missing centre belongs to the unassigned region, as do cells that
+    /// the group cannot enter. This is an equality test, not a route request.
+    pub fn same_base_region(
+        &mut self,
+        home: Option<(i32, i32)>,
+        enemy: Option<(i32, i32)>,
+        key: IslandKey<WallPass>,
+    ) -> bool {
+        if home == enemy {
+            return true;
+        }
+        let Some(grid) = self.ground_path.terrain.as_ref() else {
+            return home.is_some() == enemy.is_some();
+        };
+        let width = grid.width();
+        let ids = self.ground_path.islands.islands_for(grid, key);
+        let region = |(x, y)| TerrainGrid::island_at(ids, width, x, y, false);
+        home.and_then(region) == enemy.and_then(region)
+    }
+
     /// Whether two deck nodes share a passability island for `id`'s speed class.
     pub fn same_island(&mut self, a: CellLevel, b: CellLevel, id: u32) -> bool {
         match (
