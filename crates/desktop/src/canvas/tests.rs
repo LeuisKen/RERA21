@@ -75,6 +75,56 @@ fn cropped_map_rows_match_full_padding_for_clipping_lighting_and_fades() {
 }
 
 #[test]
+fn padded_sheets_skip_only_rows_outside_the_body_and_shadow() {
+    let mut raw = Image::new(6, 26, vec![]);
+    let mut cached = raw.clone();
+    cached.index_coverage();
+    assert_eq!(cached.empty_rows, (26, 0));
+
+    for (x, y, pixel) in [
+        (2, 8, [100, 200, 55, 255]),
+        (3, 8, [199, 220, 75, 255]),
+        (1, 13, [10, 20, 30, 1]),
+        (4, 18, [0, 0, 0, SHADOW_A]),
+    ] {
+        let offset = 4 * (y * raw.w + x);
+        raw.pixels[offset..offset + 4].copy_from_slice(&pixel);
+    }
+    raw.mark_emissive(8 * raw.w + 3);
+    cached = raw.clone();
+    cached.index_coverage();
+    assert_eq!(cached.empty_rows, (8, 7));
+
+    for hidden in [false, true] {
+        if hidden {
+            // Foreground scenery masks a body pixel after cache insertion.
+            let alpha = 4 * (8 * raw.w + 2) + 3;
+            raw.pixels[alpha] = 0;
+            cached.pixels[alpha] = 0;
+        }
+        for y in -26..16 {
+            let draw = |image: &Image| {
+                let mut canvas = Canvas {
+                    labels: Default::default(),
+                    w: 7,
+                    h: 16,
+                    pixels: [51, 82, 117, 220].repeat(7 * 16),
+                };
+                canvas.blit_gain(image, -1, y, [4112, 3500, 8120]);
+                canvas.blit_faded(image, 3, y + 2, [4096; 3], 91);
+                canvas.pixels
+            };
+            assert_eq!(draw(&cached), draw(&raw), "origin {y}, hidden {hidden}");
+        }
+    }
+
+    cached.pixels.fill(0);
+    cached.pixels[3] = 1;
+    cached.index_coverage();
+    assert_eq!(cached.empty_rows, (0, 25));
+}
+
+#[test]
 fn indexed_transparency_preserves_empty_rows_single_pixels_and_clipped_edges() {
     let mut image = Image::new(7, 4, vec![]);
     for (i, alpha) in [(7, 255), (10, 128), (13, 1), (19, 255), (21, 33), (26, 128)] {

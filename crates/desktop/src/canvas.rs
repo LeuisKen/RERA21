@@ -33,6 +33,9 @@ pub struct Image {
     // Optional material plane. Empty for ordinary terrain and UI sprites.
     material: Vec<u8>,
     coverage: Box<[(u16, u16)]>,
+    // Fully transparent rows above and below the indexed body and its shadow.
+    // Keep the sheet origin and offsets for depth clipping and picking.
+    empty_rows: (u16, u16),
     /// Exclusive bottom of the posed model relative to its pivot. Independent
     /// of canvas padding, transparent pixels and the separate ground shadow.
     pub(crate) model_top: i32,
@@ -53,6 +56,7 @@ impl Image {
             h,
             pixels,
             coverage: Box::default(),
+            empty_rows: (0, 0),
             material: Vec::new(),
             model_bottom: None,
             model_top: 0,
@@ -81,6 +85,21 @@ impl Image {
                 (left as u16, end as u16)
             })
             .collect();
+        // Clipping may remove additional pixels, never expose new ones.
+        let spans = &*self.coverage;
+        let top = spans
+            .iter()
+            .position(|&(_, end)| end != 0)
+            .unwrap_or(spans.len());
+        let bottom = spans
+            .iter()
+            .rev()
+            .position(|&(_, end)| end != 0)
+            .unwrap_or(0);
+        self.empty_rows = (
+            u16::try_from(top).unwrap_or(0),
+            u16::try_from(bottom).unwrap_or(0),
+        );
     }
 
     #[inline]
@@ -337,10 +356,11 @@ impl Canvas {
         let cw = self.w as i32;
         let ch = self.h as i32;
 
+        let (top, bottom) = img.empty_rows;
         let dst_x0 = x.max(0);
-        let dst_y0 = y.max(0);
+        let dst_y0 = y.saturating_add(i32::from(top)).max(0);
         let dst_x1 = x.saturating_add(iw).min(cw);
-        let dst_y1 = y.saturating_add(ih).min(ch);
+        let dst_y1 = y.saturating_add(ih - i32::from(bottom)).min(ch);
         if dst_x0 >= dst_x1 || dst_y0 >= dst_y1 {
             return;
         }
