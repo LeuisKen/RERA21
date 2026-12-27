@@ -39,7 +39,11 @@ impl BattleSession {
         ) else {
             return None;
         };
-        if self.satellite.sync(battle, world, screen) {
+        let fed = self.satellite.sync(battle, world, screen);
+        if fed == Some(true) {
+            self.pass_over_visible_objects();
+        }
+        if fed == Some(false) {
             // Do not let a later alliance merge restore pre-loss exploration.
             self.bindings.apply_side_sight(SIDE_PLAYER, false);
             if !self.satellite.gaps.is_empty() {
@@ -148,8 +152,14 @@ impl BattleSession {
 }
 
 impl SatelliteSight {
-    /// Return whether the last local satellite disappeared.
-    fn sync(&mut self, battle: &Battle, world: &mut VisionState, screen: &mut ScreenSight) -> bool {
+    /// Return whether a change left the satellite online. None is no change
+    /// of the satellite picture.
+    fn sync(
+        &mut self,
+        battle: &Battle,
+        world: &mut VisionState,
+        screen: &mut ScreenSight,
+    ) -> Option<bool> {
         let online = battle.spy_sat_active(SIDE_PLAYER);
         self.next.clear();
         for (ui, radius) in battle.active_gap_sites() {
@@ -171,7 +181,7 @@ impl SatelliteSight {
         }
         let transition = online != self.online;
         if !transition && self.next == self.gaps {
-            return false;
+            return None;
         }
         for (layer, projected) in [(world, false), (&mut screen.plane, true)] {
             if transition {
@@ -196,7 +206,7 @@ impl SatelliteSight {
         }
         self.online = online;
         std::mem::swap(&mut self.gaps, &mut self.next);
-        transition && !online
+        (online || transition).then_some(online)
     }
 }
 

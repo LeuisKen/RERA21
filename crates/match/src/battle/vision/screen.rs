@@ -1,6 +1,11 @@
 //! A continuous screen-space shroud, separate from world-cell targeting.
 use super::{ExploredPlane, SightSource, VisionState};
-use crate::battle::Battle;
+use crate::battle::{Battle, KIND_BASE};
+use crate::mission::Glimpse;
+use rera21_sim::battle::KIND_INFANTRY;
+
+/// World height of one terrain level.
+const LEVEL: i32 = 104;
 
 pub(in crate::battle) struct ScreenSight {
     pub(in crate::battle) plane: VisionState,
@@ -12,7 +17,7 @@ pub(in crate::battle) struct ScreenSight {
 
 impl ScreenSight {
     pub(in crate::battle) fn height_shift(z: i32) -> i32 {
-        ((i64::from(z) * 15 + 52) / 104 / 30) as i32
+        ((i64::from(z) * 15 + 52) / i64::from(LEVEL) / 30) as i32
     }
 
     pub(in crate::battle) fn new(w: i32, h: i32, by_height: bool) -> Self {
@@ -60,7 +65,7 @@ impl ScreenSight {
     ) -> bool {
         let mut changed = false;
         let shift = Self::height_shift(z);
-        let level = z / 104;
+        let level = z / LEVEL;
         let cx = source.x - shift;
         let cy = source.y - shift;
         let right = cx + source.footprint_w.max(1) - 1;
@@ -114,11 +119,56 @@ impl ScreenSight {
         changed
     }
 
-    /// Object discovery uses the projected ground cell, independent of
-    /// camera position and the logical grid used for weapon targeting.
-    pub(in crate::battle) fn discovers(&self, battle: &Battle, x: i32, y: i32) -> bool {
-        let shift = super::super::ground_sight_shift(battle, x, y);
-        self.plane.is_explored(x - shift, y - shift)
+    /// Whether the player sees the place where a point of this cell is drawn.
+    /// Two levels move the picture by one cell. An odd level lies on two
+    /// cells, and one of them is enough.
+    fn shows(&self, x: i32, y: i32, level: i32) -> bool {
+        let half = level.div_euclid(2);
+        let shown = |shift: i32| self.plane.is_explored(x - shift, y - shift);
+        shown(half) || (level.rem_euclid(2) == 1 && shown(half + 1))
+    }
+
+    /// How the unit at `ui` appears to the player, independent of the camera
+    /// and of the logical grid used for weapon targeting. `entered` tells
+    /// that it has just reached its cell.
+    pub(in crate::battle) fn glimpse(&self, battle: &Battle, ui: usize, entered: bool) -> Glimpse {
+        let unit = &battle.units()[ui];
+        let ground = |x: i32, y: i32| {
+            battle
+                .terrain_grid()
+                .and_then(|grid| grid.get(x, y))
+                .map_or(0, |cell| i32::from(cell.z))
+        };
+        let visible = |shown: bool, glimpse| if shown { glimpse } else { Glimpse::Hidden };
+        if unit.kind == KIND_BASE {
+            let (w, h) = battle.structure_size(unit.id).unwrap_or((1, 1));
+            let shown = (unit.y..unit.y + h)
+                .any(|y| (unit.x..unit.x + w).any(|x| self.shows(x, y, ground(x, y))));
+            return visible(shown, Glimpse::Reported);
+        }
+        let flying = battle.air_height(unit.id) > 0;
+        if flying || (!entered && battle.unit_on_bridge(unit.id)) {
+            // An opening cell reports only what stands on its ground.
+            let level = battle.sight_origin(ui).map_or(0, |[_, _, z]| z / LEVEL);
+            let shown = self.shows(unit.x, unit.y, level)
+                || (entered && self.plane.is_explored(unit.x, unit.y));
+            let glimpse = if entered {
+                Glimpse::Reported
+            } else {
+                Glimpse::Unreported
+            };
+            return visible(shown, glimpse);
+        }
+        let shown = self.shows(unit.x, unit.y, ground(unit.x, unit.y));
+        if entered {
+            // The map cell itself counts as well, wherever it is drawn.
+            let shown = shown || self.plane.is_explored(unit.x, unit.y);
+            return visible(shown, Glimpse::Reported);
+        }
+        if shown && unit.kind == KIND_INFANTRY && !first_in_cell(battle, ui) {
+            return Glimpse::Unreported;
+        }
+        visible(shown, Glimpse::Reported)
     }
 
     /// A waypoint starts at the lifted map cell. The sight walk then
@@ -144,7 +194,7 @@ impl ScreenSight {
             self.by_height,
             battle,
             source,
-            level * 104,
+            level * LEVEL,
             None,
         ) {
             self.plane.bump();
@@ -220,6 +270,30 @@ impl ScreenSight {
     }
 }
 
+/// An opening cell reports a single object, the one closest to its upper
+/// corner. The last of two equally close ones wins.
+fn first_in_cell(battle: &Battle, ui: usize) -> bool {
+    let rank = |id: u32| {
+        let distance = match battle.unit_sub_cell(id) {
+            Some(1) => 0,
+            Some(2 | 3) => 2,
+            Some(4) => 3,
+            _ => 1,
+        };
+        (distance, std::cmp::Reverse(id))
+    };
+    let unit = &battle.units()[ui];
+    let own = rank(unit.id);
+    battle.units().iter().all(|other| {
+        (other.x, other.y) != (unit.x, unit.y)
+            || other.hp <= 0
+            || other.kind == KIND_BASE
+            || battle.air_height(other.id) > 0
+            || battle.unit_on_bridge(other.id)
+            || rank(other.id) >= own
+    })
+}
+
 // Alternating horizontal runs with the corners cut back to the tip.
 pub(super) fn row_extent(radius: i32, dy: i32) -> i32 {
     (radius - dy / 2).min((radius - dy).saturating_mul(2).saturating_add(1))
@@ -236,7 +310,9 @@ fn inward(d: i32, other: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::battle::Unit;
     use crate::mission::SightEffect;
+    use rera21_sim::battle::KIND_TANK;
     use rera21_sim::map::terrain::Grid;
 
     #[test]
@@ -293,21 +369,86 @@ mod tests {
         }
     }
 
-    #[test]
-    fn discovery_follows_the_projected_edge_on_elevated_ground() {
-        let mut battle = Battle::new(32, 32, vec![], vec![false; 1024]);
+    fn seen(cells: &[(i32, i32)]) -> ScreenSight {
+        let mut screen = ScreenSight::new(32, 32, false);
+        for &(x, y) in cells {
+            screen
+                .plane
+                .apply_effect(SightEffect::Reveal { x, y, radius: 0 });
+        }
+        screen
+    }
+
+    fn scene(units: &[(u8, i32, i32)], levels: &[(i32, i32, u8)]) -> Battle {
+        let units = (1..)
+            .zip(units)
+            .map(|(id, &(kind, x, y))| Unit {
+                id,
+                side: 1,
+                x,
+                y,
+                hp: 100,
+                kind,
+            })
+            .collect();
+        let mut battle = Battle::new(32, 32, units, vec![false; 1024]);
         let mut grid = Grid::default();
         grid.resize(32, 32);
-        for y in 16..=19 {
-            grid.get_mut(16, y).unwrap().z = 4;
+        for &(x, y, z) in levels {
+            grid.get_mut(x, y).unwrap().z = z;
         }
         assert!(battle.bind_terrain(grid));
-        let mut screen = ScreenSight::new(32, 32, false);
-        screen.reveal_waypoint(&battle, 16, 16, 4);
-        assert!(screen.discovers(&battle, 16, 16));
-        assert!(!screen.discovers(&battle, 16, 19));
-        screen.reveal_waypoint(&battle, 16, 19, 4);
-        assert!(screen.discovers(&battle, 16, 19));
+        battle
+    }
+
+    #[test]
+    fn an_object_is_visible_where_its_ground_is_drawn() {
+        // Two levels are one cell. An odd level lies on two cells.
+        for (level, drawn) in [(0, 0..=0), (1, 0..=1), (2, 1..=1), (3, 1..=2), (4, 2..=2)] {
+            let battle = scene(&[(KIND_TANK, 16, 16)], &[(16, 16, level)]);
+            for shift in 0..4 {
+                let screen = seen(&[(16 - shift, 16 - shift)]);
+                let expected = if drawn.contains(&shift) {
+                    Glimpse::Reported
+                } else {
+                    Glimpse::Hidden
+                };
+                assert_eq!(screen.glimpse(&battle, 0, false), expected, "level {level}");
+            }
+            // A tank that enters the cell is found by the map cell as well.
+            let screen = seen(&[(16, 16)]);
+            assert_eq!(screen.glimpse(&battle, 0, true), Glimpse::Reported);
+        }
+    }
+
+    #[test]
+    fn each_cell_of_a_foundation_reveals_the_building() {
+        let mut battle = scene(&[(KIND_BASE, 10, 10)], &[]);
+        assert!(battle.reserve_structure(1, 3, 2));
+        for (x, y, visible) in [
+            (10, 10, true),
+            (12, 11, true),
+            (13, 10, false),
+            (9, 10, false),
+        ] {
+            let glimpse = seen(&[(x, y)]).glimpse(&battle, 0, false);
+            assert_eq!(glimpse == Glimpse::Reported, visible, "{x},{y}");
+            assert_eq!(glimpse == Glimpse::Hidden, !visible, "{x},{y}");
+        }
+    }
+
+    #[test]
+    fn an_opening_cell_reports_one_soldier() {
+        let foot = (KIND_INFANTRY, 5, 5);
+        let mut battle = scene(&[foot, foot, foot, (KIND_INFANTRY, 6, 5)], &[]);
+        for (id, spot) in [(1, 2), (2, 3), (3, 4), (4, 4)] {
+            assert!(battle.set_unit_sub_cell(id, spot));
+        }
+        let screen = seen(&[(5, 5), (6, 5)]);
+        let all = |entered| [0, 1, 2, 3].map(|i| screen.glimpse(&battle, i, entered));
+        use Glimpse::{Reported, Unreported};
+        assert_eq!(all(false), [Unreported, Reported, Unreported, Reported]);
+        assert_eq!(all(true), [Reported; 4]);
     }
 
     #[test]
