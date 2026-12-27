@@ -9,13 +9,14 @@ use super::super::{Ballistics, Battle, KIND_BASE, LEVEL_HEIGHT, range_square};
 pub struct ElevationModel(alloc::vec::Vec<[i32; 2]>);
 
 impl ElevationModel {
-    pub fn new(increment: u32, per_step: f64, cap: f64) -> Self {
-        if increment == 0 || !per_step.is_finite() || !cap.is_finite() {
+    /// Resolve the bonus in whole cells once per height difference.
+    pub fn from_increments(increment: u32, cells_for_steps: impl Fn(u32) -> u32) -> Self {
+        if increment == 0 {
             return Self::default();
         }
         let entries = (0..=2 * u32::from(u8::MAX))
             .map(|drop| {
-                let cells = (f64::from(drop / increment) * per_step).min(cap).max(0.0) as u32;
+                let cells = cells_for_steps(drop / increment);
                 let arc = cells.saturating_mul(256).min(i32::MAX as u32);
                 let direct =
                     (u64::from(arc).pow(2) + u64::from(drop * LEVEL_HEIGHT).pow(2)).isqrt();
@@ -255,7 +256,7 @@ mod tests {
 
 #[test]
 fn downhill_bonus_is_quantized_before_capping_and_never_applies_uphill() {
-    let model = ElevationModel::new(4, 1.5, 2.5);
+    let model = ElevationModel::from_increments(4, |steps| (steps * 3 / 2).min(2));
     let level = LEVEL_HEIGHT as i32;
     assert_eq!(model.bonus(0, level, true), 0);
     assert_eq!(model.bonus(3 * level, 0, true), 0);

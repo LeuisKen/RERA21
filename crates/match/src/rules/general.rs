@@ -1289,6 +1289,25 @@ fn parse_veteran(lookup: &SectionIndex<'_>) -> VeteranGlobals {
     v
 }
 
+fn parse_elevation(lookup: &SectionIndex<'_>) -> ElevationModel {
+    let increment = lookup
+        .value("ElevationModel", "ElevationIncrement")
+        .and_then(parse_i32_floor)
+        .unwrap_or_default()
+        .max(0) as u32;
+    let per_step = lookup
+        .value("ElevationModel", "ElevationIncrementBonus")
+        .and_then(parse_number)
+        .unwrap_or(1.0);
+    let cap = lookup
+        .value("ElevationModel", "ElevationBonusCap")
+        .and_then(parse_number)
+        .unwrap_or_default();
+    ElevationModel::from_increments(increment, |steps| {
+        (f64::from(steps) * per_step).min(cap).max(0.0) as u32
+    })
+}
+
 fn parse_combat(lookup: &SectionIndex<'_>) -> CombatGlobals {
     let iron_curtain_frames = trunc_u32_clamped(
         lookup
@@ -1372,21 +1391,7 @@ fn parse_combat(lookup: &SectionIndex<'_>) -> CombatGlobals {
             u16::MAX,
         )
         .max(1),
-        elevation: ElevationModel::new(
-            lookup
-                .value("ElevationModel", "ElevationIncrement")
-                .and_then(parse_i32_floor)
-                .unwrap_or_default()
-                .max(0) as u32,
-            lookup
-                .value("ElevationModel", "ElevationIncrementBonus")
-                .and_then(parse_number)
-                .unwrap_or(1.0),
-            lookup
-                .value("ElevationModel", "ElevationBonusCap")
-                .and_then(parse_number)
-                .unwrap_or_default(),
-        ),
+        elevation: parse_elevation(lookup),
         bunker_range_bonus_cells: parse_i32_floor(
             lookup
                 .value("CombatDamage", "BunkerWeaponRangeBonus")

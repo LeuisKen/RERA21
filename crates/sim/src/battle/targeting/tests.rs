@@ -1222,7 +1222,9 @@ fn high_ground_requires_a_projectile_opt_in_for_objects_and_cells() {
     grid.get_mut(3, 3).unwrap().z = 4;
     assert!(b.bind_terrain(grid));
     assert!(b.configure(1, range_spec(5)));
-    b.set_elevation_model(&ElevationModel::new(4, 2.0, 2.0));
+    b.set_elevation_model(&ElevationModel::from_increments(4, |steps| {
+        (steps * 2).min(2)
+    }));
     for style in [0, 1] {
         for enabled in [true, false] {
             let mut gun = min_ballistics(0);

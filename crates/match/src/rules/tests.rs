@@ -4915,7 +4915,7 @@ fn elevation_model_binds_independently_of_the_projectile_switch() {
     ]));
     assert_eq!(
         rules.general.combat.elevation,
-        rera21_sim::battle::ElevationModel::new(3, 1.5, 4.0)
+        rera21_sim::battle::ElevationModel::from_increments(3, |steps| (steps * 3 / 2).min(4))
     );
     let unit = rules.get("Truck").unwrap();
     assert!(
