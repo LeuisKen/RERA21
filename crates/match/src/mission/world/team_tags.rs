@@ -125,6 +125,7 @@ impl WorldEvents {
                     prototype: Some(source),
                     head: slots[0],
                     finished_at: None,
+                    losses: None,
                 });
                 // Keep discrete delivery before state polls, and preserve the
                 // authored order among attached triggers and their instances.

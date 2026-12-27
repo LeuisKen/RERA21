@@ -1208,7 +1208,7 @@ impl Mission {
             if trigger.last_executed_tick != Some(tick)
                 && trigger.events.iter().any(|event| event.kind == 4)
                 && self.conditions_met(idx, tick)
-                && self.world.consume(idx, &trigger.events)
+                && self.world.consume(idx, &self.triggers[idx].events)
             {
                 self.fire_trigger(idx, tick, &mut arrivals, apply);
                 fired = true;

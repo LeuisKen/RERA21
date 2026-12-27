@@ -2676,7 +2676,7 @@ fn cross_vertical_line_1_26_0_1_threads_discrete_house_and_order() {
         ),
         ("CellTags", &[("1001", "tc")]),
     ]);
-    let mission = Mission::new(&secs);
+    let mut mission = Mission::new(&secs);
     let cross = mission.by_id["CROSS"];
     let poll = mission.by_id["POLL"];
     let health = mission.by_id["HEALTH"];
