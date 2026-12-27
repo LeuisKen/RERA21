@@ -2052,3 +2052,81 @@ fn rotor_approach_uses_a_neighbor_without_replacing_the_force_fire_cell() {
         assert_eq!(x.abs().max(y.abs()), if enabled { 256 } else { 0 });
     }
 }
+
+#[test]
+fn balloon_guard_over_water_launches_from_rest_and_climbs_at_the_roof_edge() {
+    use crate::battle::MOBILITY_FLY;
+    let mut b = Battle::new(
+        28,
+        24,
+        vec![
+            Unit {
+                y: 10,
+                ..unit(1, KIND_TANK, 12)
+            },
+            Unit {
+                y: 13,
+                side: crate::battle::SIDE_NEUTRAL,
+                ..unit(2, KIND_BASE, 11)
+            },
+        ],
+        vec![false; 28 * 24],
+    );
+    b.set_campaign(true);
+    b.set_surfaces(vec![true; 28 * 24], vec![false; 28 * 24]);
+    assert!(b.reserve_starting_site(2, 3, 5));
+    b.set_structure_roof(2, 20);
+    b.scenario_sleep(&[2]);
+    assert!(b.set_mobility(1, MOBILITY_FLY));
+    assert!(b.configure_motion(1, 65));
+    assert!(b.configure_jumpjet(
+        1,
+        JumpjetProfile {
+            height: 750,
+            climb: 6,
+            speed: 5,
+            acceleration: 2,
+            turn_rate: 4,
+            balloon_hover: true,
+            ..craft()
+        }
+    ));
+    assert!(b.configure_body_turn(1, 4 * 45));
+    assert!(b.seed_body_yaw(1, 192));
+    b.scenario_jumpjet_guard(1);
+    for _ in 0..90 {
+        b.tick();
+        assert_eq!(
+            b.air_height(1),
+            0,
+            "tick {}, order {:?}, parked {}",
+            b.tick,
+            b.agents[0].order,
+            b.agents[0].motion.parked_guard
+        );
+        assert_eq!(b.layer_mark(10 * 28 + 12, MOBILITY_FLY), 1);
+    }
+    assert_eq!(b.order_move(&[1], 12, 20, false), 1);
+    b.tick();
+    assert_eq!(b.air_height(1), 0);
+    for age in 1..=1150 {
+        b.tick();
+        let z = b.air_height(1);
+        assert_eq!(b.agents[0].motion.zone, MoveZone::Air as u8);
+        match age {
+            1..=125 => assert_eq!(z, age * 6),
+            126..=164 => assert_eq!(z, 750),
+            165..=510 => assert_eq!(z, 750 + (age - 164) * 6),
+            511..=770 => assert_eq!(z, 2830),
+            _ => {}
+        }
+        if age == 64 {
+            assert_eq!(position(&b), (1, 0));
+        }
+        if age == 165 {
+            let (x, y) = position(&b);
+            assert_eq!((x, y), (21, 385));
+        }
+    }
+    assert_eq!((position(&b), b.air_height(1)), ((0, 2560), 750));
+}

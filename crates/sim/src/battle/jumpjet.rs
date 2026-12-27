@@ -716,13 +716,12 @@ impl Battle {
             // A map guard may be parked over water or another object.
             // Preserve its separate reservation without displacing that
             // occupant. Reinforcements do not go through scenario setup.
-            if !profile.balloon_hover
-                && self.agents[ui].mobility == MOBILITY_FLY
-                && !self.loco_can_land(ui)
-            {
+            if self.agents[ui].mobility == MOBILITY_FLY && !self.loco_can_land(ui) {
                 let m = &mut self.agents[ui].motion;
                 m.zone = MoveZone::Ground as u8;
                 m.air_height = 0;
+                // The flight reservation has no ordinary ground guard.
+                m.parked_guard = profile.balloon_hover;
             }
             self.scenario_ground_guard(id, profile.guard_ticks);
         }
@@ -980,7 +979,9 @@ impl Battle {
         let starting = self.agents[ui].motion.jet_leg.turn.is_none();
         let hover_move = unit.kind == KIND_INFANTRY && self.prepare_hover_move(ui, profile);
         if self.agents[ui].mobility != MOBILITY_FLY
-            || (rotor && height == 0 && self.agents[ui].motion.zone == MoveZone::Ground as u8)
+            || ((rotor || (profile.balloon_hover && unit.kind == super::KIND_TANK))
+                && height == 0
+                && self.agents[ui].motion.zone == MoveZone::Ground as u8)
         {
             if !stay_up {
                 self.agents[ui].motion.jet_leg.departure = None;
