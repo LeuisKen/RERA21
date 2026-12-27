@@ -490,3 +490,17 @@ fn mutation_mineral_and_audio_visual_globals() {
     assert_eq!(g.audio_visual.ambient_change_step_1000, 500);
     assert_eq!(rules.ambient_change(), (200, 500));
 }
+
+#[test]
+fn crew_escape_accepts_percent_or_fraction_and_clamps_to_probability() {
+    for (value, expected) in [
+        ("50%", 500),
+        (".375", 375),
+        ("-4%", 0),
+        ("125%", 1000),
+        ("bad", 0),
+    ] {
+        let rules = Rules::new(&sections(&[("General", &[("CrewEscape", value)])]));
+        assert_eq!(rules.general.crew.crew_escape, expected, "{value}");
+    }
+}

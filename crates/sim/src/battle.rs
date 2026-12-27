@@ -1888,6 +1888,9 @@ impl Battle {
                 // Resolve the whole loss before visibility filtering. Drawing the
                 // wreck, skipping a frame or observing another house cannot
                 // change the next combat roll.
+                if cause != LossCause::Forced && agent.mobility != MOBILITY_FLY {
+                    self.record_vehicle_crew(ui, position, deck);
+                }
                 self.admit_loss_with_pieces(ui, pieces);
                 self.emit_surface_loss(ui, CombatVisualKind::VehicleDeath, position, deck);
             }

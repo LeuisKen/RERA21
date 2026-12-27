@@ -186,6 +186,7 @@ pub fn survivor_count(refund: u32, divisor: u16, is_vehicle: bool) -> u8 {
 /// Side → crew divisor selector (0=GDI/allied, 1=Nod/soviet, 4=Third).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CrewTables {
+    pub escape_1000: u16,
     pub allied_divisor: u16,
     pub soviet_divisor: u16,
     pub third_divisor: u16,

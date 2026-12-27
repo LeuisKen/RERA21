@@ -840,3 +840,51 @@ fn power_damage_wound_once_clears_next_tick_source_free_distinct() {
         b.combat_wounds()
     );
 }
+
+#[test]
+fn vehicle_crew_respects_capacity_house_chance_and_wounded_health() {
+    let run = |capacity, crewed, chance, side| {
+        let mut b = open(vec![Unit {
+            id: 1,
+            kind: KIND_TANK,
+            side,
+            hp: 10,
+            x: 3,
+            y: 2,
+        }]);
+        let mut globals = crate::battle::AbilityGlobals::default();
+        globals.crew.escape_1000 = chance;
+        globals.crew.third_crew = 9;
+        b.set_ability_globals(globals);
+        b.assign_mission_house(1, 17);
+        b.set_mission_crew_quotes(17, 4, []);
+        b.set_crew_types([(9, 125, MOBILITY_LAND)]);
+        assert!(b.configure_lift(1, capacity, 1, 2));
+        assert!(b.configure_abilities(
+            1,
+            crate::battle::UnitAbilityBind {
+                crewed,
+                ..Default::default()
+            }
+        ));
+        assert!(b.power_destroy(1, 0));
+        b
+    };
+    let passenger = run(1, true, 1000, SIDE_ENEMY);
+    let uncrewed = run(0, false, 1000, SIDE_ENEMY);
+    assert_eq!(passenger.scenario_rng, uncrewed.scenario_rng);
+    assert!(!passenger.has_crew_arrivals());
+    assert!(!uncrewed.has_crew_arrivals());
+    assert!(!run(0, true, 0, SIDE_ENEMY).has_crew_arrivals());
+    for side in [SIDE_ENEMY, SIDE_PLAYER] {
+        let mut b = run(0, true, 1000, side);
+        assert_eq!(b.place_next_crew(2), Some((9, side)));
+        assert!(!b.has_crew_arrivals());
+        assert_eq!(b.mission_house(2), Some(17));
+        let crew = b.units()[1];
+        assert_eq!((crew.x, crew.y), (3, 2));
+        assert!((5..=62).contains(&crew.hp));
+        assert_eq!(b.agents[1].hunting, side == SIDE_ENEMY);
+        assert_eq!(b.scenario_rng, run(0, true, 1000, side).scenario_rng);
+    }
+}
