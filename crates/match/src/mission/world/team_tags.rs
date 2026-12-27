@@ -8,7 +8,7 @@ use crate::mission::TriggerInst;
 #[derive(Default)]
 pub(super) struct TeamTags {
     /// Authored object listeners by tag, including attached triggers in map order.
-    listeners: HashMap<String, Vec<usize>>,
+    listeners: HashMap<String, Vec<Listener>>,
     instances: HashMap<u32, Instance>,
     group_of: HashMap<u32, u32>,
     flights: HashSet<u32>,
@@ -16,6 +16,11 @@ pub(super) struct TeamTags {
     empty: Vec<u32>,
     free: Vec<usize>,
     static_count: usize,
+}
+
+struct Listener {
+    source: usize,
+    initially_disabled: bool,
 }
 
 struct Instance {
@@ -65,7 +70,10 @@ impl WorldEvents {
                     .listeners
                     .entry(bind.tag.clone())
                     .or_default()
-                    .push(slot);
+                    .push(Listener {
+                        source: slot,
+                        initially_disabled: t.disabled,
+                    });
             }
         }
     }
@@ -96,12 +104,17 @@ impl WorldEvents {
             // in a disjoint namespace without changing authored tag names.
             let key = format!("\0{group}");
             let mut slots = Vec::with_capacity(listeners.len());
-            for &source in listeners {
+            for listener in listeners {
+                let source = listener.source;
                 let slot = self.team_tags.free.pop().unwrap_or(triggers.len());
                 slots.push(slot);
                 let mut t = triggers[source].clone();
                 t.timer_origin = tick;
-                t.finished = t.destroyed;
+                // Enable, disable and removal belong to existing instances.
+                // A later reinforcement starts from the map definition.
+                t.disabled = listener.initially_disabled;
+                t.destroyed = false;
+                t.finished = false;
                 t.fired_edge = false;
                 t.last_executed_tick = None;
                 t.execution_count = 0;

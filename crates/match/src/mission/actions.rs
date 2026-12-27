@@ -354,8 +354,8 @@ impl Mission {
                 let Some(source) = self.find_trigger(&action.params[1]) else {
                     return;
                 };
-                // Address the definition for future teams and every extant
-                // instance. Each instance owns its latch and OnceAll progress.
+                // Address the map instance and every active team instance.
+                // Each owns its latch and OnceAll progress.
                 for position in self.trigger_family(source) {
                     let slot = self.run_order[position];
                     if action.kind == 12 {
