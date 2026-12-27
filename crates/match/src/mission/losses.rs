@@ -61,6 +61,32 @@ pub(super) struct Losses {
 }
 
 impl Losses {
+    pub(super) fn is_aircraft(&mut self, raw: Option<&str>) -> bool {
+        raw.is_some_and(|id| {
+            lookup_role(&self.roles, &mut self.scratch, id.trim()) == Some(TypeRole::Air)
+        })
+    }
+
+    fn reset_stock(&mut self) {
+        for h in &mut self.houses {
+            h.has_naval = false;
+            h.has_land = false;
+            h.has_unknown = false;
+        }
+    }
+
+    fn note_stock(&mut self, owner: usize, raw: Option<&str>) {
+        let Some(house) = self.houses.get_mut(owner) else {
+            return;
+        };
+        match raw.and_then(|id| lookup_role(&self.roles, &mut self.scratch, id.trim())) {
+            None => house.has_unknown = true,
+            Some(TypeRole::Naval) => house.has_naval = true,
+            Some(TypeRole::Land) => house.has_land = true,
+            Some(TypeRole::Air | TypeRole::Building) => {}
+        }
+    }
+
     /// Read Infantry / Vehicle / Aircraft / Building type lists once.
     pub(super) fn configure(&mut self, rule_sections: Option<&Sections>) {
         self.roles.clear();
@@ -100,11 +126,7 @@ impl Mission {
             self.losses.houses.resize_with(n, HouseLoss::default);
         }
         if need_clear {
-            for h in &mut self.losses.houses {
-                h.has_naval = false;
-                h.has_land = false;
-                h.has_unknown = false;
-            }
+            self.losses.reset_stock();
         }
 
         self.losses.next.clear();
@@ -171,7 +193,7 @@ impl Mission {
     }
 
     /// Events 15 / 16: owner-house losses `>=` P2 (negative P2 never matches).
-    /// Events 55 / 56: P2 house appeared and has no living naval / land stock.
+    /// Events 55 / 56: P2 house has no living naval / land stock.
     pub(super) fn loss_matches(&self, idx: usize, kind: u32, param: i64) -> bool {
         if !self.losses.observed {
             return false;
@@ -198,20 +220,9 @@ impl Mission {
                 if !self.losses.need_clear {
                     return false;
                 }
-                // Empty type tables cannot classify stock; empty / building-only
-                // rosters must not false-clear when rules are unknown.
-                if self.losses.roles.is_empty() {
-                    return false;
-                }
                 let Some(slot) = self.loss_house_slot(param) else {
                     return false;
                 };
-                let Some(pop) = self.house_pops.get(slot) else {
-                    return false;
-                };
-                if !pop.ever_seen {
-                    return false;
-                }
                 let Some(house) = self.losses.houses.get(slot) else {
                     return false;
                 };
@@ -280,33 +291,27 @@ impl Mission {
             return;
         };
         self.losses.next.insert(id, Tracked { owner, building });
-        if !need_clear {
+        if need_clear && !building {
+            self.losses.note_stock(owner, resolve(id));
+        }
+    }
+
+    /// Update level checks after an action, leaving cumulative loss history intact.
+    pub(super) fn refresh_stock<'a, 'b>(
+        &mut self,
+        units: impl Iterator<Item = &'a rera21_sim::battle::Unit>,
+        resolve: impl Fn(u32) -> Option<&'b str>,
+    ) {
+        if !self.losses.need_clear {
             return;
         }
-        let role = match resolve(id) {
-            None => None,
-            Some(raw) => {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(lookup_role(
-                        &self.losses.roles,
-                        &mut self.losses.scratch,
-                        trimmed,
-                    ))
-                }
+        self.losses.reset_stock();
+        for u in units {
+            if u.kind != KIND_BASE
+                && let Some(&owner) = self.owner_by_unit.get(&u.id)
+            {
+                self.losses.note_stock(owner, resolve(u.id));
             }
-        };
-        let Some(house) = self.losses.houses.get_mut(owner) else {
-            return;
-        };
-        match role {
-            None => house.has_unknown = true,
-            Some(Some(TypeRole::Naval)) => house.has_naval = true,
-            Some(Some(TypeRole::Land)) => house.has_land = true,
-            Some(Some(TypeRole::Air)) | Some(Some(TypeRole::Building)) => {}
-            Some(None) => house.has_unknown = true,
         }
     }
 }

@@ -11093,3 +11093,111 @@ fn support_shaped_power_wounds_clear_on_next_step() {
         battle.combat_wounds()
     );
 }
+
+#[test]
+fn campaign_house_discovery_uses_visible_untagged_owners_and_country_indices() {
+    for profile in ["ra2", "yuri"] {
+        let mut body = start_body();
+        body["profileId"] = json!(profile);
+        body["campaign"] = json!(true);
+        body["shroud"] = json!(true);
+        body["width"] = json!(32);
+        body["height"] = json!(32);
+        body["rules"] = rules_sections();
+        body["rules"]["Countries"] = json!([["0", "Home"], ["1", "Unused"]]);
+        body["units"][1]["x"] = json!(25);
+        body["units"][1]["y"] = json!(25);
+        body["types"] = json!({"1":"E1", "2":"HTK", "3":"GACNST"});
+        body["owners"] = json!({"1":"West","2":"East","3":"West"});
+        body["scenario"] = json!({
+            "Basic":[["Player","West"]],
+            "Countries":[["0","Away"]],
+            "Houses":[["0","West"],["1","East"]],
+            "West":[["Country","Home"]],
+            "East":[["Country","Away"]],
+            "Tags":[["observe","0,Observe,seen"],["reveal","0,Reveal,show"],["wrong","0,Wrong,bad"]],
+            "Triggers":[
+                ["seen","East,<none>,Seen,0,1,1,1,0"],
+                ["bad","East,<none>,Bad,0,1,1,1,0"],
+                ["show","West,<none>,Show,0,1,1,1,0"]
+            ],
+            "Events":[["seen","1,5,0,2"],["bad","1,5,0,1"],["show","1,47,0,1"]],
+            "Actions":[
+                ["seen","1,11,0,SEEN,0,0,0,0,A"],
+                ["bad","1,11,0,BAD,0,0,0,0,A"],
+                ["show","2,16,0,0,0,0,0,0,A,51,0,0,0,0,0,0,A"]
+            ]
+        });
+        let mut s = BattleSession::new();
+        let started = handle(&mut s, &body);
+        assert!(
+            matches!(started, BattleResponse::State { tick: 0, .. }),
+            "{started:?}"
+        );
+        s.step(8, &[]);
+        s.step(7, &[]);
+        assert!(s.mission.as_ref().unwrap().status().texts.is_empty());
+        s.step(1, &[]);
+        assert_eq!(s.mission.as_ref().unwrap().status().texts, ["SEEN"]);
+    }
+}
+
+#[test]
+fn campaign_crate_pickup_delivers_tag_now_and_global_next_step() {
+    for profile in ["ra2", "yuri"] {
+        let mut body = start_body();
+        body["profileId"] = json!(profile);
+        body["campaign"] = json!(true);
+        body["rules"] = rules_sections();
+        body["types"] = json!({"1":"E1", "2":"HTK", "3":"GACNST"});
+        body["owners"] = json!({"1":"West","2":"East","3":"West"});
+        body["objectTags"] = json!({"1":"left", "2":"right"});
+        body["scenario"] = json!({
+            "Basic":[["Player","West"]],
+            "Houses":[["0","West"],["1","East"]],
+            "Tags":[["left","2,Left,tag"],["right","0,Right,other"],["any","2,Any,global"]],
+            "Triggers":[
+                ["tag","West,<none>,Picked,0,1,1,1,0"],
+                ["other","East,<none>,Other,0,1,1,1,0"],
+                ["global","West,<none>,Any,0,1,1,1,0"]
+            ],
+            "Events":[["tag","1,49,0,123"],["other","1,49,0,0"],["global","1,50,0,999"]],
+            "Actions":[
+                ["tag","1,11,0,LOCAL,0,0,0,0,A"],
+                ["other","1,11,0,OTHER,0,0,0,0,A"],
+                ["global","1,11,0,GLOBAL,0,0,0,0,A"]
+            ]
+        });
+        let mut s = BattleSession::new();
+        let started = handle(&mut s, &body);
+        assert!(
+            matches!(started, BattleResponse::State { tick: 0, .. }),
+            "{started:?}"
+        );
+        let battle = s.battle.as_mut().unwrap();
+        assert!(battle.field_seed_crate(2, 1, Some(PowerupKind::Money), false, Some(100)));
+        s.dispatch(Request::Move {
+            ids: vec![1],
+            x: 2,
+            y: 1,
+        });
+        for _ in 0..60 {
+            s.step(1, &[]);
+            if s.battle.as_ref().unwrap().field_peek_crate(2, 1).is_none() {
+                break;
+            }
+            assert!(s.mission.as_ref().unwrap().status().texts.is_empty());
+        }
+        assert_eq!(s.mission.as_ref().unwrap().status().texts, ["LOCAL"]);
+        s.step(1, &[]);
+        assert_eq!(
+            s.mission.as_ref().unwrap().status().texts,
+            ["LOCAL", "GLOBAL"]
+        );
+        s.step(2, &[]);
+        assert_eq!(
+            s.mission.as_ref().unwrap().status().texts,
+            ["LOCAL", "GLOBAL"]
+        );
+    }
+}

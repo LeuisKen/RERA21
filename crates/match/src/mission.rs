@@ -257,7 +257,7 @@ pub struct Mission {
     initial_house_links: Vec<(u32, u32)>,
     /// Explicit campaign command permissions, independent of alliances and ownership.
     controlled_house_slots: Vec<u32>,
-    /// Living unit / building counts and whether the house ever appeared on-map.
+    /// Current stock by house, including passengers.
     house_pops: Vec<HousePop>,
     /// Unit id → house population slot from `register_owner` / side-0 default.
     owner_by_unit: HashMap<u32, usize>,
@@ -346,9 +346,8 @@ struct TechTypeObs {
 #[derive(Clone, Copy, Default)]
 struct HousePop {
     edge: Edge,
-    units: u32,
-    buildings: u32,
-    ever_seen: bool,
+    has_units: bool,
+    has_buildings: bool,
 }
 
 #[derive(Clone)]
@@ -407,10 +406,9 @@ struct TriggerInst {
     owner_name: String,
     /// Population slot for `[Triggers]` house (field 0); used by events 32 / 57 / 19..=22 / 34.
     owner_house: Option<usize>,
-    /// Tick at which the relative timer (event 13) started or last re-armed.
+    /// Tick at which the relative timer (event 13 or 51) last started.
     timer_origin: u32,
-    /// Edge latch so timer / always events do not re-fire every tick until reset.
-    fired_edge: bool,
+    random_ticks: u64,
     /// Blocks ForceTrigger / candidate re-entry from running the same id twice in one tick.
     last_executed_tick: Option<u32>,
     execution_count: u32,
@@ -655,7 +653,7 @@ impl Mission {
                     owner_name: owner_raw.to_string(),
                     owner_house,
                     timer_origin: 0,
-                    fired_edge: false,
+                    random_ticks: 0,
                     last_executed_tick: None,
                     execution_count: 0,
                     difficulty_bits,
@@ -725,6 +723,7 @@ impl Mission {
             .any(|t| t.actions.iter().any(|a| a.kind == 130));
 
         Self {
+            delays: delays::Delays::new(&triggers),
             triggers,
             by_id,
             run_order,
@@ -770,7 +769,6 @@ impl Mission {
             bases_captured: !needs_base_backup,
             grid: grid::Grid::default(),
             losses: losses::Losses::default(),
-            delays: delays::Delays::default(),
             input_locked: false,
             chrono_screen: None,
             radar_offline_until: None,
@@ -1072,6 +1070,7 @@ impl Mission {
     ) {
         self.world.configure(rule_sections, object_tags);
         self.losses.configure(rule_sections);
+        self.watch_house_discovery();
     }
 
     /// Refresh cell/object pulses from the live battle before `advance`.
@@ -1325,6 +1324,12 @@ impl Mission {
             recruits.record_team_outcome(team, *ok);
         }
         team_outcome_scratch.clear();
+        let mut changes = mem::take(&mut scripted.local_changes);
+        for id in changes.drain(..) {
+            self.variable_changed(delays::Variable::Local(id), tick);
+        }
+        self.scripted.local_changes = changes;
+        self.roll_delays(battle);
     }
 
     /// Bind a battle unit id to a map House name for DestroyedAll* conditions.
@@ -1397,14 +1402,19 @@ impl Mission {
     /// Unregistered side-0 units default to `Basic.Player`. Other sides are
     /// ignored unless `register_owner` named their House — never guessed.
     pub fn observe_population(&mut self, units: &[Unit], credits: u32) {
-        self.observe_population_iter(units.iter(), credits);
+        self.observe_population_iter(units.iter(), credits, |_| None);
     }
 
-    fn observe_population_iter<'a>(&mut self, units: impl Iterator<Item = &'a Unit>, credits: u32) {
+    pub(crate) fn observe_population_iter<'a, 'b>(
+        &mut self,
+        units: impl Iterator<Item = &'a Unit>,
+        credits: u32,
+        resolve: impl Fn(u32) -> Option<&'b str>,
+    ) {
         self.player_credits = credits;
         for pop in &mut self.house_pops {
-            pop.units = 0;
-            pop.buildings = 0;
+            pop.has_units = false;
+            pop.has_buildings = false;
         }
         for unit in units {
             if unit.hp <= 0 {
@@ -1424,11 +1434,13 @@ impl Mission {
             let Some(pop) = self.house_pops.get_mut(idx) else {
                 continue;
             };
-            pop.ever_seen = true;
             if unit.kind == KIND_BASE {
-                pop.buildings = pop.buildings.saturating_add(1);
-            } else {
-                pop.units = pop.units.saturating_add(1);
+                pop.has_buildings = true;
+            } else if !pop.has_units {
+                // Aircraft and vehicles share a snapshot kind. Use the rules
+                // category, never current altitude or air targeting flags.
+                pop.has_units = unit.kind == rera21_sim::battle::KIND_INFANTRY
+                    || !self.losses.is_aircraft(resolve(unit.id));
             }
         }
     }
@@ -1530,7 +1542,13 @@ impl Mission {
     }
 
     pub fn advance(&mut self, tick: u32) -> Vec<Arrival> {
-        self.advance_with(tick, &mut |_, _| {})
+        // A standalone mission has no battle stream. It uses the seeded script
+        // source for its ordered draws; the live host uses the scenario stream.
+        self.advance_with(tick, &mut |mission, _| {
+            mission
+                .delays
+                .roll(&mut mission.triggers, |n| mission.scripted.draw(n));
+        })
     }
 
     /// The live host commits actions in their authored order. A later trigger
@@ -1553,7 +1571,7 @@ impl Mission {
 
         // EnterObject-only triggers fire immediately after observe (capture path:
         // Enter → actions → OwnerChanged) before the ordinary candidate walk.
-        if !self.effects.is_empty() {
+        if !self.effects.is_empty() || self.delays.needs_draw() {
             apply(self, &mut Vec::new());
         }
         let mut arrivals = self.deliver_immediate_entries(tick, apply);
@@ -1605,29 +1623,21 @@ impl Mission {
         }
 
         self.triggers[idx].execution_count = self.triggers[idx].execution_count.saturating_add(1);
-        self.triggers[idx].fired_edge = true;
         self.triggers[idx].last_executed_tick = Some(tick);
         // Attached-trigger chains may inherit the parent's tag repeat mode.
         let repeat = self.world.repeat(idx).unwrap_or(self.triggers[idx].repeat);
+        if repeat == RepeatMode::Repeat {
+            // Poll states again on the next step. Discrete pulses are retired
+            // after delivery and the per-tick guard still prevents recursion.
+            self.restart_timer(idx, tick);
+            if self.delays.needs_draw() {
+                apply(self, arrivals);
+            }
+        }
         self.run_trigger_actions(idx, tick, arrivals, apply);
-
-        match repeat {
-            RepeatMode::Repeat => {
-                // Re-arm relative timers and world pulse events. Level checks /
-                // AnyEvent / scenario-time stay latched so they cannot spam.
-                self.triggers[idx].timer_origin = tick;
-                let rearm = self.triggers[idx].events.iter().any(|event| {
-                    matches!(
-                        event.kind,
-                        13 | 51 | 1 | 2 | 6 | 7 | 19 | 25 | 26 | 29 | 31 | 38
-                            ..=44 | 48 | 49 | 50 | 53 | 54 | 59
-                    )
-                });
-                self.triggers[idx].fired_edge = !rearm;
-            }
-            RepeatMode::OnceAny | RepeatMode::OnceAll => {
-                self.triggers[idx].finished = true;
-            }
+        if repeat != RepeatMode::Repeat {
+            self.triggers[idx].finished = true;
+            self.world.finish_tag(idx, tick);
         }
     }
 
@@ -1656,7 +1666,7 @@ impl Mission {
             next += 1;
             if action.kind != 22 {
                 self.run_action(idx, action, tick, arrivals);
-                if !self.effects.is_empty() || !arrivals.is_empty() {
+                if !self.effects.is_empty() || !arrivals.is_empty() || self.delays.needs_draw() {
                     apply(self, arrivals);
                 }
                 continue;
@@ -1670,7 +1680,11 @@ impl Mission {
                 continue;
             }
             let t = &mut self.triggers[child];
-            if t.destroyed || t.last_executed_tick == Some(tick) {
+            if t.destroyed
+                || t.finished
+                || self.world.tag_expired(child, tick)
+                || t.last_executed_tick == Some(tick)
+            {
                 continue;
             }
             t.last_executed_tick = Some(tick);

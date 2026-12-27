@@ -1,6 +1,6 @@
 use super::*;
 
-fn sections(rows: &[(&str, &[(&str, &str)])]) -> Sections {
+pub(super) fn sections(rows: &[(&str, &[(&str, &str)])]) -> Sections {
     let mut map = Sections::new();
     for (name, entries) in rows {
         map.insert(
@@ -1653,23 +1653,33 @@ fn destroyed_all_and_timer_wait_until_house_cleared() {
 }
 
 #[test]
-fn destroyed_all_never_seen_house_does_not_fire() {
-    let secs = houses_vs_countries_sections("1,11,0,0", &end_action(2, "0"));
-    let mut mission = Mission::new(&secs);
-    // No register / observe for Player — missing data must not infer wiped.
-    mission.observe_population(&[], 0);
-    assert!(mission.advance(0).is_empty());
-    assert_eq!(mission.status().winner, None);
+fn empty_house_is_clear_before_its_first_unit_but_missing_house_is_not() {
+    for (id, winner) in [(0, Some(1)), (99, None)] {
+        let events = format!("3,9,0,{id},10,0,{id},11,0,{id}");
+        let secs = houses_vs_countries_sections(&events, &end_action(2, "0"));
+        let mut mission = Mission::new(&secs);
+        mission.observe_population(&[], 0);
+        assert!(mission.advance(0).is_empty());
+        assert_eq!(mission.status().winner, winner);
+    }
 }
 
 #[test]
-fn reinforcement_only_start_does_not_instant_lose() {
-    // No initial player objects; DestroyedAll(player) must stay false until seen.
-    let secs = houses_vs_countries_sections("1,11,0,0", "2,2,0,0,0,0,0,0,A,7,0,tm,0,0,0,0,A");
+fn population_counts_vehicles_including_fliers_but_excludes_aircraft() {
+    let secs = houses_vs_countries_sections("1,11,0,0", &end_action(2, "0"));
     let mut mission = Mission::new(&secs);
-    mission.observe_population(&[], 0);
-    assert!(mission.advance(0).is_empty());
-    assert_eq!(mission.status().winner, None);
+    let rules = sections(&[
+        ("AircraftTypes", &[("0", "PLANE")]),
+        ("VehicleTypes", &[("0", "BLIMP")]),
+        ("BLIMP", &[("ConsideredAircraft", "yes")]),
+    ]);
+    mission.configure_world(Some(&rules), &BTreeMap::new());
+    let u = pop_unit(1, SIDE_PLAYER, rera21_sim::battle::KIND_TANK, 100);
+    for (tick, name) in ["BLIMP", "UNKNOWN", "plane"].into_iter().enumerate() {
+        mission.observe_population_iter([&u].into_iter(), 0, |_| Some(name));
+        mission.advance(tick as u32);
+        assert_eq!(mission.status().winner, (tick == 2).then_some(1));
+    }
 }
 
 #[test]
@@ -2802,8 +2812,7 @@ fn destroy_tag_70_and_destroy_trigger_12_are_permanent() {
     );
     assert!(mission.triggers[other].finished);
 
-    // Tick 31: Enable+Force cannot revive destroyed; OnceAny other stays finished
-    // unless Enable clears finished — other was not destroyed, so Enable reopens it.
+    // Tick 31: neither deleted nor already spent listeners can be reopened.
     let got = mission.advance(31);
     assert!(
         mission.triggers[parent].destroyed && mission.triggers[parent].finished,
@@ -2817,20 +2826,12 @@ fn destroy_tag_70_and_destroy_trigger_12_are_permanent() {
         mission.triggers[soft].destroyed && mission.triggers[soft].finished,
         "DestroyTrigger stays permanent under Enable/Force"
     );
-    assert!(
-        !mission.triggers[other].destroyed && !mission.triggers[other].finished,
-        "Enable may reopen ordinary finished (non-destroyed) triggers"
-    );
-    assert_eq!(
-        got.len(),
-        1,
-        "only reopened ordinary other may Force-reinforce"
-    );
-    assert_eq!(got[0].type_id, "E1");
+    assert!(!mission.triggers[other].destroyed && mission.triggers[other].finished);
+    assert!(got.is_empty());
     assert_eq!(mission.triggers[parent].execution_count, 1);
     assert_eq!(mission.triggers[child].execution_count, 1);
     assert_eq!(mission.triggers[soft].execution_count, 1);
-    assert!(mission.triggers[other].execution_count >= 2);
+    assert_eq!(mission.triggers[other].execution_count, 1);
 }
 
 #[test]
@@ -2962,7 +2963,7 @@ fn move_unit(id: u32, x: i32, y: i32) -> Unit {
 }
 
 #[test]
-fn enable_53_restarts_finished_once_all_without_resetting_diagnostics() {
+fn enable_53_cannot_reopen_completed_once_all() {
     let (mut mission, body) = once_all_cell_mission();
     mission.register_owner(1, "Greece");
     // Only the 2s Enable helper should run after finish.
@@ -2986,18 +2987,18 @@ fn enable_53_restarts_finished_once_all_without_resetting_diagnostics() {
     assert!(mission.triggers[body].finished);
     assert_eq!(mission.triggers[body].execution_count, 1);
 
-    // Enable at scenario 2s; rebuilds OnceAll, keeps execution_count.
+    // Enable after the last debit must leave the trigger spent.
     let b = rera21_sim::battle::Battle::new(20, 20, vec![move_unit(1, 2, 2)], fog.clone());
     mission.observe_world(&b, |_| Some(("E1", false)));
     assert!(mission.advance(31).is_empty());
-    assert!(!mission.triggers[body].finished);
+    assert!(mission.triggers[body].finished);
     assert!(!mission.triggers[body].disabled);
     assert_eq!(
         mission.triggers[body].execution_count, 1,
         "Enable must not reset cumulative diagnostics"
     );
 
-    // Re-enter both cells for a second fire.
+    // Re-enter both cells to verify there is no second fire.
     let b = rera21_sim::battle::Battle::new(20, 20, vec![move_unit(1, 0, 0)], fog.clone());
     mission.observe_world(&b, |_| Some(("E1", false)));
     assert!(mission.advance(32).is_empty());
@@ -3007,8 +3008,8 @@ fn enable_53_restarts_finished_once_all_without_resetting_diagnostics() {
     let b = rera21_sim::battle::Battle::new(20, 20, vec![move_unit(1, 2, 2)], fog);
     mission.observe_world(&b, |_| Some(("E1", false)));
     let got = mission.advance(34);
-    assert_eq!(got.len(), 1, "finished OnceAll must re-arm fully");
-    assert_eq!(mission.triggers[body].execution_count, 2);
+    assert!(got.is_empty());
+    assert_eq!(mission.triggers[body].execution_count, 1);
 }
 
 #[test]
@@ -3908,4 +3909,172 @@ fn ambient_edge_uses_live_field_sample() {
         mission.triggers[1].execution_count >= 1,
         "ambient-below edge must fire after field reaches 50%"
     );
+}
+
+#[test]
+fn repeating_state_runs_each_tick_and_rechecks_after_a_gap() {
+    let mut m = Mission::new(&sections(&[
+        ("Tags", &[("loop", "2,Loop,start")]),
+        (
+            "Triggers",
+            &[
+                ("start", "A,child,Start,0,1,1,1,0"),
+                ("child", "A,<none>,Child,0,1,1,1,0"),
+            ],
+        ),
+        ("Events", &[("start", "1,36,0,1"), ("child", "1,36,0,2")]),
+        ("Actions", &[("child", &action_line(57, "2", "A"))]),
+        ("VariableNames", &[("1", "hold,1"), ("2", "pulse,1")]),
+    ]));
+    for tick in [1, 1, 2, 3] {
+        m.advance(tick);
+    }
+    assert_eq!(m.triggers[0].execution_count, 3);
+    assert_eq!(m.triggers[1].execution_count, 1);
+    m.locals.insert(2, true);
+    m.advance(4);
+    assert_eq!(m.triggers[1].execution_count, 2);
+    assert!(!m.locals[&2]);
+}
+
+#[test]
+fn once_tag_completes_after_simultaneous_peers_and_stays_closed() {
+    let mut m = Mission::new(&sections(&[
+        ("Tags", &[("one", "0,One,first")]),
+        (
+            "Triggers",
+            &[
+                ("first", "A,second,First,0,1,1,1,0"),
+                ("second", "A,late,Second,0,1,1,1,0"),
+                ("late", "A,<none>,Late,0,1,1,1,0"),
+                ("reopen", "A,<none>,Reopen,0,1,1,1,0"),
+            ],
+        ),
+        (
+            "Events",
+            &[
+                ("first", "1,47,0,1"),
+                ("second", "1,47,0,1"),
+                ("late", "1,47,0,2"),
+                ("reopen", "1,47,0,3"),
+            ],
+        ),
+        (
+            "Actions",
+            &[("reopen", "2,53,0,first,0,0,0,0,A,53,0,late,0,0,0,0,A")],
+        ),
+    ]));
+    for tick in [0, 15, 30, 45, 60] {
+        m.advance(tick);
+    }
+    assert_eq!(
+        m.triggers
+            .iter()
+            .map(|t| t.execution_count)
+            .collect::<Vec<_>>(),
+        [1, 1, 0, 1]
+    );
+}
+
+#[test]
+fn only_a_changed_watched_variable_restarts_relative_time() {
+    for (event, set, clear) in [(36, 56, 57), (37, 57, 56), (27, 28, 29), (28, 29, 28)] {
+        let mut m = Mission::new(&sections(&[
+            (
+                "Triggers",
+                &[
+                    ("init", "A,<none>,Init,0,1,1,1,0"),
+                    ("set", "A,<none>,Set,0,1,1,1,0"),
+                    ("same", "A,<none>,Same,0,1,1,1,0"),
+                    ("wait", "A,<none>,Wait,0,1,1,1,0"),
+                    ("clock", "A,<none>,Clock,0,1,1,1,0"),
+                    ("other", "A,<none>,Other,0,1,1,1,0"),
+                    ("absolute", "A,<none>,Absolute,0,1,1,1,0"),
+                ],
+            ),
+            (
+                "Events",
+                &[
+                    ("init", "1,47,0,0"),
+                    ("set", "1,47,0,15"),
+                    ("same", "1,47,0,19"),
+                    ("wait", &format!("2,{event},0,3,13,0,10")),
+                    ("clock", "1,13,0,10"),
+                    ("other", "2,13,0,30,37,0,4"),
+                    ("absolute", &format!("2,{event},0,3,47,0,10")),
+                ],
+            ),
+            (
+                "Actions",
+                &[
+                    ("init", &action_line(clear, "3", "A")),
+                    ("set", &action_line(set, "3", "A")),
+                    ("same", &action_line(set, "3", "A")),
+                ],
+            ),
+        ]));
+        for tick in [0, 150, 225, 285, 374] {
+            m.advance(tick);
+        }
+        assert_eq!(m.triggers[3].timer_origin, 225);
+        assert_eq!(m.triggers[3].execution_count, 0);
+        assert_eq!(m.triggers[4].last_executed_tick, Some(150));
+        assert_eq!(m.triggers[5].timer_origin, 0);
+        assert_eq!(m.triggers[6].last_executed_tick, Some(225));
+        m.advance(375);
+        assert_eq!(m.triggers[3].last_executed_tick, Some(375));
+    }
+}
+
+#[test]
+fn script_local_set_and_clear_rearm_only_on_changes() {
+    let mut m = Mission::new(&sections(&[
+        ("Triggers", &[("wait", "A,<none>,Wait,0,1,1,1,0")]),
+        ("Events", &[("wait", "2,13,0,1,37,0,3")]),
+        ("TeamTypes", &[("0", "team")]),
+        ("team", &[("Script", "signal")]),
+        ("ScriptTypes", &[("0", "signal")]),
+        ("signal", &[("0", "39,3"), ("1", "39,3"), ("2", "40,3")]),
+    ]));
+    let mut b = rera21_sim::battle::Battle::new(10, 10, vec![move_unit(1, 1, 1)], vec![false; 100]);
+    b.set_campaign(true);
+    let group = m.scripted.start("team", 0);
+    m.bind_arrival(group, 1);
+    for origin in [1, 1, 3] {
+        b.tick();
+        m.tick_teams(&mut b);
+        assert_eq!(m.triggers[0].timer_origin, origin);
+    }
+    m.advance(17);
+    assert_eq!(m.triggers[0].execution_count, 0);
+    m.advance(18);
+    assert_eq!(m.triggers[0].execution_count, 1);
+}
+
+#[test]
+fn crate_once_all_needs_distinct_tagged_collectors_and_global_pulses_do_not_stick() {
+    let mut m = Mission::new(&sections(&[
+        ("Tags", &[("group", "1,Group,tag"), ("any", "2,Any,global")]),
+        (
+            "Triggers",
+            &[
+                ("tag", "A,<none>,Tag,0,1,1,1,0"),
+                ("global", "A,<none>,Any,0,1,1,1,0"),
+            ],
+        ),
+        ("Events", &[("tag", "1,49,0,77"), ("global", "1,50,0,88")]),
+    ]));
+    m.configure_world(
+        None,
+        &BTreeMap::from([("1".into(), "group".into()), ("2".into(), "group".into())]),
+    );
+    for (tick, picker) in [(1, 1), (2, 1), (3, 3), (4, 2)] {
+        m.observe_crate_pickup(picker);
+        m.advance(tick);
+        assert_eq!(m.triggers[0].execution_count, u32::from(tick == 4));
+        assert_eq!(m.triggers[1].execution_count, tick - 1);
+    }
+    m.advance(5);
+    m.advance(6);
+    assert_eq!(m.triggers[1].execution_count, 4);
 }
