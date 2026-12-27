@@ -73,6 +73,8 @@ pub(super) struct MoverFacts {
     facility: u32,
     /// Require the upper node at the destination only, never on intermediate edges.
     deck_goal: bool,
+    /// Explicit ship navigation must have a connected destination.
+    ship_goal: bool,
 }
 
 /// N,E,S,W then NE,SE,SW,NW. The one-based rank is the direction bias.
@@ -727,6 +729,11 @@ impl Battle {
             sub,
             facility: 0,
             deck_goal: false,
+            ship_goal: mode == MOBILITY_WATER
+                && ui.is_some_and(|i| {
+                    !self.agents[i].path_outside
+                        && matches!(self.agents[i].order, Order::Move { .. })
+                }),
             walker_side: ui
                 .filter(|&i| infantry && self.is_walking_infantry(i))
                 .map(|i| self.units[i].side),
@@ -804,6 +811,12 @@ impl Battle {
         mover: &MoverFacts,
     ) -> Option<((i32, i32), bool)> {
         let start_i = self.cell_index(start.0, start.1)?;
+        if mover.ship_goal {
+            self.label_surface(start_i, mover);
+            if self.no_surface_progress(start_i, self.cell_index(goal.0, goal.1)?, mover, false) {
+                return None;
+            }
+        }
         let from_bridge = self.unit_on_bridge(mover.id);
         let h0 = remaining_cost(start, goal);
         let mut best: Option<((i32, i32), bool, u32)> = None;
@@ -1219,6 +1232,9 @@ impl Battle {
         }
         if !found {
             self.label_surface(start_i, mover);
+            if mover.ship_goal && self.no_surface_progress(start_i, goal_i, mover, false) {
+                return None;
+            }
         }
         let end_node = if found {
             found_node

@@ -31,11 +31,14 @@ pub(super) struct Field {
     /// Terrain grid generation observed when the field was last rebuilt.
     /// Mismatch → force invalidate (bridge collapse / wall / land edits).
     terrain_gen: u32,
+    /// Fixed occupancy is shared with the naval connectivity cache.
+    pub(super) wall_revision: u64,
 }
 
 impl Field {
     pub(super) fn invalidate(&mut self) {
         self.ready = false;
+        self.wall_revision = self.wall_revision.wrapping_add(1);
     }
 }
 

@@ -1,6 +1,7 @@
 //! Static connectivity of the movement masks, independent of local traffic.
 //! The surface graph is a superset of legal paths. It merges both bridge
-//! floors, permits diagonals and ignores buildings, slopes and transient units.
+//! floors and permits diagonals. Naval movement respects fixed foundations.
+//! Slopes and transient units are ignored on every plane.
 //! Only a separation, never membership, proves anything about a live route.
 use super::{Battle, MOBILITY_AMPHIBIOUS, MOBILITY_WATER, MoverFacts, NEIGH8, SpeedClass};
 use alloc::vec::Vec;
@@ -15,6 +16,7 @@ struct Bounds {
 
 #[derive(Default)]
 struct Plane {
+    wall_revision: u64,
     labels: Vec<u32>,
     bounds: Vec<Bounds>,
 }
@@ -46,11 +48,31 @@ impl Battle {
     }
 
     fn potential_surface(&self, cell: usize, mover: &MoverFacts) -> bool {
+        if mover.mode == MOBILITY_WATER
+            && let Some(index) = self.layer_mark(cell, MOBILITY_WATER).checked_sub(1)
+            && self.units[index as usize].kind == crate::battle::KIND_BASE
+        {
+            return false;
+        }
         self.ground_surface_allows(cell, mover.mode, mover.speed)
             || (self.deck_allowed(cell, mover.mode)
                 && self
                     .terrain_grid()
                     .is_some_and(|grid| grid.cells()[cell].has_bridge()))
+    }
+
+    /// A ship cannot approach a disconnected sea by sailing up to the
+    /// obstacle. Prove separation without treating other ships as walls.
+    pub(in crate::battle) fn sealed_water_order(&mut self, ui: usize, x: i32, y: i32) -> bool {
+        let u = self.units[ui];
+        if self.agents[ui].mobility != MOBILITY_WATER || self.agents[ui].path_outside {
+            return false;
+        }
+        let (Some(start), Some(goal)) = (self.cell_index(u.x, u.y), self.cell_index(x, y)) else {
+            return false;
+        };
+        let mover = self.ground_mover_at(u.id, MOBILITY_WATER, Some(ui));
+        self.no_surface_progress(start, goal, &mover, false)
     }
 
     /// Strict orders require the target itself. Move can settle at any
@@ -66,12 +88,17 @@ impl Battle {
         let gate = self.path_playable_gate as usize;
         let class = Self::surface_class(mover);
         let plane = &self.ground_path.regions.planes[gate][class];
+        if mover.mode == MOBILITY_WATER
+            && (mover.facility != 0 || plane.wall_revision != self.flow.wall_revision)
+        {
+            return false;
+        }
         let labels = &plane.labels;
         // An invalid origin can have legal exits into multiple components.
         if labels.is_empty() || labels[start] == 0 || labels[start] == labels[goal] {
             return false;
         }
-        if !best_effort {
+        if !best_effort || mover.ship_goal {
             return true;
         }
         let region = labels[start];
@@ -126,7 +153,12 @@ impl Battle {
     pub(super) fn label_surface(&mut self, start: usize, mover: &MoverFacts) {
         let gate = self.path_playable_gate as usize;
         let class = Self::surface_class(mover);
-        let plane = &self.ground_path.regions.planes[gate][class];
+        let plane = &mut self.ground_path.regions.planes[gate][class];
+        if mover.mode == MOBILITY_WATER && plane.wall_revision != self.flow.wall_revision {
+            plane.labels.clear();
+            plane.bounds.clear();
+            plane.wall_revision = self.flow.wall_revision;
+        }
         if (!plane.labels.is_empty() && plane.labels[start] != 0)
             || !self.potential_surface(start, mover)
         {
@@ -293,5 +325,81 @@ mod tests {
         b.units[1].hp = 0;
         b.rebuild_occupancy();
         assert_eq!(step(&mut b), Some((16, 30)));
+    }
+
+    #[test]
+    fn ships_wait_on_their_side_of_a_fixed_barrier_until_a_gap_is_opened() {
+        use crate::battle::KIND_BASE;
+        for (width, goal) in [(12, 10), (96, 9), (96, 6)] {
+            let mut b = Battle::new(
+                width,
+                width,
+                vec![
+                    tank(1, 0),
+                    Unit {
+                        kind: KIND_BASE,
+                        ..tank(2, 3)
+                    },
+                    Unit {
+                        kind: KIND_BASE,
+                        y: 3,
+                        ..tank(3, 3)
+                    },
+                ],
+                vec![false; (width * width) as usize],
+            );
+            b.set_campaign(true);
+            b.set_surfaces(vec![true; (width * width) as usize], vec![]);
+            let mut g = Grid::default();
+            g.resize(width as u16, width as u16);
+            for cell in g.cells_mut() {
+                cell.land = LandKind::Water;
+            }
+            assert!(b.bind_terrain(g));
+            assert!(b.set_mobility(1, MOBILITY_WATER));
+            assert!(b.reserve_starting_site(2, 1, 3));
+            assert!(b.reserve_starting_site(3, 1, width - 3));
+            assert_eq!(b.order_move(&[1], goal, 0, false), 1);
+            for _ in 0..20 {
+                b.tick();
+            }
+            assert_eq!((b.units[0].x, b.units[0].y), (0, 0));
+            assert!(b.order_idle(1));
+            // Only the far section disappears. A straight line is still
+            // blocked, so this tests cache invalidation as well as the detour.
+            assert!(b.remove_structure(3));
+            assert_eq!(b.order_move(&[1], goal, 0, false), 1);
+            for _ in 0..100 {
+                b.tick();
+            }
+            assert_eq!((b.units[0].x, b.units[0].y), (goal, 0));
+        }
+    }
+
+    #[test]
+    fn a_moving_ship_cannot_seal_a_narrow_channel() {
+        let mut b = Battle::new(14, 1, vec![tank(1, 0), tank(2, 3)], vec![false; 14]);
+        b.set_campaign(true);
+        b.set_surfaces(vec![true; 14], vec![]);
+        let mut g = Grid::default();
+        g.resize(14, 1);
+        for cell in g.cells_mut() {
+            cell.land = LandKind::Water;
+        }
+        assert!(b.bind_terrain(g));
+        for id in [1, 2] {
+            assert!(b.set_mobility(id, MOBILITY_WATER));
+        }
+        assert_eq!(b.order_move(&[1], 11, 0, false), 1);
+        for _ in 0..12 {
+            b.tick();
+        }
+        assert_eq!(b.units[0].x, 2);
+        assert!(!b.order_idle(1));
+        assert_eq!(b.order_move(&[2], 13, 0, false), 1);
+        for _ in 0..100 {
+            b.tick();
+        }
+        assert_eq!(b.units[0].x, 11);
     }
 }
