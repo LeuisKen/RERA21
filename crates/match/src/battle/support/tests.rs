@@ -529,6 +529,104 @@ fn power_outage_pauses_and_restore_resumes() {
     assert_eq!(support.view().unwrap()[0].remaining, 898);
 }
 
+/// Remaining charge of the only weapon of the player and whether it is on hold.
+fn held(support: &Support) -> (u32, bool) {
+    let view = support.view().unwrap();
+    (view[0].remaining, view[0].paused)
+}
+
+#[test]
+fn a_weapon_granted_during_a_shortage_waits_for_the_grid() {
+    for is_powered in ["yes", "no"] {
+        let sections = para_sections("1", is_powered);
+        let rules = Rules::new(&sections);
+        let mut b = open_battle(vec![player_pad(1), foe(2)]);
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "GAPAD");
+        let mut support = Support::new(Some(&sections), 0);
+        let mut step = |support: &mut Support, powered| {
+            support.sync(&b, &meta, powered);
+            support.tick(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut 10));
+            held(support)
+        };
+        for _ in 0..3 {
+            assert_eq!(step(&mut support, false), (900, true), "{is_powered}");
+        }
+        assert_eq!(step(&mut support, true), (899, false), "{is_powered}");
+        // A later shortage only holds the weapon that needs power.
+        let later = step(&mut support, false);
+        assert_eq!(
+            later,
+            if is_powered == "yes" {
+                (899, true)
+            } else {
+                (898, false)
+            }
+        );
+    }
+}
+
+#[test]
+fn the_grid_never_holds_a_weapon_from_a_trigger_or_crate() {
+    for is_powered in ["yes", "no"] {
+        for (one_time, remaining) in [(false, 900), (true, 0)] {
+            let sections = para_sections("1", is_powered);
+            let b = open_battle(vec![foe(2)]);
+            let mut support = Support::new(Some(&sections), 0);
+            assert!(support.gift_by_index(SIDE_PLAYER, 0, one_time));
+            support.sync(&b, &HashMap::new(), false);
+            assert_eq!(held(&support), (remaining, false));
+        }
+    }
+}
+
+#[test]
+fn shortage_applies_to_each_new_grant_but_not_to_a_second_building() {
+    let sections = para_sections("1", "no");
+    let rules = Rules::new(&sections);
+    let mut meta = HashMap::new();
+    for (id, name) in [(1, "GAPAD"), (2, "NAPAD"), (3, "GAPAD")] {
+        insert_meta(&mut meta, id, name);
+    }
+    let mut support = Support::new(Some(&sections), 0);
+    let pad = |id, x, side| Unit {
+        x,
+        side,
+        ..player_pad(id)
+    };
+    let mut step = |support: &mut Support, units: &[Unit], powered| {
+        let mut b = open_battle(units.to_vec());
+        support.sync(&b, &meta, powered);
+        support.tick(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut 10));
+        support
+            .view()
+            .map(|view| (view[0].remaining, view[0].paused))
+    };
+    let first = pad(1, 1, SIDE_PLAYER);
+    let second = pad(2, 5, SIDE_PLAYER);
+    let running = step(&mut support, &[first], true);
+    assert_eq!(running, Some((899, false)));
+    // A second building of the kind joins the charge that already runs.
+    assert_eq!(
+        step(&mut support, &[first, second], false),
+        Some((898, false))
+    );
+    assert_eq!(step(&mut support, &[second], false), Some((897, false)));
+    // The house loses the last one and builds another during the shortage.
+    assert_eq!(step(&mut support, &[foe(9)], false), None);
+    let rebuilt = pad(3, 1, SIDE_PLAYER);
+    assert_eq!(step(&mut support, &[rebuilt], false), Some((900, true)));
+    assert_eq!(step(&mut support, &[rebuilt], true), Some((899, false)));
+    // A captured building starts over for its new owner.
+    let captured = Unit {
+        side: SIDE_ENEMY,
+        ..rebuilt
+    };
+    assert_eq!(step(&mut support, &[captured], false), None);
+    let charge = &support.owned[&(SIDE_ENEMY.into(), 0)];
+    assert_eq!((charge.remaining, charge.paused), (899, false));
+}
+
 #[test]
 fn duplicate_buildings_merge_same_key() {
     let sections = para_sections("1", "no");

@@ -7,8 +7,8 @@ use std::collections::{HashMap, HashSet};
 use rera21_sim::battle::{Battle, LightingState};
 
 use super::{
-    Arrival, Mission, SightEffect, TriggerAction, WorldEffect, flashes, is_none, normalize,
-    parse_alpha_waypoint, parse_i64, parse_positive_ticks, parse_timer_seconds,
+    Arrival, Mission, PowerTarget, SightEffect, TriggerAction, WorldEffect, flashes, is_none,
+    normalize, parse_alpha_waypoint, parse_i64, parse_positive_ticks, parse_timer_seconds,
     parse_variable_index, sanitize_cue_value,
 };
 
@@ -214,8 +214,18 @@ impl Mission {
         self.observe_ambient(centi);
     }
 
-    pub(crate) fn designated_enemy(&self, house: &str) -> Option<u32> {
-        self.house_slot(self.recruits.ai().anger_of(house)?)
+    /// Where the superweapons of this house go.
+    pub(crate) fn power_target(&self, house: u32) -> PowerTarget {
+        let name = self.recruit_house_for_slot(house).unwrap_or_default();
+        let enemy = self.rival(house);
+        PowerTarget {
+            preferred: self
+                .preferred_target_cell(name)
+                .map(Self::preferred_cell_xy),
+            quarry: self.preferred_target_type(name),
+            enemy,
+            rally: self.base_centre(enemy.unwrap_or(house)),
+        }
     }
 
     pub(crate) fn preferred_target_cell(&self, house: &str) -> Option<u32> {

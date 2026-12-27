@@ -212,6 +212,18 @@ impl Countdown {
 /// Variables that outlive a mission: actions 28 and 29, events 27 and 28.
 const GLOBAL_VARIABLES: u32 = 50;
 
+/// Orders of a mission house for its superweapons.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PowerTarget {
+    /// Cell that a trigger prefers.
+    pub preferred: Option<(i32, i32)>,
+    pub quarry: i32,
+    /// Slot of the enemy house.
+    pub enemy: Option<u32>,
+    /// Base of the enemy, or of the house itself while it has no enemy.
+    pub rally: (i32, i32),
+}
+
 /// A declared result. The battle plays on for the rules' savour delay, unless
 /// the action that declared it asks for an immediate end.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -728,8 +740,8 @@ impl Mission {
         }
         let mut scripted = scripts::Teams::new(sections);
         // Recruits receive a post in their own base even if the team script
-        // has no explicit gathering action.
-        if recruits.ai().uses_regions() || (rules.is_some() && !teams.is_empty()) {
+        // has no explicit gathering action. Superweapons need the enemy.
+        if recruits.ai().uses_regions() || rules.is_some() {
             scripted.enable_house_sites();
         }
         if let Some(book) = scripted.rallies.as_mut() {

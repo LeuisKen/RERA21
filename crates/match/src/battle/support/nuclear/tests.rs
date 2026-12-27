@@ -338,16 +338,20 @@ fn campaign_nuclear_launch_needs_an_enemy_and_uses_the_charged_houses_own_silo()
     let mut support = Support::new(Some(&sections), 0);
     support.sync(&b, &meta, true);
     let owner = (SIDE_ENEMY, Some(5));
-    let mission = crate::mission::Mission::new(&Default::default());
+    let target = |enemy| crate::mission::PowerTarget {
+        preferred: None,
+        quarry: 1,
+        enemy,
+        rally: (0, 0),
+    };
     support.apply_charge_action(129, 0, 100, owner);
     support.apply_charge_action(132, 0, 4500, owner);
     let mut next = 4;
     let mut live = LiveBattle::new(&mut b, &rules, &mut meta, &mut next);
     support.tick(&mut live);
-    support.fire_campaign_strategy(&mut live, &mission, SIDE_ENEMY, 5, 1);
+    support.fire_campaign_strategy(&mut live, SIDE_ENEMY, 5, target(None), 1);
     assert!(support.powers.nuclear_samples().next().is_none());
-    live.battle.configure_mission_houses(Some(0), [(5, 4)]);
-    support.fire_campaign_strategy(&mut live, &mission, SIDE_ENEMY, 5, 1);
+    support.fire_campaign_strategy(&mut live, SIDE_ENEMY, 5, target(Some(0)), 1);
     assert_eq!(support.owned[&(owner.into(), 0)].remaining, 4500);
     assert_eq!(
         support.owned[&((SIDE_ENEMY, Some(4)).into(), 0)].remaining,

@@ -50,7 +50,9 @@ impl House {
     }
 
     fn centre(&self) -> Option<Cell> {
-        self.alternate.or_else(|| self.base.map(|base| base.centre))
+        self.alternate
+            .filter(|&cell| cell != (0, 0))
+            .or_else(|| self.base.map(|base| base.centre))
     }
 
     fn hit(&mut self, from: usize, amount: u32) {
@@ -211,6 +213,22 @@ impl super::super::Mission {
         Some(base)
     }
 
+    /// The enemy of a house: its hits and declarations of war weigh most. A
+    /// mission starts without one, even next to a hostile base.
+    pub(in crate::mission) fn rival(&self, slot: u32) -> Option<u32> {
+        let house = self.scripted.rallies.as_ref()?.houses.get(slot as usize)?;
+        u32::try_from(house.rival?).ok()
+    }
+
+    /// Centre of the base, or the origin of the map for a house without one.
+    pub(in crate::mission) fn base_centre(&self, slot: u32) -> (i32, i32) {
+        let houses = self.scripted.rallies.as_ref().map(|book| &book.houses);
+        houses
+            .and_then(|houses| houses.get(slot as usize))
+            .and_then(House::centre)
+            .unwrap_or_default()
+    }
+
     pub(crate) fn observe_rallies<'a>(
         &mut self,
         battle: &Battle,
@@ -303,5 +321,48 @@ mod tests {
         assert_eq!(house.enemy(&battle, 0, &[]), Some(2));
         battle.set_house_alliance(0, 2, true);
         assert_eq!(house.enemy(&battle, 0, &[]), None);
+    }
+
+    #[test]
+    fn superweapons_look_home_until_the_house_has_an_enemy() {
+        let map = serde_json::from_value(serde_json::json!({
+            "Basic": [["Player", "Local"]],
+            "Houses": [["0", "Local"], ["1", "Remote"], ["2", "Other"]],
+            "Local": [["Credits", "1"]],
+            "Remote": [["Credits", "1"]],
+            "Other": [["Credits", "1"]]
+        }))
+        .unwrap();
+        let mut mission =
+            super::super::super::Mission::with_rules(&map, Some(&Default::default()), "normal");
+        let slots = mission.house_pop_index.clone();
+        mission.recruits.refresh_house_order(&slots);
+        let slot = |name: &str| slots[name] as u32;
+        let mut battle = Battle::new(8, 8, vec![], vec![false; 64]);
+        battle.set_campaign(true);
+        battle.configure_mission_houses(Some(slot("LOCAL")), []);
+        let book = mission.scripted.rallies.as_mut().unwrap();
+        book.alternate(slots["LOCAL"], Some((6, 1)));
+        book.alternate(slots["REMOTE"], Some((1, 6)));
+        let mut look = |mission: &mut super::super::super::Mission| {
+            battle.tick();
+            mission.observe_rallies(&battle, |_| None);
+            let target = mission.power_target(slot("REMOTE"));
+            (target.enemy, target.rally)
+        };
+        assert_eq!(look(&mut mission), (None, (1, 6)));
+        let remote = slots["REMOTE"];
+        let treaty = |mission: &mut super::super::super::Mission, other: &str, allied| {
+            let book = mission.scripted.rallies.as_mut().unwrap();
+            book.treaty(remote, slots[other], allied);
+        };
+        treaty(&mut mission, "LOCAL", false);
+        let enemy = Some(slot("LOCAL"));
+        assert_eq!(look(&mut mission), (enemy, (6, 1)));
+        treaty(&mut mission, "LOCAL", true);
+        treaty(&mut mission, "OTHER", false);
+        // The new enemy has no base.
+        let enemy = Some(slot("OTHER"));
+        assert_eq!(look(&mut mission), (enemy, (0, 0)));
     }
 }

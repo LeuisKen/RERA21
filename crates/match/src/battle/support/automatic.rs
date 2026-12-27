@@ -5,12 +5,21 @@ use super::{
 };
 use crate::battle::live::LiveBattle;
 use crate::battle::{SkirmishSeat, opponent::difficulty_row};
-use crate::mission::Mission;
+use crate::mission::PowerTarget;
 use rera21_sim::battle::{KIND_INFANTRY, MOBILITY_LAND};
 
 type Cell = (i32, i32);
 type Index<'a> = HashMap<String, &'a [(String, String)]>;
 type Ranks = [i32; 3];
+
+/// Who the missiles and storms are for. A treaty with the player does not move
+/// the units that a mission house already has to another side, so only the
+/// house itself identifies them.
+#[derive(Clone, Copy)]
+enum Foe {
+    Seat(u8),
+    House(u32),
+}
 
 /// Mission actions address a named house. Read its orders directly rather
 /// than letting the last house on the same side decide everyone's target.
@@ -19,19 +28,19 @@ struct Aim {
     owner: PowerOwner,
     preferred: Option<Cell>,
     quarry: i32,
-    enemy: Option<u8>,
-    enemy_house: Option<u32>,
-    rally: Option<Cell>,
+    enemy: Option<Foe>,
+    /// Centre of the base that flights and reveals look for. The origin of the
+    /// map stands for a house without a building.
+    rally: Cell,
 }
 
 impl Aim {
-    fn seat(b: &Battle, side: u8, enemy: Option<u8>, rally: Option<Cell>) -> Self {
+    fn seat(b: &Battle, side: u8, enemy: Option<u8>, rally: Cell) -> Self {
         Self {
             owner: side.into(),
             preferred: b.preferred_target_cell(side),
             quarry: b.preferred_target(side),
-            enemy,
-            enemy_house: None,
+            enemy: enemy.map(Foe::Seat),
             rally,
         }
     }
@@ -261,10 +270,10 @@ impl Strategy {
         let requested = 1u32.checked_shl(aim.quarry as u32).unwrap_or(0);
         for ui in 0..b.units().len() {
             let u = &b.units()[ui];
-            let belongs = u.side == enemy
-                && aim
-                    .enemy_house
-                    .is_none_or(|h| b.mission_house(u.id) == Some(h));
+            let belongs = match enemy {
+                Foe::Seat(side) => u.side == side,
+                Foe::House(house) => b.mission_house(u.id) == Some(house),
+            };
             let value = if belongs {
                 meta.get(&u.id)
                     .and_then(|m| m.type_id.as_deref())
@@ -372,7 +381,11 @@ impl Strategy {
         if let Some(cell) = aim.preferred {
             return Some(cell);
         }
-        let (sx, sy) = aim.rally?;
+        // No base to look for: the weapon is spent on the corner of the map.
+        if aim.rally == (0, 0) {
+            return Some((2, 2));
+        }
+        let (sx, sy) = aim.rally;
         let width = b.map_width();
         let height = b.map_height();
         if !(0..width).contains(&sx) || !(0..height).contains(&sy) {
@@ -425,7 +438,7 @@ impl Support {
         side: u8,
         level: usize,
         enemy: Option<u8>,
-        rally: Option<Cell>,
+        rally: Cell,
         powered: bool,
     ) {
         if self.owned.is_empty() || !live.battle.ai_team_active(side) {
@@ -441,12 +454,14 @@ impl Support {
         self.fire_ready(live, aim, level, powered);
     }
 
+    /// Without an enemy, missiles, storms and the Psychic Dominator wait. The
+    /// flights and the Psychic Reveal go to the base of the house itself.
     pub(in crate::battle) fn fire_campaign_strategy(
         &mut self,
         live: &mut LiveBattle<'_>,
-        mission: &Mission,
         side: u8,
         house: u32,
+        target: PowerTarget,
         level: usize,
     ) {
         let owner = PowerOwner::from((side, Some(house)));
@@ -469,41 +484,12 @@ impl Support {
             return;
         }
 
-        // A mission has no skirmish base record. Use the chosen enemy's
-        // first surviving base as a landing seed, or a mobile contact.
-        let b = &*live.battle;
-        let name = mission.recruit_house_for_slot(house).unwrap_or_default();
-        let designated = mission.designated_enemy(name);
-        let target = b
-            .units()
-            .iter()
-            .enumerate()
-            .filter_map(|(i, u)| {
-                if u.hp <= 0 || !b.mission_enemy_at(house, i) {
-                    return None;
-                }
-                let cell = b.support_location(i)?;
-                let target_house = b.mission_house(u.id)?;
-                let rank = (
-                    Some(target_house) != designated,
-                    u.side != rera21_sim::battle::SIDE_PLAYER,
-                    u.kind != KIND_BASE,
-                );
-                Some((rank, u.side, target_house, cell))
-            })
-            .min_by_key(|t| t.0);
-        let Some((_, enemy, target_house, seed)) = target else {
-            return;
-        };
         let aim = Aim {
             owner,
-            preferred: mission
-                .preferred_target_cell(name)
-                .map(Mission::preferred_cell_xy),
-            quarry: mission.preferred_target_type(name),
-            enemy: Some(enemy),
-            enemy_house: Some(target_house),
-            rally: Some(seed),
+            preferred: target.preferred,
+            quarry: target.quarry,
+            enemy: target.enemy.map(Foe::House),
+            rally: target.rally,
         };
         self.fire_ready(live, aim, level, true);
     }
@@ -523,7 +509,7 @@ impl Support {
             let def = &self.catalog[idx];
             let kind = def.kind;
             let gift = self.gifts.get(&(owner, idx));
-            if (!powered && def.requires_power(gift == Some(&true)))
+            if (!powered && def.is_powered && gift.is_none())
                 || matches!(kind, IronCurtain | ChronoSphere | ChronoWarp)
                 || (gift.is_none()
                     && super::grant_host(live.battle, live.meta, &self.building_grants, idx, owner)
@@ -555,7 +541,15 @@ impl Support {
                 && (x, y) != (0, 0)
                 && live.battle.power_in_bounds(x, y)
             {
-                self.activate_index(owner, idx, x, y, live);
+                if matches!(kind, ParaDrop | AmerParaDrop | SpyPlane)
+                    && !live.battle.cell_playable(x, y)
+                {
+                    // No plane takes off for a cell outside the playable area,
+                    // but the order uses up the charge.
+                    self.reset_charge(owner, idx);
+                } else {
+                    self.activate_index(owner, idx, x, y, live);
+                }
             }
         }
     }
