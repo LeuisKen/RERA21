@@ -621,6 +621,18 @@ impl Battle {
             }
             let foundation = (pi + 1) as u32;
             let top = self.layer_mark(c, mode);
+            // A factory apron belongs to the sale footprint but has no
+            // building underneath. Use normal foot slots and keep traffic out.
+            if matches!(origin, Interior::Selling(_)) && self.apron_cells.get(&c) == Some(&factory)
+            {
+                if top != 0
+                    && (!self.mark_is_living_infantry(top)
+                        || self.units[(top - 1) as usize].side != unit.side)
+                {
+                    return false;
+                }
+                return self.spawn_foot_at(unit, mode, 0, false, report);
+            }
             if top == foundation && !self.occ_covered.contains_key(&c) {
                 stack_over_building = true;
             } else if !matches!(origin, Interior::Selling(_))

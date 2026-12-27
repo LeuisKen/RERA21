@@ -53,6 +53,40 @@ fn sale_crew_share_the_site_and_scatter_without_replacing_the_foundation() {
 }
 
 #[test]
+fn sale_crew_can_use_a_clear_apron_but_cannot_replace_a_vehicle() {
+    let mode = super::super::MOBILITY_LAND;
+    let mut visited_apron = false;
+    for seed in 1..=24 {
+        let mut b = duel_bases();
+        b.seed_scenario(seed);
+        assert!(b.reserve_starting_factory(1, 5, 3));
+        assert!(b.begin_buildup_for(1, 48));
+        for id in 3..=7 {
+            let crew = u(id, SIDE_PLAYER, KIND_INFANTRY, 0, 0);
+            assert!(b.spawn_sale_crew(crew, mode, 1));
+            let placed = b.units[b.index_of(id).unwrap()];
+            if b.is_factory_apron_cell(1, placed.x, placed.y) {
+                visited_apron = true;
+                let cell = b.cell_index(placed.x, placed.y).unwrap();
+                assert!(!b.occ_covered.contains_key(&cell));
+            }
+        }
+    }
+    assert!(visited_apron);
+    let mut b = duel_bases();
+    assert!(b.reserve_starting_factory(1, 5, 3));
+    assert!(b.begin_buildup_for(1, 48));
+    assert!(b.reinforce_exact(u(3, SIDE_PLAYER, KIND_TANK, 5, 2), mode));
+    assert!(!b.reinforce_at(
+        u(4, SIDE_PLAYER, KIND_INFANTRY, 5, 2),
+        mode,
+        Some(Interior::Selling(1)),
+        None
+    ));
+    assert_eq!(b.power_occupant(5, 2), Some(3));
+}
+
+#[test]
 fn enable_starts_with_credits_and_empty_queue() {
     let b = duel_bases();
     assert_eq!(b.credits(), 2000);
