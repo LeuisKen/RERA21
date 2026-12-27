@@ -89,7 +89,7 @@ impl Battle {
     pub fn open_base_cell(&self, mean: (i32, i32), frame: u32) -> (i32, i32) {
         let mut walker = self.ground_mover_at(0, MOBILITY_LAND, None);
         walker.speed = SpeedClass::Foot;
-        self.nearby_ground_for(mean, &walker, false, 0, frame, |cell, _, _| {
+        self.nearby_ground_for(mean, &walker, None, 0, frame, |cell, _, _| {
             (self.layer_mark(cell, MOBILITY_LAND) == 0).then_some(false)
         })
         .unwrap_or(mean)

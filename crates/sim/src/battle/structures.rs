@@ -67,6 +67,10 @@ impl Battle {
     /// Commit ownership after the caller has resolved orders and cargo.
     pub(super) fn assign_side(&mut self, ui: usize, side: u8) {
         let u = self.units[ui];
+        if u.kind == KIND_BASE {
+            // The owner decides which units may break through a structure.
+            self.flow.invalidate();
+        }
         if u.kind == KIND_BASE && side != u.side {
             self.agents[ui].commissioned = self.is_combatant(side);
             self.note_base_refresh(side, Some(u.id));
@@ -194,7 +198,7 @@ impl Battle {
             return self.nearby_ground_for(
                 (x, y),
                 &probe,
-                false,
+                None,
                 0,
                 self.tick.saturating_sub(1),
                 |_, cx, cy| {

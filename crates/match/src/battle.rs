@@ -5159,6 +5159,7 @@ impl BattleSession {
         // Validate the full request first. A rejected recipient must not lose
         // its script, boarding reservation, or current order to a mixed move.
         ids.retain(|&id| !battle.infantry_holds_ground(id));
+        let ids = battle.units_with_a_way(&ids, (x, y));
         if ids.is_empty() {
             return self.snapshot_shots(Vec::new(), Vec::new());
         }

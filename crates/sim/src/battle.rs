@@ -781,6 +781,8 @@ struct Agent {
     search: SearchTraits,
     /// Attack-move / guard / scatter route state (see [`maneuvers`]).
     pub(super) maneuver: maneuvers::Maneuver,
+    /// The latest move that the player ordered, and what closes its way.
+    way: ground_path::Way,
     /// Mind-control / engineer flags (see [`control`] / [`engineers`]).
     pub(super) special: Special,
     /// Active engineer capture target id, if any.
@@ -912,6 +914,7 @@ fn idle_agent() -> Agent {
         ground_handoff: false,
         search: SearchTraits::default(),
         maneuver: maneuvers::Maneuver::None,
+        way: ground_path::Way::default(),
         special: Special::default(),
         engineer_target: None,
         facility_ingress: None,
@@ -2149,6 +2152,7 @@ impl Battle {
         }
         self.stamp_rockets(&mut mix);
         self.stamp_detours(&mut mix);
+        self.stamp_allowances(&mut mix);
         if let Some(grid) = self.terrain_grid() {
             for piece in grid.objects() {
                 mix(piece.x as u32);
@@ -2201,8 +2205,50 @@ impl Battle {
         if self.order_ids.is_empty() {
             return false;
         }
+        let goals = self.group_goals((x, y));
+        if self.order_ids.is_empty() {
+            return false;
+        }
         self.cancel_boarding_for_orders();
         self.cancel_engineer_for_orders();
+        if goals.is_empty() {
+            self.send_group((x, y), (x, y), selection);
+            return true;
+        }
+        let admitted = core::mem::take(&mut self.order_ids);
+        for part in goals.chunk_by(|a, b| a.0 == b.0) {
+            self.order_ids.clear();
+            self.order_ids.extend(part.iter().map(|&(_, id)| id));
+            self.send_group(part[0].0, (x, y), selection);
+        }
+        self.order_ids = admitted;
+        true
+    }
+
+    /// Goals of the units in `order_ids`, ordered by goal and id, or nothing
+    /// if all of them go to the ordered cell. Units without a goal drop out.
+    fn group_goals(&mut self, goal: (i32, i32)) -> Vec<((i32, i32), u32)> {
+        let mut ids = core::mem::take(&mut self.order_ids);
+        let mut search = ground_path::GoalSearch::default();
+        let mut goals = Vec::with_capacity(ids.len());
+        ids.retain(|&id| {
+            let found = self
+                .index_of(id)
+                .and_then(|i| self.reachable_goal(i, goal, &mut search));
+            goals.extend(found.map(|cell| (cell, id)));
+            found.is_some()
+        });
+        self.order_ids = ids;
+        if goals.iter().all(|&(cell, _)| cell == goal) {
+            goals.clear();
+        }
+        goals.sort_unstable();
+        goals
+    }
+
+    /// Give slots around one goal to the units in `order_ids` and start them.
+    /// The player has named the cell `ordered`.
+    fn send_group(&mut self, (x, y): (i32, i32), ordered: (i32, i32), selection: Option<&[u32]>) {
         self.with_path_playable_gate(true, |b| {
             if !selection.is_some_and(|order| b.assign_formation(x, y, order)) {
                 b.assign_move_destinations(x, y);
@@ -2219,9 +2265,9 @@ impl Battle {
                 self.agents[i].retaliate = false;
                 self.agents[i].path_outside = false;
                 self.start_move_maneuver(i, selection.is_some());
+                self.mark_way(i, ordered);
             }
         }
-        true
     }
 
     /// Same ownership, weapon and target gates as an immediate player attack.
@@ -3105,7 +3151,11 @@ impl Battle {
                             coasting = true;
                         }
                         // Already inside minimum range: stop advancing (do not chase closer).
-                        if self.below_weapon_minimum(ui, ti, dist) {
+                        // The attack on an obstacle starts there and has to back off.
+                        if self.below_weapon_minimum(ui, ti, dist) && !self.breaches(ui) {
+                            continue;
+                        }
+                        if !guard && !braced && self.abandon_unreachable(ui, ti) {
                             continue;
                         }
                         let patrol = guard && self.is_area_watch(ui) && !braced;
@@ -3162,6 +3212,9 @@ impl Battle {
                 Order::Idle | Order::AreaUnload => None,
             };
             let Some((gx, gy)) = goal else {
+                if self.breaches(ui) {
+                    self.end_order(ui);
+                }
                 continue;
             };
             let ux = self.units[ui].x;
@@ -3211,6 +3264,7 @@ impl Battle {
                 Some(transport::BoardingStep::Enter { deck }) => Some(deck),
                 _ => None,
             };
+            self.ground_path.obstacle = None;
             let (stepped, entering) = self.with_path_playable_gate(restrict, |b| {
                 if let Some(transport::BoardingStep::Approach(x, y)) = board {
                     return (b.next_step_ungated(ux, uy, x, y, uid), false);
@@ -3399,13 +3453,32 @@ impl Battle {
                 if self.agents[ui].facility_ingress.is_some() {
                     continue;
                 }
+                if let Some(ti) = self.ground_path.obstacle.take() {
+                    self.attack_obstacle(ui, ti);
+                    continue;
+                }
+                let ordered = self.follows_order(ui);
+                let (open, closed) = self.with_path_playable_gate(restrict, |b| {
+                    let open = b.nearest_open_toward(gx, gy, uid);
+                    let closed = if ordered {
+                        b.closed_order(ui, open.unwrap_or((gx, gy)))
+                    } else {
+                        b.sealed_water_order(ui, gx, gy)
+                    };
+                    (open, closed)
+                });
+                if closed && ordered {
+                    self.end_order(ui);
+                    continue;
+                }
+                // The goal lies behind a structure. A place near it in a
+                // straight line is on the wrong side.
+                if ordered && self.waits_at_structure(ui) {
+                    continue;
+                }
                 // Unreachable / blocked: settle near the order cell; keep far Move
                 // and all Attack/Guard for retry. Temporary far blocks must not drop orders.
-                let on_open = self.with_path_playable_gate(restrict, |b| {
-                    b.sealed_water_order(ui, gx, gy)
-                        || b.nearest_open_toward(gx, gy, uid)
-                            .is_some_and(|(ox, oy)| ox == ux && oy == uy)
-                });
+                let on_open = closed || open == Some((ux, uy));
                 let dist = chebyshev(ux, uy, gx, gy);
                 let driving = self.is_ground_drive(ui);
                 if driving && self.wait_for_friendly_traffic(ui, gx, gy) {
@@ -3958,7 +4031,8 @@ impl Battle {
         let high_goal = self
             .cell_index(x, y)
             .is_some_and(|cell| self.high_deck_at(cell));
-        for (n, &id) in self.order_ids.iter().enumerate() {
+        for n in 0..self.order_ids.len() {
+            let id = self.order_ids[n];
             let ui = self.index_of(id);
             let mode = ui
                 .map(|i| {
@@ -3983,6 +4057,7 @@ impl Battle {
                     .move_surface_at(x, y, mode, mover)
                     .is_some_and(|(_, deck)| deck);
             let hover = mover.is_some_and(|(ui, _)| self.is_hovercraft(ui));
+            let zone = mover.and_then(|(ui, _)| self.goal_zone(ui, (x, y)));
             let slot = match mode {
                 MOBILITY_FLY => 6 * PROFILES,
                 _ if hover => 5 * PROFILES + profile,
@@ -3998,6 +4073,9 @@ impl Battle {
                     return false;
                 };
                 upper = deck && self.high_deck_at(i);
+                if zone.is_some_and(|zone| !self.slot_in_zone((cx, cy), deck, zone)) {
+                    return false;
+                }
                 // Keep the group on the clicked level. Adjacent land at a
                 // bridge entrance can still take a slot beside the deck.
                 if hover

@@ -81,7 +81,7 @@ impl Battle {
         let mut mover = self.ground_mover_at(0, MOBILITY_LAND, None);
         mover.speed = speed;
         let frame = self.tick.saturating_sub(1);
-        self.nearby_ground_for(target, &mover, false, 0, frame, |cell, x, y| {
+        self.nearby_ground_for(target, &mover, None, 0, frame, |cell, x, y| {
             let connected = || {
                 let (Some(zone), Some(grid)) = (origin, self.terrain_grid()) else {
                     return true;
@@ -104,35 +104,44 @@ impl Battle {
     ) -> Option<(i32, i32)> {
         let u = &self.units[ui];
         let mover = self.ground_mover_facts(u.id, self.agents[ui].mobility);
+        let level = match landing {
+            Some(_) => None,
+            None => Some(self.ground_level(u.x, u.y)?),
+        };
         self.nearby_ground_for(
             landing.unwrap_or((u.x, u.y)),
             &mover,
-            landing.is_none(),
+            level,
             1,
             frame,
             |_, x, y| surface(x, y),
         )
     }
 
+    /// Level of the ground of a cell, below any bridge.
+    pub(super) fn ground_level(&self, x: i32, y: i32) -> Option<u16> {
+        match self.terrain_grid() {
+            Some(grid) => grid.get(x, y).map(|cell| cell.height(false)),
+            None => {
+                let cell = self.cell_index(x, y)?;
+                Some(self.ground_levels.get(cell).map_or(0, |&z| z.into()))
+            }
+        }
+    }
+
     /// A pending placement has movement facts but no live unit or occupied slot.
+    /// With a `level`, cells two or more levels away from it are left out.
     pub(in crate::battle) fn nearby_ground_for(
         &self,
         (x, y): (i32, i32),
         mover: &super::MoverFacts,
-        check_height: bool,
+        level: Option<u16>,
         first_ring: i32,
         frame: u32,
         surface: impl Fn(usize, i32, i32) -> Option<bool>,
     ) -> Option<(i32, i32)> {
+        self.cell_index(x, y)?;
         let grid = self.terrain_grid();
-        let level = match grid {
-            Some(grid) => grid.get(x, y)?.z,
-            None => self
-                .ground_levels
-                .get(self.cell_index(x, y)?)
-                .copied()
-                .unwrap_or(0),
-        };
         // The nearby-cell search chooses from the first ring with visible
         // ground. Its 24 slots and 32 rings are specific to this search.
         // Keep indirect candidates in the tail until a direct one is found.
@@ -155,18 +164,15 @@ impl Battle {
                     let Some(tile) = grid.get(tx, ty) else {
                         continue;
                     };
-                    if check_height
-                        && u16::from(level).abs_diff(tile.height(tile.is_high_bridge())) >= 2
-                    {
+                    let z = tile.height(tile.is_high_bridge());
+                    if level.is_some_and(|level| level.abs_diff(z) >= 2) {
                         continue;
                     }
                     Some((grid, tile.z))
                 } else {
-                    if check_height
-                        && self
-                            .ground_levels
-                            .get(cell)
-                            .is_some_and(|&h| level.abs_diff(h) >= 2)
+                    if let Some(level) = level
+                        && let Some(&z) = self.ground_levels.get(cell)
+                        && level.abs_diff(z.into()) >= 2
                     {
                         continue;
                     }

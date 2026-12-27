@@ -37,6 +37,9 @@ mod detour;
 mod edit;
 pub use edit::{CellEdit, TerrainEdit};
 mod idle;
+mod reach;
+use reach::Contact;
+pub(super) use reach::{GoalSearch, Way};
 mod regions;
 mod smoothing;
 use super::Order;
@@ -73,8 +76,17 @@ pub(super) struct MoverFacts {
     facility: u32,
     /// Require the upper node at the destination only, never on intermediate edges.
     deck_goal: bool,
-    /// Explicit ship navigation must have a connected destination.
-    ship_goal: bool,
+    /// The destination must be connected. An order already names a cell that
+    /// the unit can reach, unless structures of its allies close the way.
+    strict_goal: bool,
+    /// One-based index of a unit that may cross hostile structures.
+    breach: u32,
+    /// One-based index of the only structure that it may cross, or any.
+    through: u32,
+    /// Plan as if no unit stood on the way. Traffic moves on.
+    lone: bool,
+    /// Highest cost of a route.
+    limit: u32,
 }
 
 /// N,E,S,W then NE,SE,SW,NW. The one-based rank is the direction bias.
@@ -115,6 +127,11 @@ pub(super) struct Scratch {
     /// Per-speed-class island planes (Foot / Amphibious / … share no single buffer).
     islands: IslandBank,
     regions: regions::SurfaceRegions,
+    /// Structure that the latest search wants to cross with its next step.
+    pub(super) obstacle: Option<usize>,
+    /// Last node and cost of the latest complete route. A clear line has the
+    /// least possible cost and no nodes.
+    route: Option<(usize, u32)>,
     /// Deck flag of the last successful [`Battle::ground_step`] arrival.
     last_arrive_bridge: bool,
     /// Second cell of a legal ground bend from the latest search, if any.
@@ -211,6 +228,11 @@ impl Open {
         Self(Reverse(
             (u128::from(f) << 64) | (u128::from(g) << 32) | u128::from(cell),
         ))
+    }
+
+    /// Least cost of a route through this node.
+    fn total(self) -> u32 {
+        (self.0.0 >> 64) as u32
     }
 
     fn cost_and_node(self) -> (u32, usize) {
@@ -614,6 +636,82 @@ impl Battle {
         id: u32,
         facility: u32,
     ) -> Option<(i32, i32)> {
+        self.ground_path.obstacle = None;
+        let ui = self.index_of(id);
+        let breaker = ui.filter(|&ui| facility == 0 && self.may_breach(ui));
+        if let Some(ui) = breaker
+            && let Some(contact) = self.known_obstacle(ui)
+            && let Some(step) = self.queue_step(ui, contact, start, goal)
+        {
+            return step;
+        }
+        self.ground_path.route = None;
+        let mover = match ui {
+            Some(ui) => self.ground_mover_at(id, self.agents[ui].mobility, Some(ui)),
+            None => self.ground_mover_at(id, MOBILITY_LAND, None),
+        };
+        let step = self.ground_route_search(start, goal, MoverFacts { facility, ..mover });
+        if let Some(ui) = breaker
+            && !self.goes_around(ui, start, goal)
+            && let Some(contact) = self.find_obstacle(ui, start, goal, step.is_some())
+        {
+            return self.queue_step(ui, contact, start, goal).flatten();
+        }
+        step
+    }
+
+    /// The next step towards a structure that the unit has to destroy. The
+    /// structure itself is no step.
+    fn breach_step(
+        &mut self,
+        ui: usize,
+        contact: Contact,
+        start: (i32, i32),
+    ) -> Option<(i32, i32)> {
+        let mover = MoverFacts {
+            through: self.index_of(contact.id)? as u32 + 1,
+            limit: contact.limit(),
+            ..self.route_mover(ui)
+        };
+        self.ground_path.route = None;
+        let step = self.ground_route_search(start, contact.cell, mover)?;
+        if let Some((_, cost)) = self.ground_path.route {
+            self.approach_contact(ui, cost);
+        }
+        if !self.last_path_on_bridge() {
+            let cell = self.cell_index(step.0, step.1)?;
+            self.ground_path.obstacle = self.obstacle_at(cell, &mover);
+        }
+        self.ground_path.obstacle.is_none().then_some(step)
+    }
+
+    /// Facts for the route of an order, which may lead through structures.
+    fn route_mover(&self, ui: usize) -> MoverFacts {
+        let mover = self.ground_mover_at(self.units[ui].id, self.agents[ui].mobility, Some(ui));
+        let breach = if self.may_breach(ui) {
+            ui as u32 + 1
+        } else {
+            0
+        };
+        MoverFacts { breach, ..mover }
+    }
+
+    /// A hovercraft that is sent to a high bridge has to arrive on the road.
+    fn needs_deck(&self, ui: usize, goal: (i32, i32)) -> bool {
+        self.is_hovercraft(ui)
+            && !self.agents[ui].path_outside
+            && self
+                .cell_index(goal.0, goal.1)
+                .is_some_and(|cell| self.high_deck_at(cell))
+    }
+
+    fn ground_route_search(
+        &mut self,
+        start: (i32, i32),
+        goal: (i32, i32),
+        mut mover: MoverFacts,
+    ) -> Option<(i32, i32)> {
+        let (id, facility) = (mover.id, mover.facility);
         self.ground_path.following = None;
         self.ground_path.next_floor = None;
         let ui = self.index_of(id);
@@ -628,8 +726,6 @@ impl Battle {
             // Fly keeps the legacy 4-neighbour branch; this helper is ground-only.
             return None;
         }
-        let mut mover = self.ground_mover_at(id, mode, ui);
-        mover.facility = facility;
         let dual = self.ground_path.terrain.is_some();
         // One fact generation per ground_step: neighbour standability / land speed
         // fill once per cell/deck; never carried into the next search.
@@ -665,11 +761,7 @@ impl Battle {
             let goal_bridge = self
                 .move_surface(goal.0, goal.1, mode, Some(id))
                 .is_some_and(|(_, deck)| deck);
-            mover.deck_goal = best_effort
-                && ui.is_some_and(|i| self.is_hovercraft(i) && !self.agents[i].path_outside)
-                && self
-                    .cell_index(goal.0, goal.1)
-                    .is_some_and(|cell| self.high_deck_at(cell));
+            mover.deck_goal = best_effort && ui.is_some_and(|i| self.needs_deck(i, goal));
             if mover.deck_goal && !goal_bridge {
                 return None;
             }
@@ -696,9 +788,11 @@ impl Battle {
                     island_sealed = true;
                 }
             }
+            mover.strict_goal |= !island_sealed && ui.is_some_and(|ui| self.follows_order(ui));
         }
         if let Some((step, on_bridge)) = self.ground_clear_line(start, goal, &mover) {
             self.ground_path.last_arrive_bridge = on_bridge;
+            self.ground_path.route = Some((0, 0));
             return Some(step);
         }
         if island_sealed {
@@ -759,7 +853,11 @@ impl Battle {
             sub,
             facility: 0,
             deck_goal: false,
-            ship_goal: mode == MOBILITY_WATER
+            breach: 0,
+            through: 0,
+            lone: false,
+            limit: u32::MAX,
+            strict_goal: mode == MOBILITY_WATER
                 && ui.is_some_and(|i| {
                     !self.agents[i].path_outside
                         && matches!(self.agents[i].order, Order::Move { .. })
@@ -885,7 +983,7 @@ impl Battle {
         mover: &MoverFacts,
     ) -> Option<((i32, i32), bool)> {
         let start_i = self.cell_index(start.0, start.1)?;
-        if mover.ship_goal {
+        if mover.strict_goal {
             self.label_surface(start_i, mover);
             if self.no_surface_progress(start_i, self.cell_index(goal.0, goal.1)?, mover, false) {
                 return None;
@@ -906,7 +1004,7 @@ impl Battle {
                 continue;
             };
             let h = remaining_cost((nx, ny), goal);
-            if h >= h0 {
+            if h >= h0 || self.obstacle_at(ni, mover).is_some() {
                 continue;
             }
             let better = match best {
@@ -1170,6 +1268,9 @@ impl Battle {
         let mut expanded = 0usize;
 
         while let Some(open) = self.ground_path.heap.pop() {
+            if open.total() > mover.limit {
+                break;
+            }
             let (g, cur) = open.cost_and_node();
             if g != self.ground_path.g[cur] {
                 continue;
@@ -1304,19 +1405,24 @@ impl Battle {
             // terrain graph before considering a best-effort destination.
             return self.ground_astar_step(start, goal, mover, best_effort, None);
         }
-        if !found {
+        if found {
+            self.ground_path.route = Some((found_node, self.ground_path.g[found_node]));
+        } else {
             self.label_surface(start_i, mover);
-            if mover.ship_goal && self.no_surface_progress(start_i, goal_i, mover, false) {
+            if mover.strict_goal && self.no_surface_progress(start_i, goal_i, mover, false) {
                 return None;
             }
         }
         let end_node = if found {
             found_node
         } else if best_effort && best_node != start_node {
-            best_node
+            self.end_before_obstacle(best_node, dual, mover)
         } else {
             return None;
         };
+        if end_node == start_node {
+            return None;
+        }
         // Skip cheap, direct, partial and multi-deck routes. Both thresholds
         // are admission policy only: they never truncate a running search.
         if dual
@@ -1324,6 +1430,7 @@ impl Battle {
             && best_effort
             && !start_bridge
             && mover.facility == 0
+            && !mover.lone
             && !mover.infantry
             && expanded >= detour::MIN_EXPANDED
             && self.ground_path.g[end_node] > h0.saturating_add(detour::MIN_EXTRA_COST)
@@ -1376,6 +1483,29 @@ impl Battle {
             }
         }
         Some(first)
+    }
+
+    /// A route that does not lead to its goal is no reason to cross a
+    /// structure. Cut it at the last cell before the first one.
+    fn end_before_obstacle(&self, mut end: usize, dual: bool, mover: &MoverFacts) -> usize {
+        if mover.breach == 0 {
+            return end;
+        }
+        let parents = if dual {
+            &self.ground_path.parent
+        } else {
+            &self.bfs_parent
+        };
+        let mut node = end as i32;
+        while node >= 0 && parents[node as usize] >= 0 {
+            let at = node as usize;
+            let (cell, deck) = if dual { unpack_deck(at) } else { (at, false) };
+            if !deck && self.obstacle_at(cell, mover).is_some() {
+                end = parents[at] as usize;
+            }
+            node = parents[at];
+        }
+        end
     }
 
     /// The same wall and bend rules apply to searched and retained edges.
@@ -1444,7 +1574,8 @@ impl Battle {
             )
         });
         let frame = self.tick.saturating_sub(1);
-        self.nearby_ground_for(anchor, &wheel, true, 1, frame, |cell, x, y| {
+        let level = self.ground_level(anchor.0, anchor.1);
+        self.nearby_ground_for(anchor, &wheel, level, 1, frame, |cell, x, y| {
             // A drive-through bib is still part of a building at placement.
             if self.apron_cells.contains_key(&cell) {
                 return None;
@@ -1693,6 +1824,17 @@ impl Battle {
     fn ground_cell_probe(
         &self,
         cell: usize,
+        at: (i32, i32),
+        on_bridge: bool,
+        mover: &MoverFacts,
+    ) -> (bool, u16) {
+        let facts = self.ground_cell_facts(cell, at, on_bridge, mover);
+        self.open_or_breach(cell, on_bridge, mover, facts)
+    }
+
+    fn ground_cell_facts(
+        &self,
+        cell: usize,
         (x, y): (i32, i32),
         on_bridge: bool,
         mover: &MoverFacts,
@@ -1723,6 +1865,16 @@ impl Battle {
             if speed == 0 {
                 return (false, 0);
             }
+        }
+        if mover.lone && !self.fixed_mark(cell, on_bridge, mover) {
+            let spot = !mover.infantry
+                || on_bridge
+                || self.terrain_object_mask(x, y).is_none_or(|mask| {
+                    crate::map::INFANTRY_SUB_CELLS
+                        .into_iter()
+                        .any(|sub| !crate::map::OccupationBits::test(sub, mask))
+                });
+            return (spot, speed);
         }
         // Optional TileMap deck marks (high bridge upper vs lower).
         if self.ground_path.tiles.width() > 0

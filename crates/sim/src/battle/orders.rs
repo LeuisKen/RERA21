@@ -249,6 +249,15 @@ impl Battle {
                     .is_some_and(|ui| self.position_allows_attack(ui, ti))
             });
         }
+        if !spec.queued
+            && matches!(
+                spec.kind,
+                OrderKind::Move | OrderKind::ForceMove | OrderKind::AttackMove
+            )
+            && let OrderFocus::Cell { x, y } = spec.focus
+        {
+            selected = self.units_with_a_way(&selected, (x, y));
+        }
         if !(spec.queued && spec.kind == OrderKind::Move) {
             selected.sort_unstable();
             selected.dedup();
@@ -1251,7 +1260,7 @@ impl Battle {
             self.move_to(&[id], x, y);
             if let Some(i) = self.index_of(id) {
                 // Approach the post with attack-move before starting the watch.
-                if matches!(self.agents[i].order, Order::Move { .. }) {
+                if let Order::Move { x, y } = self.agents[i].order {
                     self.agents[i].maneuver = Maneuver::Advance { x, y };
                 }
                 // Anchor the watch where the unit actually stops.

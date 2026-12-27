@@ -1,9 +1,11 @@
 //! Static connectivity of the movement masks, independent of local traffic.
 //! The surface graph is a superset of legal paths. It merges both bridge
-//! floors and permits diagonals. Naval movement respects fixed foundations.
-//! Slopes and transient units are ignored on every plane.
+//! floors and permits diagonals. Foundations are walls unless a vehicle can
+//! drive over a part of them. Slopes and transient units are ignored.
 //! Only a separation, never membership, proves anything about a live route.
-use super::{Battle, MOBILITY_AMPHIBIOUS, MOBILITY_WATER, MoverFacts, NEIGH8, SpeedClass};
+use super::{
+    Battle, MOBILITY_AMPHIBIOUS, MOBILITY_FLY, MOBILITY_WATER, MoverFacts, NEIGH8, SpeedClass,
+};
 use alloc::vec::Vec;
 
 #[derive(Clone, Copy)]
@@ -14,8 +16,19 @@ struct Bounds {
     bottom: i32,
 }
 
+/// Movers that share a plane. Every structure is a wall in the plane without
+/// an owner. An armed unit under orders breaks through hostile structures, so
+/// its plane belongs to one owner.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct PlaneKey {
+    gate: bool,
+    class: u8,
+    breach: Option<(u8, Option<u32>)>,
+}
+
 #[derive(Default)]
 struct Plane {
+    key: PlaneKey,
     wall_revision: u64,
     labels: Vec<u32>,
     bounds: Vec<Bounds>,
@@ -25,32 +38,54 @@ struct Plane {
 pub(super) struct SurfaceRegions {
     // Land, amphibious, naval and beach-capable naval. Scripts can bypass
     // the playable mask; their searches must not reuse restricted labels.
-    planes: [[Plane; 4]; 2],
+    planes: Vec<Plane>,
 }
 
 impl SurfaceRegions {
     pub(super) fn clear(&mut self) {
-        for plane in self.planes.iter_mut().flatten() {
+        for plane in &mut self.planes {
             plane.labels.clear();
             plane.bounds.clear();
         }
     }
+
+    fn slot(&mut self, key: PlaneKey) -> usize {
+        let known = self.planes.iter().position(|plane| plane.key == key);
+        known.unwrap_or_else(|| {
+            self.planes.push(Plane {
+                key,
+                ..Plane::default()
+            });
+            self.planes.len() - 1
+        })
+    }
 }
 
 impl Battle {
-    fn surface_class(mover: &MoverFacts) -> usize {
-        match mover.mode {
+    fn surface_plane(&mut self, mover: &MoverFacts) -> usize {
+        let class = match mover.mode {
             MOBILITY_WATER if mover.speed == SpeedClass::FloatBeach => 3,
             MOBILITY_WATER => 2,
             MOBILITY_AMPHIBIOUS => 1,
             _ => 0,
-        }
+        };
+        let owner = mover.breach.checked_sub(1);
+        let breach = owner.map(|ui| {
+            let ui = ui as usize;
+            (self.units[ui].side, self.controlling_house(ui))
+        });
+        self.ground_path.regions.slot(PlaneKey {
+            gate: self.path_playable_gate,
+            class,
+            breach,
+        })
     }
 
     fn potential_surface(&self, cell: usize, mover: &MoverFacts) -> bool {
-        if mover.mode == MOBILITY_WATER
-            && let Some(index) = self.layer_mark(cell, MOBILITY_WATER).checked_sub(1)
+        if let Some(index) = self.layer_mark(cell, mover.mode).checked_sub(1)
             && self.units[index as usize].kind == crate::battle::KIND_BASE
+            && !self.has_driveway(index as usize)
+            && self.obstacle_at(cell, &mover.any_breach()).is_none()
         {
             return false;
         }
@@ -91,6 +126,22 @@ impl Battle {
         self.no_surface_progress(start, goal, &mover, false)
     }
 
+    /// An order of the player ends when structures close every way to its
+    /// cell. The unit does not drive up to them. Prove the separation without
+    /// treating other units as walls.
+    pub(in crate::battle) fn closed_order(&mut self, ui: usize, (x, y): (i32, i32)) -> bool {
+        let u = self.units[ui];
+        if self.agents[ui].mobility == MOBILITY_FLY || self.agents[ui].path_outside {
+            return false;
+        }
+        let (Some(start), Some(goal)) = (self.cell_index(u.x, u.y), self.cell_index(x, y)) else {
+            return false;
+        };
+        let mover = self.route_mover(ui);
+        (mover.strict_goal || self.goal_zone(ui, (x, y)).is_some())
+            && self.no_surface_progress(start, goal, &mover, false)
+    }
+
     /// Strict orders require the target itself. Move can settle at any
     /// strictly nearer node, so test the intersection of that open disk
     /// with this region. Live occupancy is deliberately never cached.
@@ -101,12 +152,9 @@ impl Battle {
         mover: &MoverFacts,
         best_effort: bool,
     ) -> bool {
-        let gate = self.path_playable_gate as usize;
-        let class = Self::surface_class(mover);
-        let plane = &self.ground_path.regions.planes[gate][class];
-        if mover.mode == MOBILITY_WATER
-            && (mover.facility != 0 || plane.wall_revision != self.flow.wall_revision)
-        {
+        let slot = self.surface_plane(mover);
+        let plane = &self.ground_path.regions.planes[slot];
+        if mover.facility != 0 || plane.wall_revision != self.flow.wall_revision {
             return false;
         }
         let labels = &plane.labels;
@@ -114,7 +162,7 @@ impl Battle {
         if labels.is_empty() || labels[start] == 0 || labels[start] == labels[goal] {
             return false;
         }
-        if !best_effort || mover.ship_goal {
+        if !best_effort || mover.strict_goal {
             return true;
         }
         let region = labels[start];
@@ -139,7 +187,7 @@ impl Battle {
             let right = bounds.right.min(gx.saturating_add(dx));
             for x in left..=right {
                 let cell = y as usize * self.width as usize + x as usize;
-                if self.ground_path.regions.planes[gate][class].labels[cell] != region
+                if self.ground_path.regions.planes[slot].labels[cell] != region
                     || !self.ground_goal_standable(cell, mover)
                 {
                     continue;
@@ -167,10 +215,9 @@ impl Battle {
     /// Pay for a plane only after a failed search. Each connected
     /// component is visited once between terrain edits, shared by all movers.
     pub(super) fn label_surface(&mut self, start: usize, mover: &MoverFacts) {
-        let gate = self.path_playable_gate as usize;
-        let class = Self::surface_class(mover);
-        let plane = &mut self.ground_path.regions.planes[gate][class];
-        if mover.mode == MOBILITY_WATER && plane.wall_revision != self.flow.wall_revision {
+        let slot = self.surface_plane(mover);
+        let plane = &mut self.ground_path.regions.planes[slot];
+        if plane.wall_revision != self.flow.wall_revision {
             plane.labels.clear();
             plane.bounds.clear();
             plane.wall_revision = self.flow.wall_revision;
@@ -180,7 +227,7 @@ impl Battle {
         {
             return;
         }
-        let mut plane = core::mem::take(&mut self.ground_path.regions.planes[gate][class]);
+        let mut plane = core::mem::take(&mut self.ground_path.regions.planes[slot]);
         let labels = &mut plane.labels;
         labels.resize(self.cell_count(), 0);
         let label = plane.bounds.len() as u32 + 1;
@@ -211,7 +258,7 @@ impl Battle {
             }
         }
         plane.bounds.push(area);
-        self.ground_path.regions.planes[gate][class] = plane;
+        self.ground_path.regions.planes[slot] = plane;
     }
 }
 
@@ -336,7 +383,7 @@ mod tests {
         b.agents[0].order = Order::Move { x: 17, y: 32 };
         let step = |b: &mut Battle| b.ground_step((15, 30), (17, 32), 1);
         assert_eq!(step(&mut b), None);
-        let mover = b.ground_mover_facts(1, MOBILITY_LAND);
+        let mover = b.route_mover(0);
         assert!(b.no_surface_progress(30 * 64 + 15, 32 * 64 + 17, &mover, true));
         b.units[1].hp = 0;
         b.rebuild_occupancy();
