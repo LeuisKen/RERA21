@@ -123,7 +123,10 @@ pub struct VeteranState {
     pub level: VeteranLevel,
     /// Normalized progress, including the earned ranks. The cost can
     /// change when deploying, while the fraction of a rank must survive.
-    progress: u64,
+    progress: i64,
+    /// An explicit placement or reinforcement rank overrides country bonuses
+    /// even when a later roster refresh re-applies the type profile.
+    pub(super) authored: bool,
     /// Whole-credit projections for observers, never used as the rank clock.
     pub xp: u32,
     pub thresh: u32,
@@ -204,23 +207,35 @@ impl VeteranState {
         }
     }
 
-    /// The authored percentage is a starting bonus, not an earned rank.
+    /// Set the exact scenario rank before binding passives. Team level zero
+    /// starts a quarter rank below an ordinary rookie.
+    pub(super) fn place(&mut self, percent: i32, rules: &VeteranRules) {
+        self.authored = true;
+        self.store(
+            (i128::from(percent.clamp(-25, 200)) * i128::from(ONE) / 100) as i64,
+            rules,
+        );
+        self.announced = self.level;
+    }
+
+    /// A factory bonus can raise an existing starting rank.
     pub(super) fn seed(&mut self, percent: u32, rules: &VeteranRules) {
-        let requested = (u128::from(percent.min(200)) * u128::from(ONE)) / 100;
-        self.store(self.progress.max(requested as u64), rules);
+        let requested = (i128::from(percent.min(200)) * i128::from(ONE)) / 100;
+        self.store(self.progress.max(requested as i64), rules);
         self.announced = self.level;
     }
 
     fn banked_credits(&self) -> u32 {
-        let fraction = self.progress % ONE;
-        let scaled = u128::from(fraction) * u128::from(self.thresh);
-        ((scaled + u128::from(ONE / 2)) / u128::from(ONE)) as u32
+        let fraction = self.progress.max(0) % ONE;
+        let scaled = i128::from(fraction) * i128::from(self.thresh);
+        ((scaled + i128::from(ONE / 2)) / i128::from(ONE)) as u32
     }
 
-    fn store(&mut self, raw: u64, rules: &VeteranRules) -> u8 {
+    fn store(&mut self, raw: i64, rules: &VeteranRules) -> u8 {
         let before = self.level.as_u8();
-        let cap = u64::from(rules.cap.min(2)) * ONE;
-        self.progress = rounded_progress(raw.min(cap));
+        let cap = i64::from(rules.cap.min(2)) * ONE;
+        let raw = raw.min(cap);
+        self.progress = raw.signum() * rounded_progress(raw.unsigned_abs()) as i64;
         self.level = VeteranLevel::from_u8((self.progress / ONE) as u8);
         self.xp = self.banked_credits();
         self.level.as_u8().saturating_sub(before)
@@ -229,7 +244,7 @@ impl VeteranState {
 
 // Two whole ranks fit in this fixed-point accumulator. Snap each positive
 // sample to 24 significant bits, resolving halfway results to an even digit.
-const ONE: u64 = 1 << 62;
+const ONE: i64 = 1 << 61;
 fn rounded_progress(raw: u64) -> u64 {
     let discard = (u64::BITS - raw.leading_zeros()).saturating_sub(24);
     if discard == 0 {
@@ -273,10 +288,11 @@ pub fn gain_xp(
     {
         return 0;
     }
-    let divisor = u128::from(cost) * rules.ratio.0 as u128;
-    let increment = (u128::from(amount) * (VeteranRate::SCALE as u128) * u128::from(ONE)) / divisor;
-    let next = u128::from(state.progress) + increment;
-    state.store(next.min(u128::from(2 * ONE)) as u64, rules)
+    let divisor = i128::from(cost) * i128::from(rules.ratio.0);
+    let increment =
+        (i128::from(amount) * i128::from(VeteranRate::SCALE) * i128::from(ONE)) / divisor;
+    let next = i128::from(state.progress) + increment;
+    state.store(next.min(i128::from(2 * ONE)) as i64, rules)
 }
 
 /// Promote by whole ranks while preserving any fractional credit.
@@ -285,13 +301,13 @@ pub fn promote(state: &mut VeteranState, steps: u8, rules: &VeteranRules) -> u8 
         return 0;
     }
     state.store(
-        state.progress.saturating_add(u64::from(steps.min(2)) * ONE),
+        state.progress.saturating_add(i64::from(steps.min(2)) * ONE),
         rules,
     )
 }
 
 pub fn set_level(state: &mut VeteranState, level: VeteranLevel, rules: &VeteranRules) {
-    state.store(u64::from(level.as_u8()) * ONE, rules);
+    state.store(i64::from(level.as_u8()) * ONE, rules);
     state.announced = state.level;
 }
 
@@ -360,6 +376,17 @@ mod tests {
         }
         assert_eq!(s.level, VeteranLevel::Elite);
         assert_eq!(gain_xp(&mut s, u32::MAX, 100, false, &rules), 0);
+    }
+
+    #[test]
+    fn untrained_reinforcement_needs_an_extra_quarter_rank() {
+        let rules = VeteranRules::default();
+        let mut s = VeteranState::default();
+        s.place(-25, &rules);
+        s.bind(100, true, 0, 0, &rules);
+        assert_eq!(s.xp, 0);
+        assert_eq!(gain_xp(&mut s, 300, 100, false, &rules), 0);
+        assert_eq!(gain_xp(&mut s, 75, 100, false, &rules), 1);
     }
 
     #[test]

@@ -6,7 +6,7 @@ use super::{Arrival, Mission, TaskEntry, TeamDef, normalize};
 pub struct AirInsertion {
     pub team: String,
     pub origin: Option<(i32, i32)>,
-    pub veteran_percent: u32,
+    pub veteran_percent: Option<i32>,
     pub remaining: Vec<(String, u16)>,
     generation: u64,
 }
@@ -36,6 +36,7 @@ impl Mission {
             count: first.count,
             heading: 0,
             group: 0,
+            veteran_percent: team.veteran_percent,
             airlift: Some(Box::new(AirInsertion {
                 team: normalize(team_id),
                 origin,
@@ -160,7 +161,7 @@ mod tests {
         let lift = order.airlift.as_ref().unwrap();
         assert_eq!(lift.origin, Some((14, 5)));
         assert_eq!(lift.remaining, vec![("Car".to_owned(), 1)]);
-        assert_eq!(lift.veteran_percent, 200);
+        assert_eq!(lift.veteran_percent, Some(200));
         let group = mission.start_air_team(lift, order.side);
         assert!(mission.scripted.group_alive(group));
         mission.cancel_air_team("alpha");

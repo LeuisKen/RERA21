@@ -1431,6 +1431,52 @@ fn unknown_type_keeps_legacy_hp_without_metadata() {
 }
 
 #[test]
+fn team_veterancy_overrides_only_new_reinforcements() {
+    for (action, level, expected) in [
+        (7, 3, 2),
+        (80, 2, 1),
+        (107, 3, 2),
+        (7, 0, 0),
+        (7, 1, 1),
+        (7, 4, 1),
+    ] {
+        let mut session = BattleSession::new();
+        let mut body = start_body();
+        body["campaign"] = json!(true);
+        body["rules"] = rules_sections();
+        body["rules"]["Countries"] = json!([["0", "Greeks"], ["1", "Russians"]]);
+        body["rules"]["Russians"] = json!([["Side", "Nod"], ["VeteranInfantry", "E1"]]);
+        body["scenario"] = scenario_timer_sections();
+        body["scenario"]["team1"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(["VeteranLevel", level.to_string()]));
+        body["scenario"]["Actions"] = json!([["trig1", format!("1,{action},0,team1,0,0,0,0,A")]]);
+        body["types"] = json!({"1":"E1","2":"E1"});
+        body["owners"] = json!({"1":"Greece","2":"Soviets"});
+        body["units"] = json!([
+            {"id":1,"side":0,"kind":0,"x":1,"y":1,"hp":100},
+            {"id":2,"side":1,"kind":0,"x":6,"y":5,"hp":100}
+        ]);
+        body["mapVeterancy"] = json!([[2, 0]]);
+        assert!(matches!(
+            handle(&mut session, &body),
+            BattleResponse::State { .. }
+        ));
+        for ticks in [8, 7] {
+            handle(&mut session, &json!({"op":"step","ticks":ticks}));
+        }
+        assert_eq!(session.battle.as_ref().unwrap().units().len(), 4);
+        assert_eq!(
+            [session.unit_rank(3), session.unit_rank(4)],
+            [expected; 2],
+            "action {action} level {level}"
+        );
+        assert_eq!(session.unit_rank(2), 0);
+    }
+}
+
+#[test]
 fn campaign_scenario_reinforces_on_timer_with_stable_ids() {
     let mut session = BattleSession::new();
     let mut body = start_body();
@@ -2641,6 +2687,7 @@ fn spawn_arrivals_limits_huge_count_skips_taken_ids_and_stops_when_full() {
             count: u16::MAX,
             heading: 0,
             group: 0,
+            veteran_percent: None,
             airlift: None,
         }],
     );

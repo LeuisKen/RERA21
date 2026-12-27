@@ -449,7 +449,7 @@ impl Flights {
                         if let Some(drop) = release(live, f, tick, centre) {
                             f.cargo.count -= 1;
                             if let Some(team) = self.teams.get_mut(&id) {
-                                team.released(drop.id, &mut f.cargo);
+                                team.released(live.battle, drop.id, &mut f.cargo);
                             }
                             self.descents.push(drop);
                             f.right = !f.right;

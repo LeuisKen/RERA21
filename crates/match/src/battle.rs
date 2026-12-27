@@ -3428,6 +3428,11 @@ impl BattleSession {
                 }
             }
         }
+        if rules.is_some() {
+            for &(id, percent) in &req.map_veterancy {
+                prepared.place_veterancy(id, percent.min(200) as i32);
+            }
+        }
         let mut session_bindings = bindings::SessionBindings::default();
         session_bindings.open_with_context(
             &mut prepared,
@@ -3503,9 +3508,6 @@ impl BattleSession {
                         prepared.seed_veterancy(unit.id, 100);
                     }
                 }
-            }
-            for &(id, percent) in &req.map_veterancy {
-                prepared.seed_veterancy(id, percent);
             }
         }
 
@@ -8651,6 +8653,9 @@ fn spawn_bound_arrivals(
             if !live.battle.reinforce_as(unit, mobility) {
                 // No free cell for this arrival; try later arrivals.
                 break;
+            }
+            if let Some(percent) = arrival.veteran_percent {
+                live.battle.place_veterancy(id, percent);
             }
             // Never overwrite an existing meta/id mapping.
             live.meta.entry(id).or_insert(meta);

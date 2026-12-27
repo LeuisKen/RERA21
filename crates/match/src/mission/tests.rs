@@ -321,6 +321,7 @@ fn scenario_timer_reinforces_via_action7_and_alpha_waypoint() {
             count: 3,
             heading: 0,
             group: 0,
+            veteran_percent: None,
             airlift: None,
         }
     );
