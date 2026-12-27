@@ -382,7 +382,7 @@ fn disk_segment_projects_its_own_world_endpoints_and_expires() {
     draw_one(&mut canvas, &terrain, camera, &bag.entries[0], 20);
     let red = |world| {
         let (x, y) = world_to_screen(camera, world);
-        canvas.pixels[(y as usize * canvas.w as usize + x as usize) * 4]
+        canvas.pixels[(y as usize * canvas.w + x as usize) * 4]
     };
     assert!(red(beam_world3_to_iso(256.0, 104.0, 256.0)) > 0);
     assert_eq!(red(beam_world3_to_iso(256.0, 0.0, 256.0)), 0);
