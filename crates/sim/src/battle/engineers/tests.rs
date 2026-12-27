@@ -200,6 +200,33 @@ fn scripted_visit(prepare: impl Fn(&mut Battle)) -> (bool, i32, Option<u32>) {
 }
 
 #[test]
+fn a_computer_ally_can_send_engineers_without_granting_player_control() {
+    for repair in [false, true] {
+        let mut b = guarded_engineer(9);
+        b.set_house_alliance(20, 10, true);
+        b.units[0].side = SIDE_ALLY;
+        b.assign_mission_house(1, 20);
+        b.units[1].side = if repair { SIDE_ALLY } else { SIDE_ENEMY };
+        b.assign_mission_house(2, if repair { 20 } else { 30 });
+        b.units[1].hp = 300;
+        assert!(!b.capture(1, 2));
+        assert!(!b.repair_building(1, 2));
+        assert!(b.script_engage_structure(SIDE_ALLY, &[1], 2));
+        for _ in 0..400 {
+            b.tick();
+            if b.index_of(1).is_none() {
+                break;
+            }
+        }
+        assert!(b.index_of(1).is_none());
+        let building = b.units[b.index_of(2).unwrap()];
+        assert_eq!(building.hp, if repair { 750 } else { 300 });
+        assert_eq!(building.side, SIDE_ALLY);
+        assert_eq!(b.mission_house(2), Some(20));
+    }
+}
+
+#[test]
 fn scripted_engineers_repair_friendly_and_civilian_buildings() {
     let full = 750;
     let own = |b: &mut Battle| {
