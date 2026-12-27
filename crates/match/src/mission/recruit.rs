@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use rera21_sim::battle::{Battle, KIND_BASE, RecruitMission};
+use rera21_sim::battle::{Battle, KIND_BASE};
 
 use super::Sections;
 use super::actions;
@@ -27,7 +27,6 @@ const ACT_DESTROY_TEAM: u32 = 5;
 const OTHER_GROUP_COST: u64 = 12_800;
 
 fn blocked_missions(map: &Sections, rules: Option<&Sections>) -> u32 {
-    use RecruitMission::*;
     let mut blocked = 0;
     for source in rules.into_iter().chain([map]) {
         for (name, entries) in source {
@@ -39,21 +38,10 @@ fn blocked_missions(map: &Sections, rules: Option<&Sections>) -> u32 {
             else {
                 continue;
             };
-            let Some((_, mission)) = [
-                ("Sleep", Sleep),
-                ("Hunt", Hunt),
-                ("Sticky", Sticky),
-                ("Area Guard", AreaGuard),
-                ("Guard", Guard),
-                ("Enter", Enter),
-                ("Move", Move),
-                ("Attack", Attack),
-                ("Unload", Unload),
-                ("Harvest", Harvest),
-                ("Capture", Capture),
-            ]
-            .into_iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name)) else {
+            let Some((_, mission)) = crate::rules::ai_plan::RECRUIT_MISSIONS
+                .into_iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            else {
                 continue;
             };
             let bit = 1 << (mission as u32);

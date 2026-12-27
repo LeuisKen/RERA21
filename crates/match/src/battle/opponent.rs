@@ -395,8 +395,8 @@ impl Opponent {
                 self.plan(live.battle, rules, live.meta, share);
             }
         }
-        if let Some(plan) = rules.ai_plan.as_ref() {
-            self.triggers.run_scripts(&mut ScriptContext {
+        if let Some(plan) = rules.ai_plan.as_ref()
+            && self.triggers.run_scripts(&mut ScriptContext {
                 b: live.battle,
                 rules,
                 programs: &plan.programs,
@@ -405,7 +405,9 @@ impl Opponent {
                 side: self.side,
                 enemy: self.threat.enemy(),
                 share,
-            });
+            })
+        {
+            self.refresh_recruit_needs();
         }
     }
 
@@ -1795,7 +1797,7 @@ impl Opponent {
         _meta: &HashMap<u32, UnitMeta>,
         _combat: u32,
     ) -> bool {
-        // Feed needs from the active AITrigger recruit only (no preset wave seed).
+        // Feed open slots from assembling teams and deployed teams with casualties.
         if self.squad.need_len() == 0 {
             self.refresh_recruit_needs();
         }

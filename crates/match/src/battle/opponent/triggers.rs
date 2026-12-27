@@ -357,7 +357,10 @@ impl TriggerEngine {
 
     /// Match the actual delivery once, regardless of the factory completion order.
     pub(super) fn accept_delivery(&mut self, type_id: &str, harvester: bool, id: u32) {
-        if harvester || self.assigned.iter().any(|&(unit, _)| unit == id) {
+        if harvester
+            || self.controller_team(id).is_some()
+            || self.assigned.iter().any(|&(unit, _)| unit == id)
+        {
             return;
         }
         if let Some(active) = self.active.as_mut() {
@@ -373,8 +376,21 @@ impl TriggerEngine {
                 return;
             }
         }
-        if let Some(wing) = &mut self.support {
-            wing.accept(type_id, id);
+        if self
+            .support
+            .as_mut()
+            .is_some_and(|wing| wing.accept(type_id, id))
+        {
+            return;
+        }
+        for team in &mut self.deployed {
+            if team
+                .route
+                .as_mut()
+                .is_some_and(|route| route.accept_replacement(type_id, id))
+            {
+                break;
+            }
         }
     }
 
@@ -821,6 +837,11 @@ impl TriggerEngine {
         }
         if let Some(wing) = &self.support {
             emit(&wing.force, wing.created_tick);
+        }
+        for team in &self.deployed {
+            if let Some(route) = &team.route {
+                route.emit_replacements(&mut emit);
+            }
         }
     }
 

@@ -4,6 +4,10 @@ use crate::rules::Sections;
 use rera21_sim::battle::{KIND_BASE, KIND_TANK, Unit};
 
 fn rules() -> Rules {
+    rules_for_refill("no")
+}
+
+fn rules_for_refill(flag: &str) -> Rules {
     let mut table = Sections::new();
     let mut put = |section: &str, entries: &[(&str, &str)]| {
         table.insert(
@@ -38,7 +42,14 @@ fn rules() -> Rules {
             ("3", "Branch"),
         ],
     );
-    put("Hit", &[("TaskForce", "Scouts"), ("Script", "Attack")]);
+    put(
+        "Hit",
+        &[
+            ("TaskForce", "Scouts"),
+            ("Script", "Attack"),
+            ("Reinforce", flag),
+        ],
+    );
     put(
         "Cover",
         &[
@@ -705,4 +716,96 @@ fn facility_handoff_detaches_only_the_accepted_member_and_finishes_in_world() {
         }
         assert!(!b.is_carried(6));
     }
+}
+
+#[test]
+fn skirmish_reinforcements_join_the_live_attack_without_borrowing_another_roster() {
+    for (flag, enabled) in [("yes", true), ("no", false)] {
+        let rules = rules_for_refill(flag);
+        let p = &rules.ai_plan.as_ref().unwrap().programs;
+        let (mut b, mut meta) = arena();
+        let mut powers = crate::battle::support::Support::default();
+        let share = StrategyShare::default();
+        let mut engine = TriggerEngine {
+            total_teams: 2,
+            ..Default::default()
+        };
+        engine.launch(p, 0, None, false, &mut vec![(5, 0), (6, 0)]);
+        engine.launch(p, 2, None, false, &mut vec![(7, 0)]);
+        let mut c = ScriptContext {
+            b: &mut b,
+            rules: &rules,
+            programs: p,
+            meta: &mut meta,
+            powers: &mut powers,
+            side: 4,
+            enemy: Some(0),
+            share: &share,
+        };
+        engine.run_scripts(&mut c);
+        engine.run_scripts(&mut c);
+        assert!(c.b.ai_team_attacking(4, 5, 2));
+        c.meta.get_mut(&7).unwrap().type_id = Some("Scout".into());
+        c.meta.get_mut(&8).unwrap().type_id = Some("Scout".into());
+        assert!(c.b.power_destroy(6, 0));
+        engine.run_scripts(&mut c);
+        assert_eq!(engine.controller_team(7), Some(2));
+        assert_eq!(engine.controller_team(8), enabled.then_some(0));
+        assert_eq!(c.b.ai_team_attacking(4, 8, 2), enabled);
+        assert!(c.b.ai_team_attacking(4, 5, 2));
+        let mut due = 0;
+        engine.emit_needs(&mut |n| due += n.count);
+        assert_eq!(due, 0);
+    }
+}
+
+#[test]
+fn depleted_skirmish_team_waits_and_reopens_one_factory_slot() {
+    let rules = rules_for_refill("yes");
+    let p = &rules.ai_plan.as_ref().unwrap().programs;
+    let (mut b, mut meta) = arena();
+    let mut powers = crate::battle::support::Support::default();
+    let share = StrategyShare::default();
+    let mut engine = TriggerEngine {
+        total_teams: 1,
+        ..Default::default()
+    };
+    engine.launch(p, 0, None, false, &mut vec![(5, 0), (6, 0)]);
+    let mut c = ScriptContext {
+        b: &mut b,
+        rules: &rules,
+        programs: p,
+        meta: &mut meta,
+        powers: &mut powers,
+        side: 4,
+        enemy: Some(0),
+        share: &share,
+    };
+    engine.run_scripts(&mut c);
+    engine.run_scripts(&mut c);
+    assert!(c.b.power_destroy(6, 0));
+    for _ in 0..3 {
+        engine.run_scripts(&mut c);
+        let mut due = 0;
+        engine.emit_needs(&mut |n| {
+            assert!(n.type_id().unwrap().eq_ignore_ascii_case("Scout"));
+            assert_eq!(n.cost, 300);
+            due += n.count;
+        });
+        assert_eq!(due, 1);
+        assert!(!c.b.ai_team_attacking(4, 5, 2));
+        assert_eq!(engine.deployed[0].route.as_ref().unwrap().pc, 2);
+    }
+    c.meta.get_mut(&8).unwrap().type_id = Some("Scout".into());
+    engine.accept_delivery("Scout", false, 8);
+    assert_eq!(engine.controller_team(8), Some(0));
+    engine.emit_needs(&mut |_| panic!("A reserved delivery must not be ordered twice"));
+    engine.run_scripts(&mut c);
+    assert!(c.b.ai_team_attacking(4, 5, 2) && c.b.ai_team_attacking(4, 8, 2));
+    engine.emit_needs(&mut |_| panic!("Filled team still requesting units"));
+    assert!(c.b.power_destroy(5, 0));
+    assert!(c.b.power_destroy(8, 0));
+    engine.run_scripts(&mut c);
+    assert_eq!(engine.total_team_count(), 0);
+    engine.emit_needs(&mut |_| panic!("Retired team still requesting units"));
 }
