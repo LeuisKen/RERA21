@@ -81,6 +81,13 @@ struct WeaponDef {
     line_multiplier: u32,
 }
 
+impl WeaponDef {
+    fn requires_power(&self, one_time: bool) -> bool {
+        // A gifted payload falls directly, independently of a powered silo.
+        self.is_powered && !(one_time && self.kind == PowerKind::MultiMissile)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Charge {
     /// The mission house that owns the granting building.
@@ -644,10 +651,10 @@ impl Support {
             if idx >= self.catalog.len() {
                 continue;
             }
-            let is_powered = self.catalog[idx].is_powered;
             let total = self.full_total(side, idx);
             let key = (side, idx);
             let gift_ready = self.gifts.get(&key).copied().unwrap_or(false);
+            let is_powered = self.catalog[idx].requires_power(gift_ready);
             match self.owned.get_mut(&key) {
                 Some(charge) => {
                     charge.house = house;
@@ -813,6 +820,20 @@ impl Support {
             .get(&(side, def.rules_index))
             .copied()
             .unwrap_or(def.total)
+    }
+
+    /// A crate grants the first missile in catalog order. An existing charge,
+    /// including a silo still counting down, keeps its timer and ownership.
+    pub(super) fn gift_icbm_missile(&mut self, side: u8) {
+        if let Some((idx, missile)) = self
+            .catalog
+            .iter()
+            .enumerate()
+            .find(|(_, def)| def.kind == PowerKind::MultiMissile)
+            && !self.owned.contains_key(&(side, idx))
+        {
+            self.gift_by_index(side, missile.rules_index, true);
+        }
     }
 
     /// Script gift (action AddSuperWeapon): grant by rules index without a building.
