@@ -228,6 +228,15 @@ pub struct RefinerySmoke<'a> {
     pub translucency: u8,
 }
 
+/// A map cell that belongs to a high bridge.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HighBridge {
+    /// Direction of the road, known for the bridges of the map file.
+    pub along_x: Option<bool>,
+    /// False for the strip at the back, which carries no road.
+    pub road: bool,
+}
+
 /// Row-major ground admission for mineral processing. A source-only tile
 /// may sustain existing ore, but cannot receive a new overlay.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2249,6 +2258,15 @@ impl BattleSession {
     pub fn bridge_height(&self, x: i32, y: i32) -> Option<u8> {
         let cell = self.battle.as_ref()?.terrain_grid()?.get(x, y)?;
         cell.bridge_land.map(|_| cell.bridge_elev)
+    }
+
+    /// The high bridge over a cell, including the strip behind the road.
+    pub fn high_bridge(&self, x: i32, y: i32) -> Option<HighBridge> {
+        let cell = self.battle.as_ref()?.terrain_grid()?.get(x, y)?;
+        cell.is_high_bridge().then_some(HighBridge {
+            along_x: cell.bridge_along_x,
+            road: cell.bridge_land.is_some(),
+        })
     }
 
     /// Render the bridge deck only for a unit actually travelling on it.

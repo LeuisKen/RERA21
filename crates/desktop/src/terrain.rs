@@ -15,7 +15,7 @@ use rera21_assets::ini::{Ini, TileSet};
 use rera21_assets::map::{Map, MapTile};
 use rera21_assets::pal::Palette;
 use rera21_assets::tmp::{Tile as TmpTile, Tmp};
-use rera21_match::battle::MapView;
+use rera21_match::battle::{HighBridge, MapView};
 use std::collections::HashMap;
 
 const HALF_W: i32 = 30;
@@ -199,6 +199,22 @@ impl GroundFrame {
 pub(crate) struct SurfaceCell {
     pub xy: (i32, i32),
     pub lift: u8,
+}
+
+/// Whether the pointer column meets the raised part of a bridge cell. Only the
+/// front half of the strip at the back is raised. `point` is relative to the
+/// top corner of the cell on the ground.
+fn deck_in_column(
+    (x, y): (i32, i32),
+    point: (i32, i32),
+    span: HighBridge,
+    bridge: &impl Fn(i32, i32) -> Option<HighBridge>,
+) -> bool {
+    match span.along_x {
+        Some(true) if bridge(x, y - 1).is_none() => point.1 - point.0 / 2 > HALF_H,
+        Some(false) if bridge(x - 1, y).is_none() => point.1 + point.0 / 2 > HALF_H,
+        _ => true,
+    }
 }
 
 /// Loaded isometric terrain for one map.
@@ -491,47 +507,71 @@ impl Terrain {
         wy: i32,
         session: &rera21_match::battle::BattleSession,
     ) -> Option<SurfaceCell> {
-        self.column_contact(wx, wy, |x, y| session.bridge_height(x, y))
+        self.column_contact(wx, wy, |x, y| session.high_bridge(x, y))
     }
 
     /// Walk the projected column from front to back, skipping straight to
     /// each successive diamond. A ramp raises the model anchor continuously,
     /// but the first occupied tile is determined by its integer base level.
-    /// Test the live bridge only at the deck plane, leaving the space below
-    /// it open. Keep the same half-open pixel convention at shared edges.
+    /// A cell of a high bridge always means its road. An order carries no
+    /// level, so the ground below the front edge belongs to the open cell
+    /// before the bridge. Keep the same half-open pixel convention at shared
+    /// edges.
     fn column_contact(
         &self,
         wx: i32,
         wy: i32,
-        bridge: impl Fn(i32, i32) -> Option<u8>,
+        bridge: impl Fn(i32, i32) -> Option<HighBridge>,
     ) -> Option<SurfaceCell> {
         const DECK: i32 = 4;
-        let baseline = wy;
-        let mut row = baseline + (i32::from(self.max_z) + DECK) * HALF_H;
-        while row >= baseline {
+        let mut row = wy + (i32::from(self.max_z) + DECK) * HALF_H;
+        while row >= wy {
             let x = (2 * row + wx + HALF_W).div_euclid(2 * HALF_W);
             let y = (2 * row - wx + HALF_W).div_euclid(2 * HALF_W);
             let dx = (wx - (x - y) * HALF_W).abs();
             let first = (x + y - 1) * HALF_H + (dx + 1) / 2;
             if let Some(&index) = self.by_cell.get(&(x, y)) {
-                let level = baseline + i32::from(self.cells[index].z) * HALF_H;
-                let deck = level + DECK * HALF_H;
-                if (first..=row).contains(&deck) && bridge(x, y) == Some(DECK as u8) {
-                    return Some(SurfaceCell {
-                        xy: (x, y),
-                        lift: DECK as u8,
-                    });
+                let z = i32::from(self.cells[index].z);
+                let below = (wx - (x - y) * HALF_W, wy - (x + y - z - 1) * HALF_H);
+                let span = bridge(x, y);
+                if let Some(span) = span
+                    && below.1 >= 0
+                    && let Some(xy) = self.before_bridge((x, y), span, &bridge)
+                {
+                    return Some(SurfaceCell { xy, lift: 0 });
                 }
-                if first <= level {
+                let deck = span.filter(|&span| deck_in_column((x, y), below, span, &bridge));
+                let lift = if deck.is_some() { DECK } else { 0 };
+                if first <= wy + (z + lift) * HALF_H {
                     return Some(SurfaceCell {
                         xy: (x, y),
-                        lift: 0,
+                        lift: if deck.is_some_and(|span| span.road) {
+                            DECK as u8
+                        } else {
+                            0
+                        },
                     });
                 }
             }
             row = first - 1;
         }
         None
+    }
+
+    /// The open cell before a front edge of the bridge. A span also ends in
+    /// front when no bank rises to its road there.
+    fn before_bridge(
+        &self,
+        (x, y): (i32, i32),
+        span: HighBridge,
+        bridge: &impl Fn(i32, i32) -> Option<HighBridge>,
+    ) -> Option<(i32, i32)> {
+        let along_x = span.along_x?;
+        let level = |(nx, ny)| self.z_at(x, y).abs_diff(self.z_at(nx, ny)) <= 1;
+        [((x, y + 1), along_x), ((x + 1, y), !along_x)]
+            .into_iter()
+            .find(|&(next, side)| bridge(next.0, next.1).is_none() && (side || level(next)))
+            .map(|(next, _)| next)
     }
 
     /// Cell → world pixel: `((x-y)*30, (x+y-z)*15)`.
