@@ -1002,7 +1002,7 @@ pub enum CampaignEvent {
     },
     /// Unit consumed (engineer capture, etc.) — not ordinary combat death.
     Consumed { id: u32 },
-    /// Permanent house / side ownership changed.
+    /// The object has another house. The end of mind control counts as well.
     OwnerChanged { id: u32 },
     /// Building sell completed.
     Sold { id: u32 },
@@ -1011,6 +1011,22 @@ pub enum CampaignEvent {
     /// Real destroy pulse. Non-zero `attacker` is a sourced combat kill (event 7);
     /// `attacker == 0` is source-free removal (events 29 / 48 only — never invent a firer).
     Destroyed { id: u32, attacker: u32 },
+}
+
+impl CampaignEvent {
+    /// The object whose trigger tag receives the event. A landing belongs to
+    /// the tag of the cell.
+    pub fn subject(self) -> Option<u32> {
+        match self {
+            Self::Touchdown { .. } => None,
+            Self::Enter { target, .. } | Self::Controlled { target, .. } => Some(target),
+            Self::Consumed { id }
+            | Self::OwnerChanged { id }
+            | Self::Sold { id }
+            | Self::Deleted { id }
+            | Self::Destroyed { id, .. } => Some(id),
+        }
+    }
 }
 
 /// Row-major grid battle. Heat-path buffers are reused across ticks.

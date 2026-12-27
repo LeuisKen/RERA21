@@ -26,6 +26,46 @@ pub(super) fn is_event_driven(kind: u32) -> bool {
     )
 }
 
+/// What an object or a cell can report to its tag, once for each occasion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Notice {
+    Entry,
+    Discovery,
+    Attack,
+    Loss,
+    Crossing,
+    Collapse,
+    Selection,
+    /// A tagged object has reached a cell, near a waypoint or not.
+    Arrival,
+    Health,
+    Crate,
+    /// Kinds that exist in the map format, but that no part of the battle reports.
+    Unreported,
+}
+
+/// Every event kind of the map format.
+pub(super) const EVENT_KINDS: std::ops::RangeInclusive<u32> = 0..=61;
+
+/// The notice behind an event kind. Every other kind is a clock or a state,
+/// which the map checks again and again.
+pub(super) fn notice(kind: u32) -> Option<Notice> {
+    Some(match kind {
+        1 | 59 => Notice::Entry,
+        4 => Notice::Discovery,
+        6 | 44 => Notice::Attack,
+        7 | 29 | 48 => Notice::Loss,
+        25 | 26 => Notice::Crossing,
+        31 => Notice::Collapse,
+        33 => Notice::Selection,
+        34 => Notice::Arrival,
+        38..=43 => Notice::Health,
+        49 => Notice::Crate,
+        2 | 3 | 18 | 24 | 35 | 53 | 54 => Notice::Unreported,
+        _ => return None,
+    })
+}
+
 /// True when every event-driven condition on the trigger accepts EnterObject.
 /// Such triggers may fire as soon as `CampaignEvent::Enter` is observed, before
 /// later OwnerChanged / Destroyed pulses in the same chain are evaluated.

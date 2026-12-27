@@ -87,6 +87,10 @@ impl LossPulses {
         self.consumed.clear();
     }
 
+    fn reached(&self, tag: &str) -> bool {
+        self.removed.contains_key(tag) || self.consumed.contains_key(tag)
+    }
+
     fn targets(&self, tag: &str, kind: u32) -> impl Iterator<Item = u32> + '_ {
         let sources = match kind {
             7 => [self.destroy_sourced.get(tag), None],
@@ -96,6 +100,16 @@ impl LossPulses {
         };
         sources.into_iter().flatten().flatten().copied()
     }
+}
+
+/// Rows of the battle stream that a tag missed because one of its own
+/// triggers ran at that moment. The rows stay visible to other consumers.
+#[derive(Default)]
+struct Withheld {
+    /// Indices into the campaign events of the current observe window.
+    events: Vec<usize>,
+    /// Indices into the health changes of the next step.
+    health: Vec<usize>,
 }
 
 /// Loss notifications stay satisfied on the listener that received them.
@@ -117,6 +131,9 @@ pub(super) struct TagBind {
     pub(super) next: Option<usize>,
     /// Only read on the head. Other ready listeners still run in the same step.
     finished_at: Option<u32>,
+    /// A clock or a state in this chain makes the map look at the tag in every
+    /// step. Other tags look at their triggers only when an event arrives.
+    polled: bool,
     pub(super) tag: String,
     pub(super) repeat: RepeatMode,
 }
@@ -187,9 +204,9 @@ pub(super) struct WorldEvents {
     /// Event 49 uses the collector id even if the reward kills that unit.
     pub(super) crate_pickers: Vec<u32>,
     losses: LossPulses,
-    /// Scripted transfers and synchronous deaths on the executing tag stay
-    /// visible to other consumers but must not be replayed as a loss pulse.
-    silent_losses: Vec<usize>,
+    /// The trigger whose actions run now. Its tag receives no events.
+    pub(super) running: Option<usize>,
+    withheld: Withheld,
     /// Combat health-band pulses: 0=100% (38), 1=50% (39), 2=25% (40).
     health_combat: [HashMap<String, Vec<u32>>; 3],
     /// Any health-band pulses: 0=100% (41), 1=50% (42), 2=25% (43).
@@ -198,6 +215,8 @@ pub(super) struct WorldEvents {
     discovered: HashMap<String, Vec<TargetId>>,
     /// Tag → selected on-field object units (event 33).
     selected: HashMap<String, Vec<u32>>,
+    /// The same for the step before.
+    selected_before: HashMap<String, Vec<u32>>,
     /// New live buildings this frame (event 19); seed / transfers excluded.
     builds: Vec<BuildPulse>,
     /// New on-field produce pulses (20 / 21 / 22); seed / transfer / cargo excluded.
@@ -244,6 +263,7 @@ impl WorldEvents {
                     head: start,
                     next: previous,
                     finished_at: None,
+                    polled: false,
                     losses: None,
                     tag: tag.clone(),
                     repeat: info.repeat,
@@ -351,11 +371,13 @@ impl WorldEvents {
             attacks: HashMap::new(),
             crate_pickers: Vec::new(),
             losses: LossPulses::default(),
-            silent_losses: Vec::new(),
+            running: None,
+            withheld: Withheld::default(),
             health_combat: [HashMap::new(), HashMap::new(), HashMap::new()],
             health_any: [HashMap::new(), HashMap::new(), HashMap::new()],
             discovered: HashMap::new(),
             selected: HashMap::new(),
+            selected_before: HashMap::new(),
             builds: Vec::new(),
             produces: Vec::new(),
             tile_enters: Vec::new(),
@@ -439,19 +461,6 @@ impl WorldEvents {
                 m.entry(tag.clone()).or_default().clear();
             }
         }
-    }
-
-    pub(super) fn note_transfers(&mut self, battle: &Battle, start: usize) {
-        self.silent_losses.extend(
-            battle
-                .campaign_events()
-                .iter()
-                .enumerate()
-                .skip(start)
-                .filter_map(|(index, event)| {
-                    matches!(event, CampaignEvent::OwnerChanged { .. }).then_some(index)
-                }),
-        );
     }
 
     fn count_building(&mut self, id: u32, type_id: &str, house: Option<usize>) {
@@ -544,7 +553,8 @@ impl WorldEvents {
             mem::swap(&mut self.prev_pos, &mut self.next_pos);
             mem::swap(&mut self.prev_buildings, &mut self.next_buildings);
             self.seeded = true;
-            self.silent_losses.clear();
+            self.withheld.events.clear();
+            self.withheld.health.clear();
             return;
         }
 
@@ -647,6 +657,7 @@ impl WorldEvents {
         // Health threshold pulses from real campaign HP drops (not removals).
         health::collect_health_pulses(
             battle.campaign_health_changes(),
+            &self.withheld.health,
             &self.object_tags,
             &mut self.health_combat,
             &mut self.health_any,
@@ -671,12 +682,8 @@ impl WorldEvents {
         // Object enter / loss pulses from the campaign event chain (real order).
         // Absence alone never raises 7 / 29 / 48; Deleted is silent; cargo hide is not death.
         // Mission fires immediate EnteredBy before evaluating linked 29 / 48.
-        // Indices belong to this exact event window. Suppress only the
-        // matching notifications, never other deaths of the same frame.
-        let mut silent = 0;
         for (index, event) in battle.campaign_events().iter().enumerate() {
-            if self.silent_losses.get(silent) == Some(&index) {
-                silent += 1;
+            if self.withheld.events.binary_search(&index).is_ok() {
                 continue;
             }
             match *event {
@@ -685,7 +692,8 @@ impl WorldEvents {
                     controller,
                     controller_house,
                 } => {
-                    // Mind control is an attack, but causes no health transition.
+                    // Mind control is an attack without damage. It also takes
+                    // the object from its house.
                     let Some(tag) = self.object_tags.get(&target) else {
                         continue;
                     };
@@ -699,6 +707,8 @@ impl WorldEvents {
                             unit: target,
                             attacker_house,
                         });
+                    let bucket = self.losses.removed.entry(tag.clone()).or_default();
+                    push_unique(bucket, target);
                 }
                 CampaignEvent::Touchdown { id, x, y } => {
                     if self.enter_watch {
@@ -757,7 +767,8 @@ impl WorldEvents {
             }
         }
 
-        self.silent_losses.clear();
+        self.withheld.events.clear();
+        self.withheld.health.clear();
         mem::swap(&mut self.prev_alive, &mut self.next_alive);
         mem::swap(&mut self.prev_pos, &mut self.next_pos);
         mem::swap(&mut self.prev_buildings, &mut self.next_buildings);
@@ -888,15 +899,61 @@ impl WorldEvents {
             6 => self.attack_match(&bind.tag, None),
             44 => self.attack_match(&bind.tag, house),
             7 | 29 | 48 => {
-                bind.losses
-                    .as_ref()
-                    .is_some_and(|losses| losses.kinds & (1 << kind) != 0)
-                    || self.losses.targets(&bind.tag, kind).next().is_some()
+                self.losses.targets(&bind.tag, kind).next().is_some()
+                    || bind
+                        .losses
+                        .as_ref()
+                        .is_some_and(|losses| losses.kinds & (1 << kind) != 0)
+                        && (bind.polled || self.reached(&bind.tag))
             }
             38..=40 => Self::health_match(&self.health_combat, kind - 38, &bind.tag),
             41..=43 => Self::health_match(&self.health_any, kind - 41, &bind.tag),
             31 => self.bridge_match(&bind.tag),
             _ => false,
+        }
+    }
+
+    /// Whether any notice came to the tag in this step, wanted by its triggers
+    /// or not.
+    fn reached(&self, tag: &str) -> bool {
+        conditions::EVENT_KINDS
+            .filter_map(conditions::notice)
+            .any(|notice| self.received(notice, tag))
+    }
+
+    fn received(&self, notice: conditions::Notice, tag: &str) -> bool {
+        use conditions::Notice;
+        match notice {
+            Notice::Entry => self.enters.contains_key(tag),
+            // A visible cell is sampled in every step. Only an object is new.
+            Notice::Discovery => self
+                .discovered
+                .get(tag)
+                .is_some_and(|found| found.iter().any(|t| matches!(t, TargetId::Unit(_)))),
+            Notice::Attack => self.attacks.contains_key(tag),
+            Notice::Loss => self.losses.reached(tag),
+            Notice::Crossing => self.line_match_h(tag, None) || self.line_match_v(tag, None),
+            Notice::Collapse => self.bridge_match(tag),
+            // The selection is sampled in every step as well.
+            Notice::Selection => self.selected.get(tag).is_some_and(|ids| {
+                let before = self.selected_before.get(tag);
+                ids.iter()
+                    .any(|id| !before.is_some_and(|before| before.contains(id)))
+            }),
+            Notice::Arrival => self.object_tags.iter().any(|(id, own)| {
+                own == tag
+                    && self
+                        .next_pos
+                        .get(id)
+                        .zip(self.prev_pos.get(id))
+                        .is_some_and(|(from, to)| from != to)
+            }),
+            Notice::Health => (0..3).any(|band| Self::health_match(&self.health_any, band, tag)),
+            Notice::Crate => self
+                .crate_pickers
+                .iter()
+                .any(|id| self.object_tags.get(id).is_some_and(|own| own == tag)),
+            Notice::Unreported => false,
         }
     }
 
@@ -1072,6 +1129,7 @@ impl WorldEvents {
             }
         }
         self.discovered.clear();
+        mem::swap(&mut self.selected, &mut self.selected_before);
         self.selected.clear();
         self.builds.clear();
         self.produces.clear();
@@ -1377,25 +1435,33 @@ impl WorldEvents {
 }
 
 impl Mission {
-    pub(crate) fn note_scripted_transfer(&mut self, battle: &Battle, start: usize) {
-        self.world.note_transfers(battle, start);
-    }
-
-    /// Only the active tag's own destruction is re-entrant. A death weapon
-    /// can still kill an object carrying a different tag in the same call.
-    pub(crate) fn note_attached_destruction(&mut self, battle: &Battle, start: usize, ids: &[u32]) {
-        self.world.silent_losses.extend(
-            battle
-                .campaign_events()
-                .iter()
-                .enumerate()
-                .skip(start)
-                .filter_map(|(index, event)| match *event {
-                    CampaignEvent::Destroyed { id, .. } if ids.binary_search(&id).is_ok() => {
-                        Some(index)
-                    }
-                    _ => None,
-                }),
+    /// A tag receives no events while one of its own triggers runs. `events`
+    /// and `health` are the lengths of the two streams before the action.
+    /// Objects with another tag still report what the same action does to them.
+    /// A sale only starts here. Its end is always a later event.
+    pub(crate) fn withhold_from_running_tag(
+        &mut self,
+        battle: &Battle,
+        events: usize,
+        health: usize,
+    ) {
+        let world = &mut self.world;
+        let Some(bind) = world.running.and_then(|idx| world.binds[idx].as_ref()) else {
+            return;
+        };
+        let own = |id: u32| world.object_tags.get(&id) == Some(&bind.tag);
+        world.withheld.events.extend(
+            (events..)
+                .zip(&battle.campaign_events()[events..])
+                .filter(|(_, event)| !matches!(event, CampaignEvent::Sold { .. }))
+                .filter(|(_, event)| event.subject().is_some_and(own))
+                .map(|(index, _)| index),
+        );
+        world.withheld.health.extend(
+            (health..)
+                .zip(&battle.pending_health_changes()[health..])
+                .filter(|(_, row)| own(row.0))
+                .map(|(index, _)| index),
         );
     }
 

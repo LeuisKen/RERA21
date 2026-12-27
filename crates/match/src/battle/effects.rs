@@ -123,6 +123,7 @@ impl ActionPass<'_> {
     ) {
         mission.roll_delays(self.battle);
         let prior_events = self.battle.campaign_events().len();
+        let prior_health = self.battle.pending_health_changes().len();
         let refresh = !arrivals.is_empty() || mission.roster_effect_pending();
         let tech_changed = apply_with_sales(
             self.sales,
@@ -168,6 +169,7 @@ impl ActionPass<'_> {
             changes.reveal.extend(units[first..].iter().map(|u| u.id));
             changes.arrivals = true;
         }
+        mission.withhold_from_running_tag(self.battle, prior_events, prior_health);
         if refresh {
             mission.refresh_roster(self.battle, self.registered, self.rules.as_deref(), |id| {
                 self.meta.get(&id)?.type_id.as_deref()
@@ -222,9 +224,7 @@ fn apply_with_sales(
                         .is_some_and(|unit| !unit.in_parasite_limbo())
                 });
                 let death = c4_warhead(rules.as_deref()).map_or(1, |wh| wh.infantry_death);
-                let start = battle.campaign_events().len();
                 battle.scenario_destroy_with(&ids, death);
-                mission.note_attached_destruction(battle, start, &ids);
             }
             WorldEffect::Transfer { ids, owner, side } => {
                 finish_transfer(battle, mission, registered, &ids, &owner, side);
@@ -581,7 +581,6 @@ fn finish_transfer(
     owner: &str,
     side: u8,
 ) {
-    let start = battle.campaign_events().len();
     let transferred = battle.scenario_transfer(ids, side);
     if !owner.is_empty() {
         for &id in &transferred {
@@ -593,7 +592,6 @@ fn finish_transfer(
             registered.insert(id);
         }
     }
-    mission.note_scripted_transfer(battle, start);
     mission.detach_orders(&transferred);
 }
 

@@ -37,14 +37,19 @@ fn push_tagged(map: &mut HashMap<String, Vec<u32>>, tag: &str, id: u32) {
 
 /// Fill Combat / Any band maps from campaign health change tuples.
 /// Only `object_tags` ids participate; one change may set multiple bands.
+/// `withheld` holds the sorted indices of the changes that the tag missed.
 /// Prefers in-place pushes against pre-seeded keys (no per-hit String clone).
 pub(super) fn collect_health_pulses(
     changes: &[(u32, i32, i32, i32, bool)],
+    withheld: &[usize],
     object_tags: &HashMap<u32, String>,
     combat: &mut [HashMap<String, Vec<u32>>; 3],
     any: &mut [HashMap<String, Vec<u32>>; 3],
 ) {
-    for &(id, prev, current, max_hp, is_combat) in changes {
+    for (index, &(id, prev, current, max_hp, is_combat)) in changes.iter().enumerate() {
+        if withheld.binary_search(&index).is_ok() {
+            continue;
+        }
         let Some(tag) = object_tags.get(&id) else {
             continue;
         };
@@ -101,7 +106,9 @@ mod tests {
                 (1, 100, 20, 100, true),  // combat multi-band
                 (2, 100, 90, 100, false), // script first-only
                 (9, 100, 0, 100, true),   // untagged ignored
+                (2, 90, 10, 100, true),   // withheld from the tag
             ],
+            &[3],
             &tags,
             &mut combat,
             &mut any,
@@ -128,6 +135,7 @@ mod tests {
         }
         collect_health_pulses(
             &[(1, 100, 40, 100, false), (2, 100, 40, 100, false)],
+            &[],
             &tags,
             &mut combat,
             &mut any,

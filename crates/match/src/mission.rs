@@ -1321,7 +1321,6 @@ impl Mission {
             // One-pass superweapon gate sync (no per-side owner rescans).
             scripted.sync_support_gates_from_owners(support, battle, owner_by_unit);
         }
-        let first_event = battle.campaign_events().len();
         scripted.tick_with_targets(
             battle,
             locals,
@@ -1340,8 +1339,6 @@ impl Mission {
                 support,
             },
         );
-        // A scripted change of house does not remove the team member.
-        world.note_transfers(battle, first_event);
         // BeginProduction (29) → House AI production latch via numeric pop slot.
         // Rust 2024: no explicit ref patterns inside implicitly-borrowing matches.
         for slot in scripted.take_production_houses() {
@@ -1778,7 +1775,9 @@ impl Mission {
                 apply(self, arrivals);
             }
         }
+        self.world.running = Some(idx);
         self.run_trigger_actions(idx, tick, arrivals, apply);
+        self.world.running = None;
         if repeat != RepeatMode::Repeat {
             self.triggers[idx].finished = true;
             self.world.finish_tag(idx, tick);
