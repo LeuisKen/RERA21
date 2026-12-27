@@ -26,6 +26,7 @@ pub(super) enum ArrivalSite {
 enum Interior {
     Barracks(u32),
     Selling(u32),
+    Depot(u32),
 }
 
 /// Per-battle production / economy state. Absent until [`Battle::enable_production`].
@@ -633,6 +634,10 @@ impl Battle {
         self.reinforce_at(unit, mode, Some(Interior::Selling(source)), None)
     }
 
+    pub(super) fn spawn_in_depot(&mut self, unit: Unit, mode: u8, depot: u32) -> bool {
+        self.reinforce_at(unit, mode, Some(Interior::Depot(depot)), None)
+    }
+
     /// Exclude the collapsing foundation even if culling already freed it.
     pub(super) fn scatter_survivor(
         &mut self,
@@ -684,7 +689,7 @@ impl Battle {
         let mut stack_over_building = false;
         if let Some(origin) = producer {
             let factory = match origin {
-                Interior::Barracks(id) | Interior::Selling(id) => id,
+                Interior::Barracks(id) | Interior::Selling(id) | Interior::Depot(id) => id,
             };
             let Some(pi) = self.index_of(factory) else {
                 return false;
@@ -718,7 +723,7 @@ impl Battle {
             }
             if top == foundation && !self.occ_covered.contains_key(&c) {
                 stack_over_building = true;
-            } else if !matches!(origin, Interior::Selling(_))
+            } else if matches!(origin, Interior::Barracks(_))
                 || self.occ_covered.get(&c).copied() != Some(foundation)
                 || !self.mark_is_living_infantry(top)
                 || self.units[(top - 1) as usize].side != unit.side
@@ -726,8 +731,8 @@ impl Battle {
             {
                 return false;
             }
-            // Multiple survivors may pick this cell. Only the first covers
-            // the building. The others share the ordinary infantry slots.
+            // Survivors and depot crews may share this cell. Only the first
+            // covers the building. The others take the ordinary infantry slots.
         } else if !self.spawn_cell_open_ready(unit.x, unit.y, mode) {
             return false;
         }

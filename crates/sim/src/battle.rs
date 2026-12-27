@@ -770,6 +770,8 @@ struct Agent {
     speed_class: Option<crate::map::terrain::SpeedClass>,
     /// Armed worker / harvester: skips skirmish map-wide auto-attack.
     worker: bool,
+    /// The depot whose door this worker may pass.
+    depot: Option<u32>,
     /// This vehicle changed its ground reservation in the current movement pass.
     ground_handoff: bool,
     /// What an automatic target search reads from the type of this object.
@@ -902,6 +904,7 @@ fn idle_agent() -> Agent {
         mobility: MOBILITY_LAND,
         speed_class: None,
         worker: false,
+        depot: None,
         ground_handoff: false,
         search: SearchTraits::default(),
         maneuver: maneuvers::Maneuver::None,
@@ -1444,6 +1447,10 @@ impl Battle {
         } else {
             self.refresh_winner();
         }
+    }
+
+    pub fn is_campaign(&self) -> bool {
+        self.campaign
     }
 
     /// Readable campaign lifecycle events for the current observe window.
@@ -3287,11 +3294,17 @@ impl Battle {
                             && self.mark_is_living_infantry(cur);
                         let soft_shelter =
                             cur != 0 && cur != mark && self.building_ingress_covers_mark(ui, cur);
+                        let crew_door = cur != 0
+                            && cur != mark
+                            && infantry
+                            && self
+                                .depot_on(t)
+                                .is_some_and(|depot| self.crew_may_cross(depot, t, uid));
                         let driveway = cur != 0
                             && cur != mark
                             && !infantry
                             && self.vehicle_lane((cur - 1) as usize, t, uid);
-                        if crush || soft_inf || soft_shelter || driveway {
+                        if crush || soft_inf || soft_shelter || crew_door || driveway {
                             // Keep prior infantry / target shelter under cover.
                             self.occ_covered.entry(t).or_insert(cur);
                         }

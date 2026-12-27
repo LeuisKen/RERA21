@@ -55,6 +55,11 @@ impl Smoke {
                 .step(b, &self.vents[o.vent].profile, &mut self.next_serial)
         });
     }
+    #[cfg(test)]
+    pub(super) fn outlets(&self) -> usize {
+        self.active.len()
+    }
+
     fn particles(&self) -> impl Iterator<Item = RefinerySmoke<'_>> {
         self.active.iter().flat_map(|outlet| {
             let vent = &self.vents[outlet.vent];

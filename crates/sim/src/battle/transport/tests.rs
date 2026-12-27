@@ -100,6 +100,8 @@ fn workers_inside_a_lost_depot_perish_and_field_workers_join_the_attacker() {
     b.watch_worker_depot(1);
     b.set_worker(2, true);
     b.set_worker(4, true);
+    b.units[1].x = 1;
+    b.occ_dirty = true;
     assert!(b.store_worker(1, 2));
     b.units[0].hp = 0;
     b.record_campaign_event(super::super::CampaignEvent::Destroyed { id: 1, attacker: 3 });
@@ -125,6 +127,9 @@ fn depot_slots_hide_workers_from_ordinary_unload_and_preserve_identity() {
         ],
         open_map(8, 3),
     );
+    b.watch_worker_depot(1);
+    b.units[1].x = 1;
+    b.occ_dirty = true;
     assert!(!b.store_worker(1, 2));
     b.set_worker(2, true);
     let health = b.units()[1].hp;
@@ -132,8 +137,8 @@ fn depot_slots_hide_workers_from_ordinary_unload_and_preserve_identity() {
     assert!(b.is_carried(2));
     assert_eq!(b.passengers().count(), 0);
     assert!(!b.unload_all(1));
-    assert!(!b.release_worker(1, 2, 7, 1));
-    assert!(b.release_worker(1, 2, 2, 1));
+    assert!(!b.release_worker(3, 2));
+    assert!(b.release_worker(1, 2));
     assert!(!b.is_carried(2));
     assert_eq!(b.units()[1].hp, health);
     assert_eq!(b.units()[1].id, 2);
