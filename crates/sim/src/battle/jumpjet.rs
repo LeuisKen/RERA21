@@ -584,20 +584,35 @@ impl Battle {
         })
     }
 
-    /// A craft that never lands ends a script line in flight. It has arrived
-    /// inside the stray distance of the waypoint, which doubles in the air.
-    /// The distance includes the height.
-    pub fn script_hover_arrived(&self, id: u32, (x, y): (i32, i32), stray: u32) -> bool {
+    /// Whether a member has reached the waypoint that its whole team shares.
+    /// Most units have to rest. A craft that never lands arrives in flight,
+    /// inside the stray distance, which doubles in the air. The distance
+    /// includes the height.
+    ///
+    /// An airplane also has to be above the very cell. At the usual flight
+    /// level it is never close enough, and a fighter that has gone home has
+    /// not arrived either.
+    pub fn script_arrived(&self, id: u32, (x, y): (i32, i32), stray: u32) -> bool {
         let Some(i) = self.index_of(id) else {
             return false;
         };
-        if self.agents[i].motion.jet == 0 || !self.jet_profile(i).balloon_hover {
-            return false;
+        let near = || {
+            let radius = u64::from(stray) * if self.air_target(i) { 2 } else { 1 };
+            let (at, goal) = (self.object_center_256(i), self.rally_point(x, y));
+            let squared = (0..3).map(|axis| u64::from(at[axis].abs_diff(goal[axis])).pow(2));
+            super::range_square(squared.sum()) < radius.pow(2)
+        };
+        let (u, motion) = (&self.units[i], &self.agents[i].motion);
+        if let Some(homing) = self.airfield.homing(id) {
+            if motion.air_height != 0 {
+                return (u.x, u.y) == (x, y) && near();
+            }
+            if homing {
+                return near();
+            }
         }
-        let radius = u64::from(stray) * if self.air_target(i) { 2 } else { 1 };
-        let (at, goal) = (self.object_center_256(i), self.rally_point(x, y));
-        let squared = (0..3).map(|axis| u64::from(at[axis].abs_diff(goal[axis])).pow(2));
-        super::range_square(squared.sum()) < radius.pow(2)
+        let hovers = motion.jet != 0 && self.jet_profile(i).balloon_hover;
+        self.script_move_settled(id) || (hovers && near())
     }
 
     pub(super) fn infantry_flight_leg(&self, i: usize) -> bool {

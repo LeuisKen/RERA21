@@ -250,6 +250,7 @@ fn embarked_flight_with_facing(facing: Option<u8>) -> Battle {
     assert!(b.start_deck_flight(
         3,
         crate::battle::FixedWingProfile {
+            landing: Default::default(),
             attitude: Default::default(),
             speed: 12,
             turn_step32: 135,

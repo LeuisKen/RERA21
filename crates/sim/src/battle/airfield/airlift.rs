@@ -343,6 +343,7 @@ mod tests {
         let terrain = crate::map::Grid::from_surface(80, 80, &vec![1; 6400], &heights).unwrap();
         assert!(b.bind_terrain(terrain));
         let profile = FixedWingProfile {
+            landing: Default::default(),
             attitude: Default::default(),
             flight_level: 1500,
             speed: 15,
@@ -386,6 +387,7 @@ mod tests {
     fn course_updates_after_motion_and_the_drop_run_holds_its_heading() {
         let mut b = Battle::new(80, 80, vec![], vec![false; 6400]);
         let profile = FixedWingProfile {
+            landing: Default::default(),
             attitude: Default::default(),
             flight_level: 1500,
             speed: 15,

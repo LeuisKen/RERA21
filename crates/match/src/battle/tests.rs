@@ -2717,6 +2717,7 @@ fn spawn_arrivals_limits_huge_count_skips_taken_ids_and_stops_when_full() {
             y: 1,
             count: u16::MAX,
             heading: 0,
+            at_waypoint: false,
             group: 0,
             veteran_percent: None,
             airlift: None,

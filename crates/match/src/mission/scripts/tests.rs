@@ -1281,6 +1281,101 @@ fn a_craft_that_never_lands_takes_the_next_line_in_flight() {
     }
 }
 
+/// A fighter that belongs to an airfield, at the start of a flight.
+fn fighter(b: &mut Battle, id: u32) {
+    use rera21_sim::battle::{FixedWingProfile, MOBILITY_FLY};
+    assert!(b.set_mobility(id, MOBILITY_FLY));
+    assert!(b.configure_craft(id, 1, 1, true));
+    assert!(b.configure_fixed_wing(
+        id,
+        FixedWingProfile {
+            speed: 14,
+            turn_step32: 135,
+            flight_level: 1500,
+            ammo: 1,
+            initial_ammo: 1,
+            reload_ticks: 6,
+            attack_rate_ticks: 14,
+            slowdown_distance: 500,
+            attitude: Default::default(),
+            landing: Default::default(),
+        },
+        None
+    ));
+    assert!(b.deliver_aircraft(id, 128, true));
+}
+
+/// A fighter goes home from the waypoint, which does not complete the line.
+/// The team sends it out again as soon as it has landed.
+#[test]
+fn a_fighter_flies_between_its_airfield_and_the_waypoint() {
+    for line in ["3,0", "16,0"] {
+        let mut teams = Teams::new(&sections(&[
+            ("Waypoints", &[("0", "10030")]),
+            ("ScriptTypes", &[("0", "route")]),
+            ("route", &[("0", line), ("1", "39,1")]),
+            ("TeamTypes", &[("0", "wing")]),
+            ("wing", &[("Script", "route")]),
+        ]));
+        let mut b = campaign_battle(vec![
+            unit(1, SIDE_ENEMY, KIND_BASE, 8, 20),
+            unit(2, SIDE_ENEMY, KIND_TANK, 14, 12),
+        ]);
+        assert!(b.reserve_structure(1, 3, 2));
+        b.configure_airfield(1, 7, true, &[None]);
+        fighter(&mut b, 2);
+        let group = teams.start_arrival("wing", SIDE_ENEMY);
+        teams.attach(group, 2);
+        let mut locals = HashMap::new();
+        let (mut landings, mut visits) = (0, 0);
+        let (mut airborne, mut near) = (false, false);
+        for _ in 0..1_400 {
+            b.tick();
+            teams.tick(&mut b, &mut locals);
+            let ([x, y, _], _) = b.surface_position(2).unwrap();
+            let close = (x - 30 * 256).pow(2) + (y - 10 * 256).pow(2) < 90 * 90;
+            visits += u32::from(close && !near);
+            near = close;
+            landings += u32::from(airborne && !b.aircraft_airborne(2));
+            airborne = b.aircraft_airborne(2);
+        }
+        assert!(landings >= 2 && visits >= 2, "{line} {landings} {visits}");
+        assert!(locals.is_empty());
+    }
+}
+
+/// Outside the play area a fighter waits for the orders of its team. When the
+/// team is over it looks for an airfield.
+#[test]
+fn a_waiting_fighter_is_lost_with_the_end_of_its_team() {
+    let mut teams = Teams::new(&sections(&[
+        ("ScriptTypes", &[("0", "stay")]),
+        ("stay", &[("0", "5,10")]),
+        ("TeamTypes", &[("0", "wing")]),
+        ("wing", &[("Script", "stay")]),
+    ]));
+    let mut b = campaign_battle(vec![
+        unit(1, SIDE_PLAYER, KIND_TANK, 30, 30),
+        unit(2, SIDE_ENEMY, KIND_TANK, 2, 12),
+    ]);
+    assert!(b.set_playable((0..1600).map(|i| i % 40 >= 6).collect()));
+    fighter(&mut b, 2);
+    let group = teams.start_arrival("wing", SIDE_ENEMY);
+    teams.attach(group, 2);
+    let mut locals = HashMap::new();
+    let mut end = None;
+    for tick in 0..400 {
+        b.tick();
+        teams.tick(&mut b, &mut locals);
+        let alive = b.units().iter().any(|u| u.id == 2);
+        assert!(alive || !teams.group_alive(group));
+        if !alive {
+            end.get_or_insert(tick);
+        }
+    }
+    assert!((100..250).contains(&end.unwrap()));
+}
+
 #[test]
 fn arrival_waypoint_success_and_local_use_separate_visits() {
     let mut teams = Teams::new(&sections(&[

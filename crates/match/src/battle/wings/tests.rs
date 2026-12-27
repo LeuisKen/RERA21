@@ -286,6 +286,7 @@ fn active_and_recalled_flights_adopt_the_latest_order_on_the_same_visit() {
         assert!(battle.start_deck_flight(
             9,
             FixedWingProfile {
+                landing: Default::default(),
                 attitude: Default::default(),
                 speed: 12,
                 turn_step32: 135,

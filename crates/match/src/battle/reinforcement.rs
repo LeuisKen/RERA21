@@ -1,4 +1,5 @@
-//! Assemble preloaded teams before placing their carriers on the map.
+//! Assemble preloaded teams before placing their carriers on the map, and
+//! start the flight of aircraft that arrive.
 
 use super::live::{LiveBattle, MissionHouses};
 use super::{
@@ -134,3 +135,26 @@ pub(super) fn spawn_loaded(
     }
     spawned
 }
+
+/// Set up the flight controller of an aircraft that has just been placed. It
+/// arrives with its back to the map edge of its house, or heads south if the
+/// trigger names a waypoint inside the play area.
+pub(super) fn deliver_aircraft(
+    live: &mut LiveBattle<'_>,
+    bindings: &mut bindings::SessionBindings,
+    arrival: &Arrival,
+    id: u32,
+) {
+    const SOUTH: u8 = 128;
+    let _ = bindings.bind_unit(live.battle, Some(live.rules), live.meta, id);
+    let heading = if arrival.at_waypoint && live.battle.cell_playable(arrival.x, arrival.y) {
+        SOUTH
+    } else {
+        arrival.heading.wrapping_add(SOUTH)
+    };
+    live.battle
+        .deliver_aircraft(id, heading, arrival.group != 0);
+}
+
+#[cfg(test)]
+mod tests;

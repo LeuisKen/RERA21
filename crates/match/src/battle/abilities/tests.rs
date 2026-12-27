@@ -537,3 +537,32 @@ fn rules_to_gunner_rider_elite_fire_and_score_flags() {
     session.settle_after_sim(&mut battle, &meta_map, Some(&rules), true);
     assert!(battle.is_gunner(3));
 }
+
+/// The keys of the type decide, not its name. Only the airfield outranks
+/// Landable, and FlyBy outranks Fighter.
+#[test]
+fn an_aircraft_type_names_the_end_of_its_flights() {
+    let kinds = [
+        ("BOUND", "AirportBound Landable", Landing::Airfield),
+        ("PADS", "Landable", Landing::Airfield),
+        ("OPEN", "Landable FlyBy", Landing::Ground),
+        ("CARGO", "", Landing::Never(Passing::Never)),
+        ("ACE", "Fighter", Landing::Never(Passing::Loaded)),
+        ("SCOUT", "Fighter FlyBy", Landing::Never(Passing::Always)),
+    ];
+    let mut map = sections(&[("General", &[("PadAircraft", "PADS")])]);
+    let mut list = Vec::new();
+    for (name, keys, _) in kinds {
+        let mut rows = vec![("Strength", "100"), ("Locomotor", "Aircraft")];
+        rows.extend(keys.split_whitespace().map(|key| (key, "yes")));
+        map.extend(sections(&[(name, &rows)]));
+        list.push((list.len().to_string(), name.to_string()));
+    }
+    map.insert("AircraftTypes".into(), list);
+    let rules = Rules::new(&map);
+    for (name, _, expected) in kinds {
+        let techno = rules.get(name).unwrap();
+        let profile = rules.abilities(techno.index).unwrap();
+        assert_eq!(landing(&rules, techno, profile), expected, "{name}");
+    }
+}

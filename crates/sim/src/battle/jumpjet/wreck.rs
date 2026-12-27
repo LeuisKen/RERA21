@@ -311,6 +311,7 @@ mod tests {
         b.set_campaign(true);
         assert!(b.set_mobility(1, MOBILITY_FLY));
         let profile = FixedWingProfile {
+            landing: Default::default(),
             speed: 14,
             turn_step32: 135,
             flight_level: level,

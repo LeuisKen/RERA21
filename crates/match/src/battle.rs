@@ -8936,6 +8936,9 @@ fn spawn_bound_arrivals(
                 houses.assign(live.battle, id, &arrival.owner);
                 houses.mission.bind_arrival(arrival.group, id);
             }
+            if bind.is_some_and(|t| t.mobility == MOBILITY_FLY && t.jumpjet.is_none()) {
+                reinforcement::deliver_aircraft(live, bindings, &arrival, id);
+            }
             *live.next_id = live.next_id.saturating_add(1);
         }
     }

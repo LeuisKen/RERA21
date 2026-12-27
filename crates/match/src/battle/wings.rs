@@ -230,6 +230,7 @@ impl Wings {
                 continue;
             };
             let profile = rera21_sim::battle::FixedWingProfile {
+                landing: Default::default(),
                 attitude: rules
                     .abilities(plane.index)
                     .map_or(Default::default(), |p| p.flight_attitude),
@@ -560,6 +561,7 @@ impl Wings {
         carrier.flight_level = u32::from(catalog.flight_level_of(plane));
         let ability = catalog.abilities(plane.index);
         let flight = rera21_sim::battle::FixedWingProfile {
+            landing: Default::default(),
             attitude: ability.map_or(Default::default(), |p| p.flight_attitude),
             speed: plane.speed,
             turn_step32: ability.map_or(0, |a| a.aircraft_turn_step32),

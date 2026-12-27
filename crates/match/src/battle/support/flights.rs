@@ -642,6 +642,7 @@ fn ensure_next_id(battle: &Battle, meta: &HashMap<u32, UnitMeta>, next_id: &mut 
 pub(super) fn pass_profile(rules: &Rules, techno: &crate::rules::Techno) -> FixedWingProfile {
     let level = rules.flight_level_of(techno);
     FixedWingProfile {
+        landing: Default::default(),
         attitude: rules
             .abilities(techno.index)
             .map_or(Default::default(), |p| p.flight_attitude),

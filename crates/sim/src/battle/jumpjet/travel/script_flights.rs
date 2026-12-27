@@ -303,10 +303,10 @@ fn only_craft_that_never_land_arrive_at_a_waypoint_in_flight() {
     const STRAY: u32 = 2 * CELL as u32;
     for craft in HOVERING {
         let mut b = fleet(craft, &[(4, 12)]);
-        // On the ground the plain stray distance applies.
-        assert_eq!(b.script_hover_arrived(1, (5, 12), STRAY), craft.1);
-        assert!(!b.script_hover_arrived(1, (6, 12), STRAY));
         b.script_move(SIDE_PLAYER, &[1], 22, 12);
+        // On the ground the plain stray distance applies.
+        assert_eq!(b.script_arrived(1, (5, 12), STRAY), craft.1);
+        assert!(!b.script_arrived(1, (6, 12), STRAY));
         let mut arrived = false;
         for _ in 0..400 {
             b.tick();
@@ -314,14 +314,16 @@ fn only_craft_that_never_land_arrive_at_a_waypoint_in_flight() {
             let (dx, dy) = (at[0] - 22 * CELL, at[1] - 12 * CELL);
             // Twice the stray distance is 1,024 leptons, 500 of them height.
             let near = dx * dx + dy * dy < 1_024 * 1_024 - 500 * 500 - 2_000;
-            if b.script_hover_arrived(1, (22, 12), STRAY) != near {
+            let end = b.script_arrived(1, (22, 12), STRAY);
+            assert!(craft.1 || end == b.script_move_settled(1));
+            if end != near {
                 let edge = (dx * dx + dy * dy - (1_024 * 1_024 - 500 * 500)).abs();
                 assert!(!craft.1 || edge < 4_000, "{craft:?} {dx} {dy}");
             }
             arrived |= near && !b.script_move_settled(1);
         }
         assert!(arrived);
-        assert_eq!(b.script_hover_arrived(1, (22, 12), STRAY), craft.1);
+        assert!(b.script_arrived(1, (22, 12), STRAY));
     }
 }
 

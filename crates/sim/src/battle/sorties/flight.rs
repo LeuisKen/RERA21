@@ -76,7 +76,7 @@ impl Battle {
 
     /// Detach the physical wreck before the owner and its hangar disappear.
     /// The caller compacts the roster after processing all affected craft.
-    pub(super) fn detach_sortie_wreck(&mut self, i: usize) -> bool {
+    pub(in crate::battle) fn detach_sortie_wreck(&mut self, i: usize) -> bool {
         let agent = &self.agents[i];
         if !agent.naval.crashable
             || agent.naval.missile_spawn

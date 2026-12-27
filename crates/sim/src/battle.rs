@@ -102,7 +102,9 @@ pub use abilities::{
     SurvivorPlan, ThreatGlobals, UnitAbilityBind, VeteranLevel, VeteranRate, VeteranRules,
     VeteranState, ability_bits,
 };
-pub use airfield::{AirfieldSlot, AirliftStage, FixedWingProfile, FlightAttitude};
+pub use airfield::{
+    AirfieldSlot, AirliftStage, FixedWingProfile, FlightAttitude, Landing, Passing,
+};
 pub use bindings::{LocoBind, SensorBind, StatusBind, UnitAssembly};
 pub use control::status::GrapplePose;
 pub use control::{

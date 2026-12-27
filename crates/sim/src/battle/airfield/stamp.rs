@@ -39,6 +39,8 @@ fn phase(leg: Leg) -> (u32, u32) {
             DeckPhase::Depart => (28, 0),
             DeckPhase::Settling => (29, 0),
         },
+        Leg::Holding => (30, 0),
+        Leg::Settling => (31, 0),
     }
 }
 
@@ -91,6 +93,10 @@ impl Flight {
         stamp.word(self.approach.is_some().into());
         if let Some(p) = self.approach {
             stamp.point(p);
+        }
+        stamp.word(self.waypoint.is_some().into());
+        if let Some(cell) = self.waypoint {
+            stamp.point(cell);
         }
         stamp.word(self.home.is_some().into());
         if let Some(berth) = self.home {

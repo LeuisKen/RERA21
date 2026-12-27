@@ -16,8 +16,8 @@ use std::collections::HashMap;
 
 use rera21_sim::battle::{
     AbilityGlobals, AbilityPulse, Battle, CombatDamage, CrewTables, DelayedSpawn, GunnerMode,
-    KIND_BASE, KIND_INFANTRY, KIND_TANK, MutationJob, RepairGlobals as SimRepairGlobals,
-    SurvivorPlan, UnitAbilityBind, VeteranLevel,
+    KIND_BASE, KIND_INFANTRY, KIND_TANK, Landing, LocomotorKind, MutationJob, Passing,
+    RepairGlobals as SimRepairGlobals, SurvivorPlan, UnitAbilityBind, VeteranLevel,
 };
 
 use super::UnitMeta;
@@ -432,9 +432,14 @@ impl SessionAbilities {
             );
         } else if techno.mobility == rera21_sim::battle::MOBILITY_FLY
             && techno.jumpjet.is_none()
-            && (profile.airport_bound || rules.is_pad_aircraft(type_id))
+            && (profile.airport_bound
+                || rules.is_pad_aircraft(type_id)
+                // Paradrops, airstrikes and carriers have set up their own planes.
+                || (techno.locomotor == Some(LocomotorKind::Winged)
+                    && battle.airframe_yaw32(id).is_none()))
         {
             let rule = rera21_sim::battle::FixedWingProfile {
+                landing: landing(rules, techno, profile),
                 attitude: profile.flight_attitude,
                 speed: techno.speed,
                 turn_step32: profile.aircraft_turn_step32,
@@ -774,6 +779,23 @@ impl SessionAbilities {
         });
         (self.mutation_type, self.mutation_duration) = bind.unwrap_or_default();
         battle.set_mutation_animation(self.mutation_type, self.mutation_duration);
+    }
+}
+
+/// Where the type of an aircraft lets it end a flight.
+fn landing(rules: &Rules, techno: &Techno, profile: &AbilityProfile) -> Landing {
+    if profile.airport_bound || rules.is_pad_aircraft(&techno.id) {
+        Landing::Airfield
+    } else if profile.landable {
+        Landing::Ground
+    } else {
+        Landing::Never(if profile.fly_by {
+            Passing::Always
+        } else if profile.fighter {
+            Passing::Loaded
+        } else {
+            Passing::Never
+        })
     }
 }
 

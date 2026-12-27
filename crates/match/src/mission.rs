@@ -104,6 +104,8 @@ pub struct Arrival {
     pub count: u16,
     /// Initial vehicle heading, in clockwise 256ths of a turn.
     pub heading: u8,
+    /// The trigger names the waypoint, instead of the team.
+    pub at_waypoint: bool,
     /// Scripted team instance from `Teams::start_arrival`; `0` means no script.
     pub group: u32,
     /// New members only. None preserves any country bonus.
@@ -1957,6 +1959,7 @@ impl Mission {
                 y,
                 count: entry.count,
                 heading,
+                at_waypoint: action_wp.is_some(),
                 group,
                 veteran_percent: team.veteran_percent,
                 airlift: None,

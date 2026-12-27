@@ -9,9 +9,11 @@ use alloc::{
 mod airlift;
 mod deck;
 mod stamp;
-use deck::DeckPhase;
+use deck::{DeckPhase, can_bank, center_step};
 pub(super) mod steering;
 use steering::{Heading, Thrust, bearing, displacement};
+mod transit;
+pub use transit::{Landing, Passing};
 
 const CELL: i32 = 256;
 pub(super) const CLIMB: u32 = 20;
@@ -33,6 +35,7 @@ pub struct FixedWingProfile {
     pub attack_rate_ticks: u32,
     pub slowdown_distance: u32,
     pub attitude: FlightAttitude,
+    pub landing: Landing,
 }
 
 /// Angular settings are in thousandths of a degree, speed is a fraction
@@ -133,6 +136,10 @@ enum Leg {
     Parked,
     Airlift(AirliftStage),
     Deck(DeckPhase),
+    /// In the air at its waypoint, without an order.
+    Holding,
+    /// Down to the ground at its waypoint.
+    Settling,
     Outbound,
     Approach {
         remaining: u32,
@@ -154,6 +161,32 @@ enum Leg {
     },
 }
 
+impl Leg {
+    /// Flights without an order that still have a place to go to.
+    fn unordered(self) -> bool {
+        matches!(
+            self,
+            Self::Returning
+                | Self::Landing { .. }
+                | Self::Egress { .. }
+                | Self::Holding
+                | Self::Settling
+        )
+    }
+
+    /// The parts of an attack run, up to the turn after the last shot.
+    fn attacking(self) -> bool {
+        matches!(
+            self,
+            Self::Approach { .. }
+                | Self::MissedApproach
+                | Self::Reposition { .. }
+                | Self::Release
+                | Self::BreakAway { .. }
+        )
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Flight {
     leg: Leg,
@@ -165,6 +198,8 @@ struct Flight {
     /// The hangar and flight can both set a waypoint in the same step.
     deck_pose: Option<(Heading, Heading)>,
     approach: Option<(i32, i32)>,
+    /// The cell where a flight without an airfield ends.
+    waypoint: Option<(i32, i32)>,
     aim: u16,
     previous_yaw: u16,
     launch_attitude: LaunchAttitude,
@@ -786,19 +821,20 @@ impl Battle {
         f: &mut Flight,
         position: (i32, i32),
         dest: Option<(i32, i32)>,
-        step: u16,
+        rule: &FixedWingProfile,
     ) {
         let (x, y) = position;
         let waypoint = match f.leg {
             Leg::Returning => f.home.map(|h| (h.x, h.y)),
             Leg::Outbound => dest,
+            Leg::Holding | Leg::Settling => f.waypoint_center(),
             _ => f.approach.or(dest),
         };
         let facing = if matches!(f.leg, Leg::Release | Leg::BreakAway { .. }) {
             f.aim
         } else if let Some((wx, wy)) = waypoint {
             let (dx, dy) = (wx - x, wy - y);
-            if separation(dx, dy) >= CELL {
+            if separation(dx, dy) >= CELL || rule.passes_waypoint() {
                 bearing(dx, dy)
             } else if let Some(home) = f.home.filter(|_| f.leg == Leg::Returning) {
                 self.parking_heading(home)
@@ -812,7 +848,7 @@ impl Battle {
         } else {
             f.course.raw()
         };
-        f.mount.set(facing, step);
+        f.mount.set(facing, rule.turn_step32);
         f.mount.advance();
     }
 
@@ -863,6 +899,7 @@ impl Battle {
             return true;
         }
         let (rule, mut f) = (craft.rule, craft.state);
+        let prior = f.move_goal();
         f.sample_mount(rule);
         let px = unit.x * CELL + i32::from(f.offset.0);
         let py = unit.y * CELL + i32::from(f.offset.1);
@@ -894,7 +931,10 @@ impl Battle {
                     self.agents[i].order = Order::Idle;
                 }
             }
-            Order::Move { x, y } => dest = Some((x * CELL, y * CELL)),
+            Order::Move { x, y } => {
+                let (x, y) = self.admit_waypoint(i, &mut f, &rule, (x, y));
+                dest = Some((x * CELL, y * CELL));
+            }
             _ => {}
         }
         if f.home.is_some_and(|h| !self.valid_berth(i, h)) {
@@ -905,11 +945,29 @@ impl Battle {
             }
         }
         let entering = f.leg == Leg::Returning && f.home.is_some();
+        let mut settling = false;
         let mut steering = false;
+        let mut inward = None;
         let armed = rule.ammo == 0 || f.ammo > 0;
+        if target != 0 && !armed && !f.leg.attacking() {
+            // The attack waits until the aircraft has new ammunition. Only an
+            // airfield supplies it, so any other aircraft drops the order.
+            if rule.landing != Landing::Airfield {
+                self.agents[i].order = Order::Idle;
+            }
+            (target, dest) = (0, None);
+        }
         if f.leg == Leg::Parked {
-            let departing = dest.is_some() && (target == 0 || armed);
-            if f.home.is_none() {
+            if rule.landing != Landing::Airfield
+                && dest == Some((unit.x * CELL, unit.y * CELL))
+                && target == 0
+            {
+                self.agents[i].order = Order::Idle;
+                dest = None;
+                f.waypoint = None;
+            }
+            let departing = dest.is_some();
+            if f.home.is_none() && rule.landing == Landing::Airfield {
                 f.home = self.available_berth(i, px, py, None).filter(|h| {
                     (h.x + 128).div_euclid(CELL) == unit.x && (h.y + 128).div_euclid(CELL) == unit.y
                 });
@@ -940,20 +998,10 @@ impl Battle {
         if f.leg != Leg::Parked {
             let speed = (i32::from(rule.speed) * CELL / 100).clamp(1, 255);
             let turn = rule.turn_step32;
-            if dest.is_none()
-                && !matches!(
-                    f.leg,
-                    Leg::Returning | Leg::Landing { .. } | Leg::Egress { .. }
-                )
-            {
-                f.leg = Leg::Returning;
-                f.home = self.available_berth(i, px, py, f.home);
+            if dest.is_none() && !f.leg.unordered() {
+                self.stand_down(i, &mut f, &rule, (px, py));
             } else if dest.is_some()
-                && (target != f.target
-                    || matches!(
-                        f.leg,
-                        Leg::Returning | Leg::Landing { .. } | Leg::Egress { .. }
-                    ))
+                && (target != f.target || f.leg.unordered())
                 && (target == 0 || armed)
             {
                 f.leg = Leg::Outbound;
@@ -961,7 +1009,13 @@ impl Battle {
             } else if f.leg == Leg::Returning && f.home.is_none() {
                 f.home = self.available_berth(i, px, py, None);
             }
+            if self.lose_stranded_aircraft(i, &f) {
+                return true;
+            }
             f.target = target;
+            if target != 0 {
+                f.waypoint = None;
+            }
             // The movement step uses the navigation point from its start.
             // A new attack visit can replace that point for the next step.
             let active_approach = f.approach;
@@ -1005,14 +1059,25 @@ impl Battle {
                         f.approach = None;
                     }
                 }
+            } else if self.keeps_settling(i, &mut f)
+                && let Some((x, y)) = f.waypoint_center()
+            {
+                settling = true;
+                steering = true;
+                f.course.advance();
+                let drift = displacement(f.course.raw(), f.thrust.coast(speed));
+                let correction = center_step(x - px - drift.0, y - py - drift.1);
+                nx = px + drift.0 + correction.0;
+                ny = py + drift.1 + correction.1;
             } else {
                 cruising = true;
                 f.lift = f.lift.saturating_add(1);
                 steering = f.lift >= 2;
-                if f.lift > 2 {
+                if f.lift > 2 && !f.waits() {
                     let waypoint = match f.leg {
                         Leg::Returning => f.home.map(|pad| (pad.x, pad.y)),
                         Leg::Outbound => dest,
+                        Leg::Holding => f.waypoint_center(),
                         _ => active_approach.or(f.approach).or(dest),
                     };
                     let mut distance = u32::MAX;
@@ -1023,10 +1088,16 @@ impl Battle {
                         if matches!(f.leg, Leg::BreakAway { .. }) {
                             f.course.set(f.aim, turn);
                         } else {
+                            inward = Some(toward);
                             if let Some((tx, ty)) = dest {
                                 f.aim = bearing(tx - px, ty - py);
                             }
-                            f.course.set(toward, turn);
+                            if rule.landing != Landing::Ground
+                                || target != 0
+                                || can_bank(f.course.raw(), toward, distance as i32)
+                            {
+                                f.course.set(toward, turn);
+                            }
                         }
                     } else {
                         // Keep circling while no friendly dock is free.
@@ -1037,21 +1108,20 @@ impl Battle {
                         f.course.set(orbit, turn);
                     }
                     f.course.advance();
-                    if f.leg == Leg::Outbound && target == 0 && distance <= speed as u32 {
-                        self.agents[i].order = Order::Idle;
-                        f.leg = Leg::Returning;
-                        f.home = self.available_berth(i, px, py, f.home);
-                        f.enter_check = self.tick.saturating_add(2);
+                    let braking = f.transit_braking(&rule);
+                    let velocity = if self.end_transit(i, &mut f, &rule, distance) {
+                        f.thrust.coast(speed)
                     } else {
-                        let slowdown = if matches!(f.leg, Leg::Returning | Leg::Egress { .. }) {
-                            rule.slowdown_distance
-                        } else {
-                            0
-                        };
-                        let velocity = f.thrust.advance(speed, distance, slowdown);
-                        let delta = displacement(f.course.raw(), velocity);
-                        nx = px.saturating_add(delta.0);
-                        ny = py.saturating_add(delta.1);
+                        f.thrust.advance(speed, distance, braking)
+                    };
+                    let delta = displacement(f.course.raw(), velocity);
+                    nx = px.saturating_add(delta.0);
+                    ny = py.saturating_add(delta.1);
+                    if f.in_transit()
+                        && let Some(point) = waypoint
+                    {
+                        let level = altitude - i32::from(rule.flight_level);
+                        (nx, ny) = self.sink_toward(i, (nx, ny), point, level);
                     }
                 }
             }
@@ -1072,43 +1142,54 @@ impl Battle {
                     f.leg = Leg::Outbound;
                 }
             } else if let Leg::Egress { remaining } = f.leg {
-                f.leg = if remaining <= 1 {
-                    f.home = self.available_berth(i, nx, ny, f.home);
+                if remaining <= 1 {
+                    self.stand_down(i, &mut f, &rule, (nx, ny));
                     f.enter_check = self.tick.saturating_add(2);
-                    Leg::Returning
                 } else {
-                    Leg::Egress {
+                    f.leg = Leg::Egress {
                         remaining: remaining - 1,
-                    }
-                };
+                    };
+                }
             }
         }
         let (x, y) = ((nx + 128).div_euclid(CELL), (ny + 128).div_euclid(CELL));
         if !self.move_airframe_column(i, x, y) {
             nx = px;
             ny = py;
-            let yaw =
-                (f.course.yaw() + rule.turn_step32.min(turret::YAW_CIRCLE)) % turret::YAW_CIRCLE;
-            f.course = Heading::from_yaw(yaw);
+            if let Some(toward) = inward {
+                f.course.set(toward, rule.turn_step32);
+            } else {
+                let yaw = (f.course.yaw() + rule.turn_step32.min(turret::YAW_CIRCLE))
+                    % turret::YAW_CIRCLE;
+                f.course = Heading::from_yaw(yaw);
+            }
             if f.leg == Leg::Returning {
                 f.home = None;
             }
         }
         if steering {
-            self.turn_airframe(&mut f, (nx, ny), dest, rule.turn_step32);
+            self.turn_airframe(&mut f, (nx, ny), dest, &rule);
         }
         f.offset = (
             (nx - self.units[i].x * CELL) as i16,
             (ny - self.units[i].y * CELL) as i16,
         );
         f.delta = ((nx - px) as i16, (ny - py) as i16);
-        if cruising {
+        if cruising || settling {
             // Rising or falling ground does not move the aircraft. It
             // returns to its clearance at the ordinary climb or sink rate.
             let floor = self.floor_at_offset(i, f.offset).0;
-            f.height = (approach_level(altitude, floor + i32::from(rule.flight_level)) - floor)
-                .max(0) as u32;
+            let clearance = if settling { 0 } else { rule.flight_level };
+            f.height =
+                (approach_level(altitude, floor + i32::from(clearance)) - floor).max(0) as u32;
         }
+        if settling && f.height == 0 {
+            f.leg = Leg::Parked;
+            f.thrust = Thrust::default();
+            f.waypoint = None;
+        }
+        self.airfield
+            .update_deck_claim(unit.id, prior, f.move_goal());
         self.agents[i].motion.air_height = f.height;
         self.airfield.aircraft.get_mut(&unit.id).unwrap().state = f;
         true
