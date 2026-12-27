@@ -3395,6 +3395,10 @@ impl BattleSession {
             bind_ctx.grid_powered,
         );
         abilities.set_seat_countries(&req.skirmish_countries);
+        // Opening script effects can cause a loss before the first price refresh.
+        if let Some(rules) = rules.as_ref() {
+            abilities.sync_crew_prices(&mut prepared, rules, &factory, &opponents);
+        }
         if let Some(mission) = mission.as_mut() {
             mission.houses = campaign_houses;
             for &id in &req.map_repair_disabled {
