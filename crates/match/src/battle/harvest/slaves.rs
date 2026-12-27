@@ -949,8 +949,11 @@ fn parking_cell(
                     let mut clear = true;
                     'rows: for y in cy..cy + h {
                         for x in cx..cx + w {
+                            // The parking search needs an empty footprint, including
+                            // the cell the truck still occupies. Only the later
+                            // unfold operation may replace the truck in place.
                             if field.stock((x, y)) > 0
-                                || !b.placement_cell_clear(x, y, false, |u| u.id != mover.id)
+                                || !b.placement_cell_clear(x, y, false, |_| true)
                                 || (island.is_some()
                                     && b.island_id(x, y, false, mover.id) != island)
                             {
@@ -1196,6 +1199,32 @@ mod tests {
             }
             assert!(!b.awaiting_factory_exit(9));
         }
+    }
+
+    #[test]
+    fn parking_search_does_not_straddle_the_occupied_start_cell() {
+        let truck = Unit {
+            id: 1,
+            side: SIDE_ENEMY,
+            kind: KIND_TANK,
+            x: 8,
+            y: 8,
+            hp: 500,
+        };
+        let mut b = Battle::new(16, 16, vec![truck], vec![false; 256]);
+        let mut ore = Vec::new();
+        for x in 7..=12 {
+            for y in 8..=12 {
+                if x + y >= 18 {
+                    ore.push([x, y, 10]);
+                }
+            }
+        }
+        let field = OreField::from_start(&ore);
+        assert_eq!(
+            parking_cell(&mut b, &field, &truck, (9, 9), (2, 2), 4),
+            Some((9, 6))
+        );
     }
 
     #[test]

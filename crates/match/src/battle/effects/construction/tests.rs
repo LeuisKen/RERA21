@@ -297,7 +297,7 @@ fn triggered_teams_fill_from_parallel_factories_and_stop_after_delivery() {
         "armor":[["House","Remote"],["TaskForce","column"],["Script","move"],["Full","yes"]],
         "Triggers":[["start","Remote,<none>,training,0,1,1,1,0"],["ask","Remote,<none>,request,0,1,1,1,0"]],
         "Events":[["start","1,47,0,1"],["ask","1,47,0,5"]],
-        "Actions":[["start","1,3,0,1,0,0,0,0,A"],["ask","2,4,0,foot,0,0,0,0,A,4,0,armor,0,0,0,0,A"]]
+        "Actions":[["start","1,3,0,1,0,0,0,0,A"],["ask","2,4,1,foot,0,0,0,0,A,4,1,armor,0,0,0,0,A"]]
     }));
     let (log, credits) = production_log(session, 1600);
     let expected = [
