@@ -1,5 +1,9 @@
 name: Repository checks
-on: [push, pull_request]
+on:
+  # A pull request has its own run, so other branches need none.
+  push:
+    branches: [main]
+  pull_request:
 permissions:
   contents: read
 concurrency:
