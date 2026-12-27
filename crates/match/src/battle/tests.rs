@@ -11664,3 +11664,37 @@ fn campaign_strike_uses_the_granting_houses_own_waypoint() {
     }
     panic!("No strike launched");
 }
+
+#[test]
+fn vehicle_crew_has_its_house_before_the_first_object_turn() {
+    let mut req = base_operations_setup();
+    req["rules"]["General"].as_array_mut().unwrap().extend([
+        json!(["CrewEscape", "100%"]),
+        json!(["AlliedCrew", "Driver"]),
+    ]);
+    req["rules"]["InfantryTypes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(["1", "Driver"]));
+    req["rules"]["Driver"] = json!([["Strength", "80"], ["Speed", "4"]]);
+    req["rules"]["VehicleTypes"] = json!([["0", "Transport"]]);
+    req["rules"]["Transport"] = json!([["Strength", "240"], ["Crewed", "yes"]]);
+    for i in 0..2 {
+        req["units"][i]["kind"] = json!(1);
+        req["units"][i]["hp"] = json!(240);
+        req["types"][(i + 1).to_string()] = json!("Transport");
+    }
+    let mut session = BattleSession::new();
+    let result = handle(&mut session, &req);
+    assert!(matches!(result, BattleResponse::State { .. }), "{result:?}");
+    let b = session.battle.as_mut().unwrap();
+    assert!(b.power_destroy(1, 0));
+    assert!(b.power_destroy(2, 0));
+    handle(&mut session, &json!({"op":"step","ticks":1}));
+    let b = session.battle.as_ref().unwrap();
+    for (id, kind, owner, limit) in [(5, "Driver", "Local", 40), (6, "Guard", "Blue", 62)] {
+        assert_eq!(session.unit_meta[&id].type_id.as_deref(), Some(kind));
+        assert_eq!(b.mission_house(id), session.campaign_house_slot(owner));
+        assert!((5..=limit).contains(&unit_by_sorted_id(b.units(), id).unwrap().hp));
+    }
+}
