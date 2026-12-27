@@ -958,15 +958,30 @@ impl Teams {
         true
     }
 
+    /// Group IDs are monotonic. Exhaustion leaves the next ID at zero.
+    pub(super) fn last_group_id(&self) -> u32 {
+        self.next_group.wrapping_sub(1)
+    }
+
+    #[cfg(test)]
+    pub(super) fn release_team(&mut self, team_id: &str, battle: &mut Battle) {
+        self.release_team_through(team_id, self.last_group_id(), battle);
+    }
+
     /// DestroyTeam: stop scripts for members still on this TeamType's groups,
     /// clear bidirectional indices, leave living units on the map.
-    pub(super) fn release_team(&mut self, team_id: &str, battle: &mut Battle) {
+    pub(super) fn release_team_through(
+        &mut self,
+        team_id: &str,
+        through: u32,
+        battle: &mut Battle,
+    ) {
         let key = normalize(team_id);
         if key.is_empty() || is_none(&key) {
             return;
         }
         self.scratch_ids.clear();
-        for (&gid, g) in &self.groups {
+        for (&gid, g) in self.groups.range(..=through) {
             if g.team == key {
                 self.scratch_ids.push(gid);
             }

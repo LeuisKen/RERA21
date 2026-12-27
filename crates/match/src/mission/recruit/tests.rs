@@ -700,6 +700,80 @@ fn explicit_instances_reserve_independently_and_cancel_only_earlier_work() {
 }
 
 #[test]
+fn destroy_team_respects_the_order_of_same_step_reinforcements() {
+    // Action 7 opens a script immediately, while action 5 releases members
+    // during the recruit pass. A later action 5 must move the cutoff forward.
+    for (actions, survives) in [("57", true), ("75", false), ("575", false)] {
+        let secs = catalog_two_houses(false, 3);
+        let mut rec = Recruiter::new(&secs);
+        let mut teams = Teams::new(&secs);
+        let (owners, houses) = owners_two_houses();
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+            unit(2, SIDE_PLAYER, KIND_INFANTRY, 2, 1),
+            unit(10, SIDE_ENEMY, KIND_INFANTRY, 10, 1),
+        ]);
+        let old = teams.start_arrival("allyTeam", SIDE_PLAYER);
+        teams.attach(old, 1);
+        let other = teams.start_arrival("enemyTeam", SIDE_ENEMY);
+        teams.attach(other, 10);
+        let mut arrival = 0;
+        for action in actions.bytes() {
+            match action {
+                b'5' => rec.queue_through(ACT_DESTROY_TEAM, "ALLYTEAM", teams.last_group_id()),
+                b'7' => {
+                    arrival = teams.start_arrival("allyTeam", SIDE_PLAYER);
+                    teams.attach(arrival, 2);
+                }
+                _ => unreachable!(),
+            }
+        }
+        assert!(teams.group_alive(old) && teams.group_alive(arrival) && teams.group_alive(other));
+        rec.observe(&battle, |_| Some(("E1", false)));
+        rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
+        assert!(!teams.group_alive(old) && !teams.busy(1), "{actions}");
+        assert_eq!(teams.group_alive(arrival), survives, "{actions}");
+        assert_eq!(teams.busy(2), survives, "{actions}");
+        assert_eq!(
+            teams.active_count("allyTeam"),
+            usize::from(survives),
+            "{actions}"
+        );
+        assert!(teams.group_alive(other) && teams.busy(10), "{actions}");
+    }
+}
+
+#[test]
+fn destroy_without_a_live_group_does_not_cancel_future_arrivals() {
+    let secs = catalog_two_houses(false, 3);
+    let mut rec = Recruiter::new(&secs);
+    let mut teams = Teams::new(&secs);
+    let (owners, houses) = owners_two_houses();
+    let mut battle = campaign_battle(vec![
+        unit(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+        unit(2, SIDE_PLAYER, KIND_INFANTRY, 2, 1),
+    ]);
+    rec.queue_through(ACT_DESTROY_TEAM, "allyTeam", teams.last_group_id());
+    let first = teams.start_arrival("allyTeam", SIDE_PLAYER);
+    teams.attach(first, 1);
+    rec.observe(&battle, |_| Some(("E1", false)));
+    rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
+    assert!(teams.group_alive(first) && teams.busy(1));
+
+    battle.tick();
+    rec.queue_through(ACT_DESTROY_TEAM, "allyTeam", teams.last_group_id());
+    rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
+    assert!(!teams.group_alive(first) && !teams.busy(1));
+
+    battle.tick();
+    let next = teams.start_arrival("allyTeam", SIDE_PLAYER);
+    teams.attach(next, 2);
+    rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
+    assert!(teams.group_alive(next) && teams.busy(2));
+    assert_eq!(teams.active_count("allyTeam"), 1);
+}
+
+#[test]
 fn automatic_quota_counts_a_partial_live_team_only_once() {
     for (max, expected) in [(0, 0), (1, 0), (2, 1), (-1, 1)] {
         let mut secs = catalog_two_houses(false, max);

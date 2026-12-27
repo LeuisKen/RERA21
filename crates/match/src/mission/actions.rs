@@ -399,7 +399,11 @@ impl Mission {
                 if action.kind == 5 {
                     self.cancel_air_team(&action.params[1]);
                 }
-                self.recruits.queue(action.kind, &action.params[1]);
+                self.recruits.queue_through(
+                    action.kind,
+                    &action.params[1],
+                    self.scripted.last_group_id(),
+                );
             }
             28 | 29 | 56 | 57 => {
                 use super::delays::Variable;

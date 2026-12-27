@@ -137,7 +137,7 @@ pub(super) struct Recruiter {
     /// Parallel birth seq for `waiting` (same length; capacity reused).
     waiting_born: VecDeque<u32>,
     /// DestroyTeam team keys to apply on `run` (deduped per queue).
-    cancels: Vec<String>,
+    cancels: Vec<(String, u32)>,
     scratch_ids: Vec<u32>,
     /// Campaign AITrigger engine (switches / conditions / weights / picks).
     ai: HouseAi,
@@ -415,9 +415,14 @@ impl Recruiter {
         self.type_names.get(type_idx as usize).map(String::as_str)
     }
 
+    #[cfg(test)]
+    pub(super) fn queue(&mut self, kind: u32, team_id: &str) {
+        self.queue_through(kind, team_id, u32::MAX);
+    }
+
     /// Trigger actions are ordered. Each explicit creation requests a distinct
     /// team, even if its members will only become available on a later tick.
-    pub(super) fn queue(&mut self, kind: u32, team_id: &str) {
+    pub(super) fn queue_through(&mut self, kind: u32, team_id: &str, through: u32) {
         let key = normalize(team_id);
         if key.is_empty() || is_none(&key) {
             return;
@@ -434,8 +439,12 @@ impl Recruiter {
                 for _ in self.waiting.len()..before {
                     self.record_team_outcome(&key, false);
                 }
-                if !self.cancels.contains(&key) {
-                    self.cancels.push(key);
+                // A later reinforcement can start immediately, before this
+                // cancellation reaches the battle. Keep its script alive.
+                if let Some((_, limit)) = self.cancels.iter_mut().find(|(name, _)| *name == key) {
+                    *limit = through;
+                } else {
+                    self.cancels.push((key, through));
                 }
             }
             _ => {}
@@ -448,7 +457,7 @@ impl Recruiter {
         let Some(spec) = self.teams.get(&key) else {
             return;
         };
-        if self.cancels.contains(&key)
+        if self.cancels.iter().any(|(name, _)| *name == key)
             || self.waiting.contains(&key)
             || !self.has_automatic_capacity(&key, spec, scripted)
         {
@@ -1137,8 +1146,8 @@ impl Recruiter {
         if self.cancels.is_empty() {
             return;
         }
-        let cancels = std::mem::take(&mut self.cancels);
-        for team_key in cancels {
+        let mut cancels = std::mem::take(&mut self.cancels);
+        for (team_key, through) in cancels.drain(..) {
             // Live groups, including those receiving more members, report once
             // through release_team. Only independent forming teams remain.
             let mut pending_n = 0;
@@ -1155,11 +1164,12 @@ impl Recruiter {
             while let Some(idx) = self.scratch_ids.pop() {
                 self.remove_request(idx as usize);
             }
-            scripted.release_team(&team_key, battle);
+            scripted.release_team_through(&team_key, through, battle);
             for _ in 0..pending_n {
                 self.record_team_outcome(&team_key, false);
             }
         }
+        self.cancels = cancels;
     }
 
     fn prune_lost(
