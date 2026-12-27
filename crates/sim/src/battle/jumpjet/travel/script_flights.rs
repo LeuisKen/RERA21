@@ -259,6 +259,72 @@ fn craft_that_share_a_waypoint_end_in_separate_cells() {
     }
 }
 
+#[test]
+fn a_team_that_stops_in_flight_ends_over_the_cell_below() {
+    for craft in HOVERING {
+        let mut b = fleet(craft, &[(4, 15)]);
+        b.script_move(SIDE_PLAYER, &[1], 22, 9);
+        run(&mut b, 110);
+        let cell = (b.units[0].x, b.units[0].y);
+        assert!(b.agents[0].motion.jet_leg.velocity != 0);
+        b.script_stop(SIDE_PLAYER, &[1]);
+        run(&mut b, 120);
+        assert_eq!(b.agents[0].order, Order::Idle);
+        assert_eq!((b.units[0].x, b.units[0].y), cell, "{craft:?}");
+        let (at, _) = b.surface_position(1).unwrap();
+        let offset = (at[0] - cell.0 * CELL, at[1] - cell.1 * CELL);
+        if craft.0 == KIND_TANK {
+            assert_eq!(offset, (0, 0));
+        } else {
+            assert_eq!((offset.0.abs(), offset.1.abs()), (64, 64));
+        }
+    }
+}
+
+#[test]
+fn a_team_that_stops_outside_the_play_area_returns_to_it() {
+    let mut b = fleet(HOVERING[0], &[(12, 10)]);
+    play_area(&mut b, |x, _| x < 16);
+    b.script_move(SIDE_PLAYER, &[1], 24, 10);
+    while b.units[0].x < 19 {
+        b.tick();
+    }
+    b.script_stop(SIDE_PLAYER, &[1]);
+    run(&mut b, 200);
+    // Every cell of the first ring that touches the play area is as near.
+    assert_eq!(b.units[0].x, 15);
+    assert!((6..=14).contains(&b.units[0].y));
+    assert_eq!(b.agents[0].order, Order::Idle);
+    assert!(!b.agents[0].path_outside);
+}
+
+#[test]
+fn only_craft_that_never_land_arrive_at_a_waypoint_in_flight() {
+    const STRAY: u32 = 2 * CELL as u32;
+    for craft in HOVERING {
+        let mut b = fleet(craft, &[(4, 12)]);
+        // On the ground the plain stray distance applies.
+        assert_eq!(b.script_hover_arrived(1, (5, 12), STRAY), craft.1);
+        assert!(!b.script_hover_arrived(1, (6, 12), STRAY));
+        b.script_move(SIDE_PLAYER, &[1], 22, 12);
+        let mut arrived = false;
+        for _ in 0..400 {
+            b.tick();
+            let (at, _) = b.surface_position(1).unwrap();
+            let (dx, dy) = (at[0] - 22 * CELL, at[1] - 12 * CELL);
+            // Twice the stray distance is 1,024 leptons, 500 of them height.
+            let near = dx * dx + dy * dy < 1_024 * 1_024 - 500 * 500 - 2_000;
+            if b.script_hover_arrived(1, (22, 12), STRAY) != near {
+                let edge = (dx * dx + dy * dy - (1_024 * 1_024 - 500 * 500)).abs();
+                assert!(!craft.1 || edge < 4_000, "{craft:?} {dx} {dy}");
+            }
+            arrived |= near && !b.script_move_settled(1);
+        }
+        assert!(arrived);
+        assert_eq!(b.script_hover_arrived(1, (22, 12), STRAY), craft.1);
+    }
+}
+
 fn loaded_members(carrier: u32) -> [(Unit, u8); 3] {
     [1, 2, 3].map(|id| {
         let (kind, mode) = if id == carrier {

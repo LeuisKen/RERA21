@@ -1421,7 +1421,7 @@ impl Teams {
                     }
                 } else if !issued || contact.is_some() {
                     battle.script_move(side, members, x, y);
-                } else if !in_transit && team_all_idle(battle, members) {
+                } else if !in_transit && team_arrived(battle, members, (x, y), self.stray) {
                     group.index = index.saturating_add(1);
                     group.phase = Phase::Ready;
                     return true;
@@ -1548,7 +1548,18 @@ impl Teams {
                     };
                     return false;
                 }
-                if (!in_transit && team_all_idle(battle, members)) || waited >= MOVE_TIMEOUT_TICKS {
+                // Scouts and followers each have a goal of their own.
+                let shared = !matches!(
+                    self.scripts[script_idx].actions[index].kind,
+                    ACT_FOLLOW_FRIENDLIES | ACT_SCOUT | ACT_MOVE_TO_SHROUD
+                );
+                let arrived = !in_transit
+                    && if shared {
+                        team_arrived(battle, members, (x, y), self.stray)
+                    } else {
+                        team_all_idle(battle, members)
+                    };
+                if arrived || waited >= MOVE_TIMEOUT_TICKS {
                     g.index = index.saturating_add(1);
                     g.phase = Phase::Ready;
                     // Completing a waypoint consumes this visit. Fetch the
@@ -3238,6 +3249,17 @@ fn team_all_idle(battle: &Battle, members: &[u32]) -> bool {
     }
     // Cabin-only members are ignored so move / attack lines are not stuck.
     true
+}
+
+/// A line that sends the whole team to one cell ends when every member rests
+/// or, if it hovers all the time, has come close enough.
+fn team_arrived(battle: &Battle, members: &[u32], goal: (i32, i32), stray: u32) -> bool {
+    !members.is_empty()
+        && members.iter().all(|&id| {
+            battle.is_carried(id)
+                || battle.script_move_settled(id)
+                || battle.script_hover_arrived(id, goal, stray)
+        })
 }
 
 fn team_all_body_idle(battle: &Battle, members: &[u32]) -> bool {

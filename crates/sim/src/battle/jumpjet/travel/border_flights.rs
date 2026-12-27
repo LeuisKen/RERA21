@@ -260,7 +260,7 @@ fn an_airship_outside_the_play_area_attacks_only_after_a_move_inside() {
 }
 
 /// Two to eight hovering craft with random orders of a player or a script. A second
-/// order can come at any time. Every order has to end.
+/// order or a stop can come at any time. Every order has to end.
 #[test]
 fn every_random_flight_ends() {
     let mut rng = ScenarioRng::new(153);
@@ -299,6 +299,9 @@ fn every_random_flight_ends() {
             for _ in 0..dice.range(0..=300) {
                 b.tick();
             }
+        }
+        if round % 5 == 0 {
+            b.script_stop(SIDE_PLAYER, &[1, 2]);
         }
         let started = b.tick;
         if !settle(&mut b, 2 * PATIENCE) {

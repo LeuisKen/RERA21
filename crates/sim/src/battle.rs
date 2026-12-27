@@ -2558,6 +2558,7 @@ impl Battle {
                 self.agents[i].retaliate = false;
                 self.agents[i].path_outside = false;
                 self.clear_maneuver(i);
+                self.settle_hover(i);
             }
         }
     }
