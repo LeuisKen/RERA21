@@ -474,6 +474,10 @@ impl Battle {
         let mut best = None;
         for (ti, u) in self.units.iter().enumerate() {
             if u.hp <= 0
+                // Jumpjets leave the ground roster on ascent without
+                // joining the aircraft roster. A fresh team search skips
+                // them, but existing orders and local AA keep tracking.
+                || (self.agents[ti].motion.jet != 0 && self.air_target(ti))
                 || !accepts(u, self.agents[ti].catalog_index)
                 || !self.hostile_contact(leader, ti)
                 || !self.acquisition_candidate(leader, ti)

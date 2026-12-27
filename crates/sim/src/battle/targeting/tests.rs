@@ -1398,3 +1398,46 @@ fn an_elevated_turret_scans_from_its_foundation_center_before_testing_reach() {
         );
     }
 }
+
+#[test]
+fn quarry_search_respects_jumpjet_layer_without_disarming_local_defense() {
+    use crate::battle::AIR_TARGET_HEIGHT;
+    for kind in [KIND_INFANTRY, KIND_TANK] {
+        let mut b = Battle::new(
+            16,
+            16,
+            vec![
+                u(1, SIDE_ENEMY, KIND_TANK, 6, 6),
+                u(2, SIDE_PLAYER, kind, 8, 6),
+            ],
+            open_map(16, 16),
+        );
+        b.set_campaign(true);
+        assert!(b.configure(1, range_spec(6)));
+        assert!(b.set_mobility(2, MOBILITY_FLY));
+        b.agents[1].motion.jet = 1;
+        let find = |b: &Battle| b.script_quarry_target(SIDE_ENEMY, &[1], &[], |_, _| true);
+        b.agents[1].motion.air_height = AIR_TARGET_HEIGHT - 1;
+        assert_eq!(find(&b), Some(2));
+        b.agents[1].motion.air_height = AIR_TARGET_HEIGHT;
+        assert_eq!(find(&b), None);
+        assert!(b.script_can_attack(SIDE_ENEMY, &[1], 2));
+        b.prepare_targeting_index();
+        assert_eq!(
+            b.nearest_living_in_weapon_range_scan(0, SIDE_PLAYER),
+            Some(2)
+        );
+        assert_eq!(
+            b.try_nearest_living_in_weapon_range_spatial(0, SIDE_PLAYER),
+            Some(Some(2))
+        );
+        b.agents[1].motion.air_height = AIR_TARGET_HEIGHT - 1;
+        assert_eq!(find(&b), Some(2));
+        // A conventional aircraft does not use a jumpjet's layer transitions.
+        if kind == KIND_TANK {
+            b.agents[1].motion.jet = 0;
+            b.agents[1].motion.air_height = AIR_TARGET_HEIGHT;
+            assert_eq!(find(&b), Some(2));
+        }
+    }
+}
