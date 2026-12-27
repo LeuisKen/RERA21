@@ -225,35 +225,89 @@ fn pointer_column_resolves_the_front_edge_on_a_descending_slope() {
     assert_ne!(pick(-15, 11), center);
 }
 
-#[test]
-fn pointer_column_distinguishes_water_from_a_live_deck_and_a_removed_deck() {
+/// Water with a high bridge of four cells across, numbered from its back.
+fn bridge_over_water(along_x: bool) -> (Terrain, impl Fn(i32, i32) -> Option<HighBridge>) {
     let land = terrain_with_cells(
-        (35..=45)
-            .flat_map(|x| (35..=45).map(move |y| (x, y, 0, TERRAIN_WATER)))
+        (30..=50)
+            .flat_map(|x| (30..=50).map(move |y| (x, y, 0, TERRAIN_WATER)))
             .collect(),
     );
-    let bridge = |x, y| ((x, y) == (40, 40)).then_some(4);
-    let (x, y) = land.world(40, 40);
-    assert_eq!(
-        land.column_contact(x, y - 60, bridge),
-        Some(SurfaceCell {
-            xy: (40, 40),
-            lift: 4
+    let bridge = move |x: i32, y: i32| {
+        let across = if along_x { y } else { x } - 38;
+        (0..4).contains(&across).then_some(HighBridge {
+            along_x: Some(along_x),
+            road: across != 0,
         })
-    );
-    assert_eq!(
-        land.column_contact(x, y, bridge),
-        Some(SurfaceCell {
-            xy: (40, 40),
-            lift: 0
-        })
-    );
+    };
+    (land, bridge)
+}
+
+fn surface(x: i32, y: i32, lift: u8) -> Option<SurfaceCell> {
+    Some(SurfaceCell { xy: (x, y), lift })
+}
+
+#[test]
+fn pointer_on_a_bridge_means_its_road_and_a_removed_bridge_shows_the_water() {
+    let (land, bridge) = bridge_over_water(true);
+    let (x, y) = land.world(40, 41);
+    assert_eq!(land.column_contact(x, y - 60, &bridge), surface(40, 41, 4));
     assert_eq!(
         land.column_contact(x, y - 60, |_, _| None),
-        Some(SurfaceCell {
-            xy: (38, 38),
-            lift: 0
-        })
+        surface(38, 39, 0)
+    );
+    // The strip at the back carries no road. The view continues behind it.
+    let (x, y) = land.world(40, 38);
+    assert_eq!(land.column_contact(x, y - 60, &bridge), surface(38, 36, 0));
+}
+
+#[test]
+fn pointer_on_the_ground_below_a_front_edge_means_the_cell_before_the_bridge() {
+    for along_x in [true, false] {
+        let (land, bridge) = bridge_over_water(along_x);
+        let cell = |along, across| {
+            if along_x {
+                (along, across)
+            } else {
+                (across, along)
+            }
+        };
+        let before = cell(40, 42);
+        for across in [41, 42] {
+            let (x, y) = cell(40, across);
+            let (x, y) = land.world(x, y);
+            assert_eq!(
+                land.column_contact(x, y, &bridge),
+                surface(before.0, before.1, 0),
+                "along x {along_x}, row {across}"
+            );
+        }
+        // Between the road and the ground of the edge cell there is only the
+        // open side of the bridge. It still belongs to the road.
+        let edge = cell(40, 41);
+        let (x, y) = land.world(edge.0, edge.1);
+        assert_eq!(
+            land.column_contact(x, y - 20, &bridge),
+            surface(edge.0, edge.1, 4)
+        );
+    }
+}
+
+#[test]
+fn a_bridge_that_ends_over_the_water_has_a_front_edge_there_but_a_bank_has_none() {
+    let (mut land, bridge) = bridge_over_water(true);
+    let torn = |x: i32, y: i32| bridge(x, y).filter(|_| x <= 40);
+    let (x, y) = land.world(40, 40);
+    assert_eq!(land.column_contact(x, y, torn), surface(41, 40, 0));
+    // A bank at road level stands before the end and hides the ground.
+    for cell in land.cells.iter_mut().filter(|cell| cell.rx > 40) {
+        cell.z = 4;
+    }
+    land.max_z = 4;
+    let (x, y) = land.world(40, 40);
+    assert_ne!(land.column_contact(x, y, torn), surface(41, 40, 0));
+    assert_eq!(
+        land.before_bridge((40, 40), torn(40, 40).unwrap(), &torn),
+        None
     );
 }
 
