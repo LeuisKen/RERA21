@@ -96,7 +96,7 @@ fn refract(
 mod tests {
     use super::super::{VIEW_H, VIEW_W};
     use super::*;
-    use crate::canvas::as_pixels;
+    use crate::canvas::{as_pixels, as_pixels_mut};
 
     fn open_water(_: i32, _: i32, _: i32, _: &mut [bool]) {}
 
@@ -140,7 +140,7 @@ mod tests {
         let mut canvas = Canvas::new();
         for sign in [-1, 1] {
             // The red channel encodes the undistorted column, independent of tint.
-            for (i, pixel) in canvas.pixels.chunks_exact_mut(4).enumerate() {
+            for (i, pixel) in as_pixels_mut(&mut canvas.pixels).iter_mut().enumerate() {
                 pixel.copy_from_slice(&[(i % canvas.w) as u8, 48, 64, 255]);
             }
             let pulse = SonicSpan {
