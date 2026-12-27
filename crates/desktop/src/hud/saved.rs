@@ -2,6 +2,7 @@
 //! Asset sheets, catalog indices, live pointer gestures and clocks stay local.
 use super::indicators::SavedIndicators;
 use super::radar_events::ActiveRadarEvent;
+use super::tabs::Tabs;
 use super::{CameoStripOrder, Hud, TAB_VEHICLE};
 use std::collections::HashMap;
 use std::time::Instant;
@@ -11,8 +12,7 @@ use std::time::Instant;
 pub(crate) struct SavedSidebar {
     tab: u8,
     offset: usize,
-    catalog_ready: bool,
-    held: bool,
+    tabs: Tabs,
     strips: CameoStripOrder,
     indicators: SavedIndicators,
     icon_flashes: HashMap<String, u32>,
@@ -34,8 +34,7 @@ impl Hud {
         SavedSidebar {
             tab: self.active_tab,
             offset: self.page_offset,
-            catalog_ready: self.catalog_tab_ready,
-            held: self.tab_held_by_cue,
+            tabs: self.tabs.clone(),
             strips: self.cameo_strips.clone(),
             indicators: SavedIndicators::capture(
                 &self.power_meter,
@@ -51,8 +50,7 @@ impl Hud {
     pub(crate) fn restore_sidebar(&mut self, saved: SavedSidebar, now: Instant) {
         self.active_tab = saved.tab;
         self.page_offset = saved.offset;
-        self.catalog_tab_ready = saved.catalog_ready;
-        self.tab_held_by_cue = saved.held;
+        self.tabs = saved.tabs;
         self.cameo_strips = saved.strips;
         (self.power_meter, self.radar_cover) = saved.indicators.restore(now);
         self.icon_flashes = saved.icon_flashes;

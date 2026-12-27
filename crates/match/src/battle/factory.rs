@@ -1949,6 +1949,21 @@ fn rects_adjacent(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
 }
 
 impl super::BattleSession {
+    /// Sidebar tab for the products of each factory of the player. The
+    /// factories are in the order in which they were created.
+    pub fn factory_tabs(&self) -> impl Iterator<Item = u8> + '_ {
+        let rules = self.rules.as_ref();
+        self.factory.live_factories.iter().filter_map(move |&id| {
+            let factory = super::techno_for(&self.unit_meta, rules?, id)?;
+            Some(match producer_slot(factory)? {
+                catalog::P_BUILDING => TAB_STRUCTURES,
+                catalog::P_INFANTRY => TAB_INFANTRY,
+                catalog::P_AIR => TAB_AIRCRAFT,
+                _ => TAB_VEHICLES,
+            })
+        })
+    }
+
     /// Changes when production prerequisites are reevaluated, independent of
     /// queue progress, funds and selection.
     pub fn catalog_revision(&self) -> u64 {

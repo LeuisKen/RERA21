@@ -11,9 +11,11 @@ pub(crate) use panel::{PanelCommand, PanelPage};
 mod radar;
 mod radar_events;
 mod saved;
+mod tabs;
 mod transmission;
 pub(crate) use saved::SavedSidebar;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -170,8 +172,7 @@ pub struct Hud {
     pub return_to_menu: bool,
     pub(crate) active_tab: u8,
     page_offset: usize,
-    catalog_tab_ready: bool,
-    tab_held_by_cue: bool,
+    tabs: tabs::Tabs,
     assets: Option<HudAssets>,
     hits: Vec<HitRegion>,
     catalog_grid: Option<CatalogGrid>,
@@ -497,6 +498,7 @@ impl Hud {
 
         // Side is fixed at startup via `set_side`; never re-guess from live units.
         self.radar_events.animate(land.radar(), *tick);
+        self.sync_tabs(state, owners.map(|(session, _)| session));
         self.apply_mission_cues(mission, *tick);
 
         let sx = SIDEBAR_X;
@@ -695,10 +697,8 @@ impl Hud {
         let has_catalog = !catalog.is_empty();
         let has_support = !support_list.is_empty();
         self.sync_support_cache(support_list);
-        self.sync_active_tab(has_catalog, has_support);
 
         let tab_names = ["tab00.shp", "tab01.shp", "tab02.shp", "tab03.shp"];
-        let tab_titles = ["建筑", "防御", "步兵", "载具"];
         let (tx0, ty0) = side_tab_pos(self.side);
         let tab_spacing = i32::from(self.side == 0);
         let tab0_h = self.art_h("tab00.shp", 22);
@@ -706,19 +706,19 @@ impl Hud {
         let tab_y = first_repeater_y - tab0_h + ty0;
         for i in 0..4u8 {
             let name = tab_names[i as usize];
-            let frame = usize::from(self.active_tab == i);
+            let frame = self.tabs.frame(i, self.active_tab, *tick);
             self.blit_sheet(c, name, frame, tab_x, tab_y);
             let tw = self.art_w(name, 36);
             let th = self.art_h(name, 22);
-            self.push_hit(region(
-                tab_x,
-                tab_y,
-                tw,
-                th,
-                HitKind::Tab(i),
-                "",
-                tab_titles[i as usize],
-            ));
+            let (kind, title) = if self.tabs.has_items(i) {
+                (HitKind::Tab(i), Cow::Borrowed(self.tab_title(i)))
+            } else {
+                let disabled = self.panel_text("tip:disabled", "不可用");
+                let title = format!("{}\n({disabled})", self.tab_title(i));
+                (HitKind::Consume, Cow::Owned(title))
+            };
+            let hit = region(tab_x, tab_y, tw, th, kind, "", &title);
+            self.push_hit(hit);
             tab_x += tw + tab_spacing;
         }
 
@@ -1057,7 +1057,7 @@ impl Hud {
         {
             return false;
         }
-        self.sync_active_tab(!catalog.is_empty(), has_support);
+        self.sync_tabs(state, None);
         self.sidebar_command(crate::commands::Command::Tab(tab), input);
         if !matches!(tab, TAB_STRUCTURES | TAB_DEFENSE) || matches!(input.mode, Mode::Place(_)) {
             return false;
@@ -1704,26 +1704,68 @@ impl Hud {
             .unwrap_or((CAMEO_FALLBACK_W, CAMEO_FALLBACK_H))
     }
 
-    fn sync_active_tab(&mut self, has_catalog: bool, has_support: bool) {
-        if has_catalog {
-            if !self.catalog_tab_ready {
-                if !self.tab_held_by_cue {
-                    self.active_tab = TAB_STRUCTURES;
-                    self.page_offset = 0;
-                }
-                self.catalog_tab_ready = true;
-            }
+    fn tab_title(&self, tab: u8) -> &str {
+        match tab {
+            TAB_STRUCTURES => self.panel_text("tip:tab1", "建筑"),
+            TAB_DEFENSE => self.panel_text("tip:tab2", "防御"),
+            TAB_INFANTRY => self.panel_text("tip:tab3", "步兵"),
+            _ => self.panel_text("tip:tab4", "载具"),
+        }
+    }
+
+    /// Bring the tabs up to date with the items on sale. This can open
+    /// another tab.
+    fn sync_tabs(
+        &mut self,
+        state: &BattleResponse,
+        session: Option<&rera21_match::battle::BattleSession>,
+    ) {
+        let BattleResponse::State {
+            catalog,
+            queues,
+            current,
+            support,
+            tick,
+            ..
+        } = state
+        else {
             return;
+        };
+        let queues = queues.as_deref().unwrap_or_default();
+        let support = support.as_deref().unwrap_or_default();
+        let mut filled = tabs::Marks::default();
+        for card in catalog.iter() {
+            let tab = cameo::sidebar_tab(card.tab);
+            if let Some(filled) = filled.get_mut(usize::from(tab))
+                && !*filled
+            {
+                *filled = cameo::card_visible(card, tab, queues, current.as_deref());
+            }
         }
-        self.catalog_tab_ready = false;
-        let allow_defense = has_support && self.active_tab == TAB_DEFENSE;
-        if self.active_tab != TAB_INFANTRY && self.active_tab != TAB_VEHICLE && !allow_defense {
-            self.active_tab = TAB_INFANTRY;
+        filled[usize::from(TAB_DEFENSE)] |= !support.is_empty();
+        let open = self.tabs.refresh(filled, self.active_tab, || {
+            session?
+                .factory_tabs()
+                .map(cameo::sidebar_tab)
+                .find(|&tab| filled[usize::from(tab)])
+        });
+        if open != self.active_tab {
+            self.active_tab = open;
             self.page_offset = 0;
         }
-        if !has_support {
-            self.page_offset = 0;
+
+        let mut ready = tabs::Marks::default();
+        for tab in [TAB_STRUCTURES, TAB_DEFENSE] {
+            ready[usize::from(tab)] = queues.iter().any(|q| q.tab == tab && q.head.ready);
         }
+        let rules = self.assets.as_ref().map(|a| &a.rules_ini);
+        ready[usize::from(TAB_DEFENSE)] |= self.tabs.power_ready(support, *tick, |key| {
+            rules
+                .and_then(|rules| rules.get(key, "FlashSidebarTabFrames"))
+                .and_then(|steps| steps.trim().parse().ok())
+                .unwrap_or(-1)
+        });
+        self.tabs.set_ready(ready, *tick);
     }
 
     /// Refresh support key cache only when the live list identity changes.
@@ -2255,10 +2297,11 @@ impl Hud {
                     self.transmission.push(slot);
                 }
             } else if cue.kind == CUE_TAB {
-                if let Some(tab) = parse_mission_tab_slot(&cue.value) {
+                if let Some(tab) = parse_mission_tab_slot(&cue.value)
+                    && self.tabs.has_items(tab)
+                {
                     self.active_tab = tab;
                     self.page_offset = 0;
-                    self.tab_held_by_cue = true;
                 }
             } else if cue.kind == CUE_ICON_FLASH {
                 if let Some((type_id, until)) =
