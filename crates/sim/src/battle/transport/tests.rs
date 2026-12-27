@@ -2342,3 +2342,31 @@ fn board_and_unload_preserve_sub_cell_stayers() {
         "unload must claim a sub-cell"
     );
 }
+
+#[test]
+fn workers_inherit_the_attackers_house_even_when_the_side_does_not_change() {
+    let mut b = Battle::new(
+        8,
+        3,
+        vec![
+            u(1, SIDE_ENEMY, KIND_TANK, 1, 1),
+            u(2, SIDE_ENEMY, KIND_INFANTRY, 2, 1),
+            u(3, SIDE_ENEMY, KIND_TANK, 4, 1),
+        ],
+        open_map(8, 3),
+    );
+    b.set_campaign(true);
+    b.assign_mission_house(2, 4);
+    b.assign_mission_house(3, 9);
+    b.set_worker(2, true);
+    b.watch_worker_depot(1);
+    b.note_depot_loss(1, 3);
+    b.assign_mission_house(3, 12);
+    let (side, slot) = b.retire_worker_depot_owner(1);
+    b.free_worker_to(2, side, slot);
+    assert_eq!(b.mission_house(2), Some(9));
+    assert_eq!(
+        b.campaign_events().last(),
+        Some(&super::super::CampaignEvent::OwnerChanged { id: 2 })
+    );
+}

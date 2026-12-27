@@ -188,7 +188,7 @@ fn deliver_free_units(live: &mut LiveBattle<'_>, houses: &mut MissionHouses<'_>)
         if *live.next_id > first {
             let child = *live.next_id - 1;
             live.battle.assign_mission_house(child, owner);
-            houses.mission.register_crew_owner(child, owner);
+            houses.mission.register_house_slot(child, owner);
             houses.registered.insert(child);
         }
         false

@@ -981,8 +981,6 @@ pub struct BattleSession {
     satellite: vision::SatelliteSight,
     /// Unit ids already passed to `Mission::register_owner`.
     registered_owners: HashSet<u32>,
-    /// `Basic.Player` house name for side-0 defaults; campaign only.
-    player_house: Option<String>,
     /// Carrier wing ammo / craft lifecycle (see [`wings`]).
     wings: wings::Wings,
     /// Player support powers (paradrop / superweapons); see [`support`].
@@ -1015,12 +1013,8 @@ pub struct BattleSession {
     owner_notes: Vec<(bool, bool)>,
     /// Per-match AI strategy scratch: prepare once per tick, share across seats.
     strategy_share: opponent::StrategyShare,
-    /// Reused campaign alive roster (active + limbo passengers).
-    alive_roster: Vec<Unit>,
-    /// Reused skip-id set for mind-control / sortie population filter.
+    /// Unbound, temporarily controlled actors are not new recruits.
     crew_skip: HashSet<u32>,
-    /// Reused filtered population slice when crew_skip is non-empty.
-    crew_filtered: Vec<Unit>,
     /// Reused live-sight source list for shroud refresh.
     sight_scratch: Vec<SightSource>,
     /// Sorted `(lo, hi)` ally pairs already shared-vision / AllyReveal synced.
@@ -1073,7 +1067,6 @@ impl Default for BattleSession {
             observer_rings: vision::ObserverRings::default(),
             satellite: vision::SatelliteSight::default(),
             registered_owners: HashSet::new(),
-            player_house: None,
             wings: wings::Wings::default(),
             support: support::Support::default(),
             settlement: settlement::Settlement::default(),
@@ -1091,9 +1084,7 @@ impl Default for BattleSession {
             destroy_notes: Vec::new(),
             owner_notes: Vec::new(),
             strategy_share: opponent::StrategyShare::default(),
-            alive_roster: Vec::new(),
             crew_skip: HashSet::new(),
-            crew_filtered: Vec::new(),
             sight_scratch: Vec::new(),
             ally_vision_pairs: Vec::new(),
             bridge_repairs: Vec::new(),
@@ -3632,7 +3623,10 @@ impl BattleSession {
             });
             // Bridges already seeded → observe_bridges baselines event 31 at first read.
             observe_mission_world(mission, &prepared, rules.as_ref(), &unit_meta);
-            mission.observe_types(rules.as_ref(), live_type_ids(prepared.units(), &unit_meta));
+            mission.observe_types(
+                rules.as_ref(),
+                live_type_ids(prepared.units().iter(), &unit_meta),
+            );
             prepared.clear_campaign_events();
             effects::ActionPass {
                 sales: &mut sales,
@@ -3785,7 +3779,6 @@ impl BattleSession {
         );
         self.satellite = vision::SatelliteSight::default();
         self.registered_owners = registered_owners;
-        self.player_house = player_house;
         self.wings = wings::Wings::default();
         self.support = support;
         self.settlement = settlement;
@@ -3799,9 +3792,7 @@ impl BattleSession {
         self.feedback.finish_frame();
         self.allow_pause = allow_pause;
         self.strategy_share = opponent::StrategyShare::default();
-        self.alive_roster.clear();
         self.crew_skip.clear();
-        self.crew_filtered.clear();
         self.sight_scratch.clear();
         self.ally_vision_pairs.clear();
         self.bridge_repairs.clear();
@@ -4860,46 +4851,33 @@ impl BattleSession {
         if self.mission.is_none() || self.battle.is_none() {
             return Vec::new();
         }
-        // Side-0 units produced mid-fight default to Basic.Player; never guess other sides.
-        // Skip temporary mind-control victims so they are not permanently bound as player.
-        // Collect ids first so observe can borrow units by immutable slice (no to_vec).
-        let defaults: Vec<u32> = {
-            let battle = self.battle.as_ref().expect("checked above");
-            match self.player_house.as_ref() {
-                Some(_) => battle
-                    .units()
-                    .iter()
-                    .filter(|unit| {
-                        if unit.side != 0
-                            || unit.hp <= 0
-                            || battle.is_controlled(unit.id)
-                            || battle.sortie_home(unit.id).is_some()
-                        {
-                            return false;
-                        }
-                        // New side-0 ids, or permanent engineer-captured bases that still
-                        // carry a prior enemy house binding → re-bind to Basic.Player.
-                        !self.registered_owners.contains(&unit.id) || unit.kind == KIND_BASE
-                    })
-                    .map(|unit| unit.id)
-                    .collect(),
-                None => Vec::new(),
-            }
-        };
-        let player = self.player_house.clone();
-        // Rebuild reusable alive roster + occupant filter (no per-tick fresh tables).
         {
-            let battle = self.battle.as_ref().expect("checked above");
-            let active = battle.units();
-            self.alive_roster.clear();
-            if battle.carried_count() == 0 {
-                self.alive_roster.extend_from_slice(active);
-            } else {
-                self.alive_roster
-                    .reserve(active.len().saturating_add(battle.carried_count()));
-                self.alive_roster.extend_from_slice(active);
-                self.alive_roster
-                    .extend(battle.passengers().map(|(_, unit)| *unit));
+            let vision = self.vision.as_ref();
+            let battle = self.battle.as_mut().expect("checked above");
+            let mission = self.mission.as_mut().expect("checked above");
+            let rules = self.rules.as_ref();
+            let unit_meta = &self.unit_meta;
+            // A transfer between two houses on the same tactical side still changes
+            // who may use the factory. Transient controllers never replace its owner.
+            for event in battle.campaign_events() {
+                if let CampaignEvent::OwnerChanged { id } = *event
+                    && let Some(unit) = unit_by_sorted_id(battle.units(), id)
+                    && !battle.is_controlled(id)
+                {
+                    let side = unit.side;
+                    let owner = battle.mission_house(id).or_else(|| {
+                        (side == SIDE_NEUTRAL)
+                            .then(|| mission.house_slot("Neutral"))
+                            .flatten()
+                    });
+                    if let Some(slot) = owner {
+                        mission.register_house_slot(id, slot);
+                        self.registered_owners.insert(id);
+                    } else {
+                        mission.forget_owner(id);
+                        self.registered_owners.remove(&id);
+                    }
+                }
             }
             self.crew_skip.clear();
             for (_, target) in battle.control_links() {
@@ -4907,40 +4885,24 @@ impl BattleSession {
                     self.crew_skip.insert(target);
                 }
             }
-            for unit in &self.alive_roster {
-                if battle.sortie_home(unit.id).is_some() {
-                    self.crew_skip.insert(unit.id);
+            // Bind new field units before counting, even if their producer is
+            // computer controlled. Passenger owners persist while transported.
+            for unit in battle.population_units() {
+                if unit.hp > 0
+                    && !self.registered_owners.contains(&unit.id)
+                    && !self.crew_skip.contains(&unit.id)
+                    && let Some(slot) = battle.mission_house(unit.id)
+                {
+                    mission.register_house_slot(unit.id, slot);
+                    self.registered_owners.insert(unit.id);
                 }
             }
-            self.crew_filtered.clear();
-            if !self.crew_skip.is_empty() {
-                self.crew_filtered.extend(
-                    self.alive_roster
-                        .iter()
-                        .filter(|unit| !self.crew_skip.contains(&unit.id))
-                        .copied(),
-                );
-            }
-        }
-        {
-            let vision = self.vision.as_ref();
-            let battle = self.battle.as_mut().expect("checked above");
-            let credits = battle.credits();
-            let units: &[Unit] = &self.alive_roster;
-            let pop_units: &[Unit] = if self.crew_skip.is_empty() {
-                units
-            } else {
-                &self.crew_filtered
-            };
-            let rules = self.rules.as_ref();
-            let unit_meta = &self.unit_meta;
-            let mission = self.mission.as_mut().expect("checked above");
-            if let Some(ref player) = player {
-                for &id in &defaults {
-                    mission.bind_battle_owner(battle, id, player);
-                }
-            }
-            mission.observe_population_iter(pop_units.iter(), credits, |id| {
+            let passengers = || battle.passengers().map(|(_, unit)| unit);
+            let population = battle
+                .population_units()
+                .chain(passengers())
+                .filter(|unit| !self.crew_skip.contains(&unit.id));
+            mission.observe_population_iter(population, battle.credits(), |id| {
                 unit_meta.get(&id)?.type_id.as_deref()
             });
             observe_mission_world(mission, battle, rules, unit_meta);
@@ -4963,11 +4925,13 @@ impl BattleSession {
                 },
                 |x, y| vision.is_some_and(|v| v.is_explored(x, y)),
             );
-            mission.observe_types(rules, live_type_ids(units, unit_meta));
+            mission.observe_types(
+                rules,
+                live_type_ids(battle.units().iter().chain(passengers()), unit_meta),
+            );
             // New events emitted by actions belong to the next observe window.
             battle.clear_campaign_events();
         }
-        self.registered_owners.extend(defaults);
         let mut changes = effects::Changes::default();
         let (mut pass, mission) = self.mission_pass();
         pass.advance(mission, &mut changes);
@@ -6770,7 +6734,7 @@ impl BattleSession {
             };
             *live.next_id += 1;
             if let (Some(houses), Some(slot)) = (houses.as_mut(), live.battle.mission_house(id)) {
-                houses.mission.register_crew_owner(id, slot);
+                houses.mission.register_house_slot(id, slot);
                 houses.registered.insert(id);
             }
             live.meta.insert(
@@ -7483,11 +7447,10 @@ impl actions::ExternalActions for ExternBridge<'_> {
 
 /// Living units present in `unit_meta`, yielding each `type_id` without clones.
 fn live_type_ids<'a>(
-    units: &'a [Unit],
+    units: impl Iterator<Item = &'a Unit> + 'a,
     unit_meta: &'a HashMap<u32, UnitMeta>,
 ) -> impl Iterator<Item = &'a str> + 'a {
     units
-        .iter()
         .filter(|unit| unit.hp > 0)
         .filter_map(|unit| unit_meta.get(&unit.id)?.type_id.as_deref())
 }

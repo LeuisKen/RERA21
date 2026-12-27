@@ -234,7 +234,7 @@ impl BattleSession {
         let sale = self.sales.iter().find(|s| s.id == source)?;
         if let (Some(slot), Some(mission)) = (sale.owner, self.mission.as_mut()) {
             b.assign_mission_house(id, slot);
-            mission.register_crew_owner(id, slot);
+            mission.register_house_slot(id, slot);
             self.registered_owners.insert(id);
         }
         self.finish_spawn_bind(id, &new.type_id, sale.kind == SaleOrder::FireSale);

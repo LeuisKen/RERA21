@@ -476,6 +476,15 @@ impl Battle {
         }
     }
 
+    /// Independent field actors in simulation order. Carrier sorties are
+    /// part of their carrier and must not keep a defeated house alive.
+    pub fn population_units(&self) -> impl Iterator<Item = &super::Unit> {
+        self.units
+            .iter()
+            .zip(&self.agents)
+            .filter_map(|(unit, agent)| (agent.sortie_home == 0).then_some(unit))
+    }
+
     /// Current campaign owner, including control transfers since placement.
     pub fn mission_house(&self, id: u32) -> Option<u32> {
         self.controlling_house(self.index_of(id)?)

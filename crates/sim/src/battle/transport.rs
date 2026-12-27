@@ -22,7 +22,7 @@ pub(super) struct Transport {
     cargo: Vec<CargoEntry>,
     /// Active depots only. Capture the killer's house before culling the
     /// shooter, so simultaneous losses resolve in either roster order.
-    depots: BTreeMap<u32, u8>,
+    depots: BTreeMap<u32, (u8, Option<u32>)>,
     /// Reuse the ready list across ticks. Boarding order never governs combat order.
     ready: Vec<usize>,
     pub(super) exits: Vec<(u32, i32, i32)>,
@@ -794,43 +794,60 @@ impl Battle {
     }
 
     pub fn watch_worker_depot(&mut self, id: u32) {
-        self.transport.depots.entry(id).or_insert(SIDE_NEUTRAL);
+        self.transport
+            .depots
+            .entry(id)
+            .or_insert((SIDE_NEUTRAL, None));
     }
 
     pub(super) fn note_depot_loss(&mut self, id: u32, attacker: u32) {
         if self.transport.depots.is_empty() || attacker == 0 {
             return;
         }
-        let Some(&i) = self.transport.depots.get(&id) else {
+        if !matches!(self.transport.depots.get(&id), Some((SIDE_NEUTRAL, _))) {
+            return;
+        }
+        let owner = if let Some(i) = self.index_of(attacker) {
+            (self.units[i].side, self.controlling_house(i))
+        } else if let Some((idx, _, side)) = self.transport.open_rider(attacker) {
+            (
+                side,
+                self.owner_slot(side, self.transport.cargo[idx].agent.house),
+            )
+        } else {
             return;
         };
-        if i != SIDE_NEUTRAL {
-            return;
-        }
-        let side = self
-            .index_of(attacker)
-            .map(|i| self.units[i].side)
-            .or_else(|| self.transport.open_rider(attacker).map(|(_, _, side)| side));
-        if let Some(side) = side {
-            self.transport.depots.insert(id, side);
-        }
+        self.transport.depots.insert(id, owner);
+    }
+
+    pub fn retire_worker_depot_owner(&mut self, id: u32) -> (u8, Option<u32>) {
+        self.transport
+            .depots
+            .remove(&id)
+            .unwrap_or((SIDE_NEUTRAL, None))
     }
 
     pub fn retire_worker_depot(&mut self, id: u32) -> u8 {
-        self.transport.depots.remove(&id).unwrap_or(SIDE_NEUTRAL)
+        self.retire_worker_depot_owner(id).0
+    }
+
+    pub fn free_worker(&mut self, id: u32, side: u8) {
+        self.free_worker_to(id, side, None);
     }
 
     /// A liberated worker leaves its former harvest mission even when the
     /// attacker was its owner. Sales and unsourced losses release to neutral.
-    pub fn free_worker(&mut self, id: u32, side: u8) {
+    pub fn free_worker_to(&mut self, id: u32, side: u8, house: Option<u32>) {
         let Some(i) = self.index_of(id) else { return };
         if self.units[i].hp <= 0 || self.units[i].kind != KIND_INFANTRY || !self.agents[i].worker {
             return;
         }
         self.clear_scenario_orders(i);
         self.set_worker(id, false);
-        if self.units[i].side != side {
-            self.units[i].side = side;
+        let previous = (self.units[i].side, self.controlling_house(i));
+        self.units[i].side = side;
+        self.agents[i].house = house.map(|slot| (slot, side));
+        if previous != (side, self.controlling_house(i)) {
             self.record_campaign_event(super::CampaignEvent::OwnerChanged { id });
         }
     }

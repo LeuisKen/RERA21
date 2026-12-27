@@ -1398,8 +1398,13 @@ impl Mission {
             .map(|&slot| slot as u32)
     }
 
-    /// A surviving crew inherits the controller at the instant of destruction.
-    pub(crate) fn register_crew_owner(&mut self, id: u32, slot: u32) {
+    pub(crate) fn forget_owner(&mut self, id: u32) {
+        self.owner_by_unit.remove(&id);
+    }
+
+    /// Record an existing simulation assignment without resolving names or
+    /// changing the actor's orders during observation.
+    pub(crate) fn register_house_slot(&mut self, id: u32, slot: u32) {
         if (slot as usize) < self.house_pops.len() {
             self.owner_by_unit.insert(id, slot as usize);
         }

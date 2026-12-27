@@ -152,11 +152,11 @@ impl SlaveYard {
         let Some(mut master) = self.masters.remove(&master_id) else {
             return;
         };
-        let side = b.retire_worker_depot(master_id);
+        let (side, owner) = b.retire_worker_depot_owner(master_id);
         while let Some(node) = master.nodes.pop() {
             self.slave_of.remove(&node.unit_id);
             if !node.shelved {
-                b.free_worker(node.unit_id, side);
+                b.free_worker_to(node.unit_id, side, owner);
             }
         }
     }

@@ -894,6 +894,7 @@ impl Battle {
         let building_id = self.units[building_ui].id;
         let eng_id = self.units[eng_ui].id;
         let prior_side = self.units[building_ui].side;
+        let prior_house = self.controlling_house(building_ui);
         let new_side = self.units[eng_ui].side;
         let house = self.mission_house(eng_id);
         // Flip ownership; keep hp / id / footprint.
@@ -931,7 +932,7 @@ impl Battle {
             actor: eng_id,
         });
         self.record_campaign_event(super::CampaignEvent::Consumed { id: eng_id });
-        if prior_side != new_side {
+        if prior_side != new_side || prior_house != self.controlling_house(building_ui) {
             self.record_campaign_event(super::CampaignEvent::OwnerChanged { id: building_id });
         }
 

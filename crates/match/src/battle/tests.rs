@@ -5125,7 +5125,7 @@ fn neutral_capturable_site_start_capture_mission_and_rejects() {
     assert_ne!(neutral_house, player_house);
     assert_eq!(session.campaign_unit_house(3), Some(neutral_house));
     assert!(session.registered_owners.contains(&3));
-    assert_eq!(session.player_house.as_deref(), Some("Greece"));
+    assert!(session.mission.as_ref().unwrap().owns(1, "Greece"));
 
     // Shelter (capacity > 0) is not a capture target at the match layer.
     let mut shelter_body = body.clone();
@@ -5176,7 +5176,7 @@ fn neutral_capturable_site_start_capture_mission_and_rejects() {
     // Occupancy id unchanged; mission rebinds captured base to Basic.Player.
     assert_eq!(session.campaign_unit_house(3), Some(player_house));
     assert!(session.registered_owners.contains(&3));
-    assert_eq!(session.player_house.as_deref(), Some("Greece"));
+    assert!(session.mission.as_ref().unwrap().owns(3, "Greece"));
     let after = handle(&mut session, &json!({"op": "state"}));
     let BattleResponse::State { units, .. } = after else {
         panic!("expected state");
@@ -11731,5 +11731,50 @@ fn vehicle_crew_has_its_house_before_the_first_object_turn() {
         assert_eq!(session.unit_meta[&id].type_id.as_deref(), Some(kind));
         assert_eq!(b.mission_house(id), session.campaign_house_slot(owner));
         assert!((5..=limit).contains(&unit_by_sorted_id(b.units(), id).unwrap().hp));
+    }
+}
+#[test]
+fn scripted_engineer_updates_campaign_owner_before_house_actions() {
+    for defender in [1, 3] {
+        let mut s = BattleSession::new();
+        let mut body = start_body();
+        body["campaign"] = json!(true);
+        body["rules"] = capturable_site_rules();
+        body["scenario"] = json!({
+            "Basic": [["Player","Home"]],
+            "Houses": [["0","Home"], ["1","Rescue"], ["2","Depot"]],
+            "Home": [["Allies","Rescue"]],
+            "Rescue": [["Allies","Home"]],
+            "Depot": [["Allies","Depot"]]
+        });
+        body["types"] = json!({"1":"ENG","2":"HTK","3":"GAGAP"});
+        body["owners"] = json!({"1":"Rescue","2":"Home","3":"Depot"});
+        body["foundations"] = json!({"3":[1,1]});
+        body["units"] = json!([
+            {"id":1,"side":1,"kind":0,"x":2,"y":2,"hp":100},
+            {"id":2,"side":0,"kind":1,"x":7,"y":5,"hp":240},
+            {"id":3,"side":defender,"kind":2,"x":3,"y":2,"hp":800}
+        ]);
+        let result = handle(&mut s, &body);
+        assert!(matches!(result, BattleResponse::State { .. }), "{result:?}");
+        let house = s.campaign_house_slot("Rescue").unwrap();
+        assert!(s.mission.as_ref().unwrap().owns(3, "Depot"));
+        assert!(
+            s.battle
+                .as_mut()
+                .unwrap()
+                .script_engage_structure(1, &[1], 3)
+        );
+        for _ in 0..12 {
+            s.step(8, &[]);
+            if s.campaign_unit_house(3) == Some(house) {
+                break;
+            }
+        }
+        assert_eq!(s.campaign_unit_house(3), Some(house));
+        let m = s.mission.as_ref().unwrap();
+        assert!(m.owns(3, "Rescue"));
+        assert!(!m.owns(3, "Depot"));
+        assert!(!m.owns(3, "Home"));
     }
 }
