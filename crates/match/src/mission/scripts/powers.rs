@@ -260,7 +260,7 @@ impl Teams {
                     )
                     .map(|(id, _, _)| id)
                 } else {
-                    super::pick_quarry_target(battle, side, &members, action.param)
+                    self.pick_quarry_target(battle, side, &members, action.param)
                 };
                 let dest = target.and_then(|id| battle.script_chrono_destination(id));
                 let source = self.team_center_from_members(battle, &members);
