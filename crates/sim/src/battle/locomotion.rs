@@ -1099,6 +1099,9 @@ impl Battle {
             let victim = self.units[ti];
             self.units[ti].hp = 0;
             self.observe_hit(ti, victim.hp, 0, attacker.id);
+            if victim.kind == KIND_TANK {
+                self.emit_visual(ti, CombatVisualKind::VehicleCrushed);
+            }
             self.record_fall(ti, 0, victim.side, crate::battle::LossCause::Crush);
             if victim.kind == KIND_INFANTRY {
                 self.emit_visual(ti, CombatVisualKind::Crushed);
@@ -1133,8 +1136,19 @@ impl Battle {
     }
 
     fn crush_wall_at_contact(&mut self, ui: usize, x: i32, y: i32) {
-        if self.can_crush_wall_at(ui, x, y) && self.damage_terrain_wall(x, y, u16::MAX) {
+        if !self.can_crush_wall_at(ui, x, y) {
+            return;
+        }
+        // Damage unlinks the overlay. Only the material present at contact counts.
+        let overlay = self.field_wall(x, y).map(|wall| wall.overlay_id);
+        if self.damage_terrain_wall(x, y, u16::MAX) {
             self.agents[ui].motion.rock.release_wall();
+            if let Some(overlay) = overlay {
+                let mut contact = self.units[ui];
+                contact.x = x;
+                contact.y = y;
+                self.emit_visual_at(contact, false, CombatVisualKind::WallCrushed { overlay });
+            }
         }
     }
 

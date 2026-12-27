@@ -491,6 +491,14 @@ fn unassigned_recruits_share_the_delivery_frame_for_ring_selection() {
     }
 }
 
+fn creation_sources(b: &Battle) -> Vec<u32> {
+    b.combat_visuals()
+        .iter()
+        .filter(|e| e.kind == rera21_sim::battle::CombatVisualKind::UnitCreated)
+        .map(|e| e.target)
+        .collect()
+}
+
 #[test]
 fn paid_infantry_fans_out_once_per_owned_site_for_either_producer() {
     for side in [SIDE_PLAYER, 1] {
@@ -568,11 +576,59 @@ fn paid_infantry_fans_out_once_per_owned_site_for_either_producer() {
         assert_eq!(paid, 6);
         assert_eq!(next_id, 9);
         assert_eq!(births, [(6, 7, 3), (7, 3, 9), (8, 11, 9)]);
+        assert_eq!(
+            creation_sources(&b),
+            [2],
+            "only one production order completed"
+        );
         for id in 6..9 {
             assert_eq!(meta[&id].type_id.as_deref(), Some("E1"));
             assert_eq!(live_unit(&b, id).unwrap().side, side);
         }
     }
+}
+
+#[test]
+fn unit_created_skips_unfinished_and_destroyed_copy_sites() {
+    let mut data = allied_rules_sections();
+    data.get_mut("BuildingTypes")
+        .unwrap()
+        .push(("6".into(), "COPY".into()));
+    data.extend(sections(&[(
+        "COPY",
+        &[
+            ("Strength", "500"),
+            ("Cloning", "yes"),
+            ("Foundation", "2x2"),
+        ],
+    )]));
+    let rules = Rules::new(&data);
+    let (mut b, mut meta, mut next_id) = yard_battle();
+    b.set_campaign(true);
+    for (id, kind, at) in [
+        (2, "GAPILE", (6, 2)),
+        (3, "COPY", (2, 8)),
+        (4, "COPY", (6, 8)),
+    ] {
+        seed_building(&mut b, &rules, &mut meta, &mut next_id, id, kind, at);
+    }
+    let mut facilities = super::super::facilities::Facilities::new(Some(&data), &b, &meta);
+    facilities.bind_quarters(&mut b, &meta);
+    assert!(b.begin_buildup(3, 50));
+    b.scenario_destroy(&[4]);
+    let mut births = Vec::new();
+    let id = barracks_release(
+        &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next_id),
+        rules.get("E1").unwrap(),
+        2,
+        SIDE_PLAYER,
+        RecruitOrders::Rally(None),
+        &mut births,
+    )
+    .unwrap();
+    assert_eq!(id, 5);
+    assert_eq!(next_id, 6);
+    assert_eq!(creation_sources(&b), [2]);
 }
 
 #[test]
@@ -635,6 +691,7 @@ fn a_walled_in_producer_refunds_each_trainee_without_stopping_its_queue() {
                 ),
                 Err(EXIT_SEALED)
             );
+            assert!(creation_sources(&b).is_empty());
             continue;
         }
         seed_building(
@@ -658,6 +715,7 @@ fn a_walled_in_producer_refunds_each_trainee_without_stopping_its_queue() {
                 factory.tick(&mut b, &rules, &mut meta, &mut next_id);
             }
             assert_eq!(factory.tabs[Q_INFANTRY].len(), left);
+            assert!(creation_sources(&b).is_empty());
             assert_eq!(b.credits(), credits - e1.cost * left as u32);
             assert!(ring.iter().all(|&(x, y)| {
                 b.units()
@@ -677,6 +735,7 @@ fn a_walled_in_producer_refunds_each_trainee_without_stopping_its_queue() {
         assert!(factory.tabs[Q_INFANTRY].is_empty());
         assert_eq!(b.credits(), credits - e1.cost);
         assert_eq!(factory.doorway_births, [(next_id - 1, 8, 4)]);
+        assert_eq!(creation_sources(&b), [11]);
     }
 }
 
@@ -953,6 +1012,7 @@ fn trained_jumpjets_take_off_from_the_door_and_release_the_infantry_queue() {
     assert_eq!(b.air_height(first), 0);
     assert!(b.spawn_cell_open(7, 5, MOBILITY_FLY));
     assert!(factory.doorway_births.is_empty());
+    assert_eq!(creation_sources(&b), [11]);
     assert!(factory.set_rally(11, 12, 12));
     // Without a movement pass the first trainee still holds the producer.
     let paid = b.credits() + 600;
@@ -961,6 +1021,7 @@ fn trained_jumpjets_take_off_from_the_door_and_release_the_infantry_queue() {
     }
     assert_eq!(next_id, first + 1);
     assert_eq!(b.credits(), paid, "the refused trainee is refunded");
+    assert_eq!(creation_sources(&b), [11]);
     for _ in 0..4 {
         b.tick();
     }
@@ -3428,6 +3489,7 @@ fn ship_exits_water_ring_and_passes_moored_ships() {
         factory.tick(&mut b, &rules, &mut meta, &mut next_id);
     }
     assert!(factory.view().1.is_none(), "ship auto-exits via water_exit");
+    assert_eq!(creation_sources(&b), [20]);
     assert_eq!(b.units().len(), before + 1);
     let ship = b
         .units()
@@ -6043,6 +6105,7 @@ fn war_factory_multi_picks_lowest_id_that_can_exit() {
         );
         assert!(factory.tabs[Q_LAND].is_empty());
         let (vid, _) = b.factory_delivery(30).expect("higher-id factory delivers");
+        assert_eq!(creation_sources(&b), [30]);
         assert!(b.factory_delivery(20).is_none());
         let tank = b.units().iter().find(|u| u.id == vid).unwrap();
         assert_eq!((tank.x, tank.y), (10, 9), "spawn on factory 30 ExitCoord");

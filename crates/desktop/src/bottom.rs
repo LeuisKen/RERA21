@@ -27,12 +27,19 @@ const BUTTONS: &[(&str, Command)] = &[
 
 /// Bottom action bar drawn across the battle strip (`0..1112`, `928..960`).
 pub struct Bar {
-    lendcap: Option<Image>,
-    closed_cap: Option<Image>,
+    caps: Vec<Image>,
+    state: StripState,
     spacer: Option<Image>,
     rendcap: Option<Image>,
     bttnbkgd: Option<Image>,
     buttons: Vec<Option<ButtonArt>>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum StripState {
+    Expanded,
+    Collapsed,
+    Disabled,
 }
 
 struct ButtonArt {
@@ -48,9 +55,7 @@ impl Bar {
     /// Missing or undecodable assets stay `None`; nothing is invented.
     pub fn new(lib: &Library) -> Self {
         let pal = load_pal(lib, "sidebar.pal");
-        let mut caps = load_frames(lib, "lendcap.shp", pal.as_ref()).into_iter();
-        let lendcap = caps.next();
-        let closed_cap = caps.nth(1);
+        let caps = load_frames(lib, "lendcap.shp", pal.as_ref());
         let spacer = load_first_frame(lib, "lspacer.shp", pal.as_ref());
         let rendcap = load_first_frame(lib, "rendcap.shp", pal.as_ref());
         let bttnbkgd = load_first_frame(lib, "bttnbkgd.shp", pal.as_ref());
@@ -64,8 +69,8 @@ impl Bar {
             }
         }
         Self {
-            lendcap,
-            closed_cap,
+            caps,
+            state: StripState::Expanded,
             spacer,
             rendcap,
             bttnbkgd,
@@ -76,63 +81,66 @@ impl Bar {
     /// The message plate does not repeat across a wider display. Its two
     /// command-strip end caps close together at the sidebar edge.
     pub(crate) fn draw_message_strip(&self, c: &mut Canvas) {
+        self.draw_chrome(c, StripState::Disabled, false);
+    }
+
+    pub(crate) fn disable(&mut self) {
+        self.state = StripState::Disabled;
+    }
+
+    fn left_width(&self) -> i32 {
+        self.caps.first().map_or(CAP_W, |img| img.w as i32)
+    }
+
+    fn right_edge(&self) -> i32 {
+        BATTLE_W - self.rendcap.as_ref().map_or(0, |img| img.w as i32)
+    }
+
+    // The button background consists of whole tiles anchored to the
+    // sidebar. Any unused width exposes the spacer at the left.
+    fn thumb_x(&self, expanded: bool) -> i32 {
+        let span = (self.right_edge() - self.left_width() - BAR_X0).max(0);
+        if !expanded {
+            return BAR_X0 + span;
+        }
+        let width = self.bttnbkgd.as_ref().map_or(0, |tile| tile.w as i32);
+        BAR_X0 + if width > 0 { span % width } else { 0 }
+    }
+
+    fn draw_chrome(&self, c: &mut Canvas, state: StripState, pressed: bool) {
+        let expanded = state == StripState::Expanded;
+        let frame = if state == StripState::Disabled {
+            2
+        } else {
+            usize::from(pressed)
+        };
+        // The fixed-size spacer can leave some of the track exposed on wide screens.
+        if state == StripState::Collapsed {
+            self.draw_track(c);
+        }
         if let Some(img) = &self.spacer {
             c.blit(img, BAR_X0, BAR_Y0);
         }
-        let mut x = BATTLE_W;
-        for img in [&self.rendcap, &self.closed_cap].into_iter().flatten() {
-            x -= img.w as i32;
+        let x = self.thumb_x(expanded);
+        if let Some(img) = self.caps.get(frame).or_else(|| self.caps.first()) {
             c.blit(img, x, BAR_Y0);
+        }
+        if expanded {
+            self.draw_track(c);
+        }
+        if let Some(img) = &self.rendcap {
+            c.blit(img, self.right_edge(), BAR_Y0);
         }
     }
 
-    fn draw_chrome(&self, c: &mut Canvas) {
-        let left_w = self
-            .lendcap
-            .as_ref()
-            .map(|img| img.w as i32)
-            .unwrap_or(CAP_W);
-        let right_w = self
-            .rendcap
-            .as_ref()
-            .map(|img| img.w as i32)
-            .unwrap_or(CAP_W);
-
-        if let Some(img) = &self.lendcap {
-            c.blit(img, BAR_X0, BAR_Y0);
-        }
-
-        if let Some(tile) = &self.bttnbkgd {
-            let span = (BATTLE_W - left_w - right_w).max(0);
-            let tw = tile.w as i32;
-            let th = tile.h as i32;
-            if tw > 0 && th > 0 && span > 0 {
-                let full = span / tw;
-                let partial = span % tw;
-                let mut x = BAR_X0 + left_w;
-                for _ in 0..full {
-                    c.blit(tile, x, BAR_Y0);
-                    x += tw;
-                }
-                if partial > 0 {
-                    blit_src(
-                        c,
-                        tile,
-                        SrcRect {
-                            x: 0,
-                            y: 0,
-                            w: partial,
-                            h: th,
-                        },
-                        x,
-                        BAR_Y0,
-                    );
-                }
+    fn draw_track(&self, c: &mut Canvas) {
+        if let Some(tile) = &self.bttnbkgd
+            && tile.w > 0
+        {
+            let first = self.thumb_x(true) + self.left_width();
+            for at in (first..self.right_edge()).step_by(tile.w) {
+                c.blit(tile, at, BAR_Y0);
             }
-        }
-
-        if let Some(img) = &self.rendcap {
-            c.blit(img, BATTLE_W - right_w, BAR_Y0);
         }
     }
 
@@ -142,7 +150,11 @@ impl Bar {
     }
 
     pub(crate) fn draw_commands(&self, c: &mut Canvas, held: (i32, i32), planning: bool) {
-        self.draw_chrome(c);
+        let thumb = self.on_thumb(held);
+        self.draw_chrome(c, self.state, thumb);
+        if self.state != StripState::Expanded {
+            return;
+        }
         for (rect, art) in self.button_layout() {
             let pressed = if art.command == Command::PlanningMode {
                 planning
@@ -160,11 +172,47 @@ impl Bar {
         }
     }
 
+    fn on_thumb(&self, point: (i32, i32)) -> bool {
+        let Some(cap) = self.caps.first() else {
+            return false;
+        };
+        if self.state == StripState::Disabled {
+            return false;
+        }
+        let x = self.thumb_x(self.state == StripState::Expanded);
+        point_in(point, (x, BAR_Y0, cap.w as i32, cap.h as i32))
+    }
+
+    pub fn same_control(&self, down: (i32, i32), up: (i32, i32)) -> bool {
+        if self.on_thumb(down) {
+            self.on_thumb(up)
+        } else {
+            self.hit(down.0, down.1)
+                .is_some_and(|cmd| self.hit(up.0, up.1) == Some(cmd))
+        }
+    }
+
+    /// Only a completed click on the movable end cap changes the strip.
+    pub fn toggle_thumb(&mut self, point: (i32, i32)) -> Option<bool> {
+        if !self.on_thumb(point) {
+            return None;
+        }
+        self.state = match self.state {
+            StripState::Disabled => return None,
+            StripState::Collapsed => StripState::Expanded,
+            StripState::Expanded => StripState::Collapsed,
+        };
+        Some(self.state == StripState::Expanded)
+    }
+
     /// Map a pointer to the command key for the button under `(x, y)`.
     ///
-    /// Decorative chrome (caps / tiles / empty strip) returns `None`.
+    /// The thumb is a separate control, never a unit command.
     pub fn hit(&self, x: i32, y: i32) -> Option<Command> {
-        if !(BAR_Y0..BAR_Y0 + BAR_H).contains(&y) || !(BAR_X0..BATTLE_W).contains(&x) {
+        if self.state != StripState::Expanded
+            || !(BAR_Y0..BAR_Y0 + BAR_H).contains(&y)
+            || !(BAR_X0..BATTLE_W).contains(&x)
+        {
             return None;
         }
         for (rect, art) in self.button_layout() {
@@ -176,12 +224,7 @@ impl Bar {
     }
 
     fn button_layout(&self) -> impl Iterator<Item = ButtonLayoutItem<'_>> {
-        let left_w = self
-            .lendcap
-            .as_ref()
-            .map(|img| img.w as i32)
-            .unwrap_or(CAP_W);
-        let mut x = BAR_X0 + left_w;
+        let mut x = self.thumb_x(true) + self.left_width();
         self.buttons.iter().flatten().map(move |art| {
             let img = art.frames.first();
             let w = img.map(|i| i.w as i32).unwrap_or(BTN_W);
@@ -265,61 +308,6 @@ fn frame_to_image(
         }
     }
     Image::new(w, h, pixels)
-}
-
-struct SrcRect {
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-}
-
-fn blit_src(c: &mut Canvas, img: &Image, src: SrcRect, dst_x: i32, dst_y: i32) {
-    if img.w == 0 || img.h == 0 || src.w <= 0 || src.h <= 0 {
-        return;
-    }
-    let iw = img.w as i32;
-    let ih = img.h as i32;
-    let sx0 = src.x.max(0);
-    let sy0 = src.y.max(0);
-    let sx1 = (src.x + src.w).min(iw);
-    let sy1 = (src.y + src.h).min(ih);
-    if sx0 >= sx1 || sy0 >= sy1 {
-        return;
-    }
-
-    let dx0 = dst_x + (sx0 - src.x);
-    let dy0 = dst_y + (sy0 - src.y);
-    let copy_w = sx1 - sx0;
-    let copy_h = sy1 - sy0;
-
-    let cw = c.w as i32;
-    let ch = c.h as i32;
-    let clip_x0 = dx0.max(0);
-    let clip_y0 = dy0.max(0);
-    let clip_x1 = (dx0 + copy_w).min(cw);
-    let clip_y1 = (dy0 + copy_h).min(ch);
-    if clip_x0 >= clip_x1 || clip_y0 >= clip_y1 {
-        return;
-    }
-
-    let src_off_x = sx0 + (clip_x0 - dx0);
-    let src_off_y = sy0 + (clip_y0 - dy0);
-
-    for row in 0..(clip_y1 - clip_y0) {
-        let sy = (src_off_y + row) as usize;
-        let dy = (clip_y0 + row) as usize;
-        for col in 0..(clip_x1 - clip_x0) {
-            let sx = (src_off_x + col) as usize;
-            let dx = (clip_x0 + col) as usize;
-            let si = (sy * img.w + sx) * 4;
-            if img.pixels[si + 3] == 0 {
-                continue;
-            }
-            let di = (dy * c.w + dx) * 4;
-            c.pixels[di..di + 4].copy_from_slice(&img.pixels[si..si + 4]);
-        }
-    }
 }
 
 #[cfg(test)]

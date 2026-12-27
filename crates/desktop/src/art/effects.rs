@@ -849,7 +849,9 @@ impl Art {
             }
             IonBlast(_) => ("IonBlast", 0),
             Mutate => return None,
-            Reveal | ShieldFading | StormApproaching | StormStart | SpyCamera => return None,
+            Reveal | ShieldFading | StormApproaching | StormStart | SpyCamera => {
+                return None;
+            }
         };
         let name =
             rera21_match::rules::general_animations(field, self.rules.get("General", field)?)
@@ -1060,6 +1062,9 @@ impl Art {
             | CombatVisualKind::ControlOverload
             | CombatVisualKind::RotaryReport { .. }
             | CombatVisualKind::Crushed
+            | CombatVisualKind::WallCrushed { .. }
+            | CombatVisualKind::VehicleCrushed
+            | CombatVisualKind::UnitCreated
             | CombatVisualKind::ChargeAttached
             | CombatVisualKind::Restored
             | CombatVisualKind::ShipSinking

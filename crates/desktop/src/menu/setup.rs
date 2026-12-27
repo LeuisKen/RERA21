@@ -549,8 +549,11 @@ impl Panel {
                 self.open = None;
                 return true;
             }
-            // Click outside the list closes; may still hit another control below.
+            // Pressing the active field dismisses the list without reopening it.
             self.open = None;
+            if hit_col(x, y, field_col(open.field), row_y(open.row)) {
+                return true;
+            }
         }
 
         if contains((x, y), NAME_RECT) {

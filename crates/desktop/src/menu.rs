@@ -254,8 +254,12 @@ impl Menu {
     }
 
     /// Current shell page: `main` / `single` / `setup` / `maps` / `campaign` / `load` / `options` / `gallery` / `notice`.
-    pub fn page(&self) -> &str {
+    pub fn page(&self) -> &'static str {
         self.page
+    }
+
+    pub(crate) fn dropdown(&self) -> Option<impl Copy + Eq + use<>> {
+        self.panel.open
     }
 
     /// True while a navigation slide (retract or expand) is still running.
@@ -642,6 +646,9 @@ impl Menu {
             return false;
         }
         if self.transitioning() || self.nav.load_ready {
+            return false;
+        }
+        if key == "Escape" && self.panel.open.take().is_some() {
             return false;
         }
         if let Some(name) = &mut self.panel.name {

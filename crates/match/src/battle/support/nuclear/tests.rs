@@ -1,4 +1,4 @@
-use super::super::{Support, section_index};
+use super::super::{PowerCue, Support, section_index};
 use super::*;
 use crate::battle::live::LiveBattle;
 use crate::rules::Sections;
@@ -171,6 +171,12 @@ fn silo_flight_uses_both_projectiles_and_waits_for_intro_before_the_single_damag
         10,
         &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next)
     ));
+    assert!(
+        support
+            .cues
+            .contains(&PowerCue::MissileWarning { x: 10, y: 10 })
+    );
+    support.cues.clear();
     for visit in 1..=420 {
         support.tick(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
         let sample = support.powers.nuclear_samples().next();
@@ -195,24 +201,60 @@ fn silo_flight_uses_both_projectiles_and_waits_for_intro_before_the_single_damag
     assert_eq!(b.units()[1].hp, 600);
     assert_eq!(b.units()[2].hp, 1200, "outside circular spread");
     assert!(b.radiation_active());
+    assert!(
+        !support
+            .cues
+            .iter()
+            .any(|c| matches!(c, PowerCue::MissileWarning { .. }))
+    );
     let phases = b
         .combat_visuals()
         .iter()
         .filter_map(|v| match v.kind {
-            CombatVisualKind::Power(phase) => Some(phase),
+            CombatVisualKind::Power(phase) => Some((phase, v.x, v.y)),
             _ => None,
         })
         .collect::<Vec<_>>();
     assert_eq!(
         phases,
         [
-            PowerPhase::MissileLaunch,
-            PowerPhase::WarheadIntro,
-            PowerPhase::Warhead
+            (PowerPhase::MissileLaunch, 2, 2),
+            (PowerPhase::WarheadIntro, 10, 10),
+            (PowerPhase::Warhead, 10, 10),
         ]
     );
     support.tick(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
     assert_eq!(b.units()[1].hp, 600);
+}
+
+#[test]
+fn direct_missile_warns_once_at_the_hidden_target_without_showing_the_flight() {
+    let (mut b, mut meta, sections) = battlefield();
+    let rules = Rules::new(&sections);
+    let mut support = Support::new(Some(&sections), 0);
+    let mut next = 4;
+    let mut live = LiveBattle::new(&mut b, &rules, &mut meta, &mut next);
+    assert!(support.force_activate(SIDE_ENEMY, "SiloStrike", 7, 8, &mut live));
+    let warning = PowerCue::MissileWarning { x: 7, y: 8 };
+    assert_eq!(support.cues, [warning]);
+    support.tick(&mut live);
+    support.tick(&mut live);
+    assert!(live.battle.combat_visuals().is_empty());
+    assert_eq!(
+        support.powers.nuclear_samples().next().unwrap().image,
+        "DOWN"
+    );
+
+    let mut session = BattleSession::new();
+    session.battle = Some(b);
+    session.support = support;
+    session.rules = Some(rules);
+    session.vision = Some(crate::battle::VisionState::new(16, 16));
+    session.collect_tick_fx(&mut Vec::new(), &mut Vec::new());
+    assert_eq!(session.nuclear_samples().count(), 0);
+    assert!(session.drain_combat_visuals().next().is_none());
+    assert_eq!(session.drain_power_cues().collect::<Vec<_>>(), [warning]);
+    assert_eq!(session.drain_power_cues().count(), 0);
 }
 
 #[test]
@@ -230,6 +272,14 @@ fn malformed_carrier_and_missing_payload_cannot_create_an_instant_blast() {
         10,
         &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next)
     ));
+    support.tick(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
+    assert!(b.combat_visuals().is_empty());
+    assert!(
+        !support
+            .cues
+            .iter()
+            .any(|c| matches!(c, PowerCue::MissileWarning { .. }))
+    );
     assert_eq!(b.units()[1].hp, 1200);
     assert!(support.view().unwrap()[0].ready);
     sections.remove("NukePayload");
@@ -316,7 +366,7 @@ fn campaign_nuclear_launch_needs_an_enemy_and_uses_the_charged_houses_own_silo()
 
 #[test]
 fn icbm_pickup_grants_a_single_ready_payload_to_the_collector() {
-    use crate::battle::support::{PowerCue, PowerKind};
+    use crate::battle::support::PowerKind;
     use rera21_sim::battle::{KIND_INFANTRY, PowerupKind};
 
     let (mut b, _, mut sections) = battlefield();

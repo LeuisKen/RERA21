@@ -208,6 +208,65 @@ fn seeded_walls_use_overlay_crushability_and_clear_it_on_replacement() {
 }
 
 #[test]
+fn wall_crush_keeps_the_contact_cell_and_overlay_name_after_removal() {
+    use super::super::{BattleSession, CombatVisualKind, VisionState};
+    use rera21_sim::battle::KIND_TANK;
+
+    let rules = Rules::new(&sections(&[
+        (
+            "OverlayTypes",
+            &[("4", "Rock"), ("6", "ROCK"), ("8", "Panel")],
+        ),
+        ("Panel", &[("Wall", "yes"), ("Crushable", "yes")]),
+        ("BuildingTypes", &[("1", "Post")]),
+        ("Post", &[("Wall", "yes"), ("ToOverlay", "Panel")]),
+    ]));
+    let tank = Unit {
+        id: 1,
+        x: 0,
+        y: 1,
+        hp: 100,
+        side: SIDE_PLAYER,
+        kind: KIND_TANK,
+    };
+    let mut battle = Battle::new(4, 3, vec![tank], vec![false; 12]);
+    let mut grid = rera21_sim::map::Grid::default();
+    grid.resize(4, 3);
+    assert!(battle.bind_terrain(grid));
+    let host = FieldHost::bind(&mut battle, Some(&rules), 1, false, 3);
+    host.seed_map(
+        &mut battle,
+        MapPieces {
+            overlays: &[(1, 1, 1, 0), (2, 1, 1, 0)],
+            ..MapPieces::default()
+        },
+    );
+    assert!(battle.configure_loco_flags(1, true, false, false, false, false));
+    battle.on_cell_entered(0, (0, 1), (1, 1));
+    battle.on_cell_entered(0, (1, 1), (2, 1));
+    assert!(battle.field_overlays().is_empty());
+    assert_eq!(battle.combat_visuals().len(), 2);
+
+    let mut session = BattleSession::new();
+    let mut vision = VisionState::new(4, 3);
+    vision.apply_effect(crate::mission::SightEffect::Reveal {
+        x: 1,
+        y: 1,
+        radius: 0,
+    });
+    session.vision = Some(vision);
+    session.battle = Some(battle);
+    session.rules = Some(rules);
+    session.collect_tick_fx(&mut Vec::new(), &mut Vec::new());
+    let mut events = session.drain_combat_visuals();
+    let (event, section) = events.next().unwrap();
+    assert_eq!(event.kind, CombatVisualKind::WallCrushed { overlay: 1 });
+    assert_eq!((event.x, event.y), (1, 1));
+    assert_eq!(section.as_deref(), Some("Panel"));
+    assert!(events.next().is_none());
+}
+
+#[test]
 fn overlay_walls_follow_list_order_and_leave_minerals_walkable() {
     let mut ini = sections(&[("BARRIER", &[("Wall", "yes"), ("Strength", "900")])]);
     let mut names: Vec<_> = (1..=26)

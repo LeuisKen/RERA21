@@ -268,6 +268,17 @@ impl Audio {
             self.send(Command::Music(TrackMode::Screen(idx)));
         }
     }
+    pub fn dropdown_change<T: Eq>(&self, before: Option<T>, after: Option<T>) {
+        if before != after {
+            if before.is_some() {
+                self.general("guicomboclosesound");
+            }
+            if after.is_some() {
+                self.general("guicomboopensound");
+            }
+        }
+    }
+
     pub fn general(&self, key: &str) {
         if let Some(&id) = self
             .cues

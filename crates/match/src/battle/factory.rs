@@ -997,6 +997,7 @@ impl Factory {
             match spawn_named_exact_side(live, type_id, (x, y), SIDE_PLAYER) {
                 Ok(id) => {
                     self.pads.occupy(pad, dock, id);
+                    live.battle.note_unit_created(pad);
                     promote_if_veteran(live.battle, rules, techno, id, self.veteran_types);
                     // Docked craft stay on the pad (baseline AircraftType does not auto-rally).
                     Ok(())
@@ -1025,7 +1026,7 @@ impl Factory {
                     let (fx, fy, producer) =
                         find_factory_anchor(live.battle, live.meta, rules, techno, &self.primary)
                             .ok_or("cannot_place")?;
-                    let id = spawn_named_near_side(live, type_id, (fx, fy), SIDE_PLAYER)?;
+                    let id = release_near(live, type_id, (fx, fy, producer), SIDE_PLAYER)?;
                     if let Some((rx, ry)) = self.rallies.get(producer) {
                         live.battle.move_to(&[id], rx, ry);
                     }
@@ -1062,7 +1063,7 @@ impl Factory {
                 live,
                 techno,
                 SIDE_PLAYER,
-                (fx, fy),
+                (fx, fy, producer),
                 self.rallies.assigned(producer),
                 self.rallies.get(producer),
             )?;
@@ -2088,22 +2089,21 @@ fn commit_place(
     Ok(Some(id))
 }
 
-/// Deliver through the same physical exit for every house. A busy
-/// lane retains the paid product until the producer is available again.
+/// The available airfield and the dock cell that belongs to it.
 pub(super) fn available_pad(
     battle: &Battle,
     rules: &Rules,
     product: &Techno,
     side: u8,
     producer: Option<u32>,
-) -> Option<(i32, i32)> {
+) -> Option<(u32, (i32, i32))> {
     let allowed = rules.dock_allow_list(&product.id);
     battle
         .open_airfield_slots(side)
         .find(|&(id, kind, _, _)| {
             producer.is_none_or(|pad| pad == id) && allowed.is_none_or(|list| list.contains(&kind))
         })
-        .map(|(_, _, _, cell)| cell)
+        .map(|(id, _, _, cell)| (id, cell))
 }
 
 fn release_aircraft(
@@ -2112,20 +2112,24 @@ fn release_aircraft(
     side: u8,
     producer: Option<u32>,
 ) -> Result<u32, &'static str> {
-    let cell =
+    let (pad, cell) =
         available_pad(live.battle, live.rules, product, side, producer).ok_or("cannot_place")?;
-    spawn_named_exact_side(live, &product.id, cell, side)
+    let id = spawn_named_exact_side(live, &product.id, cell, side)?;
+    live.battle.note_unit_created(pad);
+    Ok(id)
 }
 
 fn launch_vessel(
     live: &mut LiveBattle<'_>,
     product: &Techno,
     side: u8,
-    berth: (i32, i32),
+    (x, y, producer): (i32, i32, u32),
     assigned: Option<(i32, i32)>,
     automatic: Option<(i32, i32)>,
 ) -> Result<u32, &'static str> {
+    let berth = (x, y);
     let id = spawn_named_exact_side(live, &product.id, berth, side)?;
+    live.battle.note_unit_created(producer);
     live.battle.face_factory_exit(id);
     let destination = assigned
         .or_else(|| automatic.and_then(|point| live.battle.shipyard_departure(berth, point)));
@@ -2159,30 +2163,34 @@ impl Factory {
         lane: usize,
     ) -> Option<u32> {
         let building = live_unit(live.battle, producer)?;
-        let anchor = (building.x, building.y);
+        let anchor = (building.x, building.y, producer);
         match lane {
-            catalog::P_INFANTRY => release_infantry(
-                live,
-                product,
-                producer,
-                side,
-                RecruitOrders::Guard(None),
-                &mut self.doorway_births,
-            )
-            .ok(),
+            catalog::P_INFANTRY => {
+                let id = release_infantry(
+                    live,
+                    product,
+                    producer,
+                    side,
+                    RecruitOrders::Guard(None),
+                    &mut self.doorway_births,
+                )
+                .ok()?;
+                live.battle.note_unit_created(producer);
+                Some(id)
+            }
             catalog::P_WAR => {
                 match spawn_via_war_factory(live, product, side, Some(producer), None) {
                     WarExit::Spawned { vehicle } => Some(vehicle),
-                    WarExit::Compat => spawn_named_near_side(live, &product.id, anchor, side).ok(),
+                    WarExit::Compat => release_near(live, &product.id, anchor, side).ok(),
                     WarExit::Busy | WarExit::Blocked => None,
                 }
             }
             catalog::P_SHIP => {
                 let (w, h) = live.battle.structure_size(producer)?;
-                let berth = live
+                let (x, y) = live
                     .battle
                     .shipyard_exit(building.x, building.y, w, h, None)?;
-                let id = launch_vessel(live, product, side, berth, None, None).ok()?;
+                let id = launch_vessel(live, product, side, (x, y, producer), None, None).ok()?;
                 self.record_launch(producer, live.battle.tick_count());
                 Some(id)
             }
@@ -2229,10 +2237,10 @@ pub(super) fn release_computer_product(
         _ => "cannot_place",
     })?;
     if slot == catalog::P_SHIP {
-        let (x, y, producer) = factory;
+        let producer = factory.2;
         let yard = live_unit(live.battle, producer).ok_or("no_factory")?;
         let rally = live.battle.shipyard_rendezvous(producer, yard.x, yard.y);
-        let id = launch_vessel(live, product, side, (x, y), None, rally)?;
+        let id = launch_vessel(live, product, side, factory, None, rally)?;
         *launch = Some(producer);
         return Ok(id);
     }
@@ -2240,7 +2248,7 @@ pub(super) fn release_computer_product(
         WarExit::Spawned { vehicle } => Ok(vehicle),
         WarExit::Busy => Err(EXIT_BUSY),
         WarExit::Blocked => Err("cannot_place"),
-        WarExit::Compat => spawn_named_near_side(live, &product.id, (factory.0, factory.1), side),
+        WarExit::Compat => release_near(live, &product.id, factory, side),
     }
 }
 
@@ -2306,6 +2314,7 @@ fn barracks_release(
     // Only the purchased recruit completes a queue or satisfies an AI request.
     // Commit its door first so a refusal cannot mint a set of copies.
     let recruit = release_infantry(live, techno, producer, side, orders, doorway_births)?;
+    live.battle.note_unit_created(producer);
     let source = live
         .meta
         .get(&producer)
@@ -2418,13 +2427,16 @@ pub(super) fn promote_if_veteran(
     b.seed_veterancy(id, 100);
 }
 
-fn spawn_named_near_side(
+/// A factory without a defined exit releases its product near the anchor.
+fn release_near(
     live: &mut LiveBattle<'_>,
     type_id: &str,
-    cell: (i32, i32),
+    (x, y, producer): (i32, i32, u32),
     side: u8,
 ) -> Result<u32, &'static str> {
-    spawn_named_at(live, type_id, cell, side, Placement::Near)
+    let id = spawn_named_at(live, type_id, (x, y), side, Placement::Near)?;
+    live.battle.note_unit_created(producer);
+    Ok(id)
 }
 
 /// FreeUnit path: exact cell only (no reinforce spiral beyond the chosen ring cell).

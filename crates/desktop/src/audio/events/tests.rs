@@ -580,3 +580,134 @@ fn mounted_promotion_bursts_and_transfers_reach_the_silent_mixer() {
         );
     }
 }
+
+#[test]
+fn explicit_map_audio_overrides_replace_or_silence_the_base_cue() {
+    let mut catalog = Catalog::default();
+    catalog.names.insert("alert".into(), 1);
+    catalog.names.insert("local".into(), 2);
+    let mut cues = Cues::default();
+    let base = Ini::parse(b"[AudioVisual]\nDigSound=Alert\nGUIOpenSound=Alert\nScoldSound=Alert\n")
+        .unwrap();
+    let map = Ini::parse(b"[AudioVisual]\ndigSound=Local\nGUIOpenSound=\nScoldSound=Unknown\n[Depot]\nCreateSound=Alert\nCreateUnitSound=Local\n").unwrap();
+    cues.general(&catalog, &base);
+    cues.bind(&catalog, &map);
+    assert_eq!(cues.general.get("digsound"), Some(&2));
+    assert!(!cues.general.contains_key("guiopensound"));
+    assert!(!cues.general.contains_key("scoldsound"));
+    assert_eq!(cues.units["depot"].create, Some(1));
+    assert_eq!(cues.units["depot"].create_unit, Some(2));
+}
+
+#[test]
+#[ignore = "requires both profiles in RERA21_ASSETS"]
+fn mounted_contact_production_and_interface_sounds_reach_the_silent_mixer() {
+    use rera21_match::battle::support::PowerCue;
+    let root = PathBuf::from(std::env::var_os("RERA21_ASSETS").unwrap());
+    for profile in ["ra2", "yuri"] {
+        let lib = Library::open(std::slice::from_ref(&root), profile).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings::default();
+        let (catalog, bank) = Catalog::load(&lib, profile);
+        let current = Arc::new(AtomicUsize::new(usize::MAX));
+        let mixer = mix::Mixer::new(44100, catalog.clone(), bank, settings, current.clone());
+        let mut cues = Cues::new(&catalog, &lib);
+        let mut rules = ini(&lib, lib.rules_ini_names());
+        rules.merge(&Ini::parse(b"[TestFactory]\nCreateUnitSound=CloningVatsCreate\n").unwrap());
+        cues.bind(&catalog, &rules);
+        assert_eq!(
+            cues.general.get("placebeaconsound"),
+            Some(&catalog.sound("BeaconPlaced").unwrap())
+        );
+        assert_eq!(
+            cues.units["naclon"].create_unit,
+            Some(catalog.sound("CloningVatsCreate").unwrap())
+        );
+        let mut audio = Audio {
+            settings,
+            current,
+            speaking: Default::default(),
+            cues,
+            catalog,
+            path: None,
+            music_enabled: false,
+            out: output::Output::new(mixer, None, Some(dir.path())),
+        };
+        let land = crate::terrain::test_terrain_with_map(4, 4, [0, 0, 4, 4], vec![(3, 3, 0, 0)]);
+        let mut hud = Hud::default();
+        let mut event = CombatVisual {
+            tick: 1,
+            target: 1,
+            x: 3,
+            y: 3,
+            deck: 0,
+            side: 0,
+            footprint: (1, 1),
+            kind: CombatVisualKind::WallCrushed { overlay: 0 },
+        };
+        for material in ["CAFNCB", "CAFNCW", "GASAND", "Missing"] {
+            audio.loss(&mut hud, event, Some(material), None, &land, (0, 0));
+            audio.advance(1500.);
+        }
+        if profile == "yuri" {
+            event.kind = CombatVisualKind::VehicleCrushed;
+            audio.loss(&mut hud, event, Some("MTNK"), None, &land, (0, 0));
+            audio.advance(1500.);
+        }
+        event.kind = CombatVisualKind::UnitCreated;
+        audio.loss(&mut hud, event, Some("TestFactory"), None, &land, (0, 0));
+        audio.advance(1500.);
+        audio.power_notice(
+            PowerCue::MissileWarning { x: 3, y: 3 },
+            false,
+            &land,
+            (8000, 8000),
+        );
+        audio.advance(3500.);
+        for (before, after) in [
+            (None, Some(1)),
+            (Some(1), Some(1)),
+            (Some(1), None),
+            (None, None),
+        ] {
+            audio.dropdown_change(before, after);
+            audio.advance(500.);
+        }
+        for key in ["guiopensound", "guiclosesound", "scoldsound"] {
+            audio.general(key);
+            audio.advance(500.);
+        }
+        drop(audio);
+        let log = fs::read_to_string(dir.path().join("events.tsv")).unwrap();
+        let count = |name: &str| {
+            log.lines()
+                .filter(|line| {
+                    line.split_whitespace()
+                        .nth(1)
+                        .is_some_and(|key| key.eq_ignore_ascii_case(name))
+                })
+                .count()
+        };
+        for cue in [
+            "WallCrushBlack",
+            "WallCrushWhite",
+            "WallCrushSandbag",
+            "CloningVatsCreate",
+            "NukeSiren",
+            "MenuScold",
+        ] {
+            assert_eq!(count(cue), 1, "{profile} {cue} {log}");
+        }
+        assert_eq!(count("MenuACBOpen"), 2, "{log}");
+        assert_eq!(count("MenuACBClose"), 2, "{log}");
+        assert_eq!(count("TankCrush"), usize::from(profile == "yuri"), "{log}");
+        assert_eq!(count("BeaconPlaced"), 0);
+        assert_eq!(count("EVA_UnitLost"), 0);
+        assert!(
+            fs::read(dir.path().join("mix.s16le"))
+                .unwrap()
+                .iter()
+                .any(|&v| v != 0)
+        );
+    }
+}

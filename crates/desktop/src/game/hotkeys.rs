@@ -147,8 +147,24 @@ impl Game {
         if self.hud.menu || self.hud.paused {
             return;
         }
-        if self.plan.active && self.plan.reject(cmd, self.hud.ui_now()) {
-            return;
+        if self.plan.active {
+            // An inapplicable shortcut never issues a command to the planner.
+            match cmd {
+                StopObject | ScatterObject if self.input.selected.is_empty() => return,
+                DeployObject
+                    if !self
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| session.has_deploy_action(&self.input.selected)) =>
+                {
+                    return;
+                }
+                _ => {}
+            }
+            if self.plan.reject(cmd, self.hud.ui_now()) {
+                self.plan_feedback();
+                return;
+            }
         }
         if !matches!(cmd, Command::Team(..)) {
             self.nav.group = None;

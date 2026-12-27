@@ -58,6 +58,12 @@ impl Branch {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Scold {
+    Notice,
+    OrderAndNotice,
+}
+
 #[derive(Default)]
 pub(super) struct Plan {
     pub(super) active: bool,
@@ -68,6 +74,7 @@ pub(super) struct Plan {
     notice: Option<(Instant, &'static str, &'static str)>,
     revision: u64,
     added_cues: usize,
+    scold: Option<Scold>,
 }
 
 const INVALID: (&str, &str) = ("msg:planningmodeinvalidnodex", "无法在此处添加路径点。");
@@ -86,6 +93,7 @@ impl Plan {
 
     fn clear_route(&mut self) {
         self.added_cues = 0;
+        self.scold = None;
         self.active = false;
         self.steps.clear();
         self.branches.clear();
@@ -133,6 +141,7 @@ impl Plan {
 
     fn error(&mut self, now: Instant, (key, text): (&'static str, &'static str)) {
         self.notice = Some((now, key, text));
+        self.scold = Some(Scold::Notice);
     }
     pub(super) fn begin(&mut self, now: Instant, button: bool) {
         self.notice = Some(if button {
@@ -163,7 +172,12 @@ impl Plan {
             GuardObject => ("msg:planningmodenoguardarea", "路径点模式下无法就地守卫。"),
             _ => return false,
         };
-        self.notice = Some((now, key, text));
+        self.error(now, (key, text));
+        // A rejected unit order and its warning each request feedback.
+        // Area guard is a mode restriction with only a warning.
+        if cmd != GuardObject {
+            self.scold = Some(Scold::OrderAndNotice);
+        }
         true
     }
     fn hit(&self, at: (i32, i32), land: &Terrain, view: &BattleView) -> Option<usize> {
@@ -227,11 +241,10 @@ impl Plan {
                     | Request::DeploySelected { .. }
                     | Request::Unload { .. } => Command::DeployObject,
                     _ => {
-                        self.notice = Some((
+                        self.error(
                             now,
-                            "msg:planningmodeunsupported",
-                            "该操作不支持路径点模式。",
-                        ));
+                            ("msg:planningmodeunsupported", "该操作不支持路径点模式。"),
+                        );
                         return Ok(());
                     }
                 };
@@ -261,7 +274,7 @@ impl Plan {
                 PlanBlock::Continuous => ("msg:postcontinualcommand", "上一条指令将持续执行。"),
                 PlanBlock::Invalid => ("msg:planningmodeinvalidnodex", "无法在此处添加路径点。"),
             };
-            self.notice = Some((now, key, text));
+            self.error(now, (key, text));
             return Ok(());
         }
         self.push(step);
@@ -820,6 +833,7 @@ impl Game {
         let now = self.hud.ui_now();
         let Some(at) = self.waypoint_at(self.input.hover) else {
             self.plan.error(now, INVALID);
+            self.plan_feedback();
             return;
         };
         if let Some(session) = self.session.as_ref()
@@ -829,6 +843,17 @@ impl Game {
         {
             self.input.cancel();
             self.audio.general("addplanningmodecommandsound");
+        }
+        self.plan_feedback();
+    }
+    // Consume each rejection at the input boundary, even when several
+    // inputs share a tick or the same notice is still on screen.
+    pub(super) fn plan_feedback(&mut self) {
+        if let Some(cue) = self.plan.scold.take() {
+            if cue == Scold::OrderAndNotice {
+                self.audio.general("scoldsound");
+            }
+            self.audio.general("scoldsound");
         }
     }
     pub(super) fn delete_waypoint(&mut self) {

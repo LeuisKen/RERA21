@@ -24,7 +24,14 @@ pub use powers::PowerKind;
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum PowerCue {
     Ready(PowerKind),
-    Detected { list_index: u32 },
+    /// The target warning belongs to acceptance, not to the silo animation.
+    MissileWarning {
+        x: i32,
+        y: i32,
+    },
+    Detected {
+        list_index: u32,
+    },
 }
 use self::strikes::{
     ForceShieldEffect, GeneticEffect, IronCurtainEffect, NukeEffect, PsychicDominatorEffect,
@@ -1201,6 +1208,7 @@ impl Support {
                     return false;
                 };
                 self.powers.add_nuke(effect);
+                self.cues.push(PowerCue::MissileWarning { x, y });
                 true
             }
             PowerKind::IronCurtain => {

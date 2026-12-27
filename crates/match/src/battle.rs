@@ -1731,7 +1731,7 @@ impl BattleSession {
 
     /// A local elimination and a final team result are distinct. A surviving
     /// ally can win, but the defeated player still observes the closing turns.
-    fn observing_skirmish_defeat(&self) -> bool {
+    pub fn observing_skirmish_defeat(&self) -> bool {
         self.mission.is_none()
             && self.settlement.announcement().is_some()
             && self.settlement.defeated(SIDE_PLAYER)
@@ -4726,9 +4726,11 @@ impl BattleSession {
             {
                 continue;
             }
-            if matches!(event.kind, CombatVisualKind::TurretMotion { turning: true })
-                && !unit_by_sorted_id(battle.units(), event.target)
-                    .is_some_and(|u| u.hp > 0 && unit_visible(u, vision, battle))
+            if matches!(
+                event.kind,
+                CombatVisualKind::TurretMotion { turning: true } | CombatVisualKind::UnitCreated
+            ) && !unit_by_sorted_id(battle.units(), event.target)
+                .is_some_and(|u| u.hp > 0 && unit_visible(u, vision, battle))
             {
                 continue;
             }
@@ -4752,8 +4754,15 @@ impl BattleSession {
                     .as_ref()
                     .and_then(|r| r.pickup_animation(kind))
                     .map(str::to_owned),
-                CombatVisualKind::ControlReleased
+                CombatVisualKind::WallCrushed { overlay } => self
+                    .rules
+                    .as_ref()
+                    .and_then(|r| r.wall_names.get(&overlay))
+                    .cloned(),
+                CombatVisualKind::UnitCreated
+                | CombatVisualKind::ControlReleased
                 | CombatVisualKind::Crushed
+                | CombatVisualKind::VehicleCrushed
                 | CombatVisualKind::ShipSinking
                 | CombatVisualKind::CrashStarted
                 | CombatVisualKind::CrashImpact
@@ -5782,6 +5791,44 @@ impl BattleSession {
         Ok(true)
     }
 
+    /// Inspect the same actionable units before either rejecting a planned
+    /// deployment or executing a group command. Cargo is indexed only once.
+    fn deploy_actions<'a>(
+        &'a self,
+        battle: &'a Battle,
+        rules: &'a Rules,
+        ids: &'a [u32],
+    ) -> impl Iterator<Item = (u32, deploy::DeploySelectedAction)> + 'a {
+        use deploy::DeploySelectedAction::*;
+        let loaded: HashSet<_> = battle.passengers().map(|(carrier, _)| carrier).collect();
+        ids.iter().copied().filter_map(move |id| {
+            let unit = unit_by_sorted_id(battle.units(), id)?;
+            if unit.hp <= 0
+                || battle.is_controlled(id)
+                || !battle.player_controls(id)
+                || battle.sortie_home(id).is_some()
+            {
+                return None;
+            }
+            if battle.bunker_host(id).is_some() || battle.can_toggle_stance(id) {
+                Some((id, Toggle))
+            } else if loaded.contains(&id) {
+                Some((id, Unload))
+            } else if deploy::can_morph_unit(battle, rules, &self.unit_meta, unit) {
+                Some((id, Morph))
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn has_deploy_action(&self, ids: &[u32]) -> bool {
+        let (Some(battle), Some(rules)) = (&self.battle, &self.rules) else {
+            return false;
+        };
+        !ids.is_empty() && self.deploy_actions(battle, rules, ids).next().is_some()
+    }
+
     /// Multi-select deploy: dedupe by stable order, classify from pre-exec state,
     /// keep passthrough independently, prefer undeployed toggles (else pack all),
     /// reuse single-unit apply paths, one final snapshot.
@@ -5800,40 +5847,7 @@ impl BattleSession {
         let plan = {
             let battle = self.battle.as_ref().expect("checked above");
             let rules = self.rules.as_ref().expect("checked above");
-            // One passengers pass → membership index for loaded carriers.
-            let mut loaded_carriers = HashSet::new();
-            for (carrier, _) in battle.passengers() {
-                loaded_carriers.insert(carrier);
-            }
-            let mut classified = Vec::with_capacity(unique.len());
-            for &id in &unique {
-                if battle.is_controlled(id) {
-                    continue;
-                }
-                let Some(unit) = unit_by_sorted_id(battle.units(), id) else {
-                    continue;
-                };
-                if unit.hp <= 0 || !battle.player_controls(id) || battle.sortie_home(id).is_some() {
-                    continue;
-                }
-                if battle.bunker_host(id).is_some() || battle.can_toggle_stance(id) {
-                    classified.push((id, deploy::DeploySelectedAction::Toggle));
-                    continue;
-                }
-                // Loaded transport / shelter cargo (shared passengers index) → unload.
-                if loaded_carriers.contains(&id) {
-                    classified.push((id, deploy::DeploySelectedAction::Unload));
-                    continue;
-                }
-                if deploy::can_morph_unit(battle, rules, &self.unit_meta, unit) {
-                    classified.push((id, deploy::DeploySelectedAction::Morph));
-                    continue;
-                }
-                // TODO(compat): tick-tank deploy toggle, land Deployer vehicles,
-                // firesPrimaryOnDeploy, factory primary switch, non-cargo garrison
-                // evacuate via DeploySelected, and bunker undock are not wired
-                // here — skip rather than invent alternate deploy branches.
-            }
+            let classified: Vec<_> = self.deploy_actions(battle, rules, &unique).collect();
             let undeployed = |id: u32| !battle.is_deployed(id);
             deploy::order_deploy_selected(&classified, undeployed)
         };
