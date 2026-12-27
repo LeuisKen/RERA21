@@ -9,8 +9,14 @@ use super::{
 #[cfg(test)]
 mod tests;
 
-/// One section of the hull in its first animation frame, pressed flat around
-/// the footpoint. Other sections, such as rotors, and mounted parts cast none.
+/// The light comes from the left. It moves a shadow of any size by this many
+/// pixels.
+const LIGHT_SHIFT: f32 = 3.0;
+
+/// One section of the hull in its first animation frame, pressed on the lower
+/// face of its box. That face can lie below the footpoint, as in an airship
+/// that is modelled around its centre. Other sections, such as rotors, and
+/// mounted parts cast no shadow.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct HullShadow {
     pub(super) section: usize,
@@ -35,8 +41,8 @@ impl HullShadow {
         if self.half_size { 0.5 } else { 1.0 }
     }
 
-    /// Append the voxels of `section` on the plane under the hull. Without
-    /// `ground` that plane is level.
+    /// Append the voxels of `section`. `ground` tilts the shadow with the
+    /// surface under the hull. Without it the surface is level.
     pub(super) fn project(
         self,
         hull: &VxlPart,
@@ -55,17 +61,21 @@ impl HullShadow {
         let hy = hy.min(hx);
         let scale = UNIT_SCALE * self.scale();
         out.extend(section.voxels.iter().filter(|v| v.color != 0).map(|v| {
-            let [x, y, _] = mul_mat_point(
+            let [x, y, z] = mul_mat_point(
                 &mat,
                 section.min[0] + (f32::from(v.x) + 0.5) * step[0],
                 section.min[1] + (f32::from(v.y) + 0.5) * step[1],
-                section.min[2] + (f32::from(v.z) + 0.5) * step[2],
+                section.min[2],
             );
-            let flat = [(x * cos + y * sin) * scale, (x * sin - y * cos) * scale, 0.];
+            let flat = [
+                (x * cos + y * sin) * scale,
+                (x * sin - y * cos) * scale,
+                z * scale,
+            ];
             let [x, y, z] = ground.map_or(flat, |plane| plane.apply(flat));
             Frag {
                 normal: 0,
-                sx: HALF_W * (x - y),
+                sx: HALF_W * (x - y) + LIGHT_SHIFT,
                 sy: HALF_H * (x + y) - HEIGHT * z,
                 z: x + y + 2.0 * z - 1_000.0,
                 r: 0,

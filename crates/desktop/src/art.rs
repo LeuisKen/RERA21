@@ -1703,19 +1703,21 @@ fn rasterize_voxel_parts(
             }
             if !matches!(pass, VoxelPass::Mount(_)) {
                 // Depth follows the projected section boxes, including empty
-                // space inside the model. A detached shadow is the same box
-                // pressed flat.
-                let (scale, height) = match pass {
-                    VoxelPass::GroundProjection(shadow) => (UNIT_SCALE * shadow.scale(), 0.),
-                    _ => (UNIT_SCALE, HEIGHT),
+                // space inside the model. A detached shadow is the lower face
+                // of its box.
+                let (scale, top) = match pass {
+                    VoxelPass::GroundProjection(shadow) => {
+                        (UNIT_SCALE * shadow.scale(), section.min[2])
+                    }
+                    _ => (UNIT_SCALE, section.max[2]),
                 };
                 for x in [section.min[0], section.max[0]] {
                     for y in [section.min[1], section.max[1]] {
-                        for z in [section.min[2], section.max[2]] {
+                        for z in [section.min[2], top] {
                             let [u, v, w] = mul_mat_point(&mat, x, y, z);
                             let point = [ox + u * cos + v * sin, oy + u * sin - v * cos, w];
                             let [x, y, z] = transform.map_or(point, |t| t.point(point));
-                            let row = (HALF_H * (x + y) - height * z) * scale;
+                            let row = (HALF_H * (x + y) - HEIGHT * z) * scale;
                             extent.0 = extent.0.min(row);
                             extent.1 = extent.1.max(row);
                         }

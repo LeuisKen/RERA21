@@ -21,10 +21,10 @@ fn deck() -> VxlPart {
     let mut part = tiny_vxl_kit(48 * 24).parts.pop().unwrap();
     part.hva = None;
     let section = &mut part.sections[0];
-    (section.min, section.max) = ([-24., -12., 40.], [24., 12., 41.]);
-    section.size = [48, 24, 1];
+    (section.min, section.max) = ([-24., -12., 0.], [24., 12., 41.]);
+    section.size = [48, 24, 41];
     for (i, v) in (0_usize..).zip(&mut section.voxels) {
-        (v.x, v.y) = ((i % 48) as u8, (i / 48) as u8);
+        (v.x, v.y, v.z) = ((i % 48) as u8, (i / 48) as u8, 40);
     }
     part
 }
@@ -94,8 +94,38 @@ fn a_half_size_shadow_keeps_its_centre_in_the_air_and_on_the_ground() {
             bounds
         });
         assert!(full[2] - full[0] > 12, "{full:?}");
-        for (small, large) in half.into_iter().zip(full) {
+        let shift = [3, 0, 3, 0];
+        for ((small, large), shift) in half.into_iter().zip(full).zip(shift) {
+            let (small, large) = (small - shift, large - shift);
             assert!((2 * small - large).abs() <= 2, "{half:?} {full:?}");
+        }
+    });
+}
+
+#[test]
+fn the_shadow_lies_on_the_lower_face_of_the_hull_right_of_its_centre() {
+    let mut sunken = deck();
+    // The box reaches below the footpoint. Its upper face stays in place.
+    let section = &mut sunken.sections[0];
+    section.min[2] = -41.;
+    section.size[2] = 82;
+    for v in &mut section.voxels {
+        v.z += 41;
+    }
+    with_colors(|colors| {
+        let bounds = |part: &VxlPart, shadow| {
+            let parts = std::slice::from_ref(part);
+            shadow_of(&rasterize_vxl(parts, colors, pose(shadow, 0)).unwrap())
+        };
+        let [left, _, right, _] = bounds(&deck(), FULL);
+        assert!((left + right - 6).abs() <= 2, "{left} {right}");
+        for (shadow, drop) in [(FULL, 41.), (HALF, 20.5)] {
+            let level = bounds(&deck(), shadow);
+            let lower = bounds(&sunken, shadow);
+            let drop = (drop * HEIGHT * UNIT_SCALE).round() as i32;
+            for (side, moved) in [0, drop, 0, drop].into_iter().enumerate() {
+                assert!((lower[side] - level[side] - moved).abs() <= 1, "{shadow:?}");
+            }
         }
     });
 }
