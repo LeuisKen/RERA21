@@ -731,6 +731,8 @@ pub struct General {
     /// Guard deployment delay in simulation frames, ordered hard, medium, easy.
     pub ai_auto_deploy_frames: [u32; 3],
     pub move_ticks: u32,
+    /// Simulation steps between attempts to deliver a waiting product.
+    pub placement_delay: u32,
     /// Base mission intervals before per-visit jitter.
     pub repair_visit_ticks: u32,
     pub harvest_ticks: u32,
@@ -821,6 +823,7 @@ impl Default for General {
             sticky_ticks: 14,
             ai_auto_deploy_frames: [15, 25, 100],
             move_ticks: 14,
+            placement_delay: 45,
             repair_visit_ticks: 0,
             harvest_ticks: 14,
             enter_ticks: 14,
@@ -897,6 +900,10 @@ impl General {
             .value("Move", "Rate")
             .and_then(super::mission_rate_ticks)
             .unwrap_or(g.move_ticks);
+        g.placement_delay = lookup
+            .value("General", "PlacementDelay")
+            .and_then(super::mission_rate_ticks)
+            .unwrap_or(g.placement_delay);
         g.repair_visit_ticks = lookup
             .value("Repair", "Rate")
             .and_then(super::mission_rate_ticks)

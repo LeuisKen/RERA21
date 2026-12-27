@@ -108,9 +108,9 @@ fn charge_ticks_material_cases() {
     assert_eq!(rate.charge_ticks("GACNST", 800, 1, 100, 100), 486);
     assert_eq!(rate.charge_ticks("GACNST", 800, 2, 100, 100), 378);
 
-    // Low power: 95/100 → 594; 80/100 → 810; 0/100 → 972.
+    // Low power: 95/100 → 594; 80/100 → 594; 0/100 → 972.
     assert_eq!(rate.charge_ticks("GACNST", 800, 1, 95, 100), 594);
-    assert_eq!(rate.charge_ticks("GACNST", 800, 1, 80, 100), 810);
+    assert_eq!(rate.charge_ticks("GACNST", 800, 1, 80, 100), 594);
     assert_eq!(rate.charge_ticks("GACNST", 800, 1, 0, 100), 972);
 
     // BuildTimeMultiplier 1.15 / .8 on 1750.
@@ -155,7 +155,7 @@ fn wall_build_speed_exact_boundary_point_seven_five() {
 
 #[test]
 fn general_defaults_penalty_min_max_and_multiple_factory() {
-    // Only BuildSpeed set: penalty=1, min=.5, max=1, MultipleFactory=1.
+    // Only BuildSpeed set: penalty=1, min=.5, max=.9, MultipleFactory=1.
     let rules = rate_with(
         &[("BuildSpeed", ".7")],
         &[("GACNST", &[("Cost", "800"), ("Strength", "800")])],
@@ -164,16 +164,17 @@ fn general_defaults_penalty_min_max_and_multiple_factory() {
     // Full power / MF=1 matches material single-factory cadence.
     assert_eq!(rate.charge_ticks("GACNST", 800, 1, 100, 100), 486);
     assert_eq!(rate.charge_ticks("GACNST", 800, 5, 100, 100), 486);
-    // Low power with default max=1 (not .8): 80/100 → M=0.6 → 810.
-    assert_eq!(rate.charge_ticks("GACNST", 800, 1, 80, 100), 810);
-    // 0/100 → M=clamp(0, .5, 1)=.5 → same floor path as material min=.5 → 972.
+    // The upper clamp applies only below full power.
+    assert_eq!(rate.charge_ticks("GACNST", 800, 1, 99, 100), 540);
+    assert_eq!(rate.charge_ticks("GACNST", 800, 1, 80, 100), 594);
+    // 0/100 → M=clamp(0, .5, .9)=.5 → same floor path as material min=.5 → 972.
     assert_eq!(rate.charge_ticks("GACNST", 800, 1, 0, 100), 972);
 }
 
 #[test]
 fn low_power_ratio_not_pre_truncated_to_q16() {
     // 80/100 must not introduce an early Q16 truncate of the ratio alone.
-    // With pen=1, min=.5, max=1: M = (100·Q16 − 2·Q16·20)/100 = floor(39321.6)=39321.
+    // With pen=1, min=.5, max=1: M = (100·Q16 − Q16·20)/100 = floor(52428.8)=52428.
     let rules = rate_with(
         &[
             ("BuildSpeed", ".7"),
@@ -185,10 +186,9 @@ fn low_power_ratio_not_pre_truncated_to_q16() {
         &[("GACNST", &[("Cost", "800"), ("Strength", "800")])],
     );
     let rate = rules.build_rate.as_ref().unwrap();
-    assert_eq!(rate.charge_ticks("GACNST", 800, 1, 80, 100), 810);
-    // 95/100, pen=1, max=1 → M=.9 (unclamped).
-    // floor((0.9*800*.699997/.9)/54)*54 = 540 (not 594 from max=.8 clamp).
-    assert_eq!(rate.charge_ticks("GACNST", 800, 1, 95, 100), 540);
+    assert_eq!(rate.charge_ticks("GACNST", 800, 1, 80, 100), 594);
+    assert_eq!(rate.power_factor_q16(80, 100), 52428);
+    assert_eq!(rate.charge_ticks("GACNST", 800, 1, 95, 100), 486);
     assert_eq!(rate.charge_ticks("GACNST", 800, 1, 0, 100), 972);
 }
 
@@ -298,4 +298,20 @@ fn charge_ticks_upper_bounds_saturate() {
     let saturated = fast_rate.charge_ticks("Y", 100, 10_000, 1, 1);
     assert_eq!(saturated % 54, 0);
     assert!(saturated >= 54);
+}
+
+#[test]
+fn low_power_penalty_multiplies_only_the_shortfall() {
+    for (modifier, expected) in [("0", 486), (".5", 540), ("1", 594), ("2", 810)] {
+        let rules = rate_with(
+            &[
+                ("BuildSpeed", ".7"),
+                ("LowPowerPenaltyModifier", modifier),
+                ("MaxLowPowerProductionSpeed", "1"),
+            ],
+            &[],
+        );
+        let rate = rules.build_rate.as_ref().unwrap();
+        assert_eq!(rate.charge_ticks("TEST", 800, 1, 80, 100), expected);
+    }
 }

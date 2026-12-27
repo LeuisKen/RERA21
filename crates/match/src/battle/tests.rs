@@ -11824,11 +11824,11 @@ fn an_authored_shipyard_on_a_shore_launches_only_into_open_water() {
             .expect("open water just outside the foundation");
         let ship = unit_by_sorted_id(live.battle.units(), id).unwrap();
         assert_eq!((ship.x, ship.y, ship.side), (3, 2, 1));
-        assert!(
+        assert_eq!(
             session
                 .factory
-                .release_campaign_product(&mut live, ferry, 3, lane, None, |_, _| {})
-                .is_none()
+                .release_campaign_product(&mut live, ferry, 3, lane, None, |_, _| {}),
+            Err(rera21_sim::battle::ExitRefusal::Sealed)
         );
         assert_eq!(b.scenario_sell(&[3]), [3]);
         assert!(b.can_place(2, 2, 1, 1));

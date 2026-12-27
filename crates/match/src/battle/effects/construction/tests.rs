@@ -470,7 +470,9 @@ fn a_captured_barracks_returns_its_own_installments_without_resetting_its_peer()
     assert_eq!(mission.recruit_jobs.len(), 4);
     mission.bind_battle_owner(session.battle.as_mut().unwrap(), 5, "Local");
     let (log, credits) = production_log(session, 1000);
-    assert_eq!(log.first(), Some(&(26, "SOLDIER".to_owned())));
+    // The running installment takes one more step. The last 24 each
+    // take two steps with one barracks, then delivery takes one visit.
+    assert_eq!(log.first(), Some(&(1 + 24 * 2 + 1, "SOLDIER".to_owned())));
     assert_eq!(log.len(), 4, "{log:?}");
     assert_eq!(credits, 8200);
 }
@@ -778,4 +780,116 @@ fn harvester_starts_before_the_house_can_pay_for_it() {
     assert!(plan.credits < 100, "the first installments are paid");
     plan.credits += 1_400;
     assert_eq!(products(&mut session, 2_000), ["MINER"]);
+}
+
+#[test]
+fn a_sealed_barracks_refunds_once_and_does_not_release_the_paid_product_late() {
+    let mut session = parallel_training(6, 2, |request| {
+        for y in 7..=10 {
+            for x in 11..=14 {
+                if x == 11 || x == 14 || y == 7 || y == 10 {
+                    add_factory(request, "POST", "Remote", x, y);
+                }
+            }
+        }
+    });
+    let balance = |session: &BattleSession| {
+        session
+            .mission
+            .as_ref()
+            .unwrap()
+            .plans
+            .iter()
+            .find(|p| p.owner == "REMOTE")
+            .unwrap()
+            .credits
+    };
+    assert!(session.advance_saved(135, &[]));
+    let before = balance(&session);
+    assert_eq!(products(&mut session, 1), ["SOLDIER"]);
+    assert_eq!(balance(&session), before + 200);
+    assert!(
+        !session
+            .mission
+            .as_ref()
+            .unwrap()
+            .recruit_jobs
+            .iter()
+            .any(|job| job.producer_id == 3)
+    );
+    assert!(session.advance_saved(1, &[]));
+    assert_eq!(balance(&session), before + 200);
+    let next = session
+        .mission
+        .as_ref()
+        .unwrap()
+        .recruit_jobs
+        .iter()
+        .find(|job| job.producer_id == 3)
+        .unwrap();
+    assert_eq!(next.charge.unpaid(), 200);
+}
+
+#[test]
+fn placement_delay_is_available_without_a_base_plan() {
+    for (value, ticks) in [
+        ("not-a-rate", 45),
+        (".03", 26),
+        ("3%", 27),
+        ("10%", 90),
+        ("0", 0),
+    ] {
+        let rules = Rules::new(&sections(&[("General", &[("PlacementDelay", value)])]));
+        assert!(rules.ai_plan.is_none());
+        assert_eq!(rules.general.placement_delay, ticks);
+    }
+}
+
+#[test]
+fn an_action_refreshing_the_roster_does_not_discard_sampled_capacity() {
+    let mut session = parallel_training(2, 2, |_| {});
+    assert!(session.advance_saved(110, &[]));
+    let mission = session.mission.as_mut().unwrap();
+    let slot = mission.house_slot("Remote").unwrap() as usize;
+    let rules = session.rules.as_ref().unwrap();
+    let product = rules.get("Soldier").unwrap();
+    let duration = |mission: &Mission| {
+        mission
+            .houses
+            .capacity(slot)?
+            .duration(rules, product, super::factory::catalog::P_INFANTRY)
+    };
+    let battle = session.battle.as_ref().unwrap();
+    crate::battle::houses::sample_capacity(mission, battle, rules, &session.unit_meta);
+    mission.houses.begin_census();
+    mission.houses.note_building(slot, 3);
+    assert_eq!(duration(mission), Some(54));
+    crate::battle::houses::sample_capacity(mission, battle, rules, &session.unit_meta);
+    assert_eq!(duration(mission), Some(108));
+}
+
+#[test]
+fn a_busy_exit_keeps_its_paid_order_until_the_configured_retry() {
+    let mut session = parallel_training(2, 2, |request| {
+        request["rules"]["General"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(["PlacementDelay", ".01"]));
+    });
+    assert!(session.advance_saved(135, &[]));
+    let delay = session.rules.as_ref().unwrap().general.placement_delay;
+    assert!(session.battle.as_mut().unwrap().begin_buildup_for(3, 3));
+    assert_eq!(products(&mut session, 1), ["SOLDIER"]);
+    let job = session
+        .mission
+        .as_ref()
+        .unwrap()
+        .recruit_jobs
+        .iter()
+        .find(|job| job.producer_id == 3)
+        .unwrap();
+    assert_eq!(job.charge.unpaid(), 0);
+    assert_eq!(job.retry, 136 + delay);
+    assert!(products(&mut session, delay - 1).is_empty());
+    assert_eq!(products(&mut session, 1), ["SOLDIER"]);
 }

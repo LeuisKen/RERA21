@@ -49,7 +49,7 @@ impl BuildRate {
         let speed = parse_number(speed_raw).filter(|n| *n > 0.0)?;
         let build_speed = trunc_q16(speed);
 
-        // Absent General knobs: MultipleFactory=1, penalty=1, min=.5, max=1.
+        // Absent General knobs: MultipleFactory=1, penalty=1, min=.5, max=.9.
         let multiple_factory = lookup
             .value("General", "MultipleFactory")
             .and_then(parse_mf_micro)
@@ -69,7 +69,7 @@ impl BuildRate {
         let max_low_power = lookup
             .value("General", "MaxLowPowerProductionSpeed")
             .and_then(parse_q16)
-            .unwrap_or(Q16);
+            .unwrap_or(9 * Q16 / 10);
 
         let mut multipliers = BTreeMap::new();
         let mut walls = BTreeSet::new();
@@ -148,18 +148,16 @@ impl BuildRate {
 
     /// Enough power or no drain → 1.0 Q16; else clamp low-power factor into [min, max].
     ///
-    /// `M = clamp(1 − 2·pen·(1 − output/drain), min, max)` with a single integer
+    /// `M = clamp(1 − pen·(1 − output/drain), min, max)` with a single integer
     /// division by `drain` so the ratio is not truncated to Q16 before the rest.
     fn power_factor_q16(&self, output: i32, drain: i32) -> i64 {
         if drain <= 0 || output >= drain {
             return Q16;
         }
         let deficit = i128::from(drain) - i128::from(output);
-        // (drain·Q16 − 2·pen·deficit) / drain
+        // (drain·Q16 − pen·deficit) / drain
         let raw = (i128::from(drain) * i128::from(Q16)
-            - i128::from(self.low_power_penalty)
-                .saturating_mul(2)
-                .saturating_mul(deficit))
+            - i128::from(self.low_power_penalty).saturating_mul(deficit))
             / i128::from(drain);
         let lo = i128::from(self.min_low_power.min(self.max_low_power));
         let hi = i128::from(self.min_low_power.max(self.max_low_power));

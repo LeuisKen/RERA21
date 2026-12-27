@@ -71,6 +71,9 @@ pub(super) struct Changes {
 impl ActionPass<'_> {
     pub fn advance(&mut self, mission: &mut Mission, changes: &mut Changes) {
         let tick = self.battle.tick_count();
+        if let Some(rules) = self.rules.as_deref() {
+            super::houses::sample_capacity(mission, self.battle, rules, self.meta);
+        }
         mission.advance_with(tick, &mut |m, arrivals| self.commit(m, arrivals, changes));
         while let Some(owner) = mission.houses.take_fire_sale(tick) {
             let ids = house_building_targets(self.battle, mission, &owner);

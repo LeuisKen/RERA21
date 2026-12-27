@@ -2178,8 +2178,8 @@ impl Factory {
         lane: usize,
         base: Option<HomeBase>,
         on_copy: impl FnMut(&mut Battle, u32),
-    ) -> Option<u32> {
-        let building = live_unit(live.battle, producer)?;
+    ) -> Result<u32, ExitRefusal> {
+        let building = live_unit(live.battle, producer).ok_or(ExitRefusal::Sealed)?;
         let side = building.side;
         let anchor = (building.x, building.y, producer);
         match lane {
@@ -2192,28 +2192,42 @@ impl Factory {
                 &mut self.doorway_births,
                 on_copy,
             )
-            .ok(),
+            .map_err(|reason| match reason {
+                EXIT_BUSY => ExitRefusal::Busy,
+                _ => ExitRefusal::Sealed,
+            }),
             catalog::P_WAR => {
                 match spawn_via_war_factory(live, product, side, Some(producer), None) {
-                    WarExit::Spawned { vehicle } => Some(vehicle),
-                    WarExit::Compat => release_near(live, &product.id, anchor, side).ok(),
-                    WarExit::Busy | WarExit::Blocked => None,
+                    WarExit::Spawned { vehicle } => Ok(vehicle),
+                    WarExit::Compat => release_near(live, &product.id, anchor, side)
+                        .map_err(|_| ExitRefusal::Sealed),
+                    WarExit::Busy => Err(ExitRefusal::Busy),
+                    WarExit::Blocked => Err(ExitRefusal::Sealed),
                 }
             }
             catalog::P_SHIP => {
-                let (w, h) = live.battle.structure_size(producer)?;
-                let (x, y) = live.battle.shipyard_exit_for(
-                    (building.x, building.y, w, h),
-                    None,
-                    product.mobility,
-                    product.speed_class,
-                )?;
-                let id = launch_vessel(live, product, side, (x, y, producer), None, None).ok()?;
+                let (w, h) = live
+                    .battle
+                    .structure_size(producer)
+                    .ok_or(ExitRefusal::Sealed)?;
+                let (x, y) = live
+                    .battle
+                    .shipyard_exit_for(
+                        (building.x, building.y, w, h),
+                        None,
+                        product.mobility,
+                        product.speed_class,
+                    )
+                    .ok_or(ExitRefusal::Sealed)?;
+                let id = launch_vessel(live, product, side, (x, y, producer), None, None)
+                    .map_err(|_| ExitRefusal::Sealed)?;
                 self.record_launch(producer, live.battle.tick_count());
-                Some(id)
+                Ok(id)
             }
-            catalog::P_AIR => release_aircraft(live, product, side, Some(producer)).ok(),
-            _ => None,
+            catalog::P_AIR => {
+                release_aircraft(live, product, side, Some(producer)).map_err(|_| ExitRefusal::Busy)
+            }
+            _ => Err(ExitRefusal::Sealed),
         }
     }
 }
