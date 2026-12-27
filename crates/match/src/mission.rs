@@ -295,8 +295,6 @@ pub struct Mission {
     pub(crate) pending_free: Vec<u32>,
     /// Scratch `(house_slot, type_idx, count)` while folding [`Self::recruit_jobs`] into recruit.run.
     recruit_under_scratch: Vec<(u32, u32, u16)>,
-    /// Soft recruit budget by `plans` index (capacity reused; no per-tick String map).
-    pub(crate) recruit_budget_scratch: Vec<u32>,
     /// Producer ids already holding an in-flight recruit job (capacity reused).
     pub(crate) recruit_busy_scratch: Vec<u32>,
     /// Reused buffer for script TeamType outcome drains (no per-tick Vec alloc).
@@ -802,7 +800,6 @@ impl Mission {
             recruit_jobs: Vec::new(),
             pending_free: Vec::new(),
             recruit_under_scratch: Vec::new(),
-            recruit_budget_scratch: Vec::new(),
             recruit_busy_scratch: Vec::new(),
             team_outcome_scratch: Vec::new(),
             initial_bases: Vec::new(),
@@ -973,6 +970,17 @@ impl Mission {
     /// Interned type name for an index from [`Self::recruit_production_rows`].
     pub(crate) fn recruit_type_name(&self, type_idx: u32) -> Option<&str> {
         self.recruits.type_name(type_idx)
+    }
+
+    /// The production latch that the rows above already respect.
+    pub(crate) fn recruit_production_begun(&self, slot: u32) -> bool {
+        self.recruit_house_for_slot(slot)
+            .is_some_and(|house| self.recruits.ai().production_active(house))
+    }
+
+    /// Index of a type in the same table, for products that no team requests.
+    pub(crate) fn recruit_type_index(&mut self, name: &str) -> Option<u32> {
+        self.recruits.intern_type(name)
     }
 
     /// House key for a population slot from the latest recruiter order refresh.

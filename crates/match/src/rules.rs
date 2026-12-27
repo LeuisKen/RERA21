@@ -697,26 +697,6 @@ impl Rules {
         self.resource_flags.get(&index).copied().unwrap_or_default()
     }
 
-    /// First General.HarvesterUnit vehicle owned by `faction`, if any.
-    pub(crate) fn standard_miner_for(&self, faction: u8) -> Option<&Techno> {
-        resource_economy::standard_miner_for(
-            &self.by_id,
-            &self.harvester_units,
-            faction,
-            Some(&self.countries),
-        )
-    }
-
-    /// First AI.BuildRefinery building owned by `faction`, if any.
-    pub(crate) fn buildable_refinery_for(&self, faction: u8) -> Option<&Techno> {
-        resource_economy::buildable_refinery_for(
-            &self.by_id,
-            &self.build_refinery,
-            faction,
-            Some(&self.countries),
-        )
-    }
-
     /// Country-aware Owner match for combatant `faction` (0/1/2).
     pub(crate) fn faction_owns(&self, faction: u8, techno: &Techno) -> bool {
         faction_owns_with_countries(faction, techno, Some(&self.countries))

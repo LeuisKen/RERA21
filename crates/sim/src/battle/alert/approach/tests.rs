@@ -348,7 +348,7 @@ fn hunt_and_guard_share_placement_order_through_the_next_visit() {
             assert_eq!(b.agents[hi].scan.visit, due);
             assert_eq!(b.agents[hi].firing_goal, Some(cell));
             for house in &mut houses {
-                house.advance(&mut b, frame, 0, 100, [&[]; 3]);
+                house.advance(&mut b, frame, 0, 100, None, [&[]; 3]);
             }
         }
     }

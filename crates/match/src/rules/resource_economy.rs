@@ -55,46 +55,64 @@ pub(super) fn build_tables(
     }
 }
 
-/// First General.HarvesterUnit entry that exists as a vehicle and matches faction owners.
-pub(super) fn standard_miner_for<'a>(
+/// First listed type of this kind (1 vehicle, 2 building) that the house can own.
+fn first_owned<'a>(
     by_id: &'a BTreeMap<String, Techno>,
-    harvester_units: &[String],
-    faction: u8,
-    countries: Option<&BTreeMap<String, super::Country>>,
+    names: &[String],
+    kind: u8,
+    owns: impl Fn(&Techno) -> bool,
 ) -> Option<&'a Techno> {
-    for name in harvester_units {
-        let Some(techno) = super::map_get_normalized(by_id, name) else {
-            continue;
-        };
-        if techno.kind != 1 {
-            continue;
-        }
-        if super::faction_owns_with_countries(faction, techno, countries) {
-            return Some(techno);
-        }
-    }
-    None
+    names
+        .iter()
+        .filter_map(|name| super::map_get_normalized(by_id, name))
+        .find(|techno| techno.kind == kind && owns(techno))
 }
 
-/// First AI.BuildRefinery entry that exists as a building and matches faction owners.
-pub(super) fn buildable_refinery_for<'a>(
-    by_id: &'a BTreeMap<String, Techno>,
-    build_refinery: &[String],
-    faction: u8,
-    countries: Option<&BTreeMap<String, super::Country>>,
-) -> Option<&'a Techno> {
-    for name in build_refinery {
-        let Some(techno) = super::map_get_normalized(by_id, name) else {
-            continue;
+/// Ore vehicle and refinery of a house. `General.HarvesterUnit` lists no slave
+/// miner, so a house that uses one has only the refinery.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OreTypes<'a> {
+    pub miner: Option<&'a Techno>,
+    pub refinery: Option<&'a Techno>,
+}
+
+impl super::Rules {
+    /// First General.HarvesterUnit vehicle owned by `faction`, if any.
+    pub(crate) fn standard_miner_for(&self, faction: u8) -> Option<&Techno> {
+        first_owned(&self.by_id, &self.harvester_units, 1, |t| {
+            self.faction_owns(faction, t)
+        })
+    }
+
+    /// First AI.BuildRefinery building owned by `faction`, if any.
+    pub(crate) fn buildable_refinery_for(&self, faction: u8) -> Option<&Techno> {
+        first_owned(&self.by_id, &self.build_refinery, 2, |t| {
+            self.faction_owns(faction, t)
+        })
+    }
+
+    /// Ore types of a mission house. A map can give a country a parent from
+    /// another side: the parent decides the Owner list, and the side of the
+    /// country itself decides which refinery the computer plans.
+    pub(crate) fn ore_types_of(&self, country: &str) -> OreTypes<'_> {
+        let entry = self.country(country);
+        let parent = entry.map_or(country, |c| c.parent.as_str());
+        let side = entry.and_then(|c| (0..=2).find(|&f| super::faction_side(f) == Some(c.side)));
+        let owns = |t: &Techno| {
+            t.owner.is_empty() || t.owner.iter().any(|owner| super::eq_key(owner, parent))
         };
-        if techno.kind != 2 {
-            continue;
-        }
-        if super::faction_owns_with_countries(faction, techno, countries) {
-            return Some(techno);
+        OreTypes {
+            miner: first_owned(&self.by_id, &self.harvester_units, 1, owns),
+            refinery: first_owned(&self.by_id, &self.build_refinery, 2, |t| {
+                owns(t)
+                    && self.available_to_country(t, Some(country))
+                    && self
+                        .ai_plan
+                        .as_ref()
+                        .is_none_or(|plan| plan.allows_side(t.index, side))
+            }),
         }
     }
-    None
 }
 
 #[cfg(test)]

@@ -52,6 +52,9 @@ pub enum CountrySide {
 #[derive(Clone, Debug)]
 pub struct Country {
     pub id: String,
+    /// `ParentCountry` of a country that a map defines, or the country itself.
+    /// The Owner lists of objects name this one.
+    pub parent: String,
     /// Stable index within the Countries list order.
     pub index: u16,
     pub side: CountrySide,
@@ -1275,6 +1278,10 @@ fn parse_country(lookup: &SectionIndex<'_>, id: String, index: u16) -> Option<Co
         _ => 1 << 16,
     };
     // Resolve borrowed section fields before moving `id`.
+    let parent = match lookup.value(section, "ParentCountry").map(str::trim) {
+        Some(name) if !name.is_empty() => clamp_name(name),
+        _ => id.clone(),
+    };
     let multiplay = parse_bool(lookup.value(section, "Multiplay").unwrap_or(""), false);
     let multiplay_passive = parse_bool(
         lookup.value(section, "MultiplayPassive").unwrap_or(""),
@@ -1294,6 +1301,7 @@ fn parse_country(lookup: &SectionIndex<'_>, id: String, index: u16) -> Option<Co
     Some(Country {
         cost_mult,
         id,
+        parent,
         index,
         side,
         multiplay,

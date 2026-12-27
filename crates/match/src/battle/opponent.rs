@@ -30,6 +30,7 @@ use super::factory::{
     FreeCredit, deliver_free_unit, free_unit_for, live_unit, meets_prerequisites,
     sweep_pending_free, techno_foundation, ticks_for,
 };
+use super::gatherers::{GathererPolicy, OreFleet, starts_in_vain};
 use super::live::LiveBattle;
 use super::{Battle, Rules, Techno, Unit, UnitMeta, advance_next_id, configure_techno};
 
@@ -155,6 +156,10 @@ pub(super) struct Opponent {
     stolen_mask: u8,
     /// Spy factory veteran unlocks: bit0 infantry / bit1 vehicle.
     veteran_mask: u8,
+    /// See [`GathererPolicy::ore_short`].
+    ore_short: bool,
+    /// Type of the ore gatherer that waits for a War Factory.
+    gatherer_order: Option<u16>,
     /// Seat-local logic clock (increments every AI frame). AITrigger delays and
     /// team re-picks use this so legacy `drive` paths that never call `Battle::tick`
     /// still advance recruitment after the first TaskForce.
@@ -211,7 +216,7 @@ impl Opponent {
     }
 
     pub(super) fn repair_account(&mut self, minimum_iq: u8) -> Option<(&mut u32, &mut u32, usize)> {
-        (AiRuleKit::house_iq(self.level) >= minimum_iq).then_some((
+        (self.kit.iq >= minimum_iq).then_some((
             &mut self.credits,
             &mut self.next_repair,
             difficulty_row(self.level),
@@ -491,12 +496,11 @@ impl Opponent {
         }
 
         // Harvester top-up: configured uses resource marks + economy lists; else legacy.
-        // Busy gatherers (non-idle) stand in for LookingForOreSite.
         if b.skirmish_configured() {
             if self.try_queue_economy_harvester(b, rules, meta) {
                 return;
             }
-        } else if self.kit.allows_harvester(self.level)
+        } else if self.kit.allows_harvester()
             && !has_harvester(b, rules, meta, self.side)
             && harvester_type(self.faction).is_some_and(|harv| self.try_start(rules, harv))
         {
@@ -771,6 +775,9 @@ impl Opponent {
             Ok(id) => {
                 live.battle.score_production(self.side, finished.kind);
                 let harvester = product.is_some_and(|t| t.harvester);
+                if product.is_some_and(|t| starts_in_vain(rules, t)) {
+                    self.note_ore_shortage(live.battle, rules, live.meta);
+                }
                 match finished.kind {
                     KIND_INFANTRY => self.produced_inf = self.produced_inf.saturating_add(1),
                     KIND_VEHICLE if !harvester => {
@@ -950,59 +957,46 @@ impl Opponent {
         sweep_pending_free(&mut self.pending_free, live, &mut credit);
     }
 
-    fn wants_harvester(
-        &self,
+    /// A harvester of this side found no ore to drive to. Without a refinery it
+    /// does not even search.
+    pub(super) fn note_ore_shortage(
+        &mut self,
         b: &Battle,
         rules: &Rules,
         meta: &HashMap<u32, UnitMeta>,
-        (destinations, gatherers): (u32, u32),
-        standard_pair: bool,
-    ) -> bool {
-        let want = configured_harvester_quota(
-            self.level,
-            standard_pair,
-            destinations,
-            rules.harvesters_per_refinery,
-            rules.ai_slave_miner_number,
-        );
-        // A non-idle gatherer is already seeking ore or hauling a load.
-        gatherers < want
-            && self.kit.allows_harvester(self.level)
-            && (gatherers == 0 || !any_busy_gatherer(b, rules, meta, self.side))
+    ) {
+        self.ore_short = self.ore_short || ore_fleet(b, rules, meta, self.side).refineries > 0;
     }
 
-    /// Configured skirmish: queue standard miner or refinery UndeploysInto to quota.
-    /// Skips when a job is already open (caller gates) or gatherers already meet limit.
+    /// Configured skirmish: queue the ore gatherer that the house lacks. The
+    /// order stands until a War Factory takes it. A new refinery without its
+    /// free harvester therefore gives the house one more, at every difficulty.
+    /// Skips when a job is already open (caller gates).
     fn try_queue_economy_harvester(
         &mut self,
         b: &Battle,
         rules: &Rules,
         meta: &HashMap<u32, UnitMeta>,
     ) -> bool {
-        let standard = rules.standard_miner_for(self.faction);
-        let refinery = self.refinery(rules);
-        let marks = count_resource_marks(b, rules, meta, self.side);
-        if !self.wants_harvester(
-            b,
-            rules,
-            meta,
-            marks,
-            standard.is_some() && refinery.is_some(),
-        ) {
-            return false;
+        if self.gatherer_order.is_none() {
+            let policy = GathererPolicy {
+                miner: rules.standard_miner_for(self.faction),
+                refinery: self.refinery(rules),
+                row: difficulty_row(self.level),
+                replaces: self.kit.allows_harvester(),
+                ore_short: self.ore_short,
+                tech_level: self.kit.max_tech,
+            };
+            self.gatherer_order = policy
+                .wanted(rules, ore_fleet(b, rules, meta, self.side))
+                .map(|product| product.index);
         }
-        if let Some(miner) = standard {
-            if !self.kit.admits_tech(miner.tech_level) {
-                return false;
-            }
-            return self.try_start(rules, miner.id.as_str());
+        let product = self.gatherer_order.and_then(|id| rules.get_by_index(id));
+        let started = product.is_some_and(|product| self.try_start(rules, &product.id));
+        if started {
+            self.gatherer_order = None;
         }
-        if let Some(pad) = refinery
-            && !pad.undeploys_into.is_empty()
-        {
-            return self.try_start(rules, pad.undeploys_into.as_str());
-        }
-        false
+        started
     }
 
     /// Prefer the seat base cache; fall back to a single-side index rebuild.
@@ -1150,14 +1144,14 @@ impl Opponent {
     }
 
     fn economy_viable(&self, b: &Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>) -> bool {
-        let (destinations, gatherers) = count_resource_marks(b, rules, meta, self.side);
+        let fleet = ore_fleet(b, rules, meta, self.side);
         let (refinery, miner, war) = self.economy_products(rules);
         let has_base = self.has_construction_yard(rules) || self.own_base_cell(b).is_some();
         can_make_money(EconomyResources {
             credits: self.credits,
             has_base,
-            has_destination: destinations > 0,
-            has_gatherer: gatherers > 0,
+            has_destination: fleet.refineries > 0,
+            has_gatherer: fleet.gatherers > 0,
             has_war_factory: self.has_factory(rules, FACTORY_UNIT),
             refinery_cost: refinery.map(|t| self.prices.price(rules, t)),
             war_factory_cost: war.map(|t| self.prices.price(rules, t)),
@@ -1694,14 +1688,14 @@ impl Opponent {
         }) {
             return false;
         }
-        let (destinations, _) = count_resource_marks(b, rules, meta, self.side);
+        let fleet = ore_fleet(b, rules, meta, self.side);
         let (refinery, miner, war) = self.economy_products(rules);
         let Some(target) = recovery_rebuild_target(
             refinery,
             miner,
             war,
             self.has_factory(rules, FACTORY_UNIT),
-            destinations > 0,
+            fleet.refineries > 0,
         ) else {
             return false;
         };
@@ -1984,81 +1978,12 @@ pub(super) fn difficulty_row(level: u8) -> usize {
     }
 }
 
-/// Desired living gatherers for configured skirmish top-up.
-/// When both standard miner and plannable refinery resolve: destinations × HarvestersPerRefinery.
-/// Otherwise AISlaveMinerNumber for the difficulty row — never min with the product.
-fn configured_harvester_quota(
-    level: u8,
-    standard_and_refinery: bool,
-    destinations: u32,
-    per_refinery: [u32; 3],
-    slave_number: [u32; 3],
-) -> u32 {
-    let row = difficulty_row(level);
-    if standard_and_refinery {
-        destinations.saturating_mul(per_refinery[row])
-    } else {
-        slave_number[row]
-    }
-}
-
-/// Own living objects with ResourceDestination and/or ResourceGatherer (both flags may apply).
-/// Also counts `Refinery=yes` / `Harvester=yes` so fixtures without explicit resource
-/// flags still treat owned pads and miners as an economy pair.
-fn count_resource_marks(
-    b: &Battle,
-    rules: &Rules,
-    meta: &HashMap<u32, UnitMeta>,
-    side: u8,
-) -> (u32, u32) {
-    let mut destinations = 0u32;
-    let mut gatherers = 0u32;
-    for unit in b.units() {
-        if unit.side != side || unit.hp <= 0 {
-            continue;
-        }
-        let Some(tid) = meta.get(&unit.id).and_then(|m| m.type_id.as_deref()) else {
-            continue;
-        };
-        let Some(techno) = rules.get(tid) else {
-            continue;
-        };
-        let flags = rules.resource_flags(techno.index);
-        if flags.destination || techno.refinery {
-            destinations = destinations.saturating_add(1);
-        }
-        if flags.gatherer || techno.harvester {
-            gatherers = gatherers.saturating_add(1);
-        }
-    }
-    (destinations, gatherers)
+fn ore_fleet(b: &Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>, side: u8) -> OreFleet {
+    OreFleet::of(b, rules, meta, |unit| unit.side == side)
 }
 
 fn has_harvester(b: &Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>, side: u8) -> bool {
     count_harvesters(b, rules, meta, side) > 0
-}
-
-/// True when any ResourceGatherer / harvester on `side` is not order-idle.
-fn any_busy_gatherer(b: &Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>, side: u8) -> bool {
-    for unit in b.units() {
-        if unit.side != side || unit.hp <= 0 {
-            continue;
-        }
-        let Some(tid) = meta.get(&unit.id).and_then(|m| m.type_id.as_deref()) else {
-            continue;
-        };
-        let Some(techno) = rules.get(tid) else {
-            continue;
-        };
-        let flags = rules.resource_flags(techno.index);
-        if !(flags.gatherer || techno.harvester) {
-            continue;
-        }
-        if !b.order_idle(unit.id) {
-            return true;
-        }
-    }
-    false
 }
 
 fn count_harvesters(b: &Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>, side: u8) -> u32 {

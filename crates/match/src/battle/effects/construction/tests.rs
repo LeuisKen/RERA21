@@ -223,27 +223,38 @@ fn busy_factory_is_skipped_for_second_exit() {
     assert!(none.is_none());
 }
 
-fn production_session(mut scenario: Value) -> BattleSession {
+fn production_session(scenario: Value) -> BattleSession {
+    production_session_with(scenario, &[], &[])
+}
+
+/// `extra` lists more objects of the remote house: id, type, kind and cell.
+/// `ore` lists cells with their amounts.
+fn production_session_with(
+    mut scenario: Value,
+    extra: &[(u32, &str, u8, i32, i32)],
+    ore: &[[i32; 3]],
+) -> BattleSession {
     scenario["Basic"] = json!([["Player", "Local"]]);
     scenario["Houses"] = json!([["0", "Local"], ["1", "Remote"]]);
     let rules = json!({
-        "General":[["BuildSpeed",".7"]],
+        "General":[["BuildSpeed",".7"],["HarvesterUnit","MINER"],["HarvestersPerRefinery","2,2,1"]],
+        "AI":[["BuildRefinery","DEPOT"]],
         "IQ":[["MaxIQLevels","5"],["Production","5"]],
         "BuildingTypes":[["0","HALL"],["1","BARRACKS"],["2","PLANT"],["3","DEPOT"],["4","POWER"],["5","POST"],["6","TOWER"]],
         "InfantryTypes":[["0","Soldier"]],
         "VehicleTypes":[["0","TANK"], ["1","MINER"]],
         "Soldier":[["Cost","200"],["Strength","100"],["Speed","4"]],
         "TANK":[["Cost","700"],["BuildTimeMultiplier","1.5"],["Strength","300"],["Speed","7"]],
-        "MINER":[["Cost","1400"],["Strength","1000"],["Speed","6"],["Harvester","yes"]],
+        "MINER":[["Cost","1400"],["Strength","1000"],["Speed","6"],["Harvester","yes"],["Storage","20"]],
         "BARRACKS":[["Strength","500"],["Factory","InfantryType"],["Foundation","2x2"]],
         "PLANT":[["Strength","500"],["Factory","UnitType"],["WeaponsFactory","yes"],["Bib","yes"],["Foundation","5x3"]],
         "HALL":[["Strength","500"],["Factory","BuildingType"],["Power","500"]],
-        "DEPOT":[["Strength","500"],["Cost","2000"],["FreeUnit","MINER"],["Foundation","3x3"]],
+        "DEPOT":[["Strength","500"],["Cost","2000"],["FreeUnit","MINER"],["Foundation","3x3"],["Refinery","yes"]],
         "POWER":[["Strength","500"],["Cost","800"],["Power","200"]],
         "POST":[["Strength","500"],["Cost","500"]],
         "TOWER":[["Strength","500"],["Cost","1500"]]
     });
-    let request = json!({
+    let mut request = json!({
         "op":"start", "profileId":"yuri", "width":32, "height":32, "campaign":true,
         "blocked":[], "units":[
             {"id":1,"side":0,"kind":2,"x":1,"y":1,"hp":500},
@@ -253,8 +264,15 @@ fn production_session(mut scenario: Value) -> BattleSession {
         ],
         "owners":{"1":"Local","2":"Remote","3":"Remote","4":"Remote"},
         "types":{"1":"HALL","2":"HALL","3":"BARRACKS","4":"PLANT"},
-        "rules":rules, "scenario":scenario
+        "rules":rules, "scenario":scenario, "ore":ore
     });
+    for &(id, name, kind, x, y) in extra {
+        request["units"].as_array_mut().unwrap().push(json!({
+            "id":id, "side":1, "kind":kind, "x":x, "y":y, "hp":500
+        }));
+        request["owners"][id.to_string()] = json!("Remote");
+        request["types"][id.to_string()] = json!(name);
+    }
     let mut session = BattleSession::new();
     let response = session.handle(&serde_json::to_vec(&request).unwrap());
     assert!(
@@ -475,4 +493,145 @@ fn production_lane_follows_catalog_and_naval_flags_independently_of_flight() {
             "{name}"
         );
     }
+}
+
+/// The remote house of [`production_session`] with a refinery, a quota of two
+/// harvesters and a team that wants two tanks.
+fn mining_session(iq: u8, credits: u32, miners: &[u32], production: bool) -> BattleSession {
+    mining_session_with(iq, credits, miners, production, "2,TANK")
+}
+
+fn mining_session_with(
+    iq: u8,
+    credits: u32,
+    miners: &[u32],
+    production: bool,
+    members: &str,
+) -> BattleSession {
+    let ore: Vec<_> = (26..31)
+        .flat_map(|x| (20..28).map(move |y| [x, y, 1_000_000]))
+        .collect();
+    let mut extra = vec![(5, "DEPOT", 2, 20, 14)];
+    extra.extend(
+        (20..)
+            .step_by(2)
+            .zip(miners)
+            .map(|(y, &id)| (id, "MINER", 1, 24, y)),
+    );
+    let request = "4,1,armor,0,0,0,0,A";
+    let actions = if production {
+        format!("2,3,0,1,0,0,0,0,A,{request}")
+    } else {
+        format!("1,{request}")
+    };
+    production_session_with(
+        json!({
+            "Remote":[["Credits",credits.to_string()],["IQ",iq.to_string()]],
+            "ScriptTypes":[["0","move"]],"move":[["0","42,2"]],
+            "TaskForces":[["0","column"]],"column":[["0",members]],
+            "TeamTypes":[["0","armor"]],
+            "armor":[["House","Remote"],["TaskForce","column"],["Script","move"],["Full","yes"]],
+            "Triggers":[["ask","Remote,<none>,request,0,1,1,1,0"]],
+            "Events":[["ask","1,47,0,5"]],
+            "Actions":[["ask",actions]]
+        }),
+        &extra,
+        &ore,
+    )
+}
+
+fn products(session: &mut BattleSession, steps: u32) -> Vec<String> {
+    let mut log = Vec::new();
+    for _ in 0..steps {
+        let next = session.next_id;
+        assert!(session.advance_saved(1, &[]));
+        log.extend(
+            (next..session.next_id)
+                .map(|id| session.unit_meta[&id].type_id.as_deref().unwrap())
+                .map(str::to_ascii_uppercase),
+        );
+    }
+    log
+}
+
+#[test]
+fn missing_harvester_precedes_the_tanks_of_a_team() {
+    // The new harvester gives up its search inside the factory, so the house
+    // does not order the second one of its quota.
+    let mut session = mining_session(2, 100, &[], true);
+    assert_eq!(products(&mut session, 4_000), ["MINER", "TANK", "TANK"]);
+
+    for (iq, miners) in [(1, &[][..]), (2, &[6, 7][..])] {
+        let mut session = mining_session(iq, 100, miners, true);
+        assert_eq!(products(&mut session, 4_000), ["TANK", "TANK"], "IQ {iq}");
+    }
+    let mut session = mining_session(2, 100, &[], false);
+    assert!(
+        products(&mut session, 4_000).is_empty(),
+        "no production yet"
+    );
+}
+
+#[test]
+fn lost_harvesters_are_replaced_until_the_first_new_one_leaves_the_factory() {
+    let mut session = mining_session(2, 100, &[6, 7], true);
+    assert_eq!(products(&mut session, 3_000), ["TANK", "TANK"]);
+    let lose = |session: &mut BattleSession, id| {
+        session.battle.as_mut().unwrap().scenario_destroy(&[id]);
+    };
+    lose(&mut session, 6);
+    let built = session.next_id;
+    assert_eq!(products(&mut session, 3_000), ["MINER"]);
+    lose(&mut session, built);
+    lose(&mut session, 7);
+    assert!(products(&mut session, 3_000).is_empty());
+}
+
+#[test]
+fn factories_do_not_keep_money_back_for_each_other() {
+    // The harvester costs 1400 and starts first, but the soldiers still come
+    // on time for 200 each.
+    let mut session = mining_session_with(2, 12, &[], true, "3,SOLDIER");
+    assert_eq!(products(&mut session, 420), ["SOLDIER"; 3]);
+    let mission = session.mission.as_ref().unwrap();
+    assert_eq!(mission.recruit_jobs.len(), 1);
+    assert_eq!(mission.recruit_jobs[0].type_id, "MINER");
+    // The credits run out during the production of the harvester.
+    assert!(products(&mut session, 2_000).is_empty());
+    let mission = session.mission.as_ref().unwrap();
+    let plan = mission.plans.iter().find(|p| p.owner == "REMOTE").unwrap();
+    assert!(plan.credits < 50, "{}", plan.credits);
+}
+
+#[test]
+fn harvester_without_a_refinery_does_not_end_the_replacements() {
+    let mut session = mining_session(2, 100, &[], true);
+    assert!(products(&mut session, 300).is_empty());
+    session.battle.as_mut().unwrap().scenario_destroy(&[5]);
+    // The order stands, but the new harvester has no reason to search for ore.
+    assert_eq!(products(&mut session, 2_800), ["MINER", "TANK", "TANK"]);
+    let slot = session.mission.as_ref().unwrap().house_slot("REMOTE");
+    let short = |session: &mut BattleSession| {
+        let houses = &session.mission.as_ref().unwrap().houses;
+        houses.ore_is_short(slot.unwrap())
+    };
+    assert!(!short(&mut session));
+    let mut session = mining_session(2, 100, &[], true);
+    assert_eq!(products(&mut session, 1_000), ["MINER"]);
+    assert!(short(&mut session));
+}
+
+#[test]
+fn harvester_starts_before_the_house_can_pay_for_it() {
+    // One hundred credits of the full price of 1400.
+    let mut session = mining_session(2, 1, &[], true);
+    assert!(products(&mut session, 2_000).is_empty());
+    let mission = session.mission.as_mut().unwrap();
+    assert_eq!(mission.recruit_jobs.len(), 1);
+    assert_eq!(mission.recruit_jobs[0].type_id, "MINER");
+    let plan = mission.plans.iter_mut().find(|p| p.owner == "REMOTE");
+    let plan = plan.unwrap();
+    assert!(plan.credits < 100, "the first installments are paid");
+    plan.credits += 1_400;
+    assert_eq!(products(&mut session, 2_000), ["MINER"]);
 }

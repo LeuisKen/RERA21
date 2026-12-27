@@ -1632,7 +1632,7 @@ impl Recruiter {
         }
     }
 
-    fn intern_type(&mut self, name: &str) -> Option<u32> {
+    pub(super) fn intern_type(&mut self, name: &str) -> Option<u32> {
         let key = normalize(name);
         if key.is_empty() {
             return None;
