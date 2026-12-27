@@ -10019,6 +10019,71 @@ fn building_delivery_elapsed_ignores_illegal_place_and_clears_on_restart() {
 }
 
 #[test]
+fn unit_created_keeps_the_paid_producer_and_skips_the_copy_in_a_batch() {
+    let mut start = factory_delivery_start();
+    let rules = &mut start["rules"];
+    rules["InfantryTypes"] = json!([["0", "TRAINEE"]]);
+    rules["TRAINEE"] = json!([
+        ["Strength", "100"],
+        ["Cost", "1"],
+        ["Speed", "4"],
+        ["Owner", "Americans"],
+        ["TechLevel", "1"],
+        ["Prerequisite", "GAPILE"]
+    ]);
+    rules["BuildingTypes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(["5", "COPY"]));
+    rules["COPY"] = json!([
+        ["Strength", "500"],
+        ["Cloning", "yes"],
+        ["Foundation", "2x2"]
+    ]);
+    start["types"]["21"] = json!("COPY");
+    start["units"].as_array_mut().unwrap().push(json!(
+        {"id":21, "side":0, "kind":2, "x":10, "y":8, "hp":500}
+    ));
+
+    let mut live = BattleSession::new();
+    let mut restored = BattleSession::new();
+    let build = json!({"op":"build", "typeId":"TRAINEE"});
+    let cancel = json!({"op":"cancelBuild", "typeId":"TRAINEE"});
+    for session in [&mut live, &mut restored] {
+        for command in [&start, &build, &cancel, &build] {
+            assert!(matches!(
+                handle(session, command),
+                BattleResponse::State { .. }
+            ));
+        }
+        session.step(8, &[]);
+        assert!(session.drain_combat_visuals().next().is_none());
+    }
+    live.step(8, &[]);
+    assert!(restored.advance_saved(8, &[]));
+    assert_eq!(
+        live.unit_meta
+            .values()
+            .filter(|m| m.type_id.as_deref() == Some("TRAINEE"))
+            .count(),
+        2,
+        "the paid recruit and its copy were both produced"
+    );
+    let events: Vec<_> = live
+        .drain_combat_effects()
+        .filter(|(event, _, _)| event.kind == CombatVisualKind::UnitCreated)
+        .map(|(event, name, loss)| {
+            assert!(loss.is_none());
+            (event.target, name.unwrap(), event.x, event.y, event.tick)
+        })
+        .collect();
+    assert_eq!(events, [(11, "GAPILE".to_owned(), 6, 4, 15)]);
+    assert!(live.drain_combat_visuals().next().is_none());
+    assert!(restored.drain_combat_visuals().next().is_none());
+    assert_eq!(live.sync_stamp(), restored.sync_stamp());
+}
+
+#[test]
 fn factory_delivery_none_without_session_and_after_restart() {
     let mut session = BattleSession::new();
     assert_eq!(session.factory_delivery(1), None);
@@ -10389,6 +10454,10 @@ fn deploy_selected_dispatch_multi_mixed_and_guards() {
     let started = handle(&mut session, &deploy_selected_start());
     assert!(matches!(started, BattleResponse::State { .. }));
 
+    assert!(!session.has_deploy_action(&[]));
+    assert!(!session.has_deploy_action(&[4, 5, 99]));
+    assert!(session.has_deploy_action(&[4, 1]));
+    assert!(session.has_deploy_action(&[3]));
     // Real typed dispatch: multi brace + MCV + non-deployable HTK + dup/illegal.
     let mixed = session.dispatch(Request::DeploySelected {
         ids: vec![1, 4, 3, 1, 99, 5, 2],

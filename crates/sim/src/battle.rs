@@ -186,6 +186,8 @@ pub const TARGETS_ALL: u8 = 3;
 pub enum CombatVisualKind {
     /// Resolved pickup, after eligibility and award selection.
     CratePickup(PowerupKind),
+    /// A producer successfully released a unit.
+    UnitCreated,
     /// Announced when a live unit first observes its earned rank.
     Promoted {
         elite: bool,
@@ -202,6 +204,12 @@ pub enum CombatVisualKind {
     Restored,
     /// A hull made lethal contact without a weapon death sequence.
     Crushed,
+    /// A vehicle can also have a separate wreck or sinking sequence.
+    VehicleCrushed,
+    /// The removed wall's overlay slot, captured at ground contact.
+    WallCrushed {
+        overlay: u16,
+    },
     InfantryDeath {
         code: u8,
         position: [i32; 3],

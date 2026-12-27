@@ -495,6 +495,17 @@ impl Battle {
             .is_some_and(|a| a.motion.descent.is_some())
     }
 
+    /// Report a completed production order at the building that delivered it.
+    /// A free copy leaves a doorway without completing another order.
+    pub fn note_unit_created(&mut self, producer: u32) {
+        if let Some(i) = self.index_of(producer)
+            && self.units[i].kind == KIND_BASE
+            && self.units[i].hp > 0
+        {
+            self.emit_visual(i, super::CombatVisualKind::UnitCreated);
+        }
+    }
+
     /// A freshly trained infantryman may take the doorway cell of its own producer.
     /// The first ordinary movement step restores the structure's occupancy.
     pub fn spawn_barracks_infantry(

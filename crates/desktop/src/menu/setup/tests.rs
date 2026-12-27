@@ -575,3 +575,24 @@ fn ra2_country_pool_hides_yuri_for_human_and_ai() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn same_field_and_outside_clicks_dismiss_a_dropdown_without_changing_the_seat() {
+    let root = temp_root("toggle-list");
+    let lib = open_lib(&root);
+    let mut cfg = base_cfg(&root);
+    let mut panel = Panel::new(&lib);
+    let initial = cfg.setup.rows[0].country;
+    for (action, x, y) in [
+        ("down", COL_COUNTRY.0 + 8, row_y(0) + 4),
+        ("right", 10, 20),
+        ("down", PANEL_RIGHT, 12),
+    ] {
+        panel.pointer("down", COL_COUNTRY.0 + 8, row_y(0) + 4, &mut cfg, 4);
+        assert!(panel.open.is_some());
+        panel.pointer(action, x, y, &mut cfg, 4);
+        assert!(panel.open.is_none());
+        assert_eq!(cfg.setup.rows[0].country, initial);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

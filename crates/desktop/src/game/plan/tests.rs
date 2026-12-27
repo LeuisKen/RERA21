@@ -319,3 +319,24 @@ fn patrol_closing_leg_and_full_size_glyph_use_mounted_pixels() {
     assert_eq!(color_at(&c, 606, 495), MOVE);
     assert_ne!(color_at(&c, 676, 495), ink, "short leg has no glyph");
 }
+
+#[test]
+fn planning_feedback_is_scoped_to_each_rejection() {
+    use crate::commands::Command::*;
+    let mut plan = Plan::default();
+    let now = Instant::now();
+    plan.begin(now, false);
+    assert_eq!(plan.scold, None);
+    for cmd in [StopObject, ScatterObject, DeployObject] {
+        assert!(plan.reject(cmd, now));
+        assert_eq!(plan.scold.take(), Some(Scold::OrderAndNotice));
+        assert_eq!(plan.scold.take(), None);
+    }
+    assert!(plan.reject(GuardObject, now));
+    assert_eq!(plan.scold.take(), Some(Scold::Notice));
+    assert!(!plan.reject(PlanningMode, now));
+    assert_eq!(plan.scold, None);
+    plan.error(now, INVALID);
+    plan.cancel();
+    assert_eq!(plan.scold, None);
+}

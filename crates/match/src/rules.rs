@@ -135,6 +135,7 @@ pub(crate) struct CrateOverlay {
 struct OverlayTypes {
     /// One entry for each map overlay slot. Overlays that are not walls have strength 0.
     walls: Vec<WallMaterial>,
+    wall_names: BTreeMap<u16, String>,
     /// Wall building index → overlay slot.
     wall_links: BTreeMap<u16, u16>,
     /// Overlay slot → crate.
@@ -155,6 +156,8 @@ pub struct Rules {
     miners: BTreeMap<String, MinerDefinition>,
     /// Zero-based map overlay slots. Non-wall overlays carry no blocking HP.
     pub(crate) overlay_walls: Vec<WallMaterial>,
+    /// The overlay section can differ from the building that placed it.
+    pub(crate) wall_names: BTreeMap<u16, String>,
     pub(crate) crate_overlays: BTreeMap<u16, CrateOverlay>,
     pub(crate) crate_unit: Option<u16>,
     pub(crate) crate_candidates: Vec<(u16, bool)>,
@@ -253,6 +256,7 @@ impl Default for Rules {
             queue_capacity: DEFAULT_QUEUE_CAPACITY,
             miners: BTreeMap::new(),
             overlay_walls: Vec::new(),
+            wall_names: BTreeMap::new(),
             crate_overlays: BTreeMap::new(),
             crate_unit: None,
             crate_candidates: Vec::new(),
@@ -512,6 +516,7 @@ impl Rules {
             queue_capacity: general.queue_capacity,
             miners: parse_miner_profiles(&lookup, general.chrono_harv_too_far),
             overlay_walls: overlays.walls,
+            wall_names: overlays.wall_names,
             crate_overlays: overlays.crates,
             crate_unit,
             crate_candidates,
@@ -2629,6 +2634,7 @@ fn parse_overlays(lookup: &SectionIndex<'_>, by_id: &BTreeMap<String, Techno>) -
     };
     let mut seen = BTreeSet::new();
     let mut walls = Vec::with_capacity(types.len());
+    let mut wall_names = BTreeMap::new();
     let mut crates = BTreeMap::new();
     let mut slots = BTreeMap::new();
     for (key, raw) in types {
@@ -2675,6 +2681,7 @@ fn parse_overlays(lookup: &SectionIndex<'_>, by_id: &BTreeMap<String, Techno>) -
         }
         if hp != 0 {
             slots.insert(name.to_ascii_lowercase(), overlay);
+            wall_names.insert(overlay, name.to_owned());
         }
         walls.push(WallMaterial {
             overlay,
@@ -2711,6 +2718,7 @@ fn parse_overlays(lookup: &SectionIndex<'_>, by_id: &BTreeMap<String, Techno>) -
     }
     OverlayTypes {
         walls,
+        wall_names,
         wall_links,
         crates,
     }

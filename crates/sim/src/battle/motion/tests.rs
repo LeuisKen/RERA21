@@ -1,6 +1,6 @@
 use super::super::{
-    Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, Quarters, SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER,
-    TARGETS_ALL, Unit, UnitSpec, default_hp,
+    Battle, CombatVisualKind, KIND_BASE, KIND_INFANTRY, KIND_TANK, Quarters, SIDE_ENEMY,
+    SIDE_NEUTRAL, SIDE_PLAYER, TARGETS_ALL, Unit, UnitSpec, default_hp,
 };
 use super::{DIAG_LEPTONS, ORTHO_LEPTONS, rescale_rem, take_stride};
 use alloc::vec;
@@ -78,6 +78,19 @@ fn wall_contact_uses_two_crossings_and_one_recoil() {
             b.tick();
             let wall = b.terrain_grid().unwrap().get(3, 1).unwrap().wall;
             assert_eq!(wall, !b.field_overlays().is_empty());
+            let mut contacts = b
+                .combat_visuals()
+                .iter()
+                .filter(|v| matches!(v.kind, CombatVisualKind::WallCrushed { .. }));
+            if !wall && destroyed.is_none() {
+                let v = contacts.next().unwrap();
+                assert_eq!(v.kind, CombatVisualKind::WallCrushed { overlay: 2 });
+                assert_eq!(
+                    (v.tick, v.target, v.x, v.y, v.deck),
+                    (b.tick_count(), 1, 3, 1, 0)
+                );
+            }
+            assert!(contacts.next().is_none());
             if !wall {
                 destroyed.get_or_insert(step);
             }
@@ -112,6 +125,11 @@ fn approaching_a_wall_is_not_permission_to_destroy_it() {
                 assert!(b.interrupt_move(1));
                 cancelled = true;
             }
+            assert!(
+                !b.combat_visuals()
+                    .iter()
+                    .any(|v| matches!(v.kind, CombatVisualKind::WallCrushed { .. }))
+            );
         }
         assert!(lifted);
         assert_eq!(stop, cancelled);
@@ -120,6 +138,33 @@ fn approaching_a_wall_is_not_permission_to_destroy_it() {
         assert_eq!(b.field_overlays().len(), 1);
         assert!(b.terrain_grid().unwrap().get(3, 1).unwrap().wall);
     }
+}
+
+#[test]
+fn wall_contact_samples_the_remaining_material_once_without_a_random_draw() {
+    let mut b = wall_run(true, 5);
+    for _ in 0..50 {
+        b.tick();
+        if b.agents[0].motion.crush_layer.is_some() {
+            break;
+        }
+    }
+    assert!(b.agents[0].motion.crush_layer.is_some());
+    let mut replacement = *b.field_wall(3, 1).unwrap();
+    assert!(b.damage_terrain_wall(3, 1, u16::MAX));
+    assert!(b.combat_visuals().is_empty());
+    replacement.overlay_id = 9;
+    assert!(b.field_add_overlay(replacement));
+    let before = b.scenario_rng.clone();
+    b.arrive_crush_stride(0);
+    assert!(b.field_wall(3, 1).is_none());
+    b.on_cell_entered(0, (2, 1), (3, 1));
+    assert_eq!(b.scenario_rng, before);
+    assert_eq!(b.combat_visuals().len(), 1);
+    assert_eq!(
+        b.combat_visuals()[0].kind,
+        CombatVisualKind::WallCrushed { overlay: 9 }
+    );
 }
 
 #[test]
@@ -141,10 +186,18 @@ fn another_contact_does_not_restart_pitch_even_at_the_apex() {
 
 #[test]
 fn crushing_waits_for_track_contact_across_speeds_and_rebuilds() {
+    let contacts = |b: &Battle| {
+        b.combat_visuals()
+            .iter()
+            .filter(|v| v.kind == CombatVisualKind::VehicleCrushed)
+            .map(|v| (v.target, v.x, v.y))
+            .collect::<alloc::vec::Vec<_>>()
+    };
     for speed in [4, 8, 14] {
         let mut b = crush_leg(speed);
         let remaining = b.agents[0].move_cooldown;
         for _ in 1..remaining {
+            assert!(contacts(&b).is_empty());
             assert!(b.surface_position_at(0).0[0] < 256);
             assert_eq!(b.units[1].hp, default_hp(KIND_TANK));
             assert_eq!(b.abilities.rows[0].veteran.xp, 0);
@@ -155,11 +208,13 @@ fn crushing_waits_for_track_contact_across_speeds_and_rebuilds() {
         b.tick();
         assert_eq!(b.surface_position_at(0).0[0], 256);
         assert!(b.index_of(2).is_none());
+        assert_eq!(contacts(&b), [(2, 1, 0)]);
         assert_eq!(b.abilities.rows[0].veteran.xp, 20);
         assert_eq!(b.deck_mark(1, false), 1);
         assert!(b.occ_covered.is_empty());
         assert_eq!(b.vehicle_pitch_mrad_at(0), 0);
         b.tick();
+        assert!(contacts(&b).is_empty());
         assert_eq!(b.vehicle_pitch_mrad_at(0), -50);
         assert_eq!(b.abilities.rows[0].veteran.xp, 20);
     }
@@ -472,7 +527,7 @@ fn crate_contact_follows_the_last_cell_handoff_for_all_three_sources() {
 
 #[test]
 fn crate_speed_applies_to_the_first_paid_sample_of_the_prize_leg() {
-    use crate::battle::{CombatVisualKind, PowerupKind};
+    use crate::battle::PowerupKind;
     for facing in [64, 192] {
         let mut b = ground_vehicle(7, 100);
         assert!(b.configure_body_turn(1, 225));

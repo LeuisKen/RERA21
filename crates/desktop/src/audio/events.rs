@@ -79,6 +79,7 @@ struct UnitSounds {
     off: Option<Id>,
     ambient: Option<Id>,
     create: Option<Id>,
+    create_unit: Option<Id>,
     reports: [[Option<Reports>; 2]; 2],
     occupy: Option<Box<[Option<Reports>; 2]>>,
     gunner: Box<[[Option<Reports>; 2]]>,
@@ -357,6 +358,13 @@ impl Cues {
             for (k, v) in rules.section(section).unwrap_or_default() {
                 if let Some(id) = c.sound(v).or_else(|| get(&self.art, v).copied()) {
                     self.general.insert(k.to_ascii_lowercase(), id);
+                } else if k
+                    .as_bytes()
+                    .last_chunk::<5>()
+                    .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b"sound"))
+                {
+                    // An explicit empty or unknown override cancels the base cue.
+                    self.general.remove(&k.to_ascii_lowercase());
                 }
             }
         }
@@ -487,6 +495,7 @@ impl Cues {
                     "undeploysound" => &mut sounds.off,
                     "ambientsound" => &mut sounds.ambient,
                     "createsound" => &mut sounds.create,
+                    "createunitsound" => &mut sounds.create_unit,
                     _ => continue,
                 };
                 *dest = tokens(v).find_map(|sound| c.sound(sound));
@@ -658,6 +667,7 @@ pub(crate) struct Receipt {
 fn power_voice(cue: rera21_match::battle::support::PowerCue) -> Option<&'static str> {
     use rera21_match::battle::support::{PowerCue::*, PowerKind::*};
     Some(match cue {
+        MissileWarning { .. } => "eva_nuclearmissilelaunched",
         Ready(MultiMissile) => "eva_nuclearmissileready",
         Ready(IronCurtain) => "eva_ironcurtainready",
         Ready(LightningStorm) => "eva_lightningstormready",
@@ -683,10 +693,36 @@ fn power_voice(cue: rera21_match::battle::support::PowerCue) -> Option<&'static 
 }
 
 impl Audio {
-    pub fn power_notice(&self, cue: rera21_match::battle::support::PowerCue) {
+    pub fn power_notice(
+        &self,
+        cue: rera21_match::battle::support::PowerCue,
+        observer: bool,
+        land: &Terrain,
+        cam: (i32, i32),
+    ) {
+        if let rera21_match::battle::support::PowerCue::MissileWarning { x, y } = cue {
+            // This positional warning is global, even under shroud.
+            self.at(
+                self.cues.general.get("digsound").copied(),
+                Origin::Cell(x, y),
+                x,
+                y,
+                land,
+                cam,
+            );
+        } else if observer {
+            return;
+        }
         if let Some(key) = power_voice(cue) {
             self.eva(key);
         }
+    }
+
+    /// A map can remap interface sounds. Leave those overrides in the match.
+    pub fn shell_cues(&mut self, lib: &Library) {
+        self.cues.general.clear();
+        self.cues
+            .general(&self.catalog, &ini(lib, lib.rules_ini_names()));
     }
 
     pub(super) fn clear_battle_audio(&mut self) {
@@ -1224,6 +1260,28 @@ impl Audio {
         cam: (i32, i32),
     ) {
         match event.kind {
+            CombatVisualKind::UnitCreated
+            | CombatVisualKind::WallCrushed { .. }
+            | CombatVisualKind::VehicleCrushed => {
+                let cue = ty
+                    .and_then(|name| get(&self.cues.units, name))
+                    .and_then(|sounds| {
+                        if event.kind == CombatVisualKind::UnitCreated {
+                            sounds.create_unit
+                        } else {
+                            sounds.crushed
+                        }
+                    });
+                self.at(
+                    cue,
+                    Origin::Cell(event.x, event.y),
+                    event.x,
+                    event.y,
+                    land,
+                    cam,
+                );
+                return;
+            }
             CombatVisualKind::CratePickup(kind) => {
                 if let Some(key) = pickup_sound(kind, event.side, self.cues.observer) {
                     self.at(
@@ -1361,7 +1419,6 @@ impl Audio {
                 let announcement = match phase {
                     Curtain => Some("eva_ironcurtainactivated"),
                     Shield => Some("eva_forceshieldactivated"),
-                    MissileLaunch => Some("eva_nuclearmissilelaunched"),
                     Mutate => Some("eva_geneticmutatoractivated"),
                     DominatorRise => Some("eva_psychicdominatoractivated"),
                     StormApproaching => Some("eva_lightningstormcreated"),

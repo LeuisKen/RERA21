@@ -202,14 +202,16 @@ fn draws_real_chrome_and_maps_hits_to_keys() {
     }
 
     let lib = open_ra2(&root);
-    let bar = Bar::new(&lib);
+    let mut bar = Bar::new(&lib);
+    let start = (BATTLE_W - 2 * CAP_W) % i32::from(TILE_W);
+    let first = start + CAP_W;
     let mut c = Canvas::new();
     c.clear([0, 0, 0, 255]);
     bar.draw(&mut c, (-1, -1));
 
     // Left end cap and first button must paint opaque palette colors.
-    assert_ne!(sample(&c, 1, BAR_Y0 + 1), [0, 0, 0, 255]);
-    assert_ne!(sample(&c, CAP_W + 1, BAR_Y0 + 1), [0, 0, 0, 255]);
+    assert_ne!(sample(&c, start + 1, BAR_Y0 + 1), [0, 0, 0, 255]);
+    assert_ne!(sample(&c, first + 1, BAR_Y0 + 1), [0, 0, 0, 255]);
     assert_ne!(sample(&c, BATTLE_W - 2, BAR_Y0 + 1), [0, 0, 0, 255]);
 
     let expected = [
@@ -221,7 +223,7 @@ fn draws_real_chrome_and_maps_hits_to_keys() {
         Command::PlanningMode,
     ];
     for (i, key) in expected.iter().enumerate() {
-        let x = CAP_W + (i as i32) * BTN_W + BTN_W / 2;
+        let x = first + (i as i32) * BTN_W + BTN_W / 2;
         let y = BAR_Y0 + BTN_H / 2;
         assert_eq!(bar.hit(x, y), Some(*key), "slot {i}");
     }
@@ -229,20 +231,33 @@ fn draws_real_chrome_and_maps_hits_to_keys() {
     // Decorative strip / outside battle width: no command.
     assert!(bar.hit(CAP_W / 2, BAR_Y0 + 1).is_none());
     assert!(bar.hit(BATTLE_W - CAP_W / 2, BAR_Y0 + 1).is_none());
-    assert!(bar.hit(CAP_W + 6 * BTN_W + 10, BAR_Y0 + 1).is_none());
+    assert!(bar.hit(first + 6 * BTN_W + 10, BAR_Y0 + 1).is_none());
     assert!(bar.hit(40, 10).is_none());
 
     // Press swaps to the second frame (cyan vs yellow).
-    let idle = sample(&c, CAP_W + 1, BAR_Y0 + 1);
+    let idle = sample(&c, first + 1, BAR_Y0 + 1);
     let mut hovered = Canvas::new();
     hovered.clear([0, 0, 0, 255]);
-    bar.draw(&mut hovered, (CAP_W + 1, BAR_Y0 + 1));
-    let hot = sample(&hovered, CAP_W + 1, BAR_Y0 + 1);
+    bar.draw(&mut hovered, (first + 1, BAR_Y0 + 1));
+    let hot = sample(&hovered, first + 1, BAR_Y0 + 1);
     assert_ne!(
         idle, hot,
         "hover must use the second SHP frame when present"
     );
 
+    let thumb = (first - 1, BAR_Y0 + 1);
+    let closed = (BATTLE_W - 2 * CAP_W, BAR_Y0 + 1);
+    assert!(!bar.same_control((start - 1, thumb.1), thumb));
+    assert!(!bar.same_control(thumb, (first, thumb.1)));
+    assert!(bar.same_control(thumb, (start, thumb.1)));
+    assert_eq!(bar.toggle_thumb(thumb), Some(false));
+    assert_eq!(bar.hit(first, thumb.1), None);
+    assert_eq!(bar.toggle_thumb(thumb), None);
+    assert_eq!(bar.toggle_thumb(closed), Some(true));
+    assert_eq!(bar.hit(first, thumb.1), Some(expected[0]));
+    bar.disable();
+    assert_eq!(bar.toggle_thumb(closed), None);
+    assert_eq!(bar.hit(first, thumb.1), None);
     let _ = fs::remove_dir_all(&root);
 }
 

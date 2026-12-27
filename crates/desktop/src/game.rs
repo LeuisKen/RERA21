@@ -535,6 +535,7 @@ impl Game {
                     let released = self.waypoint_at((x, y));
                     let revision = self.plan.revision();
                     self.join_or_select_node(pressed, released);
+                    self.plan_feedback();
                     if revision != self.plan.revision() {
                         self.audio.general("addplanningmodecommandsound");
                     }
@@ -568,7 +569,7 @@ impl Game {
                         && self
                             .bar
                             .as_ref()
-                            .is_some_and(|bar| bar.hit(sx, sy) == bar.hit(x, y)) =>
+                            .is_some_and(|bar| bar.same_control((sx, sy), (x, y))) =>
                 {
                     self.bar_pointer(x, y, ctrl);
                 }
@@ -1173,14 +1174,17 @@ impl Game {
                 return;
             };
             let phase = menu.transitioning();
-            let page = (action == "up").then(|| menu.page().to_owned());
+            let page = menu.page();
+            let dropdown = menu.dropdown();
+            let flags = self.cfg.setup.flags;
             // Borrow Library only for gallery open / availability refresh.
             let start = menu.pointer(action, x, y, &mut self.cfg, &self.lib);
+            if page == "setup" && action == "down" && flags != self.cfg.setup.flags {
+                self.audio.general("guicheckboxsound");
+            }
+            self.audio.dropdown_change(dropdown, menu.dropdown());
             if action == "up"
-                && (start
-                    || page.as_deref() != Some(menu.page())
-                    || !phase && menu.transitioning()
-                    || menu.quit)
+                && (start || page != menu.page() || !phase && menu.transitioning() || menu.quit)
             {
                 self.audio.general("guimainbuttonsound");
                 if menu.transitioning() {
@@ -1208,7 +1212,9 @@ impl Game {
             let Some(menu) = self.menu.as_mut() else {
                 return;
             };
+            let dropdown = menu.dropdown();
             let start = menu.key(key, &mut self.cfg);
+            self.audio.dropdown_change(dropdown, menu.dropdown());
             if menu.quit {
                 self.quit = true;
                 return;
@@ -1491,6 +1497,7 @@ impl Game {
     fn open_menu(&mut self) {
         // Lobby chrome is always Allied; --direct never rebuilds a Menu.
         let _ = self.lib.select_side(0);
+        self.audio.shell_cues(&self.lib);
         self.audio.screen("intro");
         self.menu = if self.direct {
             None
@@ -1674,7 +1681,16 @@ impl Game {
 
     /// Buttons submit logical commands independently of the key map.
     fn bar_pointer(&mut self, x: i32, y: i32, ctrl: bool) {
-        let Some(cmd) = self.bar.as_ref().and_then(|bar| bar.hit(x, y)) else {
+        let Some(bar) = self.bar.as_mut() else { return };
+        if let Some(expanded) = bar.toggle_thumb((x, y)) {
+            self.audio.general(if expanded {
+                "guiopensound"
+            } else {
+                "guiclosesound"
+            });
+            return;
+        }
+        let Some(cmd) = bar.hit(x, y) else {
             return;
         };
         use crate::commands::{Command, Team};
@@ -2010,6 +2026,7 @@ impl Game {
                 .record(request, self.session.as_ref(), self.hud.ui_now())
             {
                 Ok(()) => {
+                    self.plan_feedback();
                     if self.plan.revision() != revision {
                         for _ in 0..self.plan.added_cues() {
                             self.audio.general("addplanningmodecommandsound");
@@ -2109,6 +2126,11 @@ impl Game {
                         self.audio.sale(cue, land, self.cam);
                     }
                     let observer = session.local_is_observer();
+                    if session.observing_skirmish_defeat()
+                        && let Some(bar) = &mut self.bar
+                    {
+                        bar.disable();
+                    }
                     for cue in session.drain_infiltration_cues() {
                         self.audio.infiltration(cue, &mut self.hud, observer);
                     }
@@ -2135,9 +2157,7 @@ impl Game {
                         self.cam,
                     );
                     for cue in session.drain_power_cues() {
-                        if !observer {
-                            self.audio.power_notice(cue);
-                        }
+                        self.audio.power_notice(cue, observer, land, self.cam);
                     }
                     for event in session.drain_deck_events() {
                         self.audio.deck(event, &resp, land, self.cam);
@@ -2712,7 +2732,7 @@ impl Game {
                 Some(Capture::Bar((x, y)))
                     if self
                         .hover
-                        .is_some_and(|(hx, hy)| bar.hit(hx, hy) == bar.hit(*x, *y)) =>
+                        .is_some_and(|(hx, hy)| bar.same_control((*x, *y), (hx, hy))) =>
                 {
                     (*x, *y)
                 }
