@@ -7,6 +7,7 @@ const TABLE: usize = 28;
 const DATA: usize = TABLE + 65536 * 2;
 
 struct Glyph<'a> {
+    slot: u16,
     width: usize,
     rows: &'a [u8],
 }
@@ -18,6 +19,7 @@ struct Face {
     /// Distance between baselines. It exceeds the glyph rows by the leading.
     line: usize,
     stride: usize,
+    box_slots: Vec<u16>,
 }
 
 impl Face {
@@ -42,25 +44,64 @@ impl Face {
             return None;
         }
         source.truncate(end);
-        Some(Self {
+        let mut face = Self {
             source,
             pitch,
             height,
             line,
             stride,
-        })
+            box_slots: Vec::new(),
+        };
+        // Some localized fonts map thousands of unsupported letters to one
+        // hollow rectangle. Shared spaces, digits and punctuation are valid.
+        // Check the shape just once, when a second code point shares it.
+        let mut references = vec![0u8; 65536];
+        for &bytes in face.source[TABLE..DATA].as_chunks().0 {
+            let slot = u16::from_le_bytes(bytes);
+            let count = &mut references[usize::from(slot)];
+            *count = count.saturating_add(1);
+            if *count == 2
+                && let Some(glyph) = face.record(slot)
+                && face.hollow_box(&glyph)
+            {
+                face.box_slots.push(slot);
+            }
+        }
+        Some(face)
     }
 
     fn glyph(&self, ch: char) -> Option<Glyph<'_>> {
         let at = TABLE + usize::from(u16::try_from(ch).ok()?) * 2;
-        let code = u16::from_le_bytes([self.source[at], self.source[at + 1]]).checked_sub(1)?;
+        self.record(u16::from_le_bytes([self.source[at], self.source[at + 1]]))
+    }
+
+    fn record(&self, slot: u16) -> Option<Glyph<'_>> {
+        let code = slot.checked_sub(1)?;
         let offset = DATA.checked_add(usize::from(code).checked_mul(self.stride)?)?;
         let record = self.source.get(offset..)?.get(..self.stride)?;
         let width = usize::from(record[0]);
         (width > 0 && width <= self.pitch * 8).then_some(Glyph {
+            slot,
             width,
             rows: &record[1..],
         })
+    }
+
+    fn hollow_box(&self, glyph: &Glyph<'_>) -> bool {
+        let (mut top, mut bottom, mut count) = (self.height, 0, 0);
+        self.raster(glyph, |_, y| {
+            top = top.min(y);
+            bottom = bottom.max(y);
+            count += 1;
+        });
+        if glyph.width < 3 || bottom < top + 2 || count != 2 * (glyph.width + bottom - top - 1) {
+            return false;
+        }
+        let mut border_only = true;
+        self.raster(glyph, |x, y| {
+            border_only &= x == 0 || x + 1 == glyph.width || y == top || y == bottom;
+        });
+        border_only
     }
 
     fn raster(&self, glyph: &Glyph<'_>, mut plot: impl FnMut(usize, usize)) {
@@ -125,8 +166,7 @@ impl GameFont {
         })
     }
 
-    /// A label uses a single face. Reject missing glyphs when measuring instead
-    /// of mixing two sets of advances halfway through an already placed line.
+    /// All advances come from the packed face, including replacement cells.
     pub(super) fn line(&self, c: &mut Canvas, text: &str, x: i32, y: i32, ink: [u8; 4]) {
         self.colored_line(c, text, x, y, |_| Some(ink));
     }
@@ -144,6 +184,16 @@ impl GameFont {
             let Some(glyph) = self.face.glyph(ch) else {
                 return;
             };
+            // Preserve genuine square symbols and the original advance. If
+            // the system face also lacks this letter, keep the visible box.
+            let width = glyph.width as i32;
+            if self.face.box_slots.contains(&glyph.slot)
+                && ch.is_alphanumeric()
+                && crate::menu::font::fill_bitmap_cell(c, ch, (x, y, width, self.height()), ink)
+            {
+                x += width + 1;
+                continue;
+            }
             self.face.raster(&glyph, |dx, dy| {
                 let px = (x + dx as i32) as usize;
                 let py = (y + dy as i32) as usize;
@@ -152,7 +202,7 @@ impl GameFont {
                     c.pixels[at..at + 4].copy_from_slice(&ink);
                 }
             });
-            x += glyph.width as i32 + 1;
+            x += width + 1;
         }
     }
 
@@ -192,6 +242,57 @@ impl GameFont {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_boxes_keep_their_advance_and_only_replace_letters() {
+        let mut data = b"fonT".to_vec();
+        for field in [0u32, 2, 16, 17, 3, 33] {
+            data.extend_from_slice(&field.to_le_bytes());
+        }
+        data.resize(DATA, 0);
+        for ch in '0'..='9' {
+            data[TABLE + ch as usize * 2] = 1;
+        }
+        for ch in "A□".chars() {
+            data[TABLE + ch as usize * 2] = 2;
+        }
+        data[TABLE + '口' as usize * 2] = 3;
+        // A shared non-box digit, a placeholder and a unique square letter.
+        data.extend_from_slice(&[2, 192]);
+        data.resize(DATA + 33, 0);
+        for _ in 0..2 {
+            data.push(14);
+            for y in 0..16 {
+                data.extend_from_slice(&match y {
+                    0 | 15 => [0, 0],
+                    1 | 14 => [255, 252],
+                    _ => [128, 4],
+                });
+            }
+        }
+        let ink = [240, 130, 34, 255];
+        let face = GameFont::decode(data, ink).unwrap();
+        assert_eq!(face.face.box_slots, [2]);
+        let text = "1A2□口";
+        assert_eq!(face.width(text), Some(51));
+        let mut c = Canvas::new();
+        c.labels.begin();
+        face.colored_line(&mut c, text, 0, 0, |i| (i < 2).then_some(ink));
+        assert_eq!(&c.pixels[18 * 4..19 * 4], &[0; 4]);
+        assert!(c.pixels[3 * 4..16 * c.w * 4].iter().any(|&v| v != 0));
+        c.clear([0; 4]);
+        face.line(&mut c, text, 0, 0, ink);
+        assert_eq!(&c.pixels[18 * 4..19 * 4], &ink);
+        let mut expected = Canvas::new();
+        if !crate::menu::font::fill_bitmap_cell(&mut expected, 'A', (3, 0, 14, 16), ink) {
+            expected.outline(3, 1, 14, 14, ink);
+        }
+        expected.rect(0, 0, 2, 1, ink);
+        expected.rect(18, 0, 2, 1, ink);
+        expected.outline(21, 1, 14, 14, ink);
+        expected.outline(36, 1, 14, 14, ink);
+        assert!(c.pixels == expected.pixels);
+    }
 
     #[test]
     fn caption_and_queue_measure_the_same_packed_glyphs_they_draw() {

@@ -2,6 +2,32 @@ use super::*;
 use crate::canvas::as_pixels;
 
 #[test]
+fn bitmap_cell_uses_cached_ink_inside_the_slot_even_with_native_labels() {
+    let mut c = Canvas::new();
+    c.labels.begin();
+    let ink = [210, 80, 12, 255];
+    let cell = (3, 4, 14, 16);
+    if with_engine_value(|eng| mapped_glyph(&eng.font_ref(), 'A'))
+        .flatten()
+        .is_none()
+    {
+        assert!(!fill_bitmap_cell(&mut c, 'A', cell, ink));
+        return;
+    }
+    assert!(fill_bitmap_cell(&mut c, 'A', cell, ink));
+    assert!(c.labels.ops.is_empty());
+    let mut visible = false;
+    for (i, px) in as_pixels(&c.pixels).iter().enumerate() {
+        if px[3] == 0 {
+            continue;
+        }
+        assert!((3..17).contains(&(i % c.w)) && (4..20).contains(&(i / c.w)));
+        visible |= px[0] > px[1] && px[1] > px[2];
+    }
+    assert!(visible);
+}
+
+#[test]
 fn bold_layer_invalidates_cached_text_and_resets_before_menu() {
     let mut labels = Labels::default();
     let mut overlay = Overlay::new(320, 240);

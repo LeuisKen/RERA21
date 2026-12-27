@@ -105,6 +105,39 @@ pub(crate) fn line_width(s: &str, size: u32) -> i32 {
     measured_width(s, size, Weight::Regular)
 }
 
+/// Fit a missing bitmap letter into its existing cell. Use the visible
+/// bounds, without the menu shadow or an extra system-font advance.
+pub(crate) fn fill_bitmap_cell(
+    c: &mut Canvas,
+    ch: char,
+    (x, y, w, h): (i32, i32, i32, i32),
+    ink: [u8; 4],
+) -> bool {
+    with_engine_value(|eng| {
+        let Some(gid) = mapped_glyph(&eng.font_ref(), ch) else {
+            return false;
+        };
+        for size in (1..=h).rev() {
+            let Some(g) = eng.glyph(gid, size as u32) else {
+                return false;
+            };
+            let (gw, gh) = (g.width as i32, g.height as i32);
+            if gw > w || gh > h {
+                continue;
+            }
+            if g.mask.is_empty() {
+                return false;
+            }
+            let pen = x + (w - gw) / 2 - g.left;
+            let baseline = y + (h - gh) / 2 + g.top;
+            blit_mask(c, g, pen, baseline, ink, (x, y, x + w, y + h), 0, 0);
+            return true;
+        }
+        false
+    })
+    .unwrap_or(false)
+}
+
 pub(super) fn bold_line_width(s: &str, size: u32) -> i32 {
     measured_width(s, size, Weight::Bold)
 }
