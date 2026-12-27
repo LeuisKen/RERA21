@@ -7130,6 +7130,118 @@ fn campaign_support_fires_on_house_strategy_visits_with_independent_clocks() {
 }
 
 #[test]
+fn mission_weapon_waits_until_its_house_has_had_enough_power() {
+    let mut body = para_support_start("0.2");
+    body["campaign"] = json!(true);
+    body["width"] = json!(40);
+    body["height"] = json!(40);
+    body["scenario"] = json!({
+        "Basic":[["Player","Blue"]],
+        "Houses":[["0","Blue"],["1","Amber"],["2","Gold"]],
+        "Blue":[["Country","North"]],
+        "Amber":[["Country","North"]],
+        "Gold":[["Country","North"]]
+    });
+    body["rules"]["Countries"] = json!([["0", "North"]]);
+    body["rules"]["North"] = json!([["Side", "GDI"]]);
+    body["rules"]["ParaDrop"] = json!([
+        ["Type", "PsychicReveal"],
+        ["RechargeTime", "0.2"],
+        ["ShowTimer", "yes"],
+        ["IsPowered", "no"]
+    ]);
+    body["rules"]["GAPAD"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(["Power", "-100"]));
+    body["rules"]["BuildingTypes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(["9", "PLANT"]));
+    body["rules"]["PLANT"] = json!([["Strength", "800"], ["Power", "150"]]);
+    body["types"] = json!({"1":"GACNST","2":"GAPAD","3":"GAPAD","4":"PLANT"});
+    body["owners"] = json!({"1":"Blue","2":"Amber","3":"Gold","4":"Gold"});
+    body["units"] = json!([
+        {"id":1,"side":0,"kind":2,"x":5,"y":5,"hp":800},
+        {"id":2,"side":1,"kind":2,"x":30,"y":25,"hp":800},
+        {"id":3,"side":1,"kind":2,"x":30,"y":30,"hp":800},
+        {"id":4,"side":1,"kind":2,"x":20,"y":30,"hp":800}
+    ]);
+    let mut session = BattleSession::new();
+    let open = handle(&mut session, &body);
+    assert!(matches!(open, BattleResponse::State { .. }), "{open:?}");
+    let slot = |s: &BattleSession, name| s.campaign_house_slot(name).unwrap();
+    let (amber, gold) = (slot(&session, "Amber"), slot(&session, "Gold"));
+    let step = |session: &mut BattleSession| {
+        for _ in 0..5 {
+            handle(session, &json!({"op":"step","ticks":4}));
+        }
+        let left = |house| {
+            let mut clocks = session.tactical_clocks();
+            clocks.find(|c| c.house == Some(house)).map(|c| c.remaining)
+        };
+        (left(amber), left(gold))
+    };
+    let (held, running) = step(&mut session);
+    assert_eq!(held, None, "a mission hides a clock that never ran");
+    assert_eq!(running, Some(160));
+    // The plant changes hands. A weapon that already runs needs no power.
+    let mission = session.mission.as_mut().unwrap();
+    mission.bind_battle_owner(session.battle.as_mut().unwrap(), 4, "Amber");
+    let (started, running) = step(&mut session);
+    assert_eq!(started, Some(160));
+    assert_eq!(running, Some(140));
+}
+
+#[test]
+fn skirmish_weapon_counts_the_drain_of_its_own_building() {
+    let mut body = para_support_start("0.2");
+    body["skirmishAi"] = json!(true);
+    body["rules"]["ParaDrop"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(["ShowTimer", "yes"]));
+    let pad = body["rules"]["GAPAD"].as_array_mut().unwrap();
+    pad.push(json!(["Power", "-100"]));
+    body["types"] = json!({"1":"GACNST","2":"GACNST"});
+    body["units"] = json!([
+        {"id":1,"side":0,"kind":2,"x":2,"y":2,"hp":1000},
+        {"id":2,"side":1,"kind":2,"x":8,"y":8,"hp":1000}
+    ]);
+    // The computer counts its power only now and then, so try every offset.
+    for wait in 1..=16 {
+        let mut session = BattleSession::new();
+        let open = handle(&mut session, &body);
+        assert!(matches!(open, BattleResponse::State { .. }), "{open:?}");
+        assert_eq!(session.opponents.len(), 1);
+        let step = json!({"op":"step","ticks":1});
+        for _ in 0..wait {
+            handle(&mut session, &step);
+        }
+        let unit = Unit {
+            id: 90,
+            side: 1,
+            x: 8,
+            y: 4,
+            hp: 1000,
+            kind: KIND_BASE,
+        };
+        assert!(session.battle.as_mut().unwrap().reinforce_as(unit, 0));
+        let meta = UnitMeta {
+            type_id: Some("GAPAD".into()),
+            max_hp: Some(1000),
+            sight: None,
+        };
+        session.unit_meta.insert(90, meta);
+        for _ in 0..40 {
+            handle(&mut session, &step);
+        }
+        let left = session.tactical_clocks().map(|c| c.remaining).next();
+        assert_eq!(left, Some(180), "after {wait} steps");
+    }
+}
+
+#[test]
 fn campaign_129_132_133_open_and_normal_turn_charge() {
     // Open: AnyEvent → 132 overlay + 129 at 90% on player-owned ParaDrop (rules index 0).
     let mut session = BattleSession::new();
@@ -12093,6 +12205,61 @@ fn campaign_strike_uses_the_granting_houses_own_waypoint() {
         }
     }
     panic!("No strike launched");
+}
+
+#[test]
+fn campaign_strike_finds_an_enemy_house_that_joined_the_player() {
+    let mut body = para_support_start("0.1");
+    body["campaign"] = json!(true);
+    body["width"] = json!(40);
+    body["height"] = json!(40);
+    body["rules"]["Countries"] = json!([["0", "North"], ["1", "South"], ["2", "East"]]);
+    body["rules"]["North"] = json!([["Side", "GDI"]]);
+    body["rules"]["South"] = json!([["Side", "Nod"]]);
+    body["rules"]["East"] = json!([["Side", "Nod"]]);
+    body["rules"]["IQ"] = json!([["SuperWeapons", "4"], ["MaxIQLevels", "5"]]);
+    body["rules"]["ParaDrop"][0][1] = json!("LightningStorm");
+    body["rules"]["General"] = json!([
+        ["LightningDeferment", "100"],
+        ["LightningStormDuration", "50"]
+    ]);
+    body["types"] = json!({"1":"GACNST","2":"GAPAD","3":"GACNST"});
+    body["owners"] = json!({"1":"Blue","2":"Amber","3":"Gold"});
+    body["units"] = json!([
+        {"id":1,"side":0,"kind":2,"x":5,"y":5,"hp":800},
+        {"id":2,"side":1,"kind":2,"x":30,"y":25,"hp":800},
+        {"id":3,"side":1,"kind":2,"x":20,"y":30,"hp":800}
+    ]);
+    // Amber declares war on Gold. Gold stays neutral or makes a treaty with Blue.
+    for gold in ["1,22,0,0,0,0,0,0,A", "1,37,0,0,0,0,0,0,A"] {
+        body["scenario"] = json!({
+            "Basic":[["Player","Blue"]],
+            "Houses":[["0","Blue"],["1","Amber"],["2","Gold"]],
+            "Blue":[["Country","North"]],
+            "Amber":[["Country","South"],["IQ","4"]],
+            "Gold":[["Country","East"],["IQ","0"]],
+            "Tags":[["a","0,n,first"],["b","0,n,last"]],
+            "Triggers":[["first","Amber,<none>,n,0,1,1,1,0"],["last","Gold,<none>,n,0,1,1,1,0"]],
+            "Events":[["first","1,13,0,1"],["last","1,13,0,1"]],
+            "Actions":[["first","1,38,0,2,0,0,0,0,A"],["last",gold]]
+        });
+        let mut session = BattleSession::new();
+        let open = handle(&mut session, &body);
+        assert!(matches!(open, BattleResponse::State { .. }), "{open:?}");
+        let storm = (0..256).find_map(|_| {
+            handle(&mut session, &json!({"op":"step","ticks":1}));
+            let views = session.support.effect_views()?;
+            Some((views[0].kind, views[0].x, views[0].y))
+        });
+        // The centre of the only building of Gold.
+        assert_eq!(storm, Some(("storm", 22, 32)), "{gold}");
+        let allied = session
+            .mission
+            .as_ref()
+            .unwrap()
+            .houses_allied("Gold", "Blue");
+        assert_eq!(allied, gold.starts_with("1,37"));
+    }
 }
 
 #[test]

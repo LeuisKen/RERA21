@@ -495,7 +495,8 @@ impl HouseAi {
         self.alliances.contains(&ally_pair(a, b))
     }
 
-    pub(crate) fn anger_of(&self, house: &str) -> Option<&str> {
+    #[cfg(test)]
+    fn anger_of(&self, house: &str) -> Option<&str> {
         self.anger.get(&normalize(house)).map(String::as_str)
     }
 

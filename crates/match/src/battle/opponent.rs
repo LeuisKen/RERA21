@@ -371,13 +371,13 @@ impl Opponent {
                 self.threat.rebuild_base(live.battle, self.side);
             }
             let enemy = self.threat.enemy();
-            let rally = share.bases.cell(enemy.unwrap_or(self.side));
+            let base = share.bases.cell(enemy.unwrap_or(self.side));
             powers.fire_strategy(
                 live,
                 self.side,
                 difficulty_row(self.level),
                 enemy,
-                rally,
+                base.unwrap_or_default(),
                 self.grid_online(),
             );
             let has_factory = self.has_factory(rules, FACTORY_BUILDING)
@@ -570,7 +570,7 @@ impl Opponent {
         }
     }
 
-    fn refresh(&mut self, b: &Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>) {
+    pub(super) fn refresh(&mut self, b: &Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>) {
         self.owned.clear();
         self.build_plan.refresh();
         self.prices.reset_plants();

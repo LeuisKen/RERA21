@@ -69,8 +69,8 @@ impl BattleSession {
         };
         if centers {
             battle.begin_house_grid();
-            for &(_, side, _, _) in &self.building_snap {
-                register(side);
+            for unit in battle.units().iter().filter(|u| u.kind == KIND_BASE) {
+                register(unit.side);
             }
         } else {
             for (ui, _) in battle.gap_sites() {
@@ -93,12 +93,9 @@ impl BattleSession {
         }
         let mut balance = [0i64; 256];
         let mut fold = |battle: &mut Battle, unit: crate::battle::Unit| {
+            // A new building counts from its placement, before it is finished.
             let side = usize::from(unit.side);
-            if unit.kind != KIND_BASE
-                || !owners[side]
-                || unit.hp <= 0
-                || battle.buildup(unit.id).is_some()
-            {
+            if !owners[side] || unit.hp <= 0 {
                 return;
             }
             let Some(meta) = self.unit_meta.get(&unit.id) else {
@@ -127,20 +124,10 @@ impl BattleSession {
                 battle.add_house_power(slot, net);
             }
         };
-        if centers {
-            for &(id, side, _, _) in &self.building_snap {
-                if owners[usize::from(side)]
-                    && let Some(&unit) = crate::battle::unit_by_sorted_id(battle.units(), id)
-                {
-                    fold(battle, unit);
-                }
-            }
-        } else {
-            for i in 0..battle.units().len() {
-                let unit = battle.units()[i];
-                if unit.kind == KIND_BASE {
-                    fold(battle, unit);
-                }
+        for i in 0..battle.units().len() {
+            let unit = battle.units()[i];
+            if unit.kind == KIND_BASE {
+                fold(battle, unit);
             }
         }
         for (side, own) in owners.into_iter().enumerate() {

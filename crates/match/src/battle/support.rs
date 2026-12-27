@@ -88,13 +88,6 @@ struct WeaponDef {
     line_multiplier: u32,
 }
 
-impl WeaponDef {
-    fn requires_power(&self, one_time: bool) -> bool {
-        // A gifted payload falls directly, independently of a powered silo.
-        self.is_powered && !(one_time && self.kind == PowerKind::MultiMissile)
-    }
-}
-
 #[derive(Clone, Debug)]
 struct Charge {
     /// The mission house that owns the granting building.
@@ -105,6 +98,9 @@ struct Charge {
     paused: bool,
     /// Baseline `chargeTimerRunning`: action 129 restarts even while power-held.
     timer: bool,
+    /// The timer has never run. No weapon can start its first charge while the
+    /// house is short of power, not even one with `IsPowered=no`.
+    fresh: bool,
 }
 
 /// Result of a team requesting one of its own support powers.
@@ -219,6 +215,8 @@ pub(crate) struct Support {
     chrono_warp_idx: Option<usize>,
     /// Sorted distinct grants, reused across ticks in side and catalog order.
     sync_granted: Vec<Grant>,
+    /// See [`Self::newly_granted`].
+    granted: bool,
     /// General.AIMinorSuperReadyPercent (0..=1 millipercent as 0..=1000). Default 120.
     minor_super_ready_1000: u32,
     /// CombatDamage.IronCurtainDuration ticks for script fallback clocks.
@@ -598,6 +596,7 @@ impl Support {
             return;
         }
 
+        self.granted = false;
         self.sync_granted.clear();
         for shell in self.housings.values_mut() {
             shell.present = false;
@@ -719,12 +718,16 @@ impl Support {
             }
             let total = self.full_total(owner, idx);
             let key = (owner, idx);
-            let gift_ready = self.gifts.get(&key).copied().unwrap_or(false);
-            let is_powered = self.catalog[idx].requires_power(gift_ready);
+            let gift = self.gifts.get(&key).copied();
+            let gift_ready = gift == Some(true);
+            let is_powered = self.catalog[idx].is_powered;
             match self.owned.get_mut(&key) {
                 Some(charge) => {
                     charge.house = house;
-                    apply_power(charge, is_powered, side_powered);
+                    // The grid does not touch a weapon from a trigger or crate.
+                    if gift.is_none() {
+                        apply_power(charge, is_powered || charge.fresh, side_powered);
+                    }
                 }
                 None => {
                     self.grant_order += 1;
@@ -735,8 +738,12 @@ impl Support {
                         ready: gift_ready,
                         paused: false,
                         timer: true,
+                        fresh: true,
                     };
-                    apply_power(&mut charge, is_powered, side_powered);
+                    if gift.is_none() {
+                        self.granted = true;
+                        apply_power(&mut charge, true, side_powered);
+                    }
                     self.owned.insert(key, charge);
                 }
             }
@@ -766,6 +773,7 @@ impl Support {
             if !charge.timer {
                 continue;
             }
+            charge.fresh = false;
             if charge.remaining > 0 {
                 charge.remaining -= 1;
             }
@@ -932,6 +940,7 @@ impl Support {
             Some(charge) if one_time => {
                 charge.remaining = 0;
                 charge.ready = true;
+                charge.paused = false;
                 charge.timer = true;
             }
             Some(_) => {}
@@ -946,11 +955,17 @@ impl Support {
                         ready: one_time,
                         paused: false,
                         timer: true,
+                        fresh: true,
                     },
                 );
             }
         }
         true
+    }
+
+    /// The last ownership pass gave a house a weapon that it did not have.
+    pub(super) fn newly_granted(&self) -> bool {
+        self.granted
     }
 
     pub(super) fn chrono_preview(&self, key: &str, destination: bool) -> Option<(f32, u32)> {
@@ -1632,14 +1647,16 @@ fn lookup_type<'a, T>(
     grants.get(key)
 }
 
-fn apply_power(charge: &mut Charge, is_powered: bool, powered: bool) {
-    if is_powered && !powered {
-        charge.paused = true;
-        charge.timer = false;
-    } else {
+/// A sufficient grid ends any hold. A shortage only holds the weapons that
+/// need power, so the others keep the state that they already have.
+fn apply_power(charge: &mut Charge, needs_power: bool, powered: bool) {
+    if powered {
         // Resume only clears the hold; `tick` marks ready when remaining hits 0.
         charge.paused = false;
         charge.timer = true;
+    } else if needs_power {
+        charge.paused = true;
+        charge.timer = false;
     }
 }
 

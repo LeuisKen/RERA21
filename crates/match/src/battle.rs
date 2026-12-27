@@ -7060,17 +7060,10 @@ impl BattleSession {
             .bind_unit(battle, self.rules.as_ref(), &self.unit_meta, id);
     }
 
-    /// After economy/power refresh: sync ownership (no charge), then one charge/flight tick.
-    /// Uses `control_powered()` only — never clones the production catalog.
-    ///
-    /// Call site must stay after AI wound ingest (`tick_economy`) so support
-    /// splash settles once without contaminating the same-tick shared hit table.
-    fn drive_support(&mut self) {
+    /// Grants follow the living buildings. Every controller reports its own grid.
+    fn sync_support_owners(&mut self) {
         let powered = self.factory.control_powered();
-        let Some(battle) = self.battle.as_mut() else {
-            return;
-        };
-        let Some(rules) = self.rules.as_ref() else {
+        let (Some(battle), Some(_)) = (self.battle.as_ref(), self.rules.as_ref()) else {
             return;
         };
         let opponents = &self.opponents;
@@ -7084,11 +7077,39 @@ impl BattleSession {
                     .is_none_or(|o| o.grid_online())
             }
         });
+    }
+
+    /// After economy/power refresh: sync ownership (no charge), then one charge/flight tick.
+    /// Uses `control_powered()` only — never clones the production catalog.
+    ///
+    /// Call site must stay after AI wound ingest (`tick_economy`) so support
+    /// splash settles once without contaminating the same-tick shared hit table.
+    fn drive_support(&mut self) {
+        self.sync_support_owners();
+        // The power of a computer house can date from before the new building,
+        // and that building itself can cause the shortage that holds its weapon.
+        if self.support.newly_granted() {
+            if self.mission.is_some() {
+                self.sync_foreign_grid(true);
+            } else if let (Some(battle), Some(rules)) = (&self.battle, &self.rules) {
+                for opponent in &mut self.opponents {
+                    opponent.refresh(battle, rules, &self.unit_meta);
+                }
+            }
+            self.sync_support_owners();
+        }
+        let Some(battle) = self.battle.as_mut() else {
+            return;
+        };
+        let Some(rules) = self.rules.as_ref() else {
+            return;
+        };
         let mut live = LiveBattle::new(battle, rules, &mut self.unit_meta, &mut self.next_id);
         if let Some(mission) = &self.mission {
             for (side, house, level) in mission.houses.power_visits(live.battle.tick_count()) {
+                let target = mission.power_target(house);
                 self.support
-                    .fire_campaign_strategy(&mut live, mission, side, house, level);
+                    .fire_campaign_strategy(&mut live, side, house, target, level);
             }
         }
         self.support.tick(&mut live);
@@ -7108,17 +7129,7 @@ impl BattleSession {
             grid_changed = true;
         }
         if grid_changed {
-            let powered = self.factory.control_powered();
-            self.support.sync_grid(battle, &self.unit_meta, |side| {
-                if side == SIDE_PLAYER {
-                    powered
-                } else {
-                    self.opponents
-                        .iter()
-                        .find(|o| o.side() == side)
-                        .is_none_or(|o| o.grid_online())
-                }
-            });
+            self.sync_support_owners();
         }
     }
 
