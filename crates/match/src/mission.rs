@@ -5,7 +5,7 @@
 //! `Mission::{new,advance,drain_sight,status,register_owner,observe_population,
 //! observe_types,bind_arrival,detach_orders,tick_teams}`,
 //! `Arrival`, `SightEffect`, `MissionCue`, and `MissionStatus` are public.
-//! `configure_world` / `observe_world` / `observe_focus` / `bind_flashes` /
+//! `configure_world` / `observe_world` / `discover` / `observe_selection` / `bind_flashes` /
 //! `flash_until` are `pub(crate)` for the match battle loop.
 
 mod actions;
@@ -52,6 +52,7 @@ mod world;
 
 pub(crate) use construction::{BaseNode, BasePlan, UnitProdJob};
 pub(crate) use effects::WorldEffect;
+pub(crate) use world::{Glimpse, Survey};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem;
@@ -1131,7 +1132,7 @@ impl Mission {
     ) {
         self.world.configure(rule_sections, object_tags);
         self.losses.configure(rule_sections);
-        self.watch_house_discovery();
+        self.watch_discovery();
     }
 
     /// Refresh cell/object pulses from the live battle before `advance`.
@@ -1205,30 +1206,12 @@ impl Mission {
         out
     }
 
-    pub(crate) fn seed_discovery(&mut self, visible: impl Fn(i32, i32) -> bool) {
-        let player = self.basic_player_idx;
-        let owners = &self.owner_by_unit;
-        self.world.discover_objects(true, |id, x, y| {
-            player.is_some_and(|p| owners.get(&id) == Some(&p)) || visible(x, y)
-        });
-    }
-
-    pub(crate) fn observe_focus(
-        &mut self,
-        selected: &[u32],
-        visible: impl Fn(i32, i32) -> bool,
-        explored: impl Fn(i32, i32) -> bool,
-    ) {
-        self.world.discover_objects(false, |_, x, y| visible(x, y));
-        self.world.observe_selection_and_cells(selected, explored);
+    pub(crate) fn observe_selection(&mut self, selected: &[u32]) {
+        self.world.observe_selection(selected);
     }
 
     /// A scripted reveal can raise object discovery inside the current
     /// logic step. Do not run the mission clock or unrelated triggers again.
-    pub(crate) fn discover_revealed(&mut self, visible: impl Fn(i32, i32) -> bool) -> bool {
-        self.world.discover_objects(false, |_, x, y| visible(x, y))
-    }
-
     pub(crate) fn deliver_discovery(
         &mut self,
         tick: u32,

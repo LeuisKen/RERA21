@@ -86,7 +86,9 @@ use vision::{
 };
 
 use crate::clock::MatchClock;
-use crate::mission::{Arrival, Mission, MissionStatus, Sections as MissionSections, SightEffect};
+use crate::mission::{
+    Arrival, Mission, MissionStatus, Sections as MissionSections, SightEffect, Survey,
+};
 use crate::rules::{Rules, Techno};
 
 pub use factory::{Card, Current, Power, QueueView};
@@ -3837,10 +3839,9 @@ impl BattleSession {
         if let (Some(screen), Some(mission), Some(battle)) =
             (&self.screen_sight, &mut self.mission, &self.battle)
         {
-            mission.observe_house_sight(battle.units(), |i, u| {
-                unit_visible_at(u, i, self.vision.as_ref(), battle)
+            mission.discover(battle, Survey::Opening, |i, entered| {
+                screen.glimpse(battle, i, entered)
             });
-            mission.seed_discovery(|x, y| screen.discovers(battle, x, y));
             let sight = mission.drain_sight();
             self.apply_mission_sight(sight);
         }
@@ -4882,7 +4883,6 @@ impl BattleSession {
             return Vec::new();
         }
         {
-            let vision = self.vision.as_ref();
             let battle = self.battle.as_mut().expect("checked above");
             let mission = self.mission.as_mut().expect("checked above");
             let rules = self.rules.as_ref();
@@ -4944,17 +4944,12 @@ impl BattleSession {
                 focus_buf = ally_selected_on_field(battle, selected);
                 focus_buf.as_ref()
             };
-            mission
-                .observe_house_sight(battle.units(), |i, u| unit_visible_at(u, i, vision, battle));
-            mission.observe_focus(
-                focus,
-                |x, y| {
-                    self.screen_sight
-                        .as_ref()
-                        .is_some_and(|s| s.discovers(battle, x, y))
-                },
-                |x, y| vision.is_some_and(|v| v.is_explored(x, y)),
-            );
+            if let Some(screen) = &self.screen_sight {
+                mission.discover(battle, Survey::Step, |i, entered| {
+                    screen.glimpse(battle, i, entered)
+                });
+            }
+            mission.observe_selection(focus);
             mission.observe_types(
                 rules,
                 live_type_ids(battle.units().iter().chain(passengers()), unit_meta),
@@ -4968,6 +4963,9 @@ impl BattleSession {
         pass.advance(mission, &mut changes);
         let sight = mission.drain_sight();
         self.apply_map_view();
+        if changes.arrivals {
+            self.survey_objects(Survey::Placed);
+        }
         self.finish_mission_actions(changes);
         // After advance + spawn: run team scripts once; stop once the campaign ended.
         if !self.campaign_ended() {
@@ -5027,12 +5025,11 @@ impl BattleSession {
             };
             let reveals = !matches!(effect, SightEffect::Hide { .. } | SightEffect::Reset);
             apply_sight_effects(vision, Some(screen), battle, [effect]);
-            if reveals {
-                mission.observe_house_sight(battle.units(), |i, u| {
-                    unit_visible_at(u, i, Some(vision), battle)
-                });
-            }
-            if reveals && mission.discover_revealed(|x, y| screen.discovers(battle, x, y)) {
+            if reveals
+                && mission.discover(battle, Survey::Reveal, |i, entered| {
+                    screen.glimpse(battle, i, entered)
+                })
+            {
                 let (mut pass, mission) = self.mission_pass();
                 if pass.discover(mission, &mut changes) {
                     fired = true;
@@ -6449,6 +6446,28 @@ impl BattleSession {
         }
     }
 
+    /// Open the whole map for the local player without discovering anything.
+    fn feed_whole_map(&mut self) {
+        self.survey_objects(Survey::BeforeFeed);
+        if let Some(vision) = self.vision.as_mut() {
+            vision.apply_effect(SightEffect::RevealAll);
+            if let Some(screen) = &mut self.screen_sight {
+                screen.plane.apply_effect(SightEffect::RevealAll);
+            }
+        }
+        self.survey_objects(Survey::Feed);
+    }
+
+    fn survey_objects(&mut self, survey: Survey) {
+        if let (Some(screen), Some(battle), Some(mission)) =
+            (&self.screen_sight, &self.battle, &mut self.mission)
+        {
+            mission.discover(battle, survey, |i, entered| {
+                screen.glimpse(battle, i, entered)
+            });
+        }
+    }
+
     fn apply_extern_pending(&mut self, pending: ExternPending) {
         for (x, y, type_key) in pending.places {
             let type_id = self
@@ -6490,14 +6509,8 @@ impl BattleSession {
             let tick = self.battle.as_ref().map(|b| b.tick_count()).unwrap_or(0);
             self.feedback.record_ping(tick, x, y);
         }
-        if let Some(enable) = pending.test_full_map
-            && enable
-            && let Some(vision) = self.vision.as_mut()
-        {
-            vision.apply_effect(SightEffect::RevealAll);
-            if let Some(screen) = &mut self.screen_sight {
-                screen.plane.apply_effect(SightEffect::RevealAll);
-            }
+        if pending.test_full_map == Some(true) {
+            self.feed_whole_map();
         }
         let _ = pending.debug;
         let _ = pending.race;
@@ -6725,11 +6738,8 @@ impl BattleSession {
         // Vision by picker side: bank layer + local player DTO when side 0.
         for &side in &reveal_sides {
             let touch_player = self.bindings.apply_side_sight(side, true);
-            if touch_player && let Some(vision) = self.vision.as_mut() {
-                vision.apply_effect(SightEffect::RevealAll);
-                if let Some(screen) = &mut self.screen_sight {
-                    screen.plane.apply_effect(SightEffect::RevealAll);
-                }
+            if touch_player {
+                self.feed_whole_map();
             }
         }
         for &side in &reset_sides {

@@ -781,83 +781,216 @@ fn carried_passenger_does_not_enter_cell_tags() {
     );
 }
 
-#[test]
-fn discover_uses_object_tile_or_cell_tag_without_map_scan() {
-    let (secs, ids) = map_enter();
-    let mut world = WorldEvents::new(&secs, &ids);
-    let mut tags = BTreeMap::new();
-    tags.insert("1".into(), "tagA".into());
-    world.configure(None, &tags);
-    let owners: HashMap<u32, usize> = [(1, 0)].into_iter().collect();
-    let b = battle(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 3, 3)]);
-    world.observe(&b, |_| Some(("E1", false)), &owners);
+/// Blue is the player. `seen` waits for event 4 of the tag, `house` for event 5 of Red.
+fn scouting(tagged: &[u32]) -> Mission {
+    let mut m = Mission::new(&sections(&[
+        ("Basic", &[("Player", "Blue")]),
+        ("Houses", &[("0", "Blue"), ("1", "Red")]),
+        ("Blue", &[("Country", "Blue")]),
+        ("Red", &[("Country", "Red")]),
+        ("Tags", &[("obj", "2,Seen,seen"), ("map", "0,House,house")]),
+        (
+            "Triggers",
+            &[
+                ("seen", "Red,<none>,Seen,0,1,1,1,0"),
+                ("house", "Red,<none>,House,0,1,1,1,0"),
+            ],
+        ),
+        ("Events", &[("seen", "1,4,0,0"), ("house", "1,5,0,1")]),
+        ("CellTags", &[("5005", "obj")]),
+    ]));
+    let tags = tagged.iter().map(|id| (id.to_string(), "obj".into()));
+    m.configure_world(None, &tags.collect());
+    m
+}
 
-    // No shroud / unexplored: must not false-discover.
-    world.observe_focus(&[], |_x, _y| false);
-    assert!(!world.matches(0, 4, -1, None));
-    world.clear();
+fn found(m: &Mission) -> Vec<TargetId> {
+    m.world.discovered.get("OBJ").cloned().unwrap_or_default()
+}
 
-    world.observe_focus(&[], |x, y| x == 3 && y == 3);
-    assert!(
-        world.matches(0, 4, -1, None),
-        "object logical cell explored"
-    );
-    world.clear();
+/// Objects left of `edge` are visible.
+fn left_of(b: &Battle, edge: i32) -> impl Fn(usize, bool) -> Glimpse + '_ {
+    move |i, _| {
+        if b.units()[i].x < edge {
+            Glimpse::Reported
+        } else {
+            Glimpse::Hidden
+        }
+    }
+}
 
-    // CellTag 5005 → (5,5); object elsewhere unexplored.
-    let b = battle(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1)]);
-    world.observe(&b, |_| Some(("E1", false)), &owners);
-    world.observe_focus(&[], |x, y| x == 5 && y == 5);
-    assert!(world.matches(0, 4, -1, None), "CellTag cell explored");
-    assert!(!world.matches(3, 4, -1, None), "orphan trigger has no tag");
+fn step(m: &mut Mission, b: &Battle, edge: i32) {
+    m.world.clear();
+    m.observe_world(b, |_| None);
+    m.discover(b, Survey::Step, left_of(b, edge));
 }
 
 #[test]
-fn initial_knowledge_is_silent_and_reshrouding_does_not_rediscover() {
-    let (secs, ids) = map_enter();
-    let mut world = WorldEvents::new(&secs, &ids);
-    let tags = BTreeMap::from([("1".into(), "tagA".into()), ("2".into(), "tagA".into())]);
-    world.configure(None, &tags);
-    let owners = HashMap::from([(1, 1), (2, 1)]);
+fn an_object_reports_once_and_the_opening_is_silent() {
+    let mut m = scouting(&[1, 2]);
     let b = battle(vec![
-        unit(1, SIDE_ENEMY, KIND_INFANTRY, 2, 2),
-        unit(2, SIDE_ENEMY, KIND_INFANTRY, 3, 3),
+        unit(1, SIDE_ENEMY, KIND_TANK, 2, 2),
+        unit(2, SIDE_ENEMY, KIND_TANK, 3, 3),
+        unit(3, SIDE_ENEMY, KIND_TANK, 5, 5),
     ]);
-    world.observe(&b, |_| Some(("E1", false)), &owners);
-    assert!(!world.discover_objects(true, |_, x, _| x == 2));
-    world.observe_focus(&[], |x, _| x == 2);
-    assert!(!world.matches(0, 4, -1, None));
-    world.observe_focus(&[], |x, _| x == 3);
-    assert!(world.matches(0, 4, -1, None));
-    world.clear();
-    world.observe_focus(&[], |_, _| false);
-    world.observe_focus(&[], |x, _| x <= 3);
-    assert!(!world.matches(0, 4, -1, None));
+    m.register_owner(1, "Red");
+    m.observe_world(&b, |_| None);
+    assert!(!m.discover(&b, Survey::Opening, left_of(&b, 3)));
+    assert!(!m.awaits_house());
+    step(&mut m, &b, 3);
+    assert!(found(&m).is_empty());
+    assert!(m.discover(&b, Survey::Reveal, left_of(&b, 9)));
+    assert!(
+        found(&m) == [TargetId::Unit(2)],
+        "the cell tag never reports"
+    );
+    for edge in [0, 9] {
+        step(&mut m, &b, edge);
+        assert!(found(&m).is_empty());
+    }
 }
 
 #[test]
-fn discover_once_all_consume_debits_units_and_cells() {
+fn a_feed_makes_visible_objects_known_without_any_event() {
+    let mut m = scouting(&[1, 2, 3]);
+    let at = |x| {
+        battle(vec![
+            unit(1, SIDE_ENEMY, KIND_TANK, 2, 2),
+            unit(2, SIDE_ENEMY, KIND_TANK, x, 3),
+            unit(3, SIDE_ENEMY, KIND_TANK, 15, 3),
+        ])
+    };
+    for id in 1..=3 {
+        m.register_owner(id, "Red");
+    }
+    step(&mut m, &at(4), 0);
+    assert!(!m.discover(&at(4), Survey::Feed, left_of(&at(4), 9)));
+    for x in [4, 5] {
+        step(&mut m, &at(x), 9);
+        assert!(found(&m).is_empty());
+    }
+    assert!(m.awaits_house());
+    // The third tank stood outside the feed.
+    step(&mut m, &at(5), 20);
+    assert!(found(&m) == [TargetId::Unit(3)]);
+    assert!(!m.awaits_house());
+}
+
+#[test]
+fn a_survey_before_a_feed_reports_in_the_same_step() {
+    let mut m = scouting(&[1, 2]);
+    let at = |x| {
+        battle(vec![
+            unit(1, SIDE_ENEMY, KIND_TANK, x, 2),
+            unit(2, SIDE_ENEMY, KIND_TANK, 15, 3),
+        ])
+    };
+    step(&mut m, &at(6), 5);
+    // The first tank drives into sight. Then the whole map opens.
+    let b = at(4);
+    m.discover(&b, Survey::BeforeFeed, left_of(&b, 5));
+    m.discover(&b, Survey::Feed, left_of(&b, 20));
+    for reports in [&[TargetId::Unit(1)][..], &[]] {
+        step(&mut m, &b, 20);
+        assert!(found(&m) == reports);
+    }
+}
+
+#[test]
+fn an_arrival_in_sight_shows_its_house_but_not_its_tag() {
+    let mut m = scouting(&[1, 2, 3]);
+    for id in 1..=3 {
+        m.register_owner(id, "Red");
+    }
+    step(&mut m, &battle(vec![]), 9);
+    // A trigger places one tank in the dark and one in sight.
+    let b = battle(vec![
+        unit(1, SIDE_ENEMY, KIND_TANK, 12, 2),
+        unit(2, SIDE_ENEMY, KIND_TANK, 4, 3),
+    ]);
+    assert!(!m.discover(&b, Survey::Placed, left_of(&b, 9)));
+    assert!(!m.awaits_house());
+    // The map opens in the same step or in the next one.
+    step(&mut m, &b, 20);
+    assert!(found(&m) == [TargetId::Unit(1)]);
+    // A tank that leaves a factory in sight.
+    let b = battle(vec![unit(3, SIDE_ENEMY, KIND_TANK, 4, 4)]);
+    step(&mut m, &b, 20);
+    assert!(found(&m).is_empty());
+}
+
+#[test]
+fn a_tank_that_enters_a_visible_cell_reports() {
+    let mut m = scouting(&[1]);
+    m.register_owner(1, "Red");
+    let at = |x| battle(vec![unit(1, SIDE_ENEMY, KIND_TANK, x, 2)]);
+    step(&mut m, &at(9), 0);
+    let entering = |_: usize, entered: bool| {
+        if entered {
+            Glimpse::Reported
+        } else {
+            Glimpse::Hidden
+        }
+    };
+    for (x, reports) in [(9, false), (8, true)] {
+        m.world.clear();
+        m.observe_world(&at(x), |_| None);
+        assert_eq!(m.discover(&at(x), Survey::Step, entering), reports);
+    }
+}
+
+#[test]
+fn a_foreign_passenger_becomes_unknown_again() {
+    let mut m = scouting(&[2]);
+    m.register_owner(2, "Red");
+    let mut b = battle(vec![
+        unit(2, SIDE_PLAYER, KIND_INFANTRY, 2, 2),
+        unit(3, SIDE_PLAYER, KIND_TANK, 3, 3),
+    ]);
+    b.set_campaign(true);
+    step(&mut m, &b, 0);
+    step(&mut m, &b, 9);
+    assert!(found(&m) == [TargetId::Unit(2)]);
+    assert!(b.board(&[(2, 1)], 3, 4, 1));
+    step(&mut m, &b, 9);
+    assert!(b.unload(3));
+    step(&mut m, &b, 0);
+    step(&mut m, &b, 9);
+    assert!(found(&m) == [TargetId::Unit(2)]);
+}
+
+#[test]
+fn a_sourced_kill_reports_a_known_object() {
+    let mut m = scouting(&[1, 2]);
+    let mut b = battle(vec![
+        unit(1, SIDE_ENEMY, KIND_TANK, 2, 2),
+        unit(2, SIDE_ENEMY, KIND_TANK, 3, 3),
+    ]);
+    b.set_campaign(true);
+    step(&mut m, &b, 0);
+    step(&mut m, &b, 9);
+    b.record_campaign_event(CampaignEvent::Destroyed { id: 1, attacker: 7 });
+    b.record_campaign_event(CampaignEvent::Destroyed { id: 2, attacker: 0 });
+    step(&mut m, &b, 9);
+    assert!(found(&m) == [TargetId::Unit(1)]);
+}
+
+#[test]
+fn discover_once_all_waits_for_every_object() {
     let secs = sections(&[
         ("Tags", &[("shared", "1,Disc,trig")]),
         ("Triggers", &[("trig", "Greece,<none>,Disc,0,1,1,1,0")]),
-        ("CellTags", &[("5005", "shared")]),
     ]);
-    let ids = by_id(&[("trig", 0)]);
-    let mut world = WorldEvents::new(&secs, &ids);
-    let mut tags = BTreeMap::new();
-    tags.insert("7".into(), "shared".into());
+    let mut world = WorldEvents::new(&secs, &by_id(&[("trig", 0)]));
+    let tags = BTreeMap::from([("7".into(), "shared".into()), ("8".into(), "shared".into())]);
     world.configure(None, &tags);
-    let owners: HashMap<u32, usize> = [(7, 0)].into_iter().collect();
-    let b = battle(vec![unit(7, SIDE_ENEMY, KIND_INFANTRY, 2, 2)]);
-    world.observe(&b, |_| Some(("E1", false)), &owners);
-    world.observe_focus(&[], |x, y| (x == 2 && y == 2) || (x == 5 && y == 5));
-    assert!(world.matches(0, 4, -1, None));
-    assert!(
-        world.consume(0, &[ev(4)]),
-        "OnceAll unit+cell both discovered"
-    );
-    world.clear();
-    assert!(!world.matches(0, 4, -1, None));
+    for (id, done) in [(7, false), (8, true)] {
+        world.report(id);
+        assert!(world.matches(0, 4, -1, None));
+        assert_eq!(world.consume(0, &[ev(4)]), done);
+        world.clear();
+        assert!(!world.matches(0, 4, -1, None));
+    }
 }
 
 #[test]
@@ -881,7 +1014,7 @@ fn selected_requires_on_field_tagged_unit() {
     ]);
     b.set_campaign(true);
     world.observe(&b, |_| Some(("E1", false)), &owners);
-    world.observe_focus(&[1], |_, _| false);
+    world.observe_selection(&[1]);
     assert!(world.matches(0, 33, -1, None));
     world.clear();
 
@@ -889,13 +1022,13 @@ fn selected_requires_on_field_tagged_unit() {
     assert!(b.board(&[(2, 1)], 3, 4, 1));
     assert!(b.is_carried(2));
     world.observe(&b, |_| Some(("E1", false)), &owners);
-    world.observe_focus(&[2], |_, _| false);
+    world.observe_selection(&[2]);
     assert!(
         !world.matches(0, 33, -1, None),
         "passenger selection must not match"
     );
     // Selecting the on-field tagged unit still works.
-    world.observe_focus(&[1], |_, _| false);
+    world.observe_selection(&[1]);
     assert!(world.matches(0, 33, -1, None));
     world.clear();
     assert!(!world.matches(0, 33, -1, None));
@@ -919,13 +1052,13 @@ fn selected_once_all_consume_debits_units() {
         unit(11, SIDE_PLAYER, KIND_INFANTRY, 2, 2),
     ]);
     world.observe(&b, |_| Some(("E1", false)), &owners);
-    world.observe_focus(&[10], |_, _| false);
+    world.observe_selection(&[10]);
     assert!(world.matches(0, 33, -1, None));
     assert!(!world.consume(0, &[ev(33)]), "one unit still remaining");
     world.clear();
 
     world.observe(&b, |_| Some(("E1", false)), &owners);
-    world.observe_focus(&[11], |_, _| false);
+    world.observe_selection(&[11]);
     assert!(world.consume(0, &[ev(33)]));
 }
 

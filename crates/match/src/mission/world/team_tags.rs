@@ -198,9 +198,6 @@ impl WorldEvents {
                 set.remove(&TargetId::Unit(id));
             }
         }
-        if let Err(pos) = self.unseen.binary_search(&id) {
-            self.unseen.insert(pos, id);
-        }
         for &slot in &instance.slots {
             if self.binds[slot]
                 .as_ref()
@@ -246,9 +243,6 @@ impl Mission {
         for id in retiring.drain(..) {
             if tags.release(id) {
                 self.world.object_tags.remove(&id);
-                if let Ok(pos) = self.world.unseen.binary_search(&id) {
-                    self.world.unseen.remove(pos);
-                }
             }
         }
         tags.retiring = retiring;

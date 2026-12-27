@@ -6,6 +6,7 @@
 //! `repeat` / `clear`; no snapshot output.
 
 mod conditions;
+mod discovery;
 mod health;
 mod team_tags;
 
@@ -15,6 +16,8 @@ use std::mem;
 use rera21_sim::battle::{Battle, CampaignEvent, KIND_BASE, KIND_INFANTRY, KIND_TANK};
 
 use super::{Mission, RepeatMode, Sections, TriggerEvent};
+
+pub(crate) use discovery::{Glimpse, Survey};
 
 use conditions::{BridgeState, DeliveredEntries, is_immediate_entry_set, push_unique};
 
@@ -136,8 +139,7 @@ pub(super) struct WorldEvents {
     team_tags: team_tags::TeamTags,
     /// Unit id → static tag name or per-team pulse key.
     object_tags: HashMap<u32, String>,
-    /// Registered objects still unknown to the player, in stable id order.
-    unseen: Vec<u32>,
+    discovery: discovery::Discovery,
     /// Building type name (normalized) → 0-based first-occurrence index.
     building_index: HashMap<String, usize>,
     /// VehicleTypes occurrence ordinal (event 20).
@@ -192,7 +194,7 @@ pub(super) struct WorldEvents {
     health_combat: [HashMap<String, Vec<u32>>; 3],
     /// Any health-band pulses: 0=100% (41), 1=50% (42), 2=25% (43).
     health_any: [HashMap<String, Vec<u32>>; 3],
-    /// Tag → discovered CellTag cells / on-field object units (event 4).
+    /// Tag → discovered on-field objects (event 4). A cell tag never gets this event.
     discovered: HashMap<String, Vec<TargetId>>,
     /// Tag → selected on-field object units (event 33).
     selected: HashMap<String, Vec<u32>>,
@@ -323,7 +325,7 @@ impl WorldEvents {
             line_watch,
             team_tags: team_tags::TeamTags::default(),
             object_tags: HashMap::new(),
-            unseen: Vec::new(),
+            discovery: discovery::Discovery::default(),
             building_index: HashMap::new(),
             vehicle_index: HashMap::new(),
             infantry_index: HashMap::new(),
@@ -412,9 +414,6 @@ impl WorldEvents {
             }
             self.object_tags.insert(id, tag);
         }
-        self.unseen.clear();
-        self.unseen.extend(self.object_tags.keys().copied());
-        self.unseen.sort_unstable();
         for (idx, bind) in self.binds.iter().enumerate() {
             let Some(bind) = bind else {
                 continue;
@@ -726,6 +725,9 @@ impl WorldEvents {
                         });
                 }
                 CampaignEvent::Destroyed { id, attacker } => {
+                    if attacker != 0 {
+                        self.report(id);
+                    }
                     let Some(tag) = self.object_tags.get(&id) else {
                         continue;
                     };
@@ -811,47 +813,11 @@ impl WorldEvents {
         self.bridge.observe(pieces);
     }
 
-    /// A tagged object can enter the player's knowledge only once. An
-    /// off-field passenger has no tile until it disembarks.
-    pub(super) fn discover_objects(
-        &mut self,
-        opening: bool,
-        known: impl Fn(u32, i32, i32) -> bool,
-    ) -> bool {
-        self.discovered.clear();
-        self.unseen.retain(|&id| {
-            let Some(&(x, y)) = self.prev_pos.get(&id) else {
-                return true;
-            };
-            if !self.prev_alive.contains(&id) || !known(id, x, y) {
-                return true;
-            }
-            if !opening {
-                self.discovered
-                    .entry(self.object_tags[&id].clone())
-                    .or_default()
-                    .push(TargetId::Unit(id));
-            }
-            false
-        });
-        !self.discovered.is_empty()
-    }
-
     pub(super) fn clear_discovery(&mut self) {
         self.discovered.clear();
     }
 
-    #[cfg(test)]
-    fn observe_focus(&mut self, selected: &[u32], explored: impl Fn(i32, i32) -> bool) {
-        self.discover_objects(false, |_, x, y| explored(x, y));
-        self.observe_selection_and_cells(selected, explored);
-    }
-
-    pub(super) fn observe_selection_and_cells(
-        &mut self,
-        selected: &[u32],
-        explored: impl Fn(i32, i32) -> bool,
-    ) {
+    pub(super) fn observe_selection(&mut self, selected: &[u32]) {
         self.selected.clear();
         self.next_alive.clear();
         for &id in selected {
@@ -861,18 +827,6 @@ impl WorldEvents {
                 && self.next_alive.insert(id)
             {
                 self.selected.entry(tag.clone()).or_default().push(id);
-            }
-        }
-
-        for (&cell, tag) in &self.cell_to_tag {
-            let Some((x, y)) = cell_xy(cell) else {
-                continue;
-            };
-            if explored(x, y) {
-                self.discovered
-                    .entry(tag.clone())
-                    .or_default()
-                    .push(TargetId::Cell(cell));
             }
         }
     }

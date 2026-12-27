@@ -37,8 +37,11 @@ impl Mission {
     }
 
     /// Resolve country ordinals once, after the scenario has appended its countries.
-    pub(super) fn watch_house_discovery(&mut self) {
+    pub(super) fn watch_discovery(&mut self) {
         for ev in self.triggers.iter().flat_map(|t| &t.events) {
+            if ev.kind == 4 {
+                self.world.watch_discovery();
+            }
             if ev.kind != 5 {
                 continue;
             }
@@ -60,30 +63,18 @@ impl Mission {
         }
     }
 
-    /// Unlike event 4, the visible object needs no tag. Keep a discovered
-    /// house known across reshrouding and the loss of its last visible object.
-    pub(crate) fn observe_house_sight(
-        &mut self,
-        units: &[super::Unit],
-        visible: impl Fn(usize, &super::Unit) -> bool,
-    ) {
-        if self.conds.pending_houses == 0 {
-            return;
-        }
-        for (i, unit) in units.iter().enumerate() {
-            if unit.hp <= 0 {
-                continue;
-            }
-            let Some(&slot) = self.owner_by_unit.get(&unit.id) else {
-                continue;
-            };
-            if self.conds.house_discovered.get(slot) == Some(&Some(false)) && visible(i, unit) {
-                self.conds.house_discovered[slot] = Some(true);
-                self.conds.pending_houses -= 1;
-                if self.conds.pending_houses == 0 {
-                    break;
-                }
-            }
+    pub(super) fn awaits_house(&self) -> bool {
+        self.conds.pending_houses != 0
+    }
+
+    /// Keep a discovered house known across reshrouding and the loss of its
+    /// last visible object.
+    pub(super) fn discover_house(&mut self, slot: usize) {
+        if let Some(seen) = self.conds.house_discovered.get_mut(slot)
+            && *seen == Some(false)
+        {
+            *seen = Some(true);
+            self.conds.pending_houses -= 1;
         }
     }
 
