@@ -1955,7 +1955,8 @@ fn script_deploy_enemy_own_scales_hp_and_footprint() {
     let mut factory = Factory::new(0);
     factory.refresh(&b, &rules, &meta);
 
-    let mut deploy = ScriptDeploy::new(&rules, &mut factory, &mut meta);
+    let mut bindings = SessionBindings::default();
+    let mut deploy = ScriptDeploy::new(&rules, &mut factory, &mut meta, &mut bindings);
     assert_eq!(deploy.attempt(&mut b, 1, 2), Some(true));
     let yard = b.units().iter().find(|u| u.id == 2).unwrap();
     assert_eq!(
@@ -1976,7 +1977,8 @@ fn script_deploy_none_for_wrong_owner_and_missing_rule() {
     let rules = buildup_rules();
     let (mut b, mut meta, mut factory) = player_mcv_battle(&rules);
     {
-        let mut deploy = ScriptDeploy::new(&rules, &mut factory, &mut meta);
+        let mut bindings = SessionBindings::default();
+        let mut deploy = ScriptDeploy::new(&rules, &mut factory, &mut meta, &mut bindings);
         // Enemy side cannot operate the player AMCV.
         assert_eq!(deploy.attempt(&mut b, 1, 1), None);
         // HTK has no DeploysInto pair.
@@ -2024,7 +2026,8 @@ fn script_deploy_none_for_wrong_owner_and_missing_rule() {
             sight: Some(6),
         },
     );
-    let mut deploy = ScriptDeploy::new(&rules, &mut factory, &mut meta);
+    let mut bindings = SessionBindings::default();
+    let mut deploy = ScriptDeploy::new(&rules, &mut factory, &mut meta, &mut bindings);
     assert_eq!(deploy.attempt(&mut b, 1, 2), None);
     assert_eq!(
         meta.get(&2).and_then(|m| m.type_id.as_deref()),
@@ -2081,7 +2084,8 @@ fn script_deploy_refuse_atomic_then_retry_succeeds() {
     let before_units = b.units().to_vec();
     let before_meta = meta_snap(&meta, 2);
     {
-        let mut deploy = ScriptDeploy::new(&rules, &mut factory, &mut meta);
+        let mut bindings = SessionBindings::default();
+        let mut deploy = ScriptDeploy::new(&rules, &mut factory, &mut meta, &mut bindings);
         assert_eq!(deploy.attempt(&mut b, 1, 2), Some(false));
     }
     assert_eq!(b.units(), before_units.as_slice());
@@ -2092,7 +2096,8 @@ fn script_deploy_refuse_atomic_then_retry_succeeds() {
     // Same roster on an open map — retry succeeds.
     let mut b = Battle::new(12, 12, units, vec![false; 144]);
     {
-        let mut deploy = ScriptDeploy::new(&rules, &mut factory, &mut meta);
+        let mut bindings = SessionBindings::default();
+        let mut deploy = ScriptDeploy::new(&rules, &mut factory, &mut meta, &mut bindings);
         assert_eq!(deploy.attempt(&mut b, 1, 2), Some(true));
     }
     let yard = b.units().iter().find(|u| u.id == 2).unwrap();
@@ -2112,7 +2117,8 @@ fn script_deploy_refuse_atomic_then_retry_succeeds() {
 fn script_deploy_player_own_matches_try_deploy_outcome() {
     let rules = buildup_rules();
     let (mut b, mut meta, mut factory) = player_mcv_battle(&rules);
-    let mut deploy = ScriptDeploy::new(&rules, &mut factory, &mut meta);
+    let mut bindings = SessionBindings::default();
+    let mut deploy = ScriptDeploy::new(&rules, &mut factory, &mut meta, &mut bindings);
     assert_eq!(deploy.attempt(&mut b, SIDE_PLAYER, 1), Some(true));
     let yard = b.units().iter().find(|u| u.id == 1).unwrap();
     assert_eq!(
@@ -2125,4 +2131,70 @@ fn script_deploy_player_own_matches_try_deploy_outcome() {
         Some((Some("GACNST".into()), Some(1000), Some(8)))
     );
     assert_eq!(b.buildup(1), Some((0, 54)));
+}
+
+#[test]
+fn truck_scripts_retype_team_vehicles_in_place_then_continue_moving() {
+    for (action, expected, max_hp, sight) in
+        [("45,0", "TRUCKB", 400, 7), ("44,0", "TRUCKA", 200, 5)]
+    {
+        let mut session = BattleSession::new();
+        let request = json!({
+            "op": "start", "campaign": true, "profileId": "yuri",
+            "width": 20, "height": 16, "blocked": [],
+            "rules": {
+                "VehicleTypes": [["0","TRUCKA"], ["1","TRUCKB"], ["2","Decoy"]],
+                "TRUCKA": [["Strength","200"], ["Sight","5"], ["Speed","4"], ["Crewed","yes"]],
+                "TRUCKB": [["Strength","400"], ["Sight","7"], ["Speed","4"], ["Crewed","no"]],
+                "Decoy": [["Image","TRUCKA"], ["Strength","150"], ["Speed","4"]]
+            },
+            "types": {"1":"TRUCKA", "2":"TRUCKB", "3":"Decoy", "4":"TRUCKA"},
+            "owners": {"1":"Convoy","2":"Convoy","3":"Convoy","4":"Rivals"},
+            "units": [
+                {"id":1,"side":0,"kind":1,"x":3,"y":4,"hp":120},
+                {"id":2,"side":0,"kind":1,"x":3,"y":5,"hp":110},
+                {"id":3,"side":0,"kind":1,"x":3,"y":6,"hp":140},
+                {"id":4,"side":1,"kind":1,"x":18,"y":14,"hp":150}
+            ],
+            "scenario": {
+                "Basic":[["Player","Convoy"]],
+                "Houses":[["0","Convoy"],["1","Rivals"]],
+                "Convoy":[["Country","Americans"],["Allies","Convoy"]],
+                "Rivals":[["Country","Russians"],["Allies","Rivals"]],
+                "Waypoints":[["1","5014"]],
+                "ScriptTypes":[["0","Route"]],
+                "Route":[["0",action],["1",action],["2","3,1"]],
+                "TaskForces":[["0","Fleet"]],
+                "Fleet":[["0","1,TRUCKA"],["1","1,TRUCKB"],["2","1,Decoy"]],
+                "TeamTypes":[["0","Team"]],
+                "Team":[["House","Convoy"],["TaskForce","Fleet"],["Script","Route"],["Full","yes"]],
+                "Tags":[["Tag","0,Dispatch,Start"]],
+                "Triggers":[["Start","Convoy,<none>,Dispatch,0,1,1,1,0"]],
+                "Events":[["Start","1,8,0,0"]],
+                "Actions":[["Start","1,4,1,Team,0,0,0,0,A"]]
+            }
+        });
+        let start = handle(&mut session, &request);
+        let BattleResponse::State { units: initial, .. } = start else {
+            panic!("expected convoy, got {start:?}");
+        };
+        let BattleResponse::State { units, .. } = session.step(2, &[]) else {
+            panic!("expected team dispatch");
+        };
+        for id in [1, 2] {
+            let hp = initial.iter().find(|u| u.id == id).unwrap().hp;
+            let truck = units.iter().find(|u| u.id == id).unwrap();
+            assert_eq!(truck.type_id.as_deref(), Some(expected));
+            assert_eq!((truck.max_hp, truck.sight), (Some(max_hp), Some(sight)));
+            assert_eq!((truck.side, truck.kind, truck.hp, truck.x), (0, 1, hp, 3));
+        }
+        for (id, name) in [(3, "Decoy"), (4, "TRUCKA")] {
+            assert_eq!(session.unit_meta[&id].type_id.as_deref(), Some(name));
+        }
+        assert!(session.advance_saved(80, &[]));
+        let moved = session.battle.as_ref().unwrap().units();
+        for id in 1..=3 {
+            assert!(moved.iter().any(|u| u.id == id && u.x > 3), "{moved:?}");
+        }
+    }
 }

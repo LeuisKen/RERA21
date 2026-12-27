@@ -3627,7 +3627,12 @@ impl BattleSession {
             if prepared.winner().is_none() {
                 match rules.as_ref() {
                     Some(rules_ref) => {
-                        let deploy = ScriptDeploy::new(rules_ref, &mut factory, &mut unit_meta);
+                        let deploy = ScriptDeploy::new(
+                            rules_ref,
+                            &mut factory,
+                            &mut unit_meta,
+                            &mut session_bindings,
+                        );
                         mission.tick_teams_with_deploy(&mut prepared, Some(deploy));
                     }
                     None => mission.tick_teams_with_deploy(&mut prepared, None),
@@ -4910,7 +4915,12 @@ impl BattleSession {
                 self.mission.as_mut(),
                 self.rules.as_ref(),
             ) {
-                let deploy = ScriptDeploy::new(rules, &mut self.factory, &mut self.unit_meta);
+                let deploy = ScriptDeploy::new(
+                    rules,
+                    &mut self.factory,
+                    &mut self.unit_meta,
+                    &mut self.bindings,
+                );
                 // Live Support so IronCurtain / ChronoSphere use real charges.
                 mission.tick_teams_with_support(battle, Some(deploy), Some(&mut self.support));
             } else if let (Some(battle), Some(mission)) =
