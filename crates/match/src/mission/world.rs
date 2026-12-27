@@ -621,9 +621,10 @@ impl WorldEvents {
         // Mission fires immediate EnteredBy before evaluating linked 29 / 48.
         // Indices belong to this exact event window. Suppress only the
         // matching notifications, never other deaths of the same frame.
-        let mut silent = self.silent_losses.iter().copied().peekable();
+        let mut silent = 0;
         for (index, event) in battle.campaign_events().iter().enumerate() {
-            if silent.next_if_eq(&index).is_some() {
+            if self.silent_losses.get(silent) == Some(&index) {
+                silent += 1;
                 continue;
             }
             match *event {
