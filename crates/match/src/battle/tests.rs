@@ -11900,3 +11900,36 @@ fn scripted_engineer_updates_campaign_owner_before_house_actions() {
         assert!(!m.owns(3, "Home"));
     }
 }
+
+#[test]
+fn campaign_uniform_respects_the_current_controller_on_a_shared_side() {
+    use rera21_sim::battle::DisguiseKind;
+    let mut req = start_body();
+    req["rules"] = rules_sections();
+    req["rules"]["InfantryTypes"] = json!([["0", "E1"], ["1", "Scout"]]);
+    req["rules"]["Scout"] = json!([
+        ["Strength", "100"],
+        ["Speed", "4"],
+        ["CanDisguise", "yes"],
+        ["Primary", "none"]
+    ]);
+    req["campaign"] = json!(true);
+    req["units"][0]["side"] = json!(2);
+    req["types"] = json!({"1":"Scout", "2":"HTK", "3":"GACNST"});
+    let mut s = BattleSession::new();
+    let result = handle(&mut s, &req);
+    assert!(matches!(result, BattleResponse::State { .. }), "{result:?}");
+    let uniform = s.rules.as_ref().unwrap().get("E1").unwrap().index + 1;
+    let b = s.battle.as_mut().unwrap();
+    b.configure_mission_houses(Some(1), []);
+    b.assign_mission_house(1, 7);
+    assert!(b.abilities_disguise_as(1, DisguiseKind::Infantry, uniform));
+    assert_eq!(s.infantry_uniform(1, 2).unwrap().type_id, "E1");
+    s.battle
+        .as_mut()
+        .unwrap()
+        .set_mission_controlled_houses([7]);
+    assert_eq!(s.infantry_uniform(1, 2).unwrap().type_id, "Scout");
+    s.battle.as_mut().unwrap().assign_mission_house(1, 8);
+    assert_eq!(s.infantry_uniform(1, 2).unwrap().type_id, "E1");
+}

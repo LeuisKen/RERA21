@@ -62,7 +62,7 @@ impl BattleSession {
         let rules = self.rules.as_ref()?;
         let key = u16::try_from(mask.as_type).ok()?.checked_sub(1)?;
         let borrowed = &rules.get_by_index(key)?.id;
-        let (wear, opacity) = if side == SIDE_PLAYER {
+        let (wear, opacity) = if battle.player_controls(id) {
             let phase = owner_form(borrowed, battle.tick_count().wrapping_sub(mask.acquired_at));
             (phase.terrain.is_some(), phase.opacity)
         } else {
