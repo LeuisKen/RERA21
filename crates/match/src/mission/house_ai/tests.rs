@@ -638,11 +638,11 @@ fn trigger_owner_and_both_team_limits_follow_the_requesting_house() {
         }
         let picks = ai.pick(&mut battle, 0, &["NORTH".into(), "SOUTH".into()], &[5, 9]);
         assert_eq!(picks.len(), expected * 2);
-        for (idx, pair) in picks.chunks_exact(2).enumerate() {
-            assert_eq!(pair[0].owner, [5, 9][idx]);
-            assert_eq!(pair[0].owner, pair[1].owner);
-            assert_eq!(pair[0].team_id, "PATROL");
-            assert_eq!(pair[1].team_id, "ESCORT");
+        for (idx, [patrol, escort]) in picks.as_chunks::<2>().0.iter().enumerate() {
+            assert_eq!(patrol.owner, [5, 9][idx]);
+            assert_eq!(patrol.owner, escort.owner);
+            assert_eq!(patrol.team_id, "PATROL");
+            assert_eq!(escort.team_id, "ESCORT");
         }
     }
 }
