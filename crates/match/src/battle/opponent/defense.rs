@@ -418,6 +418,31 @@ mod tests {
     }
 
     #[test]
+    fn equal_shares_pick_air_after_covering_each_quadrant_on_the_ground() {
+        let guns = [
+            DefenseType {
+                index: 1,
+                values: [0, 19, 60],
+            },
+            DefenseType {
+                index: 2,
+                values: [60, 0, 0],
+            },
+        ];
+        let sites = [(0, -6), (6, 0), (0, 6), (-6, 0)].map(|cell| DefenseBuilding {
+            cell,
+            values: guns[0].values,
+        });
+        for n in 0..=sites.len() {
+            let choice = choose_defense((0, 0), &sites[..n], &guns, None, 0, &mut |_, _| {
+                panic!("a single eligible gun needs no draw")
+            })
+            .unwrap();
+            assert_eq!(choice.index, if n == sites.len() { 2 } else { 1 });
+        }
+    }
+
+    #[test]
     fn response_budget_scales_threat() {
         assert_eq!(response_budget(4, 3), 12);
         assert_eq!(response_budget(4, 0), 0);

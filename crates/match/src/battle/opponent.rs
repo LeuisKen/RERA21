@@ -1239,7 +1239,11 @@ impl Opponent {
             return None;
         }
         let center = self.base_focus(b)?;
-        let enemy = self.threat.enemy();
+        let enemy = if plan.uniform_defense {
+            None
+        } else {
+            self.threat.enemy()
+        };
         let mut force = [0i32; 3];
         if let Some(peer) = enemy {
             let peer_units = share.roster.for_side(peer);

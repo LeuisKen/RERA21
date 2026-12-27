@@ -43,6 +43,7 @@ pub(crate) struct PlanRules {
     pub(crate) ordered: Vec<u16>,
     pub(crate) yards: Vec<u16>,
     pub(crate) defenses: [Vec<u16>; 3],
+    pub(crate) uniform_defense: bool,
     pub(crate) prediction_fudge: [i32; 3],
     pub(crate) defense_counts: [[u32; 3]; 3],
     /// Chance in percent that a defense slot becomes a ring of walls instead.
@@ -59,6 +60,28 @@ pub(crate) struct PlanRules {
     pub(crate) placement_delay: u32,
     /// Offers of a building that mobile units may block before its slot is dropped.
     pub(crate) placement_failures: u32,
+}
+
+/// The primary weapon rates the three domains against light, medium and
+/// unarmored targets. Truncate output over 40 ticks before applying armor.
+fn weapon_defense(t: &Techno, limit: i32) -> [i32; 3] {
+    use rera21_sim::battle::{TARGETS_AIR, TARGETS_GROUND};
+    let Some(gun) = t.primary.as_ref().filter(|g| g.rof > 0 && g.damage > 0) else {
+        return [0; 3];
+    };
+    let output = i64::from(gun.damage) * 40 / i64::from(gun.rof);
+    let value = |domain, armor: usize| {
+        if gun.targets & domain == 0 {
+            return 0;
+        }
+        let scale = gun.verses.get(armor).copied().unwrap_or(1000).max(0);
+        (output.saturating_mul(i64::from(scale)) / 1000).min(i64::from(limit)) as i32
+    };
+    [
+        value(TARGETS_AIR, 3),
+        value(TARGETS_GROUND, 4),
+        value(TARGETS_GROUND, 0),
+    ]
 }
 
 impl PlanRules {
@@ -128,12 +151,14 @@ impl PlanRules {
         ];
         let mut defenses = names.map(ai);
         // An authored list (even an empty one) selects the weighted format.
-        // Older catalogs mark individual buildings and group them by role.
+        // A catalog with only individual defense flags uses weapon ratings
+        // and equal target shares, irrespective of the current enemy roster.
         let legacy = names.iter().all(|key| lookup.value("AI", key).is_none());
-        let air = ai("BuildAA");
-        let armor = ai("BuildDefense");
-        let powered = ai("BuildPDefense");
-        let infantry = ai("BuildDummy");
+        let limit = lookup
+            .value("AI", "MaximumBaseDefenseValue")
+            .and_then(parse_i32_floor)
+            .unwrap_or(60)
+            .max(0);
         let mut ordered = Vec::new();
         let mut seen = vec![false; entries.len()];
         for (_, id) in buildings {
@@ -157,24 +182,7 @@ impl PlanRules {
                 .iter()
                 .all(|key| lookup.value(id.trim(), key).is_none())
             {
-                e.defense = [
-                    i32::from(air.contains(&i)),
-                    i32::from(armor.contains(&i) || powered.contains(&i)),
-                    i32::from(infantry.contains(&i)),
-                ];
-                if e.defense == [0; 3] {
-                    // A marked gun outside the role tables can cover only
-                    // the domains its weapons can actually target.
-                    use rera21_sim::battle::{TARGETS_AIR, TARGETS_GROUND};
-                    let t = map_get_normalized(types, id.trim())?;
-                    let targets = t
-                        .primary
-                        .iter()
-                        .chain(&t.secondary)
-                        .fold(0, |m, w| m | w.targets);
-                    let ground = i32::from(targets & TARGETS_GROUND != 0);
-                    e.defense = [i32::from(targets & TARGETS_AIR != 0), ground, ground];
-                }
+                e.defense = weapon_defense(map_get_normalized(types, id.trim())?, limit);
             }
             for (side, list) in defenses.iter_mut().enumerate() {
                 if e.side.is_none_or(|owner| usize::from(owner) == side)
@@ -192,6 +200,7 @@ impl PlanRules {
             production: GROUPS.map(|(_, _, key)| lookup.value("General", key).map(list)),
             yards: ai("BuildConst"),
             defenses,
+            uniform_defense: legacy,
             prediction_fudge: parse_difficulty_triple(
                 lookup.value("AI", "AIForcePredictionFudge"),
                 [0; 3],
