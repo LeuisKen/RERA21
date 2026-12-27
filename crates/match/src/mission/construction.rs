@@ -1,11 +1,12 @@
 //! Map house BaseNode plans: `[Houses]` order → NodeCount + `000=TYPE,x,y` rows.
-//! Action 3 / ProductionBegins enables a plan; battle `effects/construction` rebuilds.
+//! House IQ and ProductionBegins enable plans; battle `effects/construction` rebuilds.
 //! Autocreate / AITriggers are independent switches hosted on House AI / recruiter.
 //! Preferred / base-center cells from actions 135..=138 pack as `y * 1000 + x`.
 
 use std::collections::{BTreeMap, HashSet};
 
 use super::{SectionIndex, entry, is_none, normalize, parse_i64};
+use crate::battle::houses::CampaignCharge;
 
 const MAX_NAME: usize = 256;
 /// Exclusive map coordinate bound (matches battle `MAX_SIZE`).
@@ -19,29 +20,31 @@ pub(crate) struct BaseNode {
     pub y: i32,
 }
 
-/// Per-house scripted base plan. `job` is (node index, producer id, ready tick).
+/// Per-house scripted base plan. `job` is (node index, producer id, payment progress).
 #[derive(Debug, Clone)]
 pub(crate) struct BasePlan {
     pub owner: String,
     pub side: u8,
+    pub iq: u8,
     pub enabled: bool,
     pub nodes: Vec<BaseNode>,
-    pub job: Option<(usize, u32, u32)>,
+    pub job: Option<(usize, u32, CampaignCharge)>,
     pub retry: u32,
     /// Independent starting ledger: house `Credits` × 100 (default 0).
     pub credits: u32,
 }
 
 /// In-flight TaskForce fill for a production-latched house.
-/// Paid from [`BasePlan::credits`]; same-house factory exits when `done_tick` is reached.
+/// Paid from [`BasePlan::credits`]; a blocked exit retains the paid product.
 #[derive(Debug, Clone)]
 pub(crate) struct UnitProdJob {
     pub owner: String,
     pub type_id: String,
+    pub house_slot: u32,
     pub type_idx: u32,
     pub producer_id: u32,
-    pub done_tick: u32,
-    pub cost: u32,
+    pub charge: CampaignCharge,
+    pub retry: u32,
 }
 
 /// Read plans from map `[Houses]` order.
@@ -77,6 +80,10 @@ pub(super) fn read_plans(index: &SectionIndex<'_>) -> Vec<BasePlan> {
         out.push(BasePlan {
             owner: key,
             side,
+            iq: entry(entries, "IQ")
+                .and_then(parse_i64)
+                .unwrap_or(0)
+                .clamp(0, i64::from(u8::MAX)) as u8,
             enabled: false,
             nodes,
             job: None,

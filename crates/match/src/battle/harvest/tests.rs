@@ -161,7 +161,7 @@ fn economic_roles_refresh_across_morph_worker_capture_buildup_and_birth() {
     h.prepare(&mut b, &rules, &meta);
     assert!(h.slaves.is_master(3));
     assert!(h.miners.is_empty(), "a crew master must not also auto-mine");
-    assert_eq!(h.docks.settle_purifiers(&rules, SIDE_PLAYER, 100), 125);
+    assert_eq!(h.docks.settle_purifiers(&rules, SIDE_PLAYER, 1, 100), 125);
     assert_eq!(
         h.docks.find_pad(&rules, &meta, (1, 4), SIDE_ENEMY, 1, None),
         Some((8, 4))
@@ -178,7 +178,7 @@ fn economic_roles_refresh_across_morph_worker_capture_buildup_and_birth() {
     h.prepare(&mut b, &rules, &meta);
     assert!(!h.slaves.is_master(3));
     assert_eq!(h.miners[&1].side, SIDE_PLAYER);
-    assert_eq!(h.docks.settle_purifiers(&rules, SIDE_PLAYER, 100), 100);
+    assert_eq!(h.docks.settle_purifiers(&rules, SIDE_PLAYER, 1, 100), 100);
     assert_eq!(
         h.docks
             .find_pad(&rules, &meta, (1, 4), SIDE_PLAYER, 1, None),
@@ -4889,7 +4889,11 @@ fn slave_yard_frees_crew_when_master_dies() {
     assert!(harvest.slaves.is_master(1));
     let mut pass = OrePass {
         field: &mut harvest.field,
-        income: &mut [0; 256],
+        docks: &harvest.docks,
+        income: OreIncome {
+            sides: &mut [0; 256],
+            mission: None,
+        },
         vision: None,
     };
     harvest.slaves.tick_spawn(
@@ -4938,5 +4942,132 @@ fn slave_yard_frees_crew_when_master_dies() {
             "freed slave {} must leave the yard",
             u.id
         );
+    }
+}
+
+#[test]
+fn campaign_miners_drive_and_settle_only_with_their_own_house() {
+    use crate::mission::Mission;
+    use rera21_sim::battle::SIDE_ALLY;
+    for side in [SIDE_ENEMY, SIDE_ALLY] {
+        let rules = profile_rules("12");
+        let map = serde_json::from_value(serde_json::json!({
+            "Basic": [["Player","Local"]],
+            "Houses": [["0","Local"],["1","First"],["2","Second"]],
+            "Local": [["Credits","40"]],
+            "First": [["Credits","2"],["Country","East"]],
+            "Second": [["Credits","3"],["Country","East"]]
+        }))
+        .unwrap();
+        let mut mission = Mission::new(&map);
+        let unit = |id, kind, x, y| Unit {
+            id,
+            side,
+            kind,
+            x,
+            y,
+            hp: 500,
+        };
+        let mut b = open_battle(vec![
+            unit(1, KIND_TANK, 1, 1),
+            unit(2, KIND_BASE, 5, 3),
+            unit(3, KIND_BASE, 3, 8),
+        ]);
+        b.set_campaign(true);
+        for (id, owner) in [(1, "Second"), (2, "First"), (3, "Second")] {
+            mission.bind_battle_owner(&mut b, id, owner);
+        }
+        let mut meta = HashMap::from([
+            meta_entry(1, "HARV"),
+            meta_entry(2, "NAREFN"),
+            meta_entry(3, "NAREFN"),
+        ]);
+        let mut h = Harvest::new(&[[6, 1, 100]]);
+        let mut sides = [0; 256];
+        let mut next = 4;
+        let mut moved = false;
+        let mut return_trip = false;
+        for _ in 0..900 {
+            h.dispatch_harvest_routes(&mut b, &rules, &meta);
+            b.tick();
+            h.visit_missions(&mut b, &rules, &meta);
+            h.tick_with_slaves(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next,
+                OreIncome {
+                    sides: &mut sides,
+                    mission: Some(&mut mission),
+                },
+                None,
+            );
+            moved |= b.units()[0].x > 1;
+            if let Some(pad) = h.miners[&1].target_ref {
+                assert_eq!(pad, (3, 8));
+                return_trip = true;
+            }
+            if mission.plans[2].credits > 300 {
+                break;
+            }
+        }
+        assert!(moved && return_trip);
+        assert_eq!(mission.plans[2].credits, 350);
+        assert_eq!(mission.plans[1].credits, 200);
+        assert_eq!(sides, [0; 256]);
+        assert_eq!(b.credits(), 1000);
+    }
+}
+
+#[test]
+fn virtual_purifiers_follow_each_computer_difficulty_and_stack_with_real_ones() {
+    use crate::battle::{BattleResponse, BattleSession};
+    use serde_json::json;
+    for profile in ["ra2", "yuri"] {
+        for (counts, bonus, expected) in [
+            ("4,2,0", ".25", [1000, 2000, 1500, 1000]),
+            ("3,1,0", ".40", [1000, 2200, 1400, 1000]),
+        ] {
+            let mut session = BattleSession::new();
+            let request = json!({
+                "op":"start","profileId":profile,"width":24,"height":18,"blocked":[],
+                "skirmishAi":true,
+                "skirmishSeats":[
+                    {"side":0,"team":0,"cpu":0},{"side":4,"team":0,"cpu":3},
+                    {"side":7,"team":0,"cpu":2},{"side":9,"team":0,"cpu":1}
+                ],
+                "units":[
+                    {"id":1,"side":0,"kind":2,"x":1,"y":1,"hp":800},
+                    {"id":2,"side":4,"kind":2,"x":16,"y":1,"hp":800},
+                    {"id":3,"side":7,"kind":2,"x":1,"y":10,"hp":800},
+                    {"id":4,"side":9,"kind":2,"x":16,"y":10,"hp":800}
+                ],
+                "rules":{
+                    "General":[["AIVirtualPurifiers",counts],["PurifierBonus",bonus]],
+                    "BuildingTypes":[["0","PLANT"]],
+                    "PLANT":[["Strength","800"],["OrePurifier","yes"]]
+                }
+            });
+            assert!(matches!(
+                session.handle(&serde_json::to_vec(&request).unwrap()),
+                BattleResponse::State { .. }
+            ));
+            let rules = session.rules.as_ref().unwrap();
+            let battle = session.battle.as_mut().unwrap();
+            let harvest = &mut session.harvest;
+            harvest.prepare(battle, rules, &session.unit_meta);
+            for (side, credits) in [0, 4, 7, 9].into_iter().zip(expected) {
+                assert_eq!(
+                    harvest.docks.settle_purifiers(rules, side, 10, 1000),
+                    credits
+                );
+            }
+            insert_meta(&mut session.unit_meta, 3, "PLANT");
+            harvest.prepare(battle, rules, &session.unit_meta);
+            assert_eq!(
+                harvest.docks.settle_purifiers(rules, 7, 10, 1000),
+                expected[2] + u32::from(rules.general.purifier_bonus_1000)
+            );
+        }
     }
 }

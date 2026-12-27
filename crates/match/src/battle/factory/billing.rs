@@ -4,7 +4,7 @@ use crate::rules::BuildRate;
 const STAGES: u32 = BuildRate::STAGES;
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Billing {
+pub(in crate::battle) struct Billing {
     paid: u32,
     stage: u8,
     elapsed: u8,
@@ -17,11 +17,11 @@ impl Billing {
         state.word(u32::from(self.elapsed));
     }
 
-    pub(super) fn paid(&self) -> u32 {
+    pub(in crate::battle) fn paid(&self) -> u32 {
         self.paid
     }
 
-    pub(super) fn ready(&self) -> bool {
+    pub(in crate::battle) fn ready(&self) -> bool {
         u32::from(self.stage) == STAGES
     }
 
@@ -31,7 +31,7 @@ impl Billing {
 
     /// Advance one simulation step. An unaffordable installment leaves both
     /// stage and balance intact and retries on the next timer expiration.
-    pub(super) fn advance(&mut self, cost: u32, total: u32, balance: u32) -> u32 {
+    pub(in crate::battle) fn advance(&mut self, cost: u32, total: u32, balance: u32) -> u32 {
         if self.ready() || total == 0 {
             return 0;
         }

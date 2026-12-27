@@ -4,6 +4,48 @@ use super::{Battle, Mission, MissionSections, Rules, StartRequest, section_entry
 use rera21_sim::battle::houses::{CampaignHouse, FactoryClass, Need};
 use std::collections::BTreeMap;
 
+/// A paid product leaves on the house visit after its last installment.
+/// Bare rules without a build rate retain the single payment on delivery.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CampaignCharge {
+    cost: u32,
+    ticks: u32,
+    billing: super::factory::Billing,
+    flat_due: Option<u32>,
+}
+
+impl CampaignCharge {
+    pub(super) fn new(cost: u32, duration: Option<u32>, tick: u32) -> Self {
+        Self {
+            cost,
+            ticks: duration.unwrap_or_default(),
+            billing: Default::default(),
+            flat_due: duration
+                .is_none()
+                .then(|| tick.saturating_add(super::factory::ticks_for(cost))),
+        }
+    }
+
+    pub(super) fn advance(&mut self, credits: &mut u32, tick: u32) -> bool {
+        if let Some(due) = self.flat_due {
+            return tick >= due && *credits >= self.cost;
+        }
+        if self.billing.ready() {
+            return true;
+        }
+        *credits -= self.billing.advance(self.cost, self.ticks, *credits);
+        false
+    }
+
+    pub(super) fn unpaid(&self) -> u32 {
+        self.cost.saturating_sub(self.billing.paid())
+    }
+
+    pub(super) fn cancel(&self, credits: &mut u32) {
+        *credits = credits.saturating_add(self.billing.paid());
+    }
+}
+
 struct House {
     name: String,
     country: String,
@@ -133,6 +175,12 @@ pub(super) fn advance(battle: &mut Battle, mission: &mut Mission, rules: Option<
 }
 
 impl Houses {
+    pub(crate) fn automated(&self, owner: &str) -> bool {
+        self.rows
+            .iter()
+            .any(|house| house.name == owner && house.state.next_strategy_frame().is_some())
+    }
+
     pub(super) fn passive_slots<'a>(
         &'a self,
         mission: &'a Mission,
@@ -247,6 +295,15 @@ impl Houses {
         }
     }
 
+    pub(super) fn chose(&self, slot: u32, name: &str, product: u32) -> bool {
+        let Some(&Some(index)) = self.by_slot.get(slot as usize) else {
+            return false;
+        };
+        self.catalog
+            .get(name)
+            .is_some_and(|&(class, _)| self.rows[index].state.choice(class) == Some(product))
+    }
+
     pub(super) fn production_row(&self, index: usize) -> usize {
         self.order.get(index).copied().unwrap_or(index)
     }
@@ -268,6 +325,54 @@ mod tests {
         battle.set_campaign(true);
         battle.seed_scenario(3);
         battle
+    }
+
+    #[test]
+    fn house_iq_starts_only_computer_plans_at_the_configured_threshold() {
+        let map: MissionSections = serde_json::from_value(json!({
+            "Basic": [["Player", "Local"]],
+            "Houses": [["0", "Local"], ["1", "Partner"], ["2", "Other"],
+                       ["3", "Low"], ["4", "High"], ["5", "Invalid"], ["6", "NoIQ"]],
+            "Local": [["IQ", "3"], ["Allies", "High"]],
+            "Partner": [["IQ", "3"], ["PlayerControl", "yes"]],
+            "Other": [["IQ", "3"], ["Country", "Civil"]],
+            "Low": [["IQ", "2"]],
+            "High": [["iQ", "3"]],
+            "Invalid": [["IQ", "8"]],
+            "NoIQ": [["Credits", "50"]]
+        }))
+        .unwrap();
+        let defs: MissionSections = serde_json::from_value(json!({
+            "Countries": [["0", "First"], ["1", "Civil"]],
+            "Civil": [["MultiplayPassive", "yes"]],
+            "IQ": [["MaxIQLevels", "7"], ["Production", "3"]]
+        }))
+        .unwrap();
+        let mut mission = Mission::with_rules(&map, Some(&defs), "normal");
+        let rules = Rules::new(&defs);
+        let mut battle = scene();
+        let req = StartRequest {
+            campaign: true,
+            scenario: Some(map),
+            rules: Some(defs),
+            ..Default::default()
+        };
+        mission.houses = initialize(&mut battle, &req);
+        mission.bind_house_iq(&rules);
+        let plans: Vec<_> = mission.plans.iter().map(|p| (p.iq, p.enabled)).collect();
+        assert_eq!(
+            plans,
+            [
+                (3, false),
+                (3, false),
+                (3, false),
+                (2, false),
+                (3, true),
+                (1, false),
+                (0, false)
+            ]
+        );
+        assert_eq!(mission.plans[4].side, 2);
     }
 
     #[test]

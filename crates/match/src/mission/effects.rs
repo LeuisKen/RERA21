@@ -565,7 +565,11 @@ impl Mission {
         if name.is_empty() || is_none(name) {
             return false;
         }
-        let Some(&want) = self.house_pop_index.get(&normalize(name)) else {
+        let Some(&want) = self
+            .house_pop_index
+            .get(name)
+            .or_else(|| self.house_pop_index.get(&normalize(name)))
+        else {
             return false;
         };
         self.owner_by_unit.get(&id).copied() == Some(want)

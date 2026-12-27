@@ -168,8 +168,8 @@ pub(super) struct Recruiter {
     scratch_queue: Vec<String>,
     /// Ordered fill rows `(house_slot, type_idx, count)` — house_order × request order.
     production_rows: Vec<(u32, u32, u16)>,
-    /// Scratch under-construction counts keyed by type_idx (deducted from needs).
-    under_scratch: HashMap<u32, u16>,
+    /// Scratch under-construction counts keyed by house and type (deducted from needs).
+    under_scratch: HashMap<(u32, u32), u16>,
     /// AI picks of the current pass (capacity reused).
     last_picks: Vec<TeamPick>,
     /// Last tick that ran the Autocreate sweep (`u32::MAX` = never).
@@ -542,7 +542,7 @@ impl Recruiter {
         scripted: &mut Teams,
         owner_by_unit: &HashMap<u32, usize>,
         house_pop_index: &HashMap<String, usize>,
-        under_construction: &[(u32, u16)],
+        under_construction: &[(u32, u32, u16)],
     ) {
         scripted.rebuild_active_counts();
         self.refresh_house_order(house_pop_index);
@@ -563,7 +563,7 @@ impl Recruiter {
         scripted: &mut Teams,
         owner_by_unit: &HashMap<u32, usize>,
         house_pop_index: &HashMap<String, usize>,
-        under_construction: &[(u32, u16)],
+        under_construction: &[(u32, u32, u16)],
     ) {
         self.feed_ai_type_counts(owner_by_unit, house_pop_index);
         self.run_house_ai(battle, scripted);
@@ -991,7 +991,7 @@ impl Recruiter {
     /// Rebuild missing TaskForce slots for houses with production latch on.
     /// Walks `house_order` then requests in queue order; deducts under-construction
     /// counts so factory enqueue does not double-book the same vacancy.
-    fn rebuild_production_rows(&mut self, under_construction: &[(u32, u16)]) {
+    fn rebuild_production_rows(&mut self, under_construction: &[(u32, u32, u16)]) {
         self.production_rows.clear();
         let n_houses = self.house_order.len();
         for hi in 0..n_houses {
@@ -1022,20 +1022,23 @@ impl Recruiter {
                 }
             }
         }
-        // Deduct under-construction in row order (FIFO across houses / requests).
+        // Deduct under-construction in row order (FIFO for each house and type).
         self.under_scratch.clear();
-        for &(type_idx, c) in under_construction {
+        for &(house_slot, type_idx, c) in under_construction {
             if c == 0 {
                 continue;
             }
-            let slot = self.under_scratch.entry(type_idx).or_insert(0);
+            let slot = self
+                .under_scratch
+                .entry((house_slot, type_idx))
+                .or_insert(0);
             *slot = slot.saturating_add(c);
         }
         if !self.under_scratch.is_empty() {
             let mut write = 0usize;
             for i in 0..self.production_rows.len() {
                 let (house_slot, type_idx, mut count) = self.production_rows[i];
-                if let Some(queued) = self.under_scratch.get_mut(&type_idx) {
+                if let Some(queued) = self.under_scratch.get_mut(&(house_slot, type_idx)) {
                     let take = (*queued).min(count);
                     *queued = queued.saturating_sub(take);
                     count = count.saturating_sub(take);

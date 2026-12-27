@@ -533,6 +533,7 @@ pub struct SkirmishAiRules {
     pub threat_per_occupant: Option<i32>,
     pub defense_response: Option<i32>,
     pub defense_delay: Option<u32>,
+    pub iq_max: Option<u8>,
     pub iq_harvester: Option<u8>,
     /// Lowest house IQ that produces without a trigger.
     pub iq_production: Option<u8>,
@@ -582,6 +583,7 @@ impl SkirmishAiRules {
                 .and_then(parse_number)
                 .filter(|&minutes| minutes >= 0.0)
                 .map(super::construction::minute_ticks),
+            iq_max: iq("MaxIQLevels"),
             iq_harvester: iq("Harvester"),
             iq_production: iq("Production"),
             iq_repair_sell: iq("RepairSell"),

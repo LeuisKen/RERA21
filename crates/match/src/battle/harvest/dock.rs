@@ -44,6 +44,7 @@ pub(super) const DOCK_FACING_OCTANT: i32 = 2;
 struct ReadyPad {
     id: u32,
     exact: bool,
+    house: Option<u32>,
     side: u8,
     x: i32,
     y: i32,
@@ -61,8 +62,14 @@ pub(super) struct DockBook {
     pub(super) forced: BTreeMap<u32, (i32, i32)>,
     /// Living ready docks from the last [`Self::rebuild_index`] (stable roster order).
     ready: Vec<ReadyPad>,
-    /// Live OrePurifier counts by side from the same index pass.
+    /// Opening computer bonuses, kept apart from live buildings.
+    pub(super) virtual_purifiers: [u32; 256],
+    /// Combined OrePurifier counts by skirmish side.
     purifiers: [u32; 256],
+    /// Only campaign miners carry house slots. Maintained in roster id order.
+    owners: Vec<(u32, u32)>,
+    /// One slot for each live purifier in a named house.
+    house_purifiers: Vec<u32>,
     /// Reused forced-drop scratch.
     drop_scratch: Vec<u32>,
     /// Unload completions deferred until every miner in this economy pass has run,
@@ -76,7 +83,10 @@ impl Default for DockBook {
             holders: BTreeMap::new(),
             forced: BTreeMap::new(),
             ready: Vec::new(),
+            virtual_purifiers: [0; 256],
             purifiers: [0; 256],
+            owners: Vec::new(),
+            house_purifiers: Vec::new(),
             drop_scratch: Vec::new(),
             deferred_releases: Vec::new(),
         }
@@ -132,16 +142,28 @@ impl DockBook {
     /// Preserve unit order for equal-distance candidate pads.
     pub(super) fn rebuild_index(&mut self, b: &Battle, roster: &super::Roster) {
         self.ready.clear();
-        self.purifiers.fill(0);
+        self.purifiers = self.virtual_purifiers;
+        self.owners.clear();
+        self.house_purifiers.clear();
         for &(slot, role) in &roster.rows {
             let unit = &b.units()[slot];
+            let house = b.mission_house(unit.id);
+            if (role.miner || role.master)
+                && let Some(owner) = house
+            {
+                self.owners.push((unit.id, owner));
+            }
             let purifier = role.purifier && unit.kind == KIND_BASE;
             if (!purifier && role.dock.is_none()) || b.buildup(unit.id).is_some() {
                 continue;
             }
             if purifier {
-                let count = &mut self.purifiers[usize::from(unit.side)];
-                *count = count.saturating_add(1);
+                if let Some(owner) = house {
+                    self.house_purifiers.push(owner);
+                } else {
+                    let count = &mut self.purifiers[usize::from(unit.side)];
+                    *count = count.saturating_add(1);
+                }
             }
             let Some(fallback) = role.dock else { continue };
             if b.is_warped(unit.id) {
@@ -151,6 +173,7 @@ impl DockBook {
             self.ready.push(ReadyPad {
                 id: unit.id,
                 exact: b.has_refinery_dock(unit.id),
+                house,
                 side: unit.side,
                 x: unit.x,
                 y: unit.y,
@@ -249,6 +272,13 @@ impl DockBook {
         })
     }
 
+    fn owner(&self, miner: u32) -> Option<u32> {
+        self.owners
+            .binary_search_by_key(&miner, |&(id, _)| id)
+            .ok()
+            .map(|i| self.owners[i].1)
+    }
+
     /// Cached nearest ready pad.
     pub(super) fn find_pad(
         &self,
@@ -260,14 +290,15 @@ impl DockBook {
         forced: Option<(i32, i32)>,
     ) -> Option<(i32, i32)> {
         let allowed = miner_dock_allow(rules, meta, miner_id);
+        let owner = self.owner(miner_id);
         if let Some((fx, fy)) = forced
-            && self.pad_matches(fx, fy, side, allowed)
+            && self.pad_matches(fx, fy, side, owner, allowed)
         {
             return Some((fx, fy));
         }
         let mut best: Option<(i32, i32, i32)> = None;
         for pad in &self.ready {
-            if pad.side != side {
+            if pad.side != side || pad.house != owner {
                 continue;
             }
             if let Some(allow) = allowed
@@ -297,7 +328,7 @@ impl DockBook {
         miner_id: u32,
     ) -> bool {
         let allowed = miner_dock_allow(rules, meta, miner_id);
-        self.pad_matches(x, y, side, allowed)
+        self.pad_matches(x, y, side, self.owner(miner_id), allowed)
     }
 
     /// Footprint from the ready-pad cache; classic 4×3 fallback.
@@ -329,23 +360,40 @@ impl DockBook {
         Foundation { x, y, w: 4, h: 3 }
     }
 
-    /// Purifier millipercent settle using the indexed side count (no roster rescan).
-    pub(super) fn settle_purifiers(&self, rules: &Rules, side: u8, base_credits: u32) -> u32 {
+    /// Settle from the dock index without rescanning the roster.
+    pub(super) fn settle_purifiers(
+        &self,
+        rules: &Rules,
+        side: u8,
+        miner: u32,
+        base_credits: u32,
+    ) -> u32 {
         if base_credits == 0 {
             return 0;
         }
-        let purifiers = self.purifiers.get(usize::from(side)).copied().unwrap_or(0);
+        let purifiers = match self.owner(miner) {
+            Some(owner) => self.house_purifiers.iter().filter(|&&s| s == owner).count() as u32,
+            None => self.purifiers[usize::from(side)],
+        };
         if purifiers == 0 {
             return base_credits;
         }
         let bonus_num = u64::from(rules.general.purifier_bonus_1000);
-        let bonus = (u64::from(base_credits) * u64::from(purifiers) * bonus_num) / 1000;
+        let bonus =
+            (u64::from(base_credits) * u64::from(purifiers)).saturating_mul(bonus_num) / 1000;
         base_credits.saturating_add(bonus.min(u64::from(u32::MAX)) as u32)
     }
 
-    fn pad_matches(&self, x: i32, y: i32, side: u8, allowed: Option<&[u16]>) -> bool {
+    fn pad_matches(
+        &self,
+        x: i32,
+        y: i32,
+        side: u8,
+        owner: Option<u32>,
+        allowed: Option<&[u16]>,
+    ) -> bool {
         for pad in &self.ready {
-            if pad.x != x || pad.y != y || pad.side != side {
+            if pad.x != x || pad.y != y || pad.side != side || pad.house != owner {
                 continue;
             }
             if let Some(allow) = allowed
@@ -494,7 +542,10 @@ pub(super) fn refinery_still_valid(
 ) -> bool {
     let allowed = miner_dock_allow(rules, meta, miner_id);
     b.units().iter().any(|unit| {
-        unit.x == x && unit.y == y && is_ready_mining_dock(b, rules, meta, unit, side, allowed)
+        unit.x == x
+            && unit.y == y
+            && b.mission_house(unit.id) == b.mission_house(miner_id)
+            && is_ready_mining_dock(b, rules, meta, unit, side, allowed)
     })
 }
 

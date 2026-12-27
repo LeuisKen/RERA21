@@ -283,14 +283,16 @@ pub struct Mission {
     world: world::WorldEvents,
     /// Queued world mutations from trigger actions (drained by the battle loop).
     effects: Vec<WorldEffect>,
-    /// AI base plans from map house nodes; action 3 enables a non-player house plan.
+    /// AI base plans and ledgers in map house order.
     pub(crate) plans: Vec<BasePlan>,
     /// Ordered campaign houses, including those without base nodes or a factory.
     pub(crate) houses: crate::battle::houses::Houses,
     /// In-flight TaskForce fills (same-house factory); deducted from production needs.
     pub(crate) recruit_jobs: Vec<UnitProdJob>,
-    /// Scratch `(type_idx, count)` while folding [`Self::recruit_jobs`] into recruit.run.
-    recruit_under_scratch: Vec<(u32, u16)>,
+    /// Constructed facilities awaiting FreeUnit delivery at the end of buildup.
+    pub(crate) pending_free: Vec<u32>,
+    /// Scratch `(house_slot, type_idx, count)` while folding [`Self::recruit_jobs`] into recruit.run.
+    recruit_under_scratch: Vec<(u32, u32, u16)>,
     /// Soft recruit budget by `plans` index (capacity reused; no per-tick String map).
     pub(crate) recruit_budget_scratch: Vec<u32>,
     /// Producer ids already holding an in-flight recruit job (capacity reused).
@@ -761,6 +763,7 @@ impl Mission {
             plans: construction::read_plans(&index),
             houses: Default::default(),
             recruit_jobs: Vec::new(),
+            pending_free: Vec::new(),
             recruit_under_scratch: Vec::new(),
             recruit_budget_scratch: Vec::new(),
             recruit_busy_scratch: Vec::new(),
@@ -867,6 +870,28 @@ impl Mission {
         }
     }
 
+    /// Map IQ belongs to the individual house, even when several use one country.
+    /// Bind both production switches before triggers or team requests can run.
+    pub(crate) fn bind_house_iq(&mut self, rules: &crate::rules::Rules) {
+        let ai = &rules.general.skirmish_ai;
+        for plan in &mut self.plans {
+            if ai.iq_max.is_some_and(|max| plan.iq > max) {
+                // Out-of-range map values fall back to the lowest computer IQ.
+                plan.iq = 1;
+            }
+            if plan.side != SIDE_PLAYER
+                && ai
+                    .iq_production
+                    .is_some_and(|threshold| plan.iq >= threshold)
+                && self.houses.automated(&plan.owner)
+            {
+                plan.enabled = true;
+                self.acts.production.insert(plan.owner.clone());
+                self.recruits.set_production(&plan.owner, true);
+            }
+        }
+    }
+
     /// Push `acts` / Allies= seeds onto the recruiter after a rebuild.
     fn resync_recruits_control(&mut self) {
         self.recruits
@@ -927,6 +952,17 @@ impl Mission {
             .map(|(_, name)| name.as_str())
     }
 
+    /// Credit the house controlling the deposit at unload time, including
+    /// inactive plans. Multiple map houses can share one tactical side.
+    pub(crate) fn deposit_ore(&mut self, slot: u32, amount: u32) {
+        if let Some(plan) = self.plans.iter_mut().find(|plan| {
+            plan.side != SIDE_PLAYER
+                && self.house_pop_index.get(&plan.owner) == Some(&(slot as usize))
+        }) {
+            plan.credits = plan.credits.saturating_add(amount);
+        }
+    }
+
     /// Fold player / base-plan credits into House AI observations before picks.
     /// Power / super-ready are refreshed by [`Self::refresh_house_ai_combat`].
     /// Index walk over house_order — no per-tick name Vec clone.
@@ -948,17 +984,19 @@ impl Mission {
         }
     }
 
-    /// Aggregate in-flight recruit factory jobs as `(type_idx, count)` for need deduct.
+    /// Aggregate in-flight recruit factory jobs by house and product.
     fn fold_recruit_under_construction(&mut self) {
         self.recruit_under_scratch.clear();
         for job in &self.recruit_jobs {
             match self
                 .recruit_under_scratch
                 .iter_mut()
-                .find(|(t, _)| *t == job.type_idx)
+                .find(|(s, t, _)| *s == job.house_slot && *t == job.type_idx)
             {
-                Some((_, n)) => *n = n.saturating_add(1),
-                None => self.recruit_under_scratch.push((job.type_idx, 1)),
+                Some((_, _, n)) => *n = n.saturating_add(1),
+                None => self
+                    .recruit_under_scratch
+                    .push((job.house_slot, job.type_idx, 1)),
             }
         }
     }
@@ -2412,6 +2450,7 @@ fn enable_plan_for_production(
     plans.push(BasePlan {
         owner: key,
         side,
+        iq: 0,
         enabled: side != 0,
         nodes: Vec::new(),
         job: None,
