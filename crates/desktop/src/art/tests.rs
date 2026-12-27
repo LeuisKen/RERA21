@@ -1742,6 +1742,7 @@ fn cached_hull_and_gun_layers_match_one_raster_of_the_whole_vehicle() {
                         mount,
                         frame: 0,
                         incline,
+                        shadow: Some(FULL_SHADOW),
                     };
                     let expected = rasterize_vxl(&kit.parts, colors, pose).unwrap().sprite();
                     let got = cache
@@ -1759,12 +1760,18 @@ fn cached_hull_and_gun_layers_match_one_raster_of_the_whole_vehicle() {
     }
 }
 
+const FULL_SHADOW: HullShadow = HullShadow {
+    section: 0,
+    half_size: false,
+};
+
 fn on_level_ground(hull: f32, mount: turret::Pose) -> ModelPose {
     ModelPose {
         hull,
         mount,
         frame: 0,
         incline: Incline::default(),
+        shadow: Some(FULL_SHADOW),
     }
 }
 
@@ -1902,9 +1909,9 @@ fn a_floating_hull_and_its_shadow_keep_the_extent_that_decides_occlusion() {
             let plane = rasterize_voxel_parts(&parts, colors, yaw, mount, 0, pass).unwrap();
             (plane.model_top, plane.model_bottom.unwrap())
         };
-        let resting = extent(VoxelPass::Vehicle(Incline::default()));
+        let resting = extent(VoxelPass::Vehicle(Incline::default(), Some(FULL_SHADOW)));
         assert_eq!(extent(VoxelPass::Airframe(Incline::default())), resting);
-        let flat = extent(VoxelPass::GroundProjection(0));
+        let flat = extent(VoxelPass::GroundProjection(FULL_SHADOW));
         // The floor of this hull is level with the ground.
         assert!((flat.1 - resting.1).abs() <= 1 && flat.0 > resting.0);
     }
@@ -1928,7 +1935,7 @@ fn vehicle_cache_distinguishes_banks_and_both_ends_of_a_transition() {
     }
 }
 
-fn tiny_vxl_kit(voxel_count: usize) -> VxlVehicleKit {
+pub(super) fn tiny_vxl_kit(voxel_count: usize) -> VxlVehicleKit {
     let voxels = vec![
         rera21_assets::voxel::Voxel {
             x: 0,
@@ -1968,7 +1975,7 @@ fn vehicle_vxl_type(stem: &str) -> TypeArt {
         kind: TypeKind::VehicleVxl {
             stem: stem.to_ascii_lowercase(),
             rig: Rc::default(),
-            shadow_index: Some(0),
+            shadow: Some(FULL_SHADOW),
             kit: Rc::new(RefCell::new(None)),
         },
     }
@@ -2057,7 +2064,7 @@ fn vxl_kit_reuses_parsed_parts_across_type_clones() {
         kind: TypeKind::VehicleVxl {
             stem: "mtnk".into(),
             rig: Rc::default(),
-            shadow_index: Some(0),
+            shadow: Some(FULL_SHADOW),
             kit: Rc::clone(&cell),
         },
     };

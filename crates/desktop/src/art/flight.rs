@@ -219,10 +219,10 @@ impl Art {
                 stem,
                 kit,
                 rig,
-                shadow_index,
+                shadow: cast,
             } => {
                 let pass = if shadow {
-                    VoxelPass::GroundProjection((*shadow_index)?)
+                    VoxelPass::GroundProjection((*cast)?)
                 } else {
                     VoxelPass::Airframe(pose.incline)
                 };
@@ -235,7 +235,7 @@ impl Art {
                 let resident = kit.borrow();
                 let model = temporary.as_ref().or(resident.as_ref())?;
                 // Rotors have their own HVA cadence, including while hovering.
-                // The silhouette uses only the designated hull section at rest.
+                // The shadow only shows the model at rest.
                 let frame = if shadow {
                     0
                 } else {
