@@ -7,8 +7,7 @@ use crate::mission::TriggerInst;
 
 #[derive(Default)]
 pub(super) struct TeamTags {
-    /// Authored object listeners by tag, including attached triggers in map order.
-    listeners: HashMap<String, Vec<Listener>>,
+    listeners: HashMap<String, Listeners>,
     instances: HashMap<u32, Instance>,
     group_of: HashMap<u32, u32>,
     flights: HashSet<u32>,
@@ -16,6 +15,14 @@ pub(super) struct TeamTags {
     empty: Vec<u32>,
     free: Vec<usize>,
     static_count: usize,
+}
+
+#[derive(Default)]
+struct Listeners {
+    // Allocate slots and arm random delays in trigger table order.
+    definitions: Vec<Listener>,
+    // Indices into definitions in the static tag's notification order.
+    dispatch: Vec<usize>,
 }
 
 struct Listener {
@@ -70,10 +77,30 @@ impl WorldEvents {
                     .listeners
                     .entry(bind.tag.clone())
                     .or_default()
+                    .definitions
                     .push(Listener {
                         source: slot,
                         initially_disabled: t.disabled,
                     });
+            }
+        }
+
+        // Follow the resolved chain once, before a map tag can retire.
+        // A global-only listener is omitted but must not break the chain.
+        for &tail in &self.live_tags {
+            let tag = &self.binds[tail].as_ref().expect("bound tag").tag;
+            let Some(listeners) = self.team_tags.listeners.get_mut(tag) else {
+                continue;
+            };
+            let mut next = Some(tail);
+            while let Some(source) = next {
+                if let Ok(index) = listeners
+                    .definitions
+                    .binary_search_by_key(&source, |l| l.source)
+                {
+                    listeners.dispatch.push(index);
+                }
+                next = self.binds[source].as_ref().and_then(|b| b.next);
             }
         }
     }
@@ -103,8 +130,8 @@ impl WorldEvents {
             // The map reader terminates text at NUL. Keep runtime pulse keys
             // in a disjoint namespace without changing authored tag names.
             let key = format!("\0{group}");
-            let mut slots = Vec::with_capacity(listeners.len());
-            for listener in listeners {
+            let mut slots = Vec::with_capacity(listeners.definitions.len());
+            for listener in &listeners.definitions {
                 let source = listener.source;
                 let slot = self.team_tags.free.pop().unwrap_or(triggers.len());
                 slots.push(slot);
@@ -123,7 +150,7 @@ impl WorldEvents {
                     tag: key.clone(),
                     repeat,
                     prototype: Some(source),
-                    head: slots[0],
+                    head: slot,
                     next: None,
                     finished_at: None,
                     losses: None,
@@ -146,11 +173,18 @@ impl WorldEvents {
                     self.binds[slot] = binding;
                 }
             }
-            if let Some(&tail) = slots.last() {
+            // Recycled slots need not be contiguous or follow either order.
+            let mut tail = None;
+            let mut head = None;
+            for &index in listeners.dispatch.iter().rev() {
+                let slot = slots[index];
+                let bind = self.binds[slot].as_mut().expect("new team listener");
+                bind.head = *head.get_or_insert(slot);
+                bind.next = tail;
+                tail = Some(slot);
+            }
+            if let Some(tail) = tail {
                 self.live_tags.push(tail);
-                for pair in slots.windows(2) {
-                    self.binds[pair[1]].as_mut().unwrap().next = Some(pair[0]);
-                }
             }
             Instance {
                 key,

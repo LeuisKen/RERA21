@@ -2298,6 +2298,83 @@ fn team_tag_reuses_dead_wave_slots_after_delivery_without_keeping_old_latches() 
 }
 
 #[test]
+fn team_tag_follows_attached_links_through_a_global_listener_after_slot_reuse() {
+    use crate::mission::WorldEffect::{Evict, Wake};
+
+    // The table lists tail first. The chain is head -> middle -> tail.
+    // Only the two object actions belong in a team copy.
+    let data = sections(&[
+        ("TeamTypes", &[("0", "wave")]),
+        ("wave", &[("Tag", "visitors")]),
+        ("Tags", &[("visitors", "2,Visitors,head")]),
+        (
+            "Triggers",
+            &[
+                ("tail", "Red,<none>,Tail,0,1,1,1,0"),
+                ("middle", "Red,tail,Middle,0,1,1,1,0"),
+                ("head", "Red,middle,Head,0,1,1,1,0"),
+            ],
+        ),
+        (
+            "Events",
+            &[
+                ("tail", "1,8,0,0"),
+                ("middle", "1,8,0,0"),
+                ("head", "1,8,0,0"),
+            ],
+        ),
+        (
+            "Actions",
+            &[
+                ("tail", "1,81,0,0,0,0,0,0,A"),
+                ("middle", "1,56,0,47,0,0,0,0,A"),
+                ("head", "1,111,0,0,0,0,0,0,A"),
+            ],
+        ),
+    ]);
+    let mut m = Mission::new(&data);
+    m.world
+        .configure(None, &BTreeMap::from([("90".into(), "visitors".into())]));
+    let mut b = battle(vec![]);
+    b.set_campaign(true);
+    for (id, tail, head) in [(1, 3, 4), (2, 4, 3)] {
+        let group = m.scripted.start_arrival("wave", SIDE_ENEMY);
+        m.bind_arrival(group, id);
+        m.bind_team_tags(&b);
+        assert_eq!(m.triggers.len(), 5);
+        assert_eq!(m.run_order, [0, tail, 1, 2, head]);
+        assert_eq!(m.world.live_tags, [0, tail]);
+        let first = m.world.bind(tail).unwrap();
+        assert_eq!(
+            (first.prototype, first.next, first.head),
+            (Some(0), Some(head), head)
+        );
+        let last = m.world.bind(head).unwrap();
+        assert_eq!(
+            (last.prototype, last.next, last.head),
+            (Some(2), None, head)
+        );
+        m.advance(id);
+        assert_eq!(
+            m.drain_effects(),
+            [
+                Wake(vec![90]),
+                Evict(vec![90]),
+                Wake(vec![id]),
+                Evict(vec![id])
+            ]
+        );
+        m.detach_orders(&[id]);
+        b.record_campaign_event(CampaignEvent::Destroyed { id, attacker: 0 });
+        m.note_team_losses(&b);
+        m.recycle_team_tags();
+        b.clear_campaign_events();
+        assert_eq!(m.world.live_tags, [0]);
+        assert_eq!(m.run_order, [0, 1, 2]);
+    }
+}
+
+#[test]
 fn team_tag_named_actions_affect_only_existing_instances_of_the_named_trigger() {
     let data = sections(&[
         ("TeamTypes", &[("0", "wave")]),
