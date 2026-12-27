@@ -133,6 +133,12 @@ pub(super) fn advance(battle: &mut Battle, mission: &mut Mission, rules: Option<
 }
 
 impl Houses {
+    pub(crate) fn automated(&self, owner: &str) -> bool {
+        self.rows
+            .iter()
+            .any(|house| house.name == owner && house.state.next_strategy_frame().is_some())
+    }
+
     pub(super) fn passive_slots<'a>(
         &'a self,
         mission: &'a Mission,
@@ -268,6 +274,54 @@ mod tests {
         battle.set_campaign(true);
         battle.seed_scenario(3);
         battle
+    }
+
+    #[test]
+    fn house_iq_starts_only_computer_plans_at_the_configured_threshold() {
+        let map: MissionSections = serde_json::from_value(json!({
+            "Basic": [["Player", "Local"]],
+            "Houses": [["0", "Local"], ["1", "Partner"], ["2", "Other"],
+                       ["3", "Low"], ["4", "High"], ["5", "Invalid"], ["6", "NoIQ"]],
+            "Local": [["IQ", "3"], ["Allies", "High"]],
+            "Partner": [["IQ", "3"], ["PlayerControl", "yes"]],
+            "Other": [["IQ", "3"], ["Country", "Civil"]],
+            "Low": [["IQ", "2"]],
+            "High": [["iQ", "3"]],
+            "Invalid": [["IQ", "8"]],
+            "NoIQ": [["Credits", "50"]]
+        }))
+        .unwrap();
+        let defs: MissionSections = serde_json::from_value(json!({
+            "Countries": [["0", "First"], ["1", "Civil"]],
+            "Civil": [["MultiplayPassive", "yes"]],
+            "IQ": [["MaxIQLevels", "7"], ["Production", "3"]]
+        }))
+        .unwrap();
+        let mut mission = Mission::with_rules(&map, Some(&defs), "normal");
+        let rules = Rules::new(&defs);
+        let mut battle = scene();
+        let req = StartRequest {
+            campaign: true,
+            scenario: Some(map),
+            rules: Some(defs),
+            ..Default::default()
+        };
+        mission.houses = initialize(&mut battle, &req);
+        mission.bind_house_iq(&rules);
+        let plans: Vec<_> = mission.plans.iter().map(|p| (p.iq, p.enabled)).collect();
+        assert_eq!(
+            plans,
+            [
+                (3, false),
+                (3, false),
+                (3, false),
+                (2, false),
+                (3, true),
+                (1, false),
+                (0, false)
+            ]
+        );
+        assert_eq!(mission.plans[4].side, 2);
     }
 
     #[test]

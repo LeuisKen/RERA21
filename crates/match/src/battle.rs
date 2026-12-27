@@ -3389,6 +3389,9 @@ impl BattleSession {
         abilities.set_seat_countries(&req.skirmish_countries);
         if let Some(mission) = mission.as_mut() {
             mission.houses = campaign_houses;
+            if let Some(rules) = rules.as_ref() {
+                mission.bind_house_iq(rules);
+            }
             // Campaign only: one script-RNG reset per mission load / replay.
             mission.set_script_seed(req.simulation_seed);
             if let (Some(sections), Some(catalog)) = (req.rules.as_ref(), rules.as_ref()) {
