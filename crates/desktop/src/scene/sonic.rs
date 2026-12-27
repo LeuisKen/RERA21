@@ -3,7 +3,7 @@
 //! independent of the blue-green gain applied to the refracted sample.
 use super::waves::{Band, Point, Rings, neighbour};
 use super::{Canvas, Fog, world_to_screen};
-use crate::motion::project_leptons;
+use crate::motion::{height_pixels, project_leptons};
 use rera21_match::battle::SonicSpan;
 use std::sync::LazyLock;
 
@@ -43,13 +43,20 @@ pub(super) fn draw(
     cam: Point,
     fog: &Fog,
     waves: impl IntoIterator<Item = (u32, u32, SonicSpan)>,
+    cover: impl Fn(i32, i32, i32, &mut [bool]),
 ) {
     for (_, _, span) in waves {
-        refract(c, cam, fog, span);
+        refract(c, cam, fog, span, &cover);
     }
 }
 
-fn refract(c: &mut Canvas, cam: Point, fog: &Fog, span: SonicSpan) {
+fn refract(
+    c: &mut Canvas,
+    cam: Point,
+    fog: &Fog,
+    span: SonicSpan,
+    cover: impl Fn(i32, i32, i32, &mut [bool]),
+) {
     if span.front <= span.tail {
         return;
     }
@@ -72,10 +79,11 @@ fn refract(c: &mut Canvas, cam: Point, fog: &Fog, span: SonicSpan) {
         phase: 100 - i32::from(span.age),
         step: neighbour(project(cam, b), start),
     };
+    let lift = height_pixels(a[2]);
     band.draw(
         c,
         fog,
-        |_, _, _| {},
+        |row, first, hidden| cover(row, first, lift, hidden),
         |[r, g, b], strength| {
             let gain = 366 + i32::from(strength) * 8;
             let tint = |v: u8| (i32::from(v) * gain / 256).min(255) as u8;
@@ -89,6 +97,43 @@ mod tests {
     use super::super::{VIEW_H, VIEW_W};
     use super::*;
     use crate::canvas::as_pixels;
+
+    fn open_water(_: i32, _: i32, _: i32, _: &mut [bool]) {}
+
+    #[test]
+    fn raised_pixels_occlude_the_wave_without_hiding_the_open_water() {
+        let mut canvas = Canvas::new();
+        let water = [36, 58, 94, 255];
+        canvas.clear(water);
+        let pulse = SonicSpan {
+            origin: [0, 0, 0],
+            target: [768, -768, 0],
+            front: 11,
+            tail: 9,
+            age: 11,
+        };
+        let limit = super::super::ORIGIN_X + 90;
+        draw(
+            &mut canvas,
+            (0, 0),
+            &Fog::default(),
+            [(1, 2, pulse)],
+            |_, first, lift, row| {
+                assert_eq!(lift, 0);
+                for (i, flag) in row.iter_mut().enumerate() {
+                    *flag = first + (i as i32) < limit;
+                }
+            },
+        );
+        let mut changed = 0;
+        for (i, pixel) in as_pixels(&canvas.pixels).iter().enumerate() {
+            if *pixel != water {
+                assert!((i % canvas.w) as i32 >= limit);
+                changed += 1;
+            }
+        }
+        assert!(changed > 0);
+    }
 
     #[test]
     fn both_directions_take_the_displaced_sample_from_the_emitter_side() {
@@ -105,7 +150,7 @@ mod tests {
                 tail: 9,
                 age: 11,
             };
-            refract(&mut canvas, (0, 0), &Fog::default(), pulse);
+            refract(&mut canvas, (0, 0), &Fog::default(), pulse, open_water);
             let mut shifted = 0;
             for (i, px) in as_pixels(&canvas.pixels).iter().enumerate() {
                 let column = (i % canvas.w) as u8;
@@ -133,7 +178,7 @@ mod tests {
         };
         canvas.clear(water);
         let fog = Fog::default();
-        draw(&mut canvas, (0, 0), &fog, [(1, 2, pulse)]);
+        draw(&mut canvas, (0, 0), &fog, [(1, 2, pulse)], open_water);
         let middle = (super::super::ORIGIN_X + 90, super::super::ORIGIN_Y - 4);
         let mut count = 0;
         for (i, pixel) in as_pixels(&canvas.pixels).iter().enumerate() {
@@ -149,7 +194,7 @@ mod tests {
         }
         assert!(count > 100);
         for cam in [(646, 476), (646 - VIEW_W, 476), (646, 476 - VIEW_H)] {
-            draw(&mut canvas, cam, &fog, [(1, 2, pulse)]);
+            draw(&mut canvas, cam, &fog, [(1, 2, pulse)], open_water);
         }
         for row in canvas.pixels.chunks_exact(canvas.w * 4) {
             assert!(
@@ -202,7 +247,13 @@ mod tests {
             tail: age - 2,
             age,
         };
-        draw(&mut canvas, cam, &fog, [(1, 2, band(2)), (1, 2, band(19))]);
+        draw(
+            &mut canvas,
+            cam,
+            &fog,
+            [(1, 2, band(2)), (1, 2, band(19))],
+            open_water,
+        );
         assert!((cy - 24..cy + 24).any(|y| (cx - 50..cx).any(|x| {
             let i = (y as usize * canvas.w + x as usize) * 4;
             !fog.opaque_at(x, y) && canvas.pixels[i + 1] > water[1]
@@ -212,7 +263,7 @@ mod tests {
             std::mem::swap(&mut pulse.origin, &mut pulse.target);
             (2, 1, pulse)
         });
-        draw(&mut canvas, cam, &fog, reverse);
+        draw(&mut canvas, cam, &fog, reverse, open_water);
         fog.apply(&mut canvas);
         let mut lit = 0;
         for y in cy - 24..cy + 24 {

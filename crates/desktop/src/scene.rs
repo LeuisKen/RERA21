@@ -309,9 +309,6 @@ pub(crate) fn draw(
     // Alpha sprites composite after the objects that receive their light.
     decor.draw_alpha_layer(c, view);
     if let Some(session) = session {
-        // Refract the composed world, including decks and hulls. The final
-        // shroud pass masks the pulse independently of emitter visibility.
-        sonic::draw(c, cam, fog, session.sonic_waves());
         art.paint_refinery_smoke(c, lib, land, cam, session);
         art.paint_gas(c, lib, cam, session);
         art.paint_nuclear(c, lib, cam, session);
@@ -676,6 +673,9 @@ fn draw_units<'a>(
                 walls.cover_plane(row, first, lift, hidden);
                 decks.cover_plane(row, first, lift, hidden);
             };
+            // Refract floating objects on the surface, with raised structures
+            // and bridge decks occluding the submerged wave.
+            sonic::draw(c, cam, fog, session.sonic_waves(), cover);
             magnetic::draw(c, cam, fog, session.magnetic_fields(), cover);
         }
     };
