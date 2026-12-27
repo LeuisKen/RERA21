@@ -289,6 +289,8 @@ pub struct Mission {
     pub(crate) houses: crate::battle::houses::Houses,
     /// In-flight TaskForce fills (same-house factory); deducted from production needs.
     pub(crate) recruit_jobs: Vec<UnitProdJob>,
+    /// Constructed facilities awaiting FreeUnit delivery at the end of buildup.
+    pub(crate) pending_free: Vec<u32>,
     /// Scratch `(house_slot, type_idx, count)` while folding [`Self::recruit_jobs`] into recruit.run.
     recruit_under_scratch: Vec<(u32, u32, u16)>,
     /// Soft recruit budget by `plans` index (capacity reused; no per-tick String map).
@@ -762,6 +764,7 @@ impl Mission {
             plans: construction::read_plans(&index),
             houses: Default::default(),
             recruit_jobs: Vec::new(),
+            pending_free: Vec::new(),
             recruit_under_scratch: Vec::new(),
             recruit_budget_scratch: Vec::new(),
             recruit_busy_scratch: Vec::new(),

@@ -72,6 +72,7 @@ impl ActionPass<'_> {
         mission.advance_with(tick, &mut |m, arrivals| self.commit(m, arrivals, changes));
         // House construction and recruit production advance once per step,
         // independently of the number of actions or nested reveals.
+        let first = *self.next_id;
         construction::update(
             self.battle,
             self.rules.as_deref(),
@@ -79,7 +80,16 @@ impl ActionPass<'_> {
             self.next_id,
             mission,
             self.registered,
+            self.factory,
         );
+        if first < *self.next_id && self.bindings.is_live() {
+            let start = self.battle.units().partition_point(|unit| unit.id < first);
+            for index in start..self.battle.units().len() {
+                let id = self.battle.units()[index].id;
+                self.bindings
+                    .bind_unit(self.battle, self.rules.as_deref(), self.meta, id);
+            }
+        }
     }
 
     pub fn discover(&mut self, mission: &mut Mission, changes: &mut Changes) -> bool {
@@ -323,52 +333,6 @@ pub(super) fn apply(
         }
     }
     tech_changed
-}
-
-/// Spawn a mobile unit beside `(x, y)` for campaign factory exit / recruit fill.
-pub(super) fn create_mobile(
-    live: &mut LiveBattle<'_>,
-    houses: &mut MissionHouses<'_>,
-    type_id: &str,
-    owner: &str,
-    side: u8,
-    x: i32,
-    y: i32,
-) -> Option<u32> {
-    let rules = live.rules;
-    let techno = rules.get(type_id)?;
-    if techno.kind == KIND_BUILDING {
-        return None;
-    }
-    if !advance_next_id(live.battle, live.meta, live.next_id) {
-        return None;
-    }
-    let id = *live.next_id;
-    let hp = techno.strength.max(1);
-    let kind = techno.kind.min(2);
-    let unit = Unit {
-        id,
-        side,
-        x,
-        y,
-        hp,
-        kind,
-    };
-    if !live.battle.reinforce_as(unit, techno.mobility) {
-        return None;
-    }
-    live.meta.insert(
-        id,
-        UnitMeta {
-            type_id: Some(techno.id.clone()),
-            max_hp: Some(hp),
-            sight: Some(techno.sight),
-        },
-    );
-    let _ = configure_techno(live.battle, id, techno);
-    houses.assign(live.battle, id, owner);
-    *live.next_id = live.next_id.saturating_add(1);
-    Some(id)
 }
 
 /// Action 42: resolve WeaponTypes ordinal → weapon damage + warhead verses / spread.
@@ -693,20 +657,18 @@ pub(super) fn create_building(
     side: u8,
     x: i32,
     y: i32,
-) -> bool {
+) -> Option<u32> {
     let rules = live.rules;
-    let Some(techno) = rules.get(type_id) else {
-        return false;
-    };
+    let techno = rules.get(type_id)?;
     if techno.kind != KIND_BUILDING {
-        return false;
+        return None;
     }
     let (w, h) = factory::techno_foundation(techno);
     if !live.battle.can_build(x, y, w, h) {
-        return false;
+        return None;
     }
     if !advance_next_id(live.battle, live.meta, live.next_id) {
-        return false;
+        return None;
     }
     let id = *live.next_id;
     let hp = techno.strength.max(1);
@@ -719,14 +681,14 @@ pub(super) fn create_building(
         kind: KIND_BUILDING,
     };
     if !live.battle.reinforce_as(unit, 0) {
-        return false;
+        return None;
     }
     let placed = live.battle.units().iter().find(|u| u.id == id);
     if placed.is_none_or(|u| u.x != x || u.y != y) || !live.battle.reserve_structure(id, w, h) {
         // Roll back placement without firing a death weapon or reporting a loss.
         let _ = live.battle.scenario_sell(&[id]);
         live.meta.remove(&id);
-        return false;
+        return None;
     }
     live.meta.insert(
         id,
@@ -739,7 +701,7 @@ pub(super) fn create_building(
     let _ = configure_techno(live.battle, id, techno);
     houses.assign(live.battle, id, owner);
     *live.next_id = live.next_id.saturating_add(1);
-    true
+    Some(id)
 }
 
 impl super::BattleSession {

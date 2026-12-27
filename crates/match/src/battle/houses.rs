@@ -4,6 +4,48 @@ use super::{Battle, Mission, MissionSections, Rules, StartRequest, section_entry
 use rera21_sim::battle::houses::{CampaignHouse, FactoryClass, Need};
 use std::collections::BTreeMap;
 
+/// A paid product leaves on the house visit after its last installment.
+/// Bare rules without a build rate retain the single payment on delivery.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CampaignCharge {
+    cost: u32,
+    ticks: u32,
+    billing: super::factory::Billing,
+    flat_due: Option<u32>,
+}
+
+impl CampaignCharge {
+    pub(super) fn new(cost: u32, duration: Option<u32>, tick: u32) -> Self {
+        Self {
+            cost,
+            ticks: duration.unwrap_or_default(),
+            billing: Default::default(),
+            flat_due: duration
+                .is_none()
+                .then(|| tick.saturating_add(super::factory::ticks_for(cost))),
+        }
+    }
+
+    pub(super) fn advance(&mut self, credits: &mut u32, tick: u32) -> bool {
+        if let Some(due) = self.flat_due {
+            return tick >= due && *credits >= self.cost;
+        }
+        if self.billing.ready() {
+            return true;
+        }
+        *credits -= self.billing.advance(self.cost, self.ticks, *credits);
+        false
+    }
+
+    pub(super) fn unpaid(&self) -> u32 {
+        self.cost.saturating_sub(self.billing.paid())
+    }
+
+    pub(super) fn cancel(&self, credits: &mut u32) {
+        *credits = credits.saturating_add(self.billing.paid());
+    }
+}
+
 struct House {
     name: String,
     country: String,
@@ -251,6 +293,15 @@ impl Houses {
                 }
             }
         }
+    }
+
+    pub(super) fn chose(&self, slot: u32, name: &str, product: u32) -> bool {
+        let Some(&Some(index)) = self.by_slot.get(slot as usize) else {
+            return false;
+        };
+        self.catalog
+            .get(name)
+            .is_some_and(|&(class, _)| self.rows[index].state.choice(class) == Some(product))
     }
 
     pub(super) fn production_row(&self, index: usize) -> usize {

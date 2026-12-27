@@ -68,8 +68,18 @@ pub(in crate::battle) fn spawn_via_war_factory(
     let mut busy = false;
     let n = live.battle.units().len();
 
-    // Pass 0: try primary first when set. Pass 1: remaining producers by id.
-    for pass in u8::from(prefer.is_none())..2 {
+    // A campaign factory order is bound to one named house's producer.
+    // A skirmish primary can fall back to the rest of its side's factories.
+    let passes = if owner != super::SIDE_PLAYER
+        && prefer
+            .and_then(|id| live.battle.mission_house(id))
+            .is_some()
+    {
+        1
+    } else {
+        2
+    };
+    for pass in u8::from(prefer.is_none())..passes {
         for i in 0..n {
             let (id, fx, fy, side, hp, kind) = {
                 let u = &live.battle.units()[i];

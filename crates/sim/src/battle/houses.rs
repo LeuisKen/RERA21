@@ -69,6 +69,11 @@ impl CampaignHouse {
         }
     }
 
+    /// House production is selected on the first frame and every eighth frame thereafter.
+    pub fn production_turn(frame: u32) -> bool {
+        frame % 8 == 0
+    }
+
     /// Called after the units' turn. Frame zero is the first completed turn.
     /// Resolve strategy, then the three independent production slots in order.
     pub fn advance(
@@ -93,7 +98,7 @@ impl CampaignHouse {
                 }
                 *choice = None;
             }
-            if frame % 8 == 0 {
+            if Self::production_turn(frame) {
                 *choice = choose(&mut battle.scenario_rng, fill_earliest_percent, needs);
             }
         }

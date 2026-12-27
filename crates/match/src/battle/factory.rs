@@ -14,7 +14,7 @@ use rera21_sim::map::terrain::{SpeedClass, WallPass};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 
-use self::billing::Billing;
+pub(super) use self::billing::Billing;
 pub(super) use self::catalog::veteran_bit_for_factory_kind;
 use self::catalog::{
     DEFAULT_MAX_TECH, PadBook, PrimaryState, RallyBook, admits_build_limit, air_slot_capacity,
@@ -2090,18 +2090,30 @@ fn commit_place(
 
 /// Deliver through the same physical exit for every house. A busy
 /// lane retains the paid product until the producer is available again.
+pub(super) fn available_pad(
+    battle: &Battle,
+    rules: &Rules,
+    product: &Techno,
+    side: u8,
+    producer: Option<u32>,
+) -> Option<(i32, i32)> {
+    let allowed = rules.dock_allow_list(&product.id);
+    battle
+        .open_airfield_slots(side)
+        .find(|&(id, kind, _, _)| {
+            producer.is_none_or(|pad| pad == id) && allowed.is_none_or(|list| list.contains(&kind))
+        })
+        .map(|(_, _, _, cell)| cell)
+}
+
 fn release_aircraft(
     live: &mut LiveBattle<'_>,
     product: &Techno,
     side: u8,
+    producer: Option<u32>,
 ) -> Result<u32, &'static str> {
-    let rules = live.rules;
-    let allowed = rules.dock_allow_list(&product.id);
-    let (_, _, _, cell) = live
-        .battle
-        .open_airfield_slots(side)
-        .find(|&(_, kind, _, _)| allowed.is_none_or(|list| list.contains(&kind)))
-        .ok_or("cannot_place")?;
+    let cell =
+        available_pad(live.battle, live.rules, product, side, producer).ok_or("cannot_place")?;
     spawn_named_exact_side(live, &product.id, cell, side)
 }
 
@@ -2127,6 +2139,59 @@ fn launch_vessel(
     Ok(id)
 }
 
+/// Campaign requests use their own producer even when several houses share
+/// a tactical side. AircraftTypes are separate from flying VehicleTypes.
+pub(super) fn campaign_slot(rules: &Rules, product: &Techno) -> Option<usize> {
+    if rules.aircraft_type(product.index) {
+        Some(catalog::P_AIR)
+    } else {
+        catalog::product_primary_slot(rules, product)
+    }
+}
+
+impl Factory {
+    pub(super) fn release_campaign_product(
+        &mut self,
+        live: &mut LiveBattle<'_>,
+        product: &Techno,
+        side: u8,
+        producer: u32,
+        lane: usize,
+    ) -> Option<u32> {
+        let building = live_unit(live.battle, producer)?;
+        let anchor = (building.x, building.y);
+        match lane {
+            catalog::P_INFANTRY => release_infantry(
+                live,
+                product,
+                producer,
+                side,
+                RecruitOrders::Guard(None),
+                &mut self.doorway_births,
+            )
+            .ok(),
+            catalog::P_WAR => {
+                match spawn_via_war_factory(live, product, side, Some(producer), None) {
+                    WarExit::Spawned { vehicle } => Some(vehicle),
+                    WarExit::Compat => spawn_named_near_side(live, &product.id, anchor, side).ok(),
+                    WarExit::Busy | WarExit::Blocked => None,
+                }
+            }
+            catalog::P_SHIP => {
+                let (w, h) = live.battle.structure_size(producer)?;
+                let berth = live
+                    .battle
+                    .shipyard_exit(building.x, building.y, w, h, None)?;
+                let id = launch_vessel(live, product, side, berth, None, None).ok()?;
+                self.record_launch(producer, live.battle.tick_count());
+                Some(id)
+            }
+            catalog::P_AIR => release_aircraft(live, product, side, Some(producer)).ok(),
+            _ => None,
+        }
+    }
+}
+
 pub(super) fn release_computer_product(
     live: &mut LiveBattle<'_>,
     product: &Techno,
@@ -2138,7 +2203,7 @@ pub(super) fn release_computer_product(
     let rules = live.rules;
     let slot = catalog::product_primary_slot(rules, product).ok_or("invalid_type")?;
     if slot == catalog::P_AIR {
-        return release_aircraft(live, product, side);
+        return release_aircraft(live, product, side, None);
     }
     if product.kind == KIND_INFANTRY {
         return computer_barracks_release(live, product, side, base, births);

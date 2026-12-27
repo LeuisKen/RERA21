@@ -2,8 +2,11 @@ use std::collections::{BTreeMap, HashMap};
 
 use rera21_sim::battle::{KIND_BASE, Unit, default_hp};
 
+use serde_json::{Value, json};
+
 use super::super::{Battle, Rules, UnitMeta};
 use super::find_product_producer_free;
+use crate::battle::{BattleResponse, BattleSession};
 use crate::mission::{Mission, Sections};
 
 fn sections(rows: &[(&str, &[(&str, &str)])]) -> Sections {
@@ -69,12 +72,7 @@ fn barracks_rules() -> Rules {
         ("InfantryTypes", &[("0", "E1")]),
         (
             "E1",
-            &[
-                ("Strength", "100"),
-                ("Cost", "200"),
-                ("Sight", "5"),
-                ("Factory", "InfantryType"),
-            ],
+            &[("Strength", "100"), ("Cost", "200"), ("Sight", "5")],
         ),
         ("BuildingTypes", &[("0", "GAPILE"), ("1", "NAHAND")]),
         (
@@ -133,9 +131,11 @@ fn cross_faction_factory_is_not_borrowed() {
     );
     let e1 = rules.get("E1").expect("E1");
     // Soviets must use NAHAND (id 2), never Greece GAPILE (id 1).
-    let got = find_product_producer_free(&battle, &meta, &mission, "Soviets", &rules, e1, &[]);
+    let got = find_product_producer_free(&battle, &meta, &mission, "Soviets", &rules, e1, &[])
+        .map(|p| p.id);
     assert_eq!(got, Some(2));
-    let allied = find_product_producer_free(&battle, &meta, &mission, "Greece", &rules, e1, &[]);
+    let allied = find_product_producer_free(&battle, &meta, &mission, "Greece", &rules, e1, &[])
+        .map(|p| p.id);
     assert_eq!(allied, Some(1));
     assert_ne!(got, allied);
 }
@@ -208,14 +208,191 @@ fn busy_factory_is_skipped_for_second_exit() {
         },
     );
     let e1 = rules.get("E1").expect("E1");
-    let first = find_product_producer_free(&battle, &meta, &mission, "Soviets", &rules, e1, &[]);
+    let first = find_product_producer_free(&battle, &meta, &mission, "Soviets", &rules, e1, &[])
+        .map(|p| p.id);
     assert_eq!(first, Some(2));
-    let second = find_product_producer_free(&battle, &meta, &mission, "Soviets", &rules, e1, &[2]);
+    let second = find_product_producer_free(&battle, &meta, &mission, "Soviets", &rules, e1, &[2])
+        .map(|p| p.id);
     assert_eq!(
         second,
         Some(5),
         "free lane must take the next same-house factory"
     );
-    let none = find_product_producer_free(&battle, &meta, &mission, "Soviets", &rules, e1, &[2, 5]);
+    let none = find_product_producer_free(&battle, &meta, &mission, "Soviets", &rules, e1, &[2, 5])
+        .map(|p| p.id);
     assert!(none.is_none());
+}
+
+fn production_session(mut scenario: Value) -> BattleSession {
+    scenario["Basic"] = json!([["Player", "Local"]]);
+    scenario["Houses"] = json!([["0", "Local"], ["1", "Remote"]]);
+    let rules = json!({
+        "General":[["BuildSpeed",".7"]],
+        "IQ":[["MaxIQLevels","5"],["Production","5"]],
+        "BuildingTypes":[["0","HALL"],["1","BARRACKS"],["2","PLANT"],["3","DEPOT"],["4","POWER"],["5","POST"],["6","TOWER"]],
+        "InfantryTypes":[["0","Soldier"]],
+        "VehicleTypes":[["0","TANK"], ["1","MINER"]],
+        "Soldier":[["Cost","200"],["Strength","100"],["Speed","4"]],
+        "TANK":[["Cost","700"],["BuildTimeMultiplier","1.5"],["Strength","300"],["Speed","7"]],
+        "MINER":[["Cost","1400"],["Strength","1000"],["Speed","6"],["Harvester","yes"]],
+        "BARRACKS":[["Strength","500"],["Factory","InfantryType"],["Foundation","2x2"]],
+        "PLANT":[["Strength","500"],["Factory","UnitType"],["WeaponsFactory","yes"],["Bib","yes"],["Foundation","5x3"]],
+        "HALL":[["Strength","500"],["Factory","BuildingType"],["Power","500"]],
+        "DEPOT":[["Strength","500"],["Cost","2000"],["FreeUnit","MINER"],["Foundation","3x3"]],
+        "POWER":[["Strength","500"],["Cost","800"],["Power","200"]],
+        "POST":[["Strength","500"],["Cost","500"]],
+        "TOWER":[["Strength","500"],["Cost","1500"]]
+    });
+    let request = json!({
+        "op":"start", "profileId":"yuri", "width":32, "height":32, "campaign":true,
+        "blocked":[], "units":[
+            {"id":1,"side":0,"kind":2,"x":1,"y":1,"hp":500},
+            {"id":2,"side":1,"kind":2,"x":8,"y":8,"hp":500},
+            {"id":3,"side":1,"kind":2,"x":12,"y":8,"hp":500},
+            {"id":4,"side":1,"kind":2,"x":16,"y":8,"hp":500}
+        ],
+        "owners":{"1":"Local","2":"Remote","3":"Remote","4":"Remote"},
+        "types":{"1":"HALL","2":"HALL","3":"BARRACKS","4":"PLANT"},
+        "rules":rules, "scenario":scenario
+    });
+    let mut session = BattleSession::new();
+    let response = session.handle(&serde_json::to_vec(&request).unwrap());
+    assert!(
+        matches!(response, BattleResponse::State { .. }),
+        "{response:?}"
+    );
+    session
+}
+
+fn production_log(mut session: BattleSession, end: u32) -> (Vec<(u32, String)>, u32) {
+    let mut log = Vec::new();
+    for tick in 1..=end {
+        let next = session.next_id;
+        assert!(session.advance_saved(1, &[]));
+        for id in next..session.next_id {
+            let name = session.unit_meta[&id].type_id.as_deref().unwrap();
+            assert!(session.mission.as_ref().unwrap().owns(id, "REMOTE"));
+            log.push((tick, name.to_ascii_uppercase()));
+        }
+    }
+    let mission = session.mission.as_ref().unwrap();
+    let plan = mission.plans.iter().find(|p| p.owner == "REMOTE").unwrap();
+    assert!(
+        mission.recruit_jobs.is_empty(),
+        "{log:?} {:?}",
+        mission.recruit_jobs
+    );
+    (log, plan.credits)
+}
+
+#[test]
+fn triggered_teams_fill_from_parallel_factories_and_stop_after_delivery() {
+    let session = production_session(json!({
+        "Remote":[["Credits","100"],["IQ","1"]],
+        "ScriptTypes":[["0","move"]],"move":[["0","42,2"]],
+        "TaskForces":[["0","squad"],["1","column"]],
+        "squad":[["0","5,SOLDIER"]],"column":[["0","2,TANK"]],
+        "TeamTypes":[["0","foot"],["1","armor"]],
+        "foot":[["House","Remote"],["TaskForce","squad"],["Script","move"],["Full","yes"]],
+        "armor":[["House","Remote"],["TaskForce","column"],["Script","move"],["Full","yes"]],
+        "Triggers":[["start","Remote,<none>,training,0,1,1,1,0"],["ask","Remote,<none>,request,0,1,1,1,0"]],
+        "Events":[["start","1,47,0,1"],["ask","1,47,0,5"]],
+        "Actions":[["start","1,3,0,1,0,0,0,0,A"],["ask","2,4,0,foot,0,0,0,0,A,4,0,armor,0,0,0,0,A"]]
+    }));
+    let (log, credits) = production_log(session, 1600);
+    let expected = [
+        (190, "SOLDIER"),
+        (302, "SOLDIER"),
+        (414, "SOLDIER"),
+        (526, "SOLDIER"),
+        (638, "SOLDIER"),
+        (730, "TANK"),
+        (1386, "TANK"),
+    ];
+    assert_eq!(log, expected.map(|(tick, name)| (tick, name.to_owned())));
+    assert_eq!(credits, 7600);
+}
+
+#[test]
+fn iq_starts_ordered_base_and_delivers_the_refinery_vehicle_to_its_house() {
+    let session = production_session(json!({
+        "Remote":[["Credits","100"],["IQ","5"],["NodeCount","6"],
+                  ["000","DEPOT,10,17"],["001","POWER,15,17"],["002","POWER,17,17"],
+                  ["003","POST,19,17"],["004","POST,21,17"],["005","TOWER,23,17"]]
+    }));
+    let (mut log, credits) = production_log(session, 4000);
+    assert_eq!(
+        log.iter().filter(|(_, name)| name == "MINER").count(),
+        1,
+        "{log:?}"
+    );
+    log.retain(|(_, name)| name != "MINER");
+    let expected = [
+        (1244, "DEPOT"),
+        (1736, "POWER"),
+        (2224, "POWER"),
+        (2496, "POST"),
+        (2768, "POST"),
+        (3688, "TOWER"),
+    ];
+    assert_eq!(log, expected.map(|(tick, name)| (tick, name.to_owned())));
+    assert_eq!(credits, 3900);
+}
+
+#[test]
+fn changing_yard_owner_cancels_the_job_and_restores_only_paid_installments() {
+    let mut session = production_session(json!({
+        "Remote":[["Credits","30"],["IQ","5"],["NodeCount","1"],["000","DEPOT,10,17"]]
+    }));
+    assert!(session.advance_saved(121, &[]));
+    let remote = |m: &Mission| {
+        m.plans
+            .iter()
+            .position(|plan| plan.owner == "REMOTE")
+            .unwrap()
+    };
+    let mission = session.mission.as_mut().unwrap();
+    let idx = remote(mission);
+    let credits = mission.plans[idx].credits;
+    assert!(credits > 1000 && credits < 3000);
+    mission.bind_battle_owner(session.battle.as_mut().unwrap(), 2, "Local");
+    assert!(session.advance_saved(24, &[]));
+    let plan = &session.mission.as_ref().unwrap().plans[idx];
+    assert!(plan.job.is_none());
+    assert_eq!(plan.credits, 3000);
+}
+
+#[test]
+fn production_lane_follows_catalog_and_naval_flags_independently_of_flight() {
+    use crate::battle::factory::{
+        campaign_slot,
+        catalog::{P_AIR, P_INFANTRY, P_SHIP, P_WAR},
+    };
+    let rules = Rules::new(&sections(&[
+        ("AircraftTypes", &[("0", "PLANE")]),
+        ("VehicleTypes", &[("0", "LIFTER"), ("1", "BOAT")]),
+        ("InfantryTypes", &[("0", "FLYER")]),
+        ("PLANE", &[("Strength", "100")]),
+        (
+            "LIFTER",
+            &[("Strength", "100"), ("ConsideredAircraft", "yes")],
+        ),
+        ("BOAT", &[("Strength", "100"), ("Naval", "yes")]),
+        (
+            "FLYER",
+            &[("Strength", "100"), ("ConsideredAircraft", "yes")],
+        ),
+    ]));
+    for (name, lane) in [
+        ("PLANE", P_AIR),
+        ("LIFTER", P_WAR),
+        ("BOAT", P_SHIP),
+        ("FLYER", P_INFANTRY),
+    ] {
+        assert_eq!(
+            campaign_slot(&rules, rules.get(name).unwrap()),
+            Some(lane),
+            "{name}"
+        );
+    }
 }
