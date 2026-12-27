@@ -16,6 +16,11 @@ pub(in crate::battle) struct JetHeading {
 }
 
 impl JetHeading {
+    /// A new controller starts facing east, independent of the parked pose.
+    pub(super) fn takeoff() -> Self {
+        Self::new(16_384)
+    }
+
     pub(in crate::battle) fn new(raw: u16) -> Self {
         Self {
             desired: raw,

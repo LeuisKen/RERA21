@@ -2026,8 +2026,17 @@ fn rotor_approach_uses_a_neighbor_without_replacing_the_force_fire_cell() {
         let order = OrderSpec::immediate(OrderKind::ForceAttack, OrderFocus::Cell { x: 14, y: 10 });
         assert_eq!(b.issue_player_orders(&[1], order), 1);
         let mut fired = false;
-        for _ in 0..100 {
+        for step in 0..100 {
             b.tick();
+            if step == 0 {
+                assert_eq!(b.air_height(1), 0);
+                let turn = b.agents[0].motion.jet_leg.turn;
+                assert_eq!(turn.is_some(), enabled);
+                if let Some(nav) = turn {
+                    assert_eq!(nav.heading, JetHeading::takeoff());
+                    assert_eq!(b.agents[0].body.unwrap().yaw32, nav.heading.yaw());
+                }
+            }
             assert_eq!(
                 b.player_order_target(1),
                 Some(OrderTarget::AttackGround { x: 14, y: 10 })

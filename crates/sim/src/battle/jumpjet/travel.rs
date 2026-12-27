@@ -72,9 +72,7 @@ impl Battle {
             leg.station_heading()
                 .unwrap_or_else(|| JetHeading::new(DriveTurn::heading(body.yaw32)))
         } else {
-            // A fresh flight begins facing east independently of the
-            // soldier's pose on the ground.
-            JetHeading::new(16_384)
+            JetHeading::takeoff()
         };
         let Some(spot) = self.hover_spot(x, y) else {
             return false;
@@ -205,7 +203,7 @@ impl Battle {
         let heading = if (profile.balloon_hover || a.motion.guard_station.is_some())
             && a.motion.air_height == 0
         {
-            JetHeading::new(DriveTurn::heading(270 * 32))
+            JetHeading::takeoff()
         } else {
             JetHeading::new(DriveTurn::heading(body.yaw32))
         };

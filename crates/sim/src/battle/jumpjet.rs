@@ -1012,6 +1012,14 @@ impl Battle {
                             spot: 0,
                             pending: false,
                         });
+                    // Navigation owns the hull as soon as it accepts a station,
+                    // before the first vertical step or horizontal stride.
+                    if self.agents[ui].motion.guard_station.is_some()
+                        && self.prepare_rotor_turn(ui, profile)
+                        && let Some(turn) = self.agents[ui].motion.jet_leg.turn
+                    {
+                        self.set_rolling_heading(ui, turn.heading.yaw());
+                    }
                 }
                 self.agents[ui].motion.jet_leg.departure = Some(rotor::Departure::new(profile));
                 return true;
