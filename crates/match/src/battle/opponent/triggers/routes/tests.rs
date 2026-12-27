@@ -8,6 +8,10 @@ fn rules() -> Rules {
 }
 
 fn rules_for_refill(flag: &str) -> Rules {
+    rules_for_scouts(flag, "2,Scout")
+}
+
+fn rules_for_scouts(flag: &str, scouts: &str) -> Rules {
     let mut table = Sections::new();
     let mut put = |section: &str, entries: &[(&str, &str)]| {
         table.insert(
@@ -60,7 +64,7 @@ fn rules_for_refill(flag: &str) -> Rules {
     );
     put("Watch", &[("TaskForce", "Guards"), ("Script", "Observe")]);
     put("Branch", &[("TaskForce", "Guards"), ("Script", "Change")]);
-    put("Scouts", &[("0", "2,Scout")]);
+    put("Scouts", &[("0", scouts)]);
     put("Guards", &[("0", "1,Guard")]);
     put(
         "ScriptTypes",
@@ -808,4 +812,59 @@ fn depleted_skirmish_team_waits_and_reopens_one_factory_slot() {
     engine.run_scripts(&mut c);
     assert_eq!(engine.total_team_count(), 0);
     engine.emit_needs(&mut |_| panic!("Retired team still requesting units"));
+}
+
+#[test]
+fn depleted_skirmish_force_regroups_until_full_even_after_crossing_the_threshold() {
+    let rules = rules_for_scouts("yes", "4,Scout");
+    let p = &rules.ai_plan.as_ref().unwrap().programs;
+    let (mut b, mut meta) = arena();
+    for id in [7, 8] {
+        meta.get_mut(&id).unwrap().type_id = Some("Scout".into());
+    }
+    let mut engine = TriggerEngine {
+        total_teams: 1,
+        ..Default::default()
+    };
+    engine.launch(p, 0, None, false, &mut vec![(5, 0), (6, 0), (7, 0), (8, 0)]);
+    let mut c = ScriptContext {
+        b: &mut b,
+        rules: &rules,
+        programs: p,
+        meta: &mut meta,
+        powers: &mut crate::battle::support::Support::default(),
+        side: 4,
+        enemy: Some(0),
+        share: &StrategyShare::default(),
+    };
+    engine.run_scripts(&mut c);
+    engine.run_scripts(&mut c);
+    for id in [7, 8] {
+        assert!(c.b.power_destroy(id, 0));
+    }
+    engine.run_scripts(&mut c);
+    assert!(c.b.ai_team_attacking(4, 5, 2));
+    assert!(c.b.power_destroy(6, 0));
+    engine.run_scripts(&mut c);
+    assert!(!c.b.ai_team_attacking(4, 5, 2));
+
+    for id in 9..=11 {
+        let replacement = Unit {
+            id,
+            x: 2,
+            y: (id - 8) as i32,
+            hp: 500,
+            side: 4,
+            kind: KIND_TANK,
+        };
+        assert!(c.b.reinforce_exact(replacement, rera21_sim::battle::MOBILITY_LAND));
+        c.meta.insert(id, c.meta[&5].clone());
+        engine.run_scripts(&mut c);
+        assert_eq!(engine.controller_team(id), Some(0));
+        let mut due = 0;
+        engine.emit_needs(&mut |n| due += n.count);
+        assert_eq!(due, (11 - id) as i32);
+        assert_eq!(c.b.ai_team_attacking(4, 5, 2), id == 11);
+        assert_eq!(c.b.ai_team_attacking(4, id, 2), id == 11);
+    }
 }
