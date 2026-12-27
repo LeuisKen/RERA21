@@ -615,6 +615,9 @@ pub struct StartRequest {
     /// Final ids and raw facings in map object creation order.
     #[serde(skip)]
     pub placement_order: Vec<(u32, u8)>,
+    /// Sorted creation slots for authored objects without a live entity.
+    #[serde(skip)]
+    pub unplaced_reports: Vec<usize>,
     /// Cells under map buildings that are never shown, such as light posts.
     #[serde(default, rename = "hiddenCells", skip_serializing_if = "Vec::is_empty")]
     pub hidden_cells: Vec<[i32; 2]>,
@@ -692,6 +695,7 @@ impl Default for StartRequest {
             map_veterancy: Vec::new(),
             map_recruitment: Vec::new(),
             placement_order: Vec::new(),
+            unplaced_reports: Vec::new(),
             hidden_cells: Vec::new(),
             skirmish_ai: false,
             skirmish_assists: SkirmishAssists::default(),
@@ -3092,7 +3096,7 @@ impl BattleSession {
         if opening.is_some() {
             prepared.start_object_visits(&req.placement_order);
         }
-        prepared.initialize_reports(&req.placement_order);
+        prepared.initialize_map_reports(&req.placement_order, &req.unplaced_reports);
         prepared.reserve_hidden_cells(&req.hidden_cells);
         if let Err(code) = apply_skirmish_teams(&mut prepared, &req.skirmish_seats) {
             return BattleResponse::error(code);

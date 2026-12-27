@@ -442,8 +442,8 @@ Player=Local
     };
     let mut land = harness_land();
     let (mut facings, mut order) = crate::campaign::populate(&mut req, &map, &land).unwrap();
-    // Existing objects, rejected rows and a second visit cannot duplicate
-    // the report or replace the first accepted site's facing and health.
+    // Each known row creates one object. A second visit cannot replace
+    // the first accepted site's facing and health or repeat a draw.
     for _ in 0..2 {
         adopt_campaign_sites(&mut req, &mut land, &map, &mut facings, &mut order);
     }
@@ -453,6 +453,9 @@ Player=Local
         req.placement_order,
         [(2, 192), (3, 8), (4, 64), (1, 128), (5, 255)]
     );
+    // A blocked site and a duplicate anchor still initialized. The unknown
+    // building never did. The complete order begins with the scout.
+    assert_eq!(req.unplaced_reports, [3, 6]);
     assert_eq!(facings.get(&4), Some(&64));
     assert_eq!(facings.get(&5), Some(&255));
     assert_eq!(req.map_health.get(&5), Some(&128));
@@ -485,7 +488,10 @@ fn a_hidden_post_has_no_entity_but_keeps_its_ground() {
     }
     assert_eq!(req.units.len(), 2);
     assert_eq!(req.types["2"], "DEPOT");
+    order.finish(&mut req);
     assert_eq!(req.hidden_cells, [[31, 33], [31, 34]]);
+    assert_eq!(req.unplaced_reports, [1]);
+    assert_eq!(req.placement_order, [(1, 0), (2, 0)]);
 }
 
 #[test]

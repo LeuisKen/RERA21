@@ -309,6 +309,19 @@ fn building_perimeter_uses_the_last_eligible_probe_and_frame() {
 }
 
 #[test]
+fn unplaced_objects_draw_in_creation_order_without_receiving_visits() {
+    let mut b = scene(1, 2);
+    b.seed_scenario(3);
+    let mut expected = b.scenario_rng.clone();
+    let rolls = core::array::from_fn::<_, 7, _>(|_| expected.next_u32() as u16);
+    b.initialize_map_reports(&[(2, 0), (1, 0), (3, 0)], &[0, 2, 3, 6]);
+    for (id, slot) in [(2, 1), (1, 4), (3, 5)] {
+        assert_eq!(b.report_index(id, 65536), Some(usize::from(rolls[slot])));
+    }
+    assert_eq!(b.scenario_rng, expected);
+}
+
+#[test]
 fn hunt_and_guard_share_placement_order_through_the_next_visit() {
     for (guard, hunter) in [(1, 2), (2, 1)] {
         let mut b = scene(guard, hunter);

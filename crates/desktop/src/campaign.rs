@@ -16,20 +16,39 @@ const STRUCTURE_SECTION: u8 = 3;
 
 /// Entity ids follow occupancy priority. Initialization instead follows
 /// section order and the original row, including sites admitted in a later pass.
-pub(crate) struct PlacementOrder(Vec<(u8, usize, u32, u8)>);
+struct MapObject {
+    section: u8,
+    row: usize,
+    placement: Option<(u32, u8)>,
+}
+
+pub(crate) struct PlacementOrder(Vec<MapObject>);
 
 impl PlacementOrder {
-    pub(crate) fn site(&mut self, row: usize, id: u32, facing: u8) {
-        self.0.push((STRUCTURE_SECTION, row, id, facing));
+    pub(crate) fn site(&mut self, row: usize, placement: Option<(u32, u8)>) {
+        self.0.push(MapObject {
+            section: STRUCTURE_SECTION,
+            row,
+            placement,
+        });
     }
 
     pub(crate) fn finish(mut self, req: &mut StartRequest) {
-        self.0.sort_unstable();
-        req.placement_order = self
-            .0
-            .into_iter()
-            .map(|(_, _, id, facing)| (id, facing))
-            .collect();
+        // A site pass can revisit a row. Prefer its successful placement,
+        // but keep the creation slot even when there is no simulation entity.
+        self.0
+            .sort_unstable_by_key(|o| (o.section, o.row, o.placement.is_none()));
+        self.0.dedup_by_key(|o| (o.section, o.row));
+        req.placement_order.clear();
+        req.placement_order.reserve(self.0.len());
+        req.unplaced_reports.clear();
+        for (slot, object) in self.0.into_iter().enumerate() {
+            if let Some(item) = object.placement {
+                req.placement_order.push(item);
+            } else {
+                req.unplaced_reports.push(slot);
+            }
+        }
     }
 }
 
@@ -435,6 +454,13 @@ where
             )
         };
         let Some((px, py)) = cell else {
+            if campaign && rules_kind.get(&c.type_id.to_ascii_lowercase()) == Some(&c.kind) {
+                placements.push(MapObject {
+                    section: c.section,
+                    row: c.order,
+                    placement: None,
+                });
+            }
             continue;
         };
 
@@ -474,7 +500,11 @@ where
             shared_control: false,
             flash_until: 0,
         });
-        placements.push((c.section, c.order, id, c.facing));
+        placements.push(MapObject {
+            section: c.section,
+            row: c.order,
+            placement: Some((id, c.facing)),
+        });
         if c.kind == KIND_BASE && repair_disabled[c.order] {
             req.map_repair_disabled.push(id);
         }

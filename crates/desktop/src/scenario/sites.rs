@@ -54,7 +54,7 @@ pub(super) struct SiteOut<'a> {
 }
 
 /// Keep neutral site admission separate from collision resolution for the
-/// houses. Only a newly accepted entity contributes to the placement order.
+/// houses. Only accepted entities participate in active visits.
 pub(super) fn adopt_campaign_sites(
     req: &mut rera21_match::battle::StartRequest,
     land: &mut Terrain,
@@ -132,7 +132,15 @@ pub(super) fn adopt_neutral_sites(
         if next_id > MAX_SITE_ID {
             break;
         }
-        if row.health == 0 || !building_types.contains(&row.type_id.to_ascii_lowercase()) {
+        if !building_types.contains(&row.type_id.to_ascii_lowercase()) {
+            continue;
+        }
+        // The map constructs each known building before deciding whether
+        // it can be placed. Some sites have only a terrain representation.
+        if let Some(order) = out.placements.as_deref_mut() {
+            order.site(row.source_row, None);
+        }
+        if row.health == 0 {
             continue;
         }
         let (fw, fh) = site_foundation(rules, &row.type_id);
@@ -202,7 +210,7 @@ pub(super) fn adopt_neutral_sites(
         out.foundations.insert(key, [fw, fh]);
         out.facings.insert(id, row.facing);
         if let Some(order) = out.placements.as_deref_mut() {
-            order.site(row.source_row, id, row.facing);
+            order.site(row.source_row, Some((id, row.facing)));
         }
         bind_site_meta(out, id, row, &known_tags);
         claim_footprint(out.occupied, row.rx, row.ry, fw, fh);

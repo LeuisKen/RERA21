@@ -1681,11 +1681,24 @@ impl Battle {
 
     /// A unit retains its report variation for the lifetime of the object.
     pub fn initialize_reports(&mut self, order: &[(u32, u8)]) {
-        if self.tick == 0 {
-            for &(id, _) in order {
-                if let Some(ui) = self.index_of(id) {
-                    self.agents[ui].report_variant = self.scenario_rng.next_u32() as u16;
-                }
+        self.initialize_map_reports(order, &[]);
+    }
+
+    /// Creation precedes placement. Even when only a light or a terrain
+    /// feature survives placement, it has already drawn its report variant.
+    pub fn initialize_map_reports(&mut self, order: &[(u32, u8)], unplaced: &[usize]) {
+        if self.tick != 0 {
+            return;
+        }
+        let mut skipped = unplaced.iter().copied().peekable();
+        let mut placed = order.iter();
+        for slot in 0..order.len() + unplaced.len() {
+            if skipped.next_if_eq(&slot).is_some() {
+                self.scenario_rng.next_u32();
+            } else if let Some(&(id, _)) = placed.next()
+                && let Some(ui) = self.index_of(id)
+            {
+                self.agents[ui].report_variant = self.scenario_rng.next_u32() as u16;
             }
         }
     }
