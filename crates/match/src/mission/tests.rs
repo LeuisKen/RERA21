@@ -857,13 +857,16 @@ fn enable_disable_force_and_local_variable_gate() {
     ]);
     let mut mission = Mission::new(&secs);
     assert!(mission.advance(0).is_empty());
-    // At t=16 armed sets local; control runs on the next advance.
-    assert!(mission.advance(16).is_empty());
-    let got = mission.advance(17);
+    // Arm retires, advancing past the disabled body and into control.
+    assert!(mission.advance(14).is_empty());
+    let got = mission.advance(15);
     // control enables+forces body → reinforcement
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].count, 4);
     assert_eq!(got[0].type_id, "E2");
+    // Forcing the body did not retire its own tag. It polls once next step.
+    assert_eq!(mission.advance(16).len(), 1);
+    assert!(mission.advance(17).is_empty());
 }
 
 #[test]
@@ -931,8 +934,10 @@ fn local_set_clear_read_p2_and_reject_illegal_indexes() {
     let mut cleared = Mission::new(&clear_secs);
     assert!(cleared.locals.get(&47).copied().unwrap_or(false));
     let _ = cleared.advance(0);
-    // Same tick: LocalIsSet clears 47, then LocalIsCleared posts text.
+    // Clearing is immediate. The adjacent one-shot runs on the next pass.
     assert!(!cleared.locals.get(&47).copied().unwrap_or(false));
+    assert!(!cleared.texts.iter().any(|t| t == "CLEARED"));
+    cleared.advance(1);
     assert!(cleared.texts.iter().any(|t| t == "CLEARED"));
 
     let bad_secs = sections(&[
@@ -1006,7 +1011,13 @@ fn global_set_clear_independent_of_locals_and_other_missions() {
     let mut mission = Mission::new(&secs);
     assert!(!mission.globals.get(&5).copied().unwrap_or(false));
     let _ = mission.advance(0);
+    assert!(mission.globals.get(&5).copied().unwrap_or(false));
+    assert!(mission.texts.is_empty());
+    mission.advance(1);
     assert!(mission.texts.iter().any(|t| t == "GSET"));
+    assert!(!mission.texts.iter().any(|t| t == "GCLEAR"));
+    assert!(!mission.globals.get(&5).copied().unwrap_or(false));
+    mission.advance(2);
     assert!(mission.texts.iter().any(|t| t == "GCLEAR"));
     assert!(!mission.globals.get(&5).copied().unwrap_or(false));
     assert!(
@@ -4078,4 +4089,129 @@ fn crate_once_all_needs_distinct_tagged_collectors_and_global_pulses_do_not_stic
     m.advance(5);
     m.advance(6);
     assert_eq!(m.triggers[1].execution_count, 4);
+}
+
+fn poll_steps(tags: &[(&str, &str)], kinds: [u32; 4]) -> [u32; 4] {
+    let ids = ["a", "b", "c", "d"];
+    let mut map = sections(&[
+        (
+            "Triggers",
+            &[
+                ("a", "A,<none>,A,0,1,1,1,0"),
+                ("b", "A,<none>,B,0,1,1,1,0"),
+                ("c", "A,<none>,C,0,1,1,1,0"),
+                ("d", "A,<none>,D,0,1,1,1,0"),
+                ("wait", "A,<none>,Later,0,1,1,1,0"),
+            ],
+        ),
+        ("Tags", tags),
+        ("Events", &[("wait", "1,13,0,20")]),
+    ]);
+    map.get_mut("Events").unwrap().extend(
+        ids.into_iter()
+            .zip(kinds)
+            .map(|(key, kind)| (key.to_owned(), format!("1,{kind},0,10"))),
+    );
+    let mut mission = Mission::new(&map);
+    let mut first = [u32::MAX; 4];
+    for tick in 149..=153 {
+        mission.advance(tick);
+        for (i, id) in ids.iter().enumerate() {
+            if mission.triggers[mission.find_trigger(id).unwrap()].last_executed_tick == Some(tick)
+            {
+                first[i] = first[i].min(tick);
+            }
+        }
+    }
+    first
+}
+
+#[test]
+fn tag_cursor_follows_live_tag_order_when_one_shots_retire() {
+    let mut tags = [
+        ("x", "0,A,a"),
+        ("y", "0,B,b"),
+        ("z", "0,C,c"),
+        ("w", "0,D,d"),
+    ];
+    assert_eq!(poll_steps(&tags, [13; 4]), [150, 151, 150, 152]);
+    assert_eq!(poll_steps(&tags, [47; 4]), [150, 151, 150, 152]);
+    assert_eq!(poll_steps(&tags, [47, 13, 47, 13]), [150, 151, 150, 152]);
+    tags.reverse();
+    assert_eq!(poll_steps(&tags, [13; 4]), [152, 150, 151, 150]);
+}
+
+#[test]
+fn tag_cursor_counts_repeating_and_not_yet_ready_entries() {
+    let mut tags = [
+        ("x", "2,A,a"),
+        ("y", "0,B,b"),
+        ("z", "0,C,c"),
+        ("w", "0,D,d"),
+    ];
+    assert_eq!(poll_steps(&tags, [13; 4]), [150, 150, 151, 150]);
+    for (i, row) in ["2,A,a", "2,B,b", "2,C,c", "2,D,d"].into_iter().enumerate() {
+        tags[i].1 = row;
+    }
+    assert_eq!(poll_steps(&tags, [13; 4]), [150; 4]);
+    let gap = [
+        ("x", "0,A,a"),
+        ("t", "0,Later,wait"),
+        ("y", "0,B,b"),
+        ("z", "0,C,c"),
+        ("w", "0,D,d"),
+    ];
+    assert_eq!(poll_steps(&gap, [13; 4]), [150, 150, 151, 150]);
+}
+
+#[test]
+fn tag_cursor_keeps_attachment_and_house_delivery_order() {
+    let mut m = Mission::new(&sections(&[
+        (
+            "Triggers",
+            &[
+                ("a", "A,child,A,0,1,1,1,0"),
+                ("b", "A,<none>,B,0,1,1,1,0"),
+                ("c", "A,<none>,C,0,1,1,1,0"),
+                ("d", "A,<none>,D,0,1,1,1,0"),
+                ("child", "A,<none>,Child,0,1,1,1,0"),
+            ],
+        ),
+        (
+            "Tags",
+            &[
+                ("x", "0,A,a"),
+                ("y", "0,B,b"),
+                ("z", "0,C,c"),
+                ("w", "0,D,d"),
+            ],
+        ),
+        (
+            "Events",
+            &[
+                ("a", "1,8,0,0"),
+                ("b", "1,8,0,0"),
+                ("c", "1,8,0,0"),
+                ("d", "1,8,0,0"),
+                ("child", "1,8,0,0"),
+            ],
+        ),
+        (
+            "Actions",
+            &[
+                ("a", "1,11,4,A,0,0,0,0,A"),
+                ("b", "1,11,4,B,0,0,0,0,A"),
+                ("c", "1,11,4,C,0,0,0,0,A"),
+                ("d", "1,11,4,D,0,0,0,0,A"),
+                ("child", "1,11,4,CHILD,0,0,0,0,A"),
+            ],
+        ),
+    ]));
+    m.advance(0);
+    assert_eq!(
+        m.texts.iter().map(String::as_str).collect::<Vec<_>>(),
+        ["CHILD", "A", "C", "D", "B"]
+    );
+    m.advance(1);
+    assert_eq!(m.texts.len(), 5);
 }

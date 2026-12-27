@@ -124,6 +124,7 @@ impl WorldEvents {
                     repeat,
                     prototype: Some(source),
                     head: slots[0],
+                    next: None,
                     finished_at: None,
                     losses: None,
                 });
@@ -143,6 +144,12 @@ impl WorldEvents {
                 } else {
                     triggers[slot] = t;
                     self.binds[slot] = binding;
+                }
+            }
+            if let Some(&tail) = slots.last() {
+                self.live_tags.push(tail);
+                for pair in slots.windows(2) {
+                    self.binds[pair[1]].as_mut().unwrap().next = Some(pair[0]);
                 }
             }
             Instance {
@@ -245,6 +252,9 @@ impl Mission {
             false
         });
         if changed {
+            self.world
+                .live_tags
+                .retain(|&head| self.world.binds[head].is_some());
             self.run_order
                 .retain(|&slot| slot < tags.static_count || self.world.binds[slot].is_some());
         }

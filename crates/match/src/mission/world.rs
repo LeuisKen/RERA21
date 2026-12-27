@@ -110,6 +110,8 @@ pub(super) struct TagBind {
     prototype: Option<usize>,
     /// All attached triggers refer to one instance. Team copies get their own head.
     head: usize,
+    /// Next listener in this tag's attachment chain.
+    pub(super) next: Option<usize>,
     /// Only read on the head. Other ready listeners still run in the same step.
     finished_at: Option<u32>,
     pub(super) tag: String,
@@ -120,6 +122,9 @@ pub(super) struct TagBind {
 pub(super) struct WorldEvents {
     /// Trigger index → inherited tag binding (absent = no tag).
     binds: Vec<Option<TagBind>>,
+    /// Last attachment per live tag in registration order. Listeners dispatch
+    /// from the last attachment back to the shared lifetime owner.
+    pub(super) live_tags: Vec<usize>,
     /// Cell key → normalized tag (sparse reverse index).
     cell_to_tag: HashMap<i32, String>,
     /// Event-25 tags → CellTag cells (only tags bound to triggers that list 25).
@@ -216,6 +221,7 @@ impl WorldEvents {
             .max()
             .map_or(0, |i| i.saturating_add(1));
         let mut binds = vec![None; n];
+        let mut live_tags = Vec::with_capacity(tags.len());
         // Later tags win. A visited link and its entire suffix are already
         // bound, so a cycle or shared chain requires no extra traversal.
         for (tag, info) in tags.iter().rev() {
@@ -225,11 +231,16 @@ impl WorldEvents {
             let Some(&start) = by_id.get(&info.trigger) else {
                 continue;
             };
+            if binds[start].is_some() {
+                continue;
+            }
             let mut idx = start;
-            while idx < binds.len() && binds[idx].is_none() {
+            let mut previous = None;
+            loop {
                 binds[idx] = Some(TagBind {
                     prototype: None,
                     head: start,
+                    next: previous,
                     finished_at: None,
                     losses: None,
                     tag: tag.clone(),
@@ -238,9 +249,15 @@ impl WorldEvents {
                 let Some(next) = links.get(&idx).and_then(|l| l.attached) else {
                     break;
                 };
+                if binds[next].is_some() {
+                    break;
+                }
+                previous = Some(idx);
                 idx = next;
             }
+            live_tags.push(idx);
         }
+        live_tags.reverse();
 
         // Tags that actually need line watches: Events 25 / 26 on bound triggers.
         // TODO(compat): when [Events] is absent (standalone WorldEvents tests), every
@@ -299,6 +316,7 @@ impl WorldEvents {
 
         Self {
             binds,
+            live_tags,
             cell_to_tag,
             line_cells_h,
             line_cells_v,
@@ -1067,6 +1085,12 @@ impl WorldEvents {
         {
             bind.finished_at = Some(tick);
         }
+    }
+
+    pub(super) fn retired(&self, idx: usize) -> bool {
+        self.bind(idx)
+            .and_then(|b| self.bind(b.head))
+            .is_none_or(|b| b.finished_at.is_some())
     }
 
     pub(super) fn tag_expired(&self, idx: usize, tick: u32) -> bool {

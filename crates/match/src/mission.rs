@@ -395,6 +395,14 @@ struct TriggerAction {
     params: [String; 7],
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TriggerPhase {
+    Direct,
+    TagClock,
+    AnyEvent,
+    ObservedState,
+}
+
 #[derive(Clone)]
 struct TriggerInst {
     disabled: bool,
@@ -406,6 +414,7 @@ struct TriggerInst {
     actions: Vec<TriggerAction>,
     /// True when any condition is a discrete entry/capture/destroy pulse (not a state poll).
     event_driven: bool,
+    phase: TriggerPhase,
     /// Raw `[Triggers]` house field (fields[0]) before population resolution.
     owner_name: String,
     /// Population slot for `[Triggers]` house (field 0); used by events 32 / 57 / 19..=22 / 34.
@@ -654,6 +663,7 @@ impl Mission {
                     events,
                     actions,
                     event_driven,
+                    phase: TriggerPhase::Direct,
                     owner_name: owner_raw.to_string(),
                     owner_house,
                     timer_origin: 0,
@@ -679,6 +689,22 @@ impl Mission {
         }
 
         let mut world = world::WorldEvents::new(sections, &by_id);
+        for (idx, trigger) in triggers.iter_mut().enumerate() {
+            if trigger.event_driven || world.bind(idx).is_none() {
+                continue;
+            }
+            if !trigger.events.is_empty() && trigger.events.iter().all(|e| e.kind == 8) {
+                trigger.phase = TriggerPhase::AnyEvent;
+            } else if trigger
+                .events
+                .iter()
+                .any(|e| matches!(e.kind, 13 | 14 | 27 | 28 | 36 | 37 | 45..=47 | 51))
+            {
+                trigger.phase = TriggerPhase::TagClock;
+            } else {
+                trigger.phase = TriggerPhase::ObservedState;
+            }
+        }
         world.index_team_tags(&triggers);
 
         let mut recruits = recruit::Recruiter::with_rules(sections, rules);
@@ -1623,19 +1649,21 @@ impl Mission {
         }
         let mut arrivals = self.deliver_immediate_entries(tick, apply);
 
-        // Evaluate each slot once, against the state left by previous actions.
-        // Enabling a later slot can satisfy a zero delay immediately. An earlier
-        // slot has already had its turn and waits for the next pass.
+        // Object pulses and stand-alone triggers have no shared clock cursor.
         for slot in 0..self.run_order.len() {
             let idx = self.run_order[slot];
-            if !self.conditions_met(idx, tick) {
-                continue;
+            if self.triggers[idx].phase == TriggerPhase::Direct {
+                self.try_trigger(idx, tick, &mut arrivals, apply);
             }
-            // OnceAll world progress advances only after every other gate holds.
-            if !self.world.consume(idx, &self.triggers[idx].events) {
-                continue;
+        }
+        self.poll_tags(tick, &mut arrivals, apply);
+        // House and object state observe reinforcements, transfers and losses
+        // committed by the clock actions in this step.
+        for slot in 0..self.run_order.len() {
+            let idx = self.run_order[slot];
+            if self.triggers[idx].phase == TriggerPhase::ObservedState {
+                self.try_trigger(idx, tick, &mut arrivals, apply);
             }
-            self.fire_trigger(idx, tick, &mut arrivals, apply);
         }
 
         // Every trigger has had its look at the expired countdown.
@@ -1645,6 +1673,82 @@ impl Mission {
         self.world.clear();
         self.clear_condition_pulses();
         arrivals
+    }
+
+    fn try_trigger(
+        &mut self,
+        idx: usize,
+        tick: u32,
+        arrivals: &mut Vec<Arrival>,
+        apply: &mut impl FnMut(&mut Self, &mut Vec<Arrival>),
+    ) {
+        // OnceAll consumes only after every condition is satisfied.
+        if self.conditions_met(idx, tick) && self.world.consume(idx, &self.triggers[idx].events) {
+            self.fire_trigger(idx, tick, arrivals, apply);
+        }
+    }
+
+    fn poll_tags(
+        &mut self,
+        tick: u32,
+        arrivals: &mut Vec<Arrival>,
+        apply: &mut impl FnMut(&mut Self, &mut Vec<Arrival>),
+    ) {
+        // The cursor advances over live slots. Retiring a tag shifts the next
+        // one into the slot just visited. Compact in one pass without removing
+        // from the middle of the vector or touching the trigger-family index.
+        let mut cursor = 0;
+        let mut kept = 0;
+        let mut read = 0;
+        while read < self.world.live_tags.len() {
+            let tail = self.world.live_tags[read];
+            read += 1;
+            if self.world.retired(tail) {
+                continue;
+            }
+            let mut listener = Some(tail);
+            let mut active = false;
+            while let Some(idx) = listener {
+                listener = self.world.bind(idx).and_then(|b| b.next);
+                if !self.triggers[idx].destroyed {
+                    active = true;
+                    if kept == cursor
+                        && matches!(
+                            self.triggers[idx].phase,
+                            TriggerPhase::TagClock | TriggerPhase::AnyEvent
+                        )
+                    {
+                        self.try_trigger(idx, tick, arrivals, apply);
+                    }
+                }
+            }
+            if !active {
+                continue;
+            }
+            if kept == cursor {
+                cursor += 1;
+            }
+            if !self.world.retired(tail) {
+                self.world.live_tags[kept] = tail;
+                kept += 1;
+            }
+        }
+        self.world.live_tags.truncate(kept);
+
+        // House updates also deliver AnyEvent, in reverse registration order.
+        // They use the same execution latch as clock and object notifications.
+        const HOUSE_EVENT_PERIOD: u32 = 8;
+        if tick.is_multiple_of(HOUSE_EVENT_PERIOD) {
+            for pos in (0..kept).rev() {
+                let mut listener = Some(self.world.live_tags[pos]);
+                while let Some(idx) = listener {
+                    listener = self.world.bind(idx).and_then(|b| b.next);
+                    if self.triggers[idx].phase == TriggerPhase::AnyEvent {
+                        self.try_trigger(idx, tick, arrivals, apply);
+                    }
+                }
+            }
+        }
     }
 
     fn fire_trigger(
