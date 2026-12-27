@@ -110,7 +110,7 @@ pub(super) fn muzzle_delta_for(
     let slot = usize::from(shot.slot != 0);
     let fixed =
         mount.fixed_pixels[slot].filter(|_| unit.kind == super::KIND_BASE && shot.laser.is_some());
-    let (forward, lateral, vertical) = match (mount.sockets[slot], fixed) {
+    let (forward, lateral, vertical) = match (mount.sockets[usize::from(shot.elite)][slot], fixed) {
         (Some(flh), _) => flh,
         (None, Some(_)) => (0, 0, 0),
         (None, None) => return (0, 0, 0),

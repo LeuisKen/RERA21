@@ -319,7 +319,7 @@ pub(crate) fn draw(
     // At takeoff the exhaust covers the foot of the emerging rocket.
     art.paint_voxel_rounds(c, lib, land, cam, snap.tick, false);
     art.paint_particles(c, land, cam, snap.tick);
-    art.paint_rounds(c, land, cam, snap.tick);
+    art.paint_rounds(c, view);
     // The thrown pieces are obscured by the hull blast until they clear it.
     art.paint_debris(c, lib, cam, false);
     let placement = match &input.mode {
