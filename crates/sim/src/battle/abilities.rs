@@ -1640,8 +1640,10 @@ impl Battle {
             x: u.x,
             y: u.y,
             side: u.side,
+            faction: house_side,
             crew_count: count,
-            last_is_engineer: self.abilities.rows[ui].construction_yard,
+            last_is_engineer: self.abilities.rows[ui].construction_yard
+                && !self.computer_controlled(ui),
             from_building: u.kind == KIND_BASE,
             source: id,
         };
