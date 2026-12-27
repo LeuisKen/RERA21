@@ -693,15 +693,7 @@ pub fn elite_weapon_pair(
 ) -> Option<(WeaponSpec, Option<WeaponSpec>, Ballistics, Ballistics)> {
     let primary = elite_primary.or(rook_primary)?;
     let secondary = elite_secondary.or(rook_secondary);
-    let (p, s, mut pb, mut sb) = gunner_mode_tuple(primary, secondary);
-    // The field of a promoted emitter still starts at the socket of the unit.
-    for (gun, rook) in [(&mut pb, rook_primary), (&mut sb, rook_secondary)] {
-        if gun.magnetic
-            && let Some(rook) = rook
-        {
-            gun.mount = rook.ballistics.mount;
-        }
-    }
+    let (p, s, pb, sb) = gunner_mode_tuple(primary, secondary);
     Some((p, if secondary.is_some() { Some(s) } else { None }, pb, sb))
 }
 
@@ -1002,6 +994,18 @@ pub(super) fn mount(
     )
 }
 
+/// Rank-specific sockets inherit the same slot, including the turret pivot.
+/// A valid explicit zero is an override, not a missing socket.
+pub(super) fn elite_flh(lookup: &SectionIndex<'_>, id: &str, secondary: bool) -> Option<[i16; 3]> {
+    let keys = if secondary {
+        ["EliteSecondaryFireFLH", "EliteWeapon2FLH"]
+    } else {
+        ["ElitePrimaryFireFLH", "EliteWeapon1FLH"]
+    };
+    keys.into_iter()
+        .find_map(|key| lookup.value(id, key).and_then(parse_mount_flh))
+}
+
 /// A numbered armament fires from its own socket. The promoted weapon shares
 /// it unless the art names a separate one.
 pub(super) fn numbered_mount(
@@ -1104,6 +1108,7 @@ pub(crate) fn parse_ballistics(
         }
         let inaccurate = parse_bool(lookup.value(proj, "Inaccurate").unwrap_or(""), false);
         let enabled = |key| parse_bool(lookup.value(proj, key).unwrap_or(""), false);
+        ballistics.subject_to_elevation = enabled("SubjectToElevation");
         ballistics.subject_to_cliffs = enabled("SubjectToCliffs");
         ballistics.subject_to_walls = enabled("SubjectToWalls");
         if inviso && !arcing && ballistics.laser_id == 0 && (inaccurate || enabled("FlakScatter")) {

@@ -1680,6 +1680,8 @@ fn merge_weapon_mounts(
         for name in [
             "PrimaryFireFLH",
             "SecondaryFireFLH",
+            "ElitePrimaryFireFLH",
+            "EliteSecondaryFireFLH",
             "TurretOffset",
             "SecondSpawnOffset",
         ] {

@@ -322,7 +322,7 @@ pub(crate) struct BeamEntry {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BeamMount {
-    pub sockets: [Option<(i32, i32, i32)>; 2],
+    pub sockets: [[Option<(i32, i32, i32)>; 2]; 2],
     pub fixed_pixels: [Option<[i16; 2]>; 2],
     pub turret: i32,
     pub turret_xy: [i16; 2],
@@ -3497,7 +3497,8 @@ impl Art {
             })
         };
         let mount = BeamMount {
-            sockets: [self.fire_flh(type_id, 0), self.fire_flh(type_id, 1)],
+            sockets: [false, true]
+                .map(|elite| [0, 1].map(|slot| self.fire_flh(type_id, slot, elite))),
             fixed_pixels,
             turret: self.turret_offset_leptons(type_id),
             turret_xy: ["TurretAnimX", "TurretAnimY"].map(|k| {
@@ -3513,7 +3514,7 @@ impl Art {
 
     /// `PrimaryFireFLH` / `SecondaryFireFLH` for a type id via art section resolve.
     /// Empty / synthetic / missing key → `None` (no kind guess).
-    pub(crate) fn fire_flh(&self, type_id: &str, slot: u8) -> Option<(i32, i32, i32)> {
+    pub(crate) fn fire_flh(&self, type_id: &str, slot: u8, elite: bool) -> Option<(i32, i32, i32)> {
         let raw = type_id.trim();
         if raw.is_empty() || is_synthetic(raw) {
             return None;
@@ -3530,11 +3531,22 @@ impl Art {
         } else {
             "Weapon2FLH"
         };
-        [key, numbered].into_iter().find_map(|field| {
+        let read = |field: &str| {
             parse_fire_flh(self.rules.get(raw, field))
                 .or_else(|| parse_fire_flh(self.art_ini.get(&art_name, field)))
                 .or_else(|| parse_fire_flh(self.art_ini.get(raw, field)))
-        })
+        };
+        if elite {
+            let keys = if slot == 0 {
+                ["ElitePrimaryFireFLH", "EliteWeapon1FLH"]
+            } else {
+                ["EliteSecondaryFireFLH", "EliteWeapon2FLH"]
+            };
+            if let Some(offset) = keys.into_iter().find_map(read) {
+                return Some(offset);
+            }
+        }
+        [key, numbered].into_iter().find_map(read)
     }
 
     /// `TurretOffset` leptons for a type id; missing → 0.
