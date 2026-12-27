@@ -239,13 +239,10 @@ impl Battle {
             return;
         }
         for ui in 0..self.units.len() {
-            let landing = self.agents[ui].landing_search;
-            if landing {
-                self.agents[ui].landing_search = false;
-            }
             if !self.agents[ui].hunting || self.parachuting_at(ui) {
                 continue;
             }
+            let landing = core::mem::take(&mut self.agents[ui].landing_search);
             if self.units[ui].hp <= 0 || self.units[ui].kind == KIND_BASE {
                 self.agents[ui].hunting = false;
                 continue;

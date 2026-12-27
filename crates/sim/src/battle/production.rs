@@ -445,14 +445,17 @@ impl Battle {
 
     /// Bind the initial infantry mission after the passenger's owner is known.
     /// Orders issued under the canopy can replace it before the first search.
-    pub fn assign_drop_mission(&mut self, id: u32) {
+    /// Only a scripted team needs a handoff before the first ground search.
+    pub fn assign_drop_mission(&mut self, id: u32, scripted: bool) {
         let Some(i) = self.index_of(id) else { return };
         if self.parachuting_at(i)
             && self.units[i].kind == KIND_INFANTRY
             && self.units[i].hp > 0
             && self.agents[i].order == Order::Idle
         {
-            self.agents[i].hunting = !self.person_controlled(i);
+            let hunting = !self.person_controlled(i);
+            self.agents[i].hunting = hunting;
+            self.agents[i].landing_search = hunting && self.campaign && scripted;
         }
     }
 
@@ -476,12 +479,8 @@ impl Battle {
             a.ground_guard = Some(super::targeting::GroundGuard::new(rate));
             a.scan.visit = self.tick.saturating_add(1);
         }
-        if a.hunting && a.order == Order::Idle {
-            if self.campaign {
-                a.landing_search = true;
-            } else {
-                self.begin_hunt(i);
-            }
+        if a.hunting && !a.landing_search && a.order == Order::Idle {
+            self.begin_hunt(i);
         }
         self.finish_deploy_landing(i);
         let Unit { x, y, .. } = self.units[i];

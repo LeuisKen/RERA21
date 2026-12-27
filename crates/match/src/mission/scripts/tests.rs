@@ -490,7 +490,7 @@ fn team_airlift_guard_takes_over_a_late_drop_without_resetting_the_clock() {
                 ..mobile_spec(6)
             }
         ));
-        battle.assign_drop_mission(id);
+        battle.assign_drop_mission(id, id == 3);
         assert!(!battle.advance_paratrooper(id, 0));
     }
     teams.land_airlift_member(group, 3, &mut battle);
@@ -503,6 +503,37 @@ fn team_airlift_guard_takes_over_a_late_drop_without_resetting_the_clock() {
         teams.groups[&group].phase,
         Phase::Guarding {
             end_tick: TICKS_PER_SECOND
+        }
+    );
+}
+
+#[test]
+fn team_airlift_distant_guard_arrival_joins_without_moving_the_guard() {
+    let mut teams = Teams::new(&sections(&[
+        ("ScriptTypes", &[("0", "sc")]),
+        ("sc", &[("0", "5,2")]),
+        ("TeamTypes", &[("0", "tm")]),
+        ("tm", &[("Script", "sc")]),
+    ]));
+    let group = teams.start_airlift("tm", SIDE_ENEMY);
+    let mut battle = campaign_battle(vec![
+        unit(1, SIDE_ENEMY, KIND_INFANTRY, 5, 5),
+        unit(2, SIDE_ENEMY, KIND_INFANTRY, 5, 6),
+        unit(3, SIDE_ENEMY, KIND_INFANTRY, 20, 20),
+    ]);
+    let mut locals = HashMap::new();
+    teams.tick(&mut battle, &mut locals);
+    for id in [1, 2, 3] {
+        teams.land_airlift_member(group, id, &mut battle);
+        battle.tick();
+        teams.tick(&mut battle, &mut locals);
+    }
+    assert!(battle.order_idle(1) && battle.order_idle(2));
+    assert!(!battle.order_idle(3));
+    assert_eq!(
+        teams.groups[&group].phase,
+        Phase::Guarding {
+            end_tick: 2 * TICKS_PER_SECOND
         }
     );
 }

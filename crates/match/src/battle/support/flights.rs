@@ -473,7 +473,7 @@ impl Flights {
                                     live.battle.assign_mission_house(drop.id, slot);
                                     self.pending_owners.push((drop.id, slot));
                                 }
-                                live.battle.assign_drop_mission(drop.id);
+                                live.battle.assign_drop_mission(drop.id, false);
                             }
                             self.descents.push(drop);
                             f.right = !f.right;

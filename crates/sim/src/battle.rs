@@ -2267,6 +2267,7 @@ impl Battle {
                 self.agents[i].ingress_visit = 0;
                 self.agents[i].sleeping = false;
                 self.agents[i].hunting = false;
+                self.agents[i].landing_search = false;
                 self.agents[i].firing_goal = None;
                 self.agents[i].motion.parked_guard = false;
                 self.agents[i].motion.guard_station = None;

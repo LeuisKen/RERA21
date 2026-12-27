@@ -221,6 +221,7 @@ impl Battle {
                     | MISSION_ATTACK_MOVE => self.agents[i].hunting = false,
                     _ => continue,
                 }
+                self.agents[i].landing_search = false;
             }
             self.assign_mission_at(i, mission, foe);
         }

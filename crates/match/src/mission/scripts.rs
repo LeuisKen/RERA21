@@ -673,13 +673,19 @@ impl Teams {
             return;
         };
         let (side, phase) = (g.side, g.phase);
-        let rally = (replacement
-            && (matches!(phase, Phase::Guarding { .. }) || g.assembly == Assembly::Replacing))
+        let rally = (matches!(phase, Phase::Guarding { .. })
+            || (replacement && g.assembly == Assembly::Replacing))
             .then(|| battle.script_team_center(&g.members))
             .flatten();
         self.attach(group, id);
         if let Some([x, y]) = rally {
-            battle.script_move(side, &[id], x / 256, y / 256);
+            if replacement {
+                battle.script_move(side, &[id], x / 256, y / 256);
+            } else {
+                // Only the arrival needs to join a guard already in progress.
+                battle.script_stop(side, &[id]);
+                battle.script_gather(side, &[id], (x / 256, y / 256), self.stray, false, true);
+            }
             return;
         }
         match phase {
@@ -1531,11 +1537,6 @@ impl Teams {
                 return false;
             }
             Phase::Guarding { end_tick } => {
-                // The membership can change during the countdown. Regroup
-                // the current members without restarting the script clock.
-                if self.load_bound_members(group_id) && self.scratch_members.len() > 1 {
-                    battle.script_regroup(side, &self.scratch_members, self.stray);
-                }
                 // Expiry marks the line complete. Fetching another line is
                 // a distinct visit, with no new countdown on the successor.
                 if battle.tick_count() >= end_tick

@@ -429,7 +429,7 @@ fn falling_infantry() -> Battle {
         .is_some()
     );
     ready_brace(&mut b, 2);
-    b.assign_drop_mission(2);
+    b.assign_drop_mission(2, false);
     assert!(!b.agents[1].hunting);
     b
 }
@@ -444,7 +444,7 @@ fn falling_computer_infantry_search_only_after_touchdown() {
             assert!(b.set_skirmish_seats([(SIDE_PLAYER, 1, false), (SIDE_ENEMY, 2, true)]));
         }
         assert_eq!(b.winner(), None);
-        b.assign_drop_mission(2);
+        b.assign_drop_mission(2, false);
         assert!(b.agents[1].hunting);
         for height in (1..=30).rev() {
             assert!(b.advance_paratrooper(2, height));
@@ -453,6 +453,9 @@ fn falling_computer_infantry_search_only_after_touchdown() {
             assert!(b.agents[1].hunting);
         }
         assert!(!b.advance_paratrooper(2, 0));
+        if campaign {
+            assert_eq!(b.agents[1].order, Order::Attack { target: 1 });
+        }
         b.tick();
         assert_eq!(
             b.agents[1].order,
@@ -467,8 +470,11 @@ fn falling_script_assignment_supersedes_only_an_uncommitted_search() {
     for assigned_before_search in [true, false] {
         let mut b = falling_infantry();
         b.units[1].side = SIDE_ENEMY;
-        b.assign_drop_mission(2);
+        b.assign_drop_mission(2, true);
+        assert!(b.advance_paratrooper(2, 1));
+        b.tick();
         assert!(!b.advance_paratrooper(2, 0));
+        assert!(b.order_idle(2));
         if !assigned_before_search {
             b.tick();
             assert!(matches!(b.agents[1].order, Order::Attack { target: 1 }));
@@ -488,10 +494,10 @@ fn falling_mission_respects_map_control_and_later_orders() {
     b.configure_mission_houses(Some(0), []);
     b.assign_mission_house(2, 1);
     b.set_mission_controlled_houses([1]);
-    b.assign_drop_mission(2);
+    b.assign_drop_mission(2, false);
     assert!(!b.agents[1].hunting);
     b.set_mission_controlled_houses([]);
-    b.assign_drop_mission(2);
+    b.assign_drop_mission(2, false);
     assert!(b.agents[1].hunting);
     b.set_mission_controlled_houses([1]);
     assert_eq!(b.order_stop(&[2]), 1);
