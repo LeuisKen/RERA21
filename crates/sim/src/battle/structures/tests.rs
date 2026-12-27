@@ -708,6 +708,31 @@ fn wet_duel(wx: i32, wy: i32) -> Battle {
 }
 
 #[test]
+fn campaign_assembly_requires_the_whole_rectangle_including_passable_foundations() {
+    let mut b = Battle::new(
+        12,
+        12,
+        vec![
+            u(1, SIDE_PLAYER, KIND_BASE, 1, 1),
+            u(2, SIDE_PLAYER, KIND_INFANTRY, 9, 9),
+        ],
+        open_map(12, 12),
+    );
+    b.set_campaign(true);
+    assert!(b.reserve_structure(1, 4, 3));
+    assert!(b.set_refinery_access(1, true));
+    assert_eq!(b.occ[b.cell_index(4, 3).unwrap()], 0);
+    assert_ne!(b.team_assembly_cell(2, 4, 3), Some((4, 3)));
+    assert_eq!(b.team_assembly_cell(2, 5, 3), Some((5, 3)));
+    let mut grid = crate::map::terrain::Grid::default();
+    grid.resize(12, 12);
+    assert!(grid.set_occupy_bits(7, 5, 4));
+    assert!(b.bind_terrain(grid));
+    assert_ne!(b.team_assembly_cell(2, 5, 3), Some((5, 3)));
+    assert_eq!(b.team_assembly_cell(2, 5, 2), Some((5, 2)));
+}
+
+#[test]
 fn assembly_uses_leader_surface_and_rejects_landlocked_ships() {
     let mut b = Battle::new(
         10,

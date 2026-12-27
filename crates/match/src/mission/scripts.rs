@@ -5,6 +5,7 @@
 mod objectives;
 mod orders;
 mod powers;
+mod rally;
 
 pub(super) use orders::facility_mark as orders_facility_mark;
 
@@ -169,6 +170,7 @@ struct TeamScriptRef {
     tag: Option<String>,
     on_trans_only: bool,
     capture_decision: u8,
+    aggressive: bool,
     group: i32,
     priority: i32,
     members_recruitable: bool,
@@ -201,13 +203,19 @@ enum Phase {
     /// The current order needs a field member. Resume on a real touchdown.
     AwaitingLanding,
     /// A completed line commits its next cursor at the next team visit.
-    JumpPending { index: usize },
+    JumpPending {
+        index: usize,
+    },
     /// Preserve the patrol leg while a shared contact interrupts travel.
     Patrolling {
         x: i32,
         y: i32,
         issued: bool,
         contact: Option<u32>,
+    },
+    Gathering {
+        cell: (i32, i32),
+        issued: bool,
     },
     /// Move orders are issued once and advance when idle or timed out.
     Moving {
@@ -217,7 +225,9 @@ enum Phase {
         issued: bool,
     },
     /// Guard until `battle.tick_count() >= end_tick` (start + secs×15).
-    Guarding { end_tick: u32 },
+    Guarding {
+        end_tick: u32,
+    },
     /// Attack a selected target, or wait briefly when none matched.
     Attacking {
         target: Option<u32>,
@@ -233,11 +243,20 @@ enum Phase {
         rest: u32,
     },
     /// AssignMission (11): terminal line; refresh idle bound members every 15 ticks.
-    Assigning { mission: i32, waited: u32 },
+    Assigning {
+        mission: i32,
+        waited: u32,
+    },
     /// Unload (8): retry until cabins empty, then apply snapshotted policy.
-    Unloading { policy: u8, issued: bool },
+    Unloading {
+        policy: u8,
+        issued: bool,
+    },
     /// LoadOntoTransport (14): board until done or timed out.
-    Loading { waited: u32, issued: bool },
+    Loading {
+        waited: u32,
+        issued: bool,
+    },
     /// WaitUntilFullyLoaded (43): hold while any bound member still has vacancies.
     WaitingFull,
     /// ForceFacing (42): turn already issued in Ready; advance when all bound idle.
@@ -245,7 +264,9 @@ enum Phase {
     /// Panic (19) / Scatter (21): moves issued once; advance when tracked movers settle.
     Scattering,
     /// Deploy (9): wait then retry only vehicles that returned Some(false).
-    Deploying { waited: u32 },
+    Deploying {
+        waited: u32,
+    },
     /// ChangeScript attached a replacement; cursor stays at -1 until a separate
     /// legitimate script start. Production Advance / runScript is not wired above
     /// this interpreter, so the hold persists across ticks (no auto line-0).
@@ -257,7 +278,9 @@ enum Phase {
     /// IronCurtainTeam (55): charge nearly ready — re-evaluate same line next tick.
     IronWaiting,
     /// ChronoAttack (56/57): fired; advance when `battle.tick_count() >= advance_at`.
-    ChronoPending { advance_at: u32 },
+    ChronoPending {
+        advance_at: u32,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -326,6 +349,7 @@ pub(super) struct Teams {
     pub(super) losses: Vec<(u32, u32)>,
     waypoints: HashMap<u32, (i32, i32)>,
     stray: u32,
+    pub(super) rallies: Option<rally::Rallies>,
     patrol_scan: u32,
     leadership: Vec<i32>,
     quarry: Vec<Quarry>,
@@ -393,8 +417,10 @@ impl Teams {
     /// Read the final rules overlay once. Catalog ordinals stay valid across
     /// reinforcements and changes of ownership.
     pub(super) fn bind_patrol(&mut self, sections: &super::Sections, rules: &crate::rules::Rules) {
-        if let Some(plan) = &rules.ai_plan {
-            self.stray = plan.programs.stray_256;
+        self.stray = rules.general.stray_256;
+        if let Some(book) = self.rallies.as_mut() {
+            book.distance = rules.general.safe_distance;
+            book.stray = rules.general.relaxed_stray_256;
         }
         self.leadership.clear();
         self.leadership.resize(rules.iter().count(), 5);
@@ -450,6 +476,14 @@ impl Teams {
             }
         }
         let active_by_team = vec![0u32; team_order.len()];
+        let rallies = scripts
+            .iter()
+            .any(|s| {
+                s.actions
+                    .iter()
+                    .any(|a| matches!(a.kind, ACT_GATHER_ENEMY | ACT_GATHER_BASE))
+            })
+            .then(rally::Rallies::new);
         Self {
             scripts,
             teams,
@@ -459,6 +493,7 @@ impl Teams {
             losses: Vec::new(),
             waypoints,
             stray: 2 * 256,
+            rallies,
             patrol_scan: patrol_interval(None),
             leadership: Vec::new(),
             quarry: Vec::new(),
@@ -750,7 +785,8 @@ impl Teams {
             if complete {
                 g.assembly = Assembly::Ready;
                 match &mut g.phase {
-                    Phase::Moving { issued, .. }
+                    Phase::Gathering { issued, .. }
+                    | Phase::Moving { issued, .. }
                     | Phase::Patrolling { issued, .. }
                     | Phase::Attacking { issued, .. } => *issued = false,
                     _ => {}
@@ -1359,6 +1395,27 @@ impl Teams {
                     y,
                     issued: true,
                     contact: current,
+                };
+                return false;
+            }
+            Phase::Gathering { cell, issued } => {
+                if in_transit || !self.load_members(group_id) {
+                    return false;
+                }
+                let g = self.groups.get_mut(&group_id).unwrap();
+                let aggressive = self.teams.get(&g.team).is_some_and(|t| t.aggressive);
+                let radius = self.rallies.as_ref().map_or(self.stray, |book| book.stray);
+                g.phase = if battle.script_gather(
+                    side,
+                    &self.scratch_members,
+                    cell,
+                    radius,
+                    aggressive,
+                    !issued,
+                ) {
+                    Phase::Gathering { cell, issued: true }
+                } else {
+                    Phase::JumpPending { index: index + 1 }
                 };
                 return false;
             }
@@ -2205,10 +2262,27 @@ impl Teams {
                     true
                 }
             }
-            ACT_MOVE_ENEMY_BUILDING
-            | ACT_GATHER_ENEMY
-            | ACT_GATHER_BASE
-            | ACT_MOVE_OWN_BUILDING => {
+            ACT_GATHER_ENEMY | ACT_GATHER_BASE => {
+                if !self.load_members(group_id) {
+                    return false;
+                }
+                let dest = self.rally_cell(
+                    battle,
+                    side,
+                    &self.scratch_members,
+                    action.kind == ACT_GATHER_ENEMY,
+                );
+                let g = self.groups.get_mut(&group_id).unwrap();
+                g.phase = match dest {
+                    Some(cell) => Phase::Gathering {
+                        cell,
+                        issued: false,
+                    },
+                    None => Phase::JumpPending { index: index + 1 },
+                };
+                dest.is_some()
+            }
+            ACT_MOVE_ENEMY_BUILDING | ACT_MOVE_OWN_BUILDING => {
                 if !self.load_members(group_id) {
                     if let Some(g) = self.groups.get_mut(&group_id) {
                         g.done = true;
@@ -3380,6 +3454,7 @@ fn read_team_scripts(
                     .filter(|key| !key.is_empty() && !is_none(key)),
                 on_trans_only: field("OnTransOnly").is_some_and(parse_bool_flag),
                 capture_decision,
+                aggressive: field("Aggressive").is_some_and(parse_bool_flag),
                 group,
                 priority,
                 members_recruitable,

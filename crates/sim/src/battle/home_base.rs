@@ -24,7 +24,7 @@ fn along_heading(heading: u8, reach: i32) -> (i32, i32) {
         let value = SINE[step.min(128 - step)];
         if heading < 128 { value } else { -value }
     };
-    let project = |unit: i32| (reach * unit) >> 16;
+    let project = |unit: i32| ((i64::from(reach) * i64::from(unit)) >> 16) as i32;
     (
         project(sine(heading)),
         project(-sine(heading.wrapping_add(64))),
@@ -61,14 +61,9 @@ impl Battle {
     /// centre set by the scenario takes precedence.
     pub fn home_base(&self, side: u8, sites: &[BaseSite], frame: u32) -> Option<HomeBase> {
         let mean = mean_cell(sites)?;
-        let centre = self.base_center_cell(side).unwrap_or_else(|| {
-            let mut walker = self.ground_mover_at(0, MOBILITY_LAND, None);
-            walker.speed = SpeedClass::Foot;
-            self.nearby_ground_for(mean, &walker, false, 0, frame, |cell, _, _| {
-                (self.layer_mark(cell, MOBILITY_LAND) == 0).then_some(false)
-            })
-            .unwrap_or(mean)
-        });
+        let centre = self
+            .base_center_cell(side)
+            .unwrap_or_else(|| self.open_base_cell(mean, frame));
         let from = self.rally_point(centre.0, centre.1);
         let (mut distance, mut total) = (0i64, 0i64);
         for site in sites {
@@ -81,6 +76,57 @@ impl Battle {
             centre,
             radius: ((distance / total) as i32).max(SMALLEST_BASE),
         })
+    }
+
+    /// Resolve an authored house independently of side-wide overrides.
+    pub fn open_base_cell(&self, mean: (i32, i32), frame: u32) -> (i32, i32) {
+        let mut walker = self.ground_mover_at(0, MOBILITY_LAND, None);
+        walker.speed = SpeedClass::Foot;
+        self.nearby_ground_for(mean, &walker, false, 0, frame, |cell, _, _| {
+            (self.layer_mark(cell, MOBILITY_LAND) == 0).then_some(false)
+        })
+        .unwrap_or(mean)
+    }
+
+    /// Activation order and centre of a live building in scenario coordinates.
+    pub fn script_site(&self, id: u32) -> Option<(u64, [i32; 3])> {
+        let i = self.index_of(id)?;
+        let u = &self.units[i];
+        if u.hp <= 0 || u.kind != super::KIND_BASE || u.in_parasite_limbo() {
+            return None;
+        }
+        Some((self.sight_visit_order(i), self.object_center_256(i)))
+    }
+
+    /// Measure in cells from the centre of the source tile. Quantize the
+    /// bearing before the offset, so longer approaches keep the same heading.
+    pub fn project_base_rally(from: (i32, i32), to: (i32, i32), distance: u32) -> (i32, i32) {
+        use super::projectiles::guidance::{SCALE, bearing, wave};
+        if from == to || distance == 0 {
+            return from;
+        }
+        let x = i64::from(to.0) - i64::from(from.0);
+        let y = i64::from(to.1) - i64::from(from.1);
+        // Map rows grow south, whereas bearings use positive north.
+        let (sin, cos) = wave(bearing(-y, x));
+        let offset = |a: i32, unit: i64| {
+            let leptons = unit * i64::from(distance) / (SCALE / 256);
+            (i64::from(a) + (leptons + 128).div_euclid(256))
+                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+        };
+        (offset(from.0, cos), offset(from.1, -sin))
+    }
+
+    /// Direction used by a base rally without an adversary. This consumes
+    /// exactly one scenario draw, at dispatch, never on subsequent visits.
+    pub fn draw_base_rally(&mut self, centre: (i32, i32), distance: u32) -> (i32, i32) {
+        let heading = self.scenario_rng.range(0..=255) as u8;
+        let reach = distance.saturating_mul(256).min(i32::MAX as u32) as i32;
+        let (dx, dy) = along_heading(heading, reach);
+        (
+            centre.0 + dx.saturating_add(128).div_euclid(256),
+            centre.1 + dy.saturating_add(128).div_euclid(256),
+        )
     }
 
     /// Choose where a recruit waits: a random distance and heading from the

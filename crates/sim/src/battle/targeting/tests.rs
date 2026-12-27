@@ -968,6 +968,98 @@ fn equal_air_contacts_use_insertion_order_in_both_searches() {
 }
 
 #[test]
+fn unlimited_launcher_obeys_local_patrol_search_but_can_engage_a_designated_submarine() {
+    use crate::battle::{MOBILITY_WATER, NavalProfile};
+
+    for (distance, guard, expected) in [
+        (10, 0, Some(2)),
+        (11, 0, None),
+        (96, 0, None),
+        (11, 12, Some(2)),
+        (12, 12, None),
+    ] {
+        let mut b = Battle::new(
+            104,
+            8,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 3, 4),
+                u(2, SIDE_ENEMY, KIND_TANK, 3 + distance, 4),
+            ],
+            open_map(104, 8),
+        );
+        b.set_campaign(true);
+        b.set_surfaces(vec![true; 104 * 8], vec![false; 104 * 8]);
+        assert!(b.set_mobility(1, MOBILITY_WATER));
+        assert!(b.set_mobility(2, MOBILITY_WATER));
+        let mut guns = range_spec(10);
+        guns.secondary = Some(WeaponSpec {
+            targets: 1,
+            range_256: i32::MAX,
+            damage: 50,
+            rof: 150,
+            verses: [1000; 11],
+        });
+        assert!(b.configure(1, guns));
+        assert!(b.configure_guard(1, guard, false));
+        assert!(b.configure_naval(
+            1,
+            NavalProfile {
+                sea: 1,
+                ..Default::default()
+            }
+        ));
+        // A visible submersible isolates the scan from sonar and cloak checks.
+        assert!(b.configure_naval(
+            2,
+            NavalProfile {
+                underwater_type: true,
+                ..Default::default()
+            }
+        ));
+        b.prepare_targeting_index();
+        assert_eq!(
+            b.script_patrol_target(SIDE_PLAYER, &[1], &[], &mut vec![]),
+            expected
+        );
+        assert_eq!(
+            b.nearest_living_in_weapon_range_scan(0, SIDE_ENEMY),
+            expected
+        );
+        assert_eq!(
+            b.try_nearest_living_in_weapon_range_spatial(0, SIDE_ENEMY),
+            Some(expected)
+        );
+        assert_eq!(b.select_engage_weapon(0, 1).unwrap().0, 1);
+        assert!(b.in_attack_range(0, 1, distance));
+        b.attack(&[1], 2);
+        assert!(b.test_order_is_attack(1, 2));
+    }
+}
+
+#[test]
+fn unlimited_primary_only_contributes_explicit_guard_range_to_the_search() {
+    let mut b = Battle::new(
+        32,
+        8,
+        vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 3, 4),
+            u(2, SIDE_ENEMY, KIND_TANK, 24, 4),
+        ],
+        open_map(32, 8),
+    );
+    let mut guns = ground_primary_air_secondary(1, 6);
+    guns.range_256 = i32::MAX;
+    assert!(b.configure(1, guns));
+    assert_eq!(b.attack_range_query_radius(0), Some(6));
+    guns.secondary = None;
+    assert!(b.configure(1, guns));
+    assert_eq!(b.attack_range_query_radius(0), Some(0));
+    assert!(b.configure_guard(1, 9, false));
+    assert_eq!(b.attack_range_query_radius(0), Some(9));
+    assert!(b.in_attack_range(0, 1, 21));
+}
+
+#[test]
 fn guard_range_caps_auto_both_paths_manual_keeps_weapon() {
     // Max 25 / min 8 / GuardRange 10: auto must not reach 25; explicit attack still may.
     let mut b = Battle::new(

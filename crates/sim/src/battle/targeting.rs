@@ -446,6 +446,17 @@ impl Battle {
         leader
     }
 
+    /// Preserve roster order for equal leadership ratings.
+    pub fn script_commander(
+        &self,
+        side: u8,
+        members: &[u32],
+        ratings: &[i32],
+    ) -> Option<&super::Unit> {
+        let i = self.script_leader(side, members, ratings)?;
+        Some(&self.units[i])
+    }
+
     /// A team searches the whole map only when acquiring a quarry. The
     /// representative scores contacts with the same rules as a hunting unit.
     pub fn script_quarry_target(
@@ -629,25 +640,18 @@ impl Battle {
     }
 
     /// Inclusive Chebyshev query radius in cells for the spatial candidate square.
-    /// Covers the larger of primary and secondary weapon ranges.
-    /// When `guard_range_256 != 0`, tightens to `min(weapon, guard)`; `0` leaves weapon radius unchanged.
+    /// Covers the larger finite weapon range, capped by an explicit guard range.
     /// `None` → caller must fall back (overflow / unusable range encoding).
     fn attack_range_query_radius(&self, ui: usize) -> Option<u16> {
+        let guard = self.agents[ui].guard_range_256;
         let weapon = match self.agents[ui].spec {
             Some(spec) => {
-                let mut max_range = spec.range_256;
-                if let Some(sec) = spec.secondary {
-                    if sec.range_256 == i32::MAX || max_range == i32::MAX {
-                        max_range = i32::MAX;
-                    } else if sec.range_256 > max_range {
-                        max_range = sec.range_256;
-                    }
-                }
-                if max_range == i32::MAX {
-                    // Unlimited primary or secondary: cover the whole map span.
-                    let span = self.width.max(self.height).max(0);
-                    u16::try_from(span).ok().or(Some(u16::MAX))
-                } else if max_range <= 0 {
+                // Range=-2 can reach an assigned target anywhere. For discovery
+                // that slot contributes only the configured guard range (or zero).
+                let scan = |range| if range == i32::MAX { guard } else { range };
+                let max_range =
+                    scan(spec.range_256).max(spec.secondary.map_or(0, |sec| scan(sec.range_256)));
+                if max_range <= 0 {
                     Some(0)
                 } else {
                     // Height affects reach against a known target. The
@@ -659,7 +663,6 @@ impl Battle {
             }
             None => u16::try_from(kind_stats(self.units[ui].kind).range).ok(),
         }?;
-        let guard = self.agents[ui].guard_range_256;
         if guard == 0 {
             Some(weapon)
         } else {

@@ -493,7 +493,7 @@ impl Rules {
         Self {
             skirmish_teams: teams::load(&lookup, &by_id),
             has_skirmish_teams: lookup.get("AITriggerTypes").is_some(),
-            ai_plan: ai_plan::PlanRules::read(&lookup, &by_id),
+            ai_plan: ai_plan::PlanRules::read(&lookup, &by_id, &general),
             power_access: power_access::PowerAccess::read(
                 &lookup,
                 &by_id,

@@ -1,4 +1,4 @@
-//! Ground vehicle fire and repair keep a navigation cell separately from the weapon target.
+//! Fire and repair keep a navigation cell separately from the weapon target.
 
 use crate::battle::{Battle, KIND_BASE, airfield::steering, chebyshev, range_square};
 use crate::map::terrain::CellLevel;
@@ -67,12 +67,21 @@ impl Battle {
             && self.tracked_weapon(ai, ti).is_some_and(|(slot, _)| {
                 self.agents[ai].ballistics[usize::from(slot)].cell_rangefinding
             });
-        if (!self.is_ground_drive(ai) && !walking)
+        // A ship attacking a water building also needs a firing cell. A path
+        // to the occupied foundation approaches its corner instead of aiming
+        // along the line to its centre. Leave pursuit of moving hulls alone.
+        let drive = if self.is_water_target(ti) {
+            t.kind == KIND_BASE
+                && self.agents[ai].mobility == crate::battle::MOBILITY_WATER
+                && self.is_ship_drive(ai)
+        } else {
+            self.is_ground_drive(ai)
+        };
+        if (!drive && !walking)
             || self.agents[ai].worker
             || self.agents[ai].spec.is_none()
             || self.air_target(ti)
             || self.agents[ti].mobility == crate::battle::MOBILITY_FLY
-            || (!walking && self.is_water_target(ti))
         {
             self.agents[ai].firing_goal = None;
             return self.firing_step(ai, ti).or(Some((t.x, t.y)));

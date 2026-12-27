@@ -2980,6 +2980,95 @@ fn combat_wounds_record_firer_side_even_outside_campaign() {
 }
 
 #[test]
+fn campaign_house_hits_survive_a_lethal_impact_and_exclude_overkill() {
+    let mut b = Battle::new(
+        4,
+        1,
+        vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+            u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 0),
+        ],
+        open_map(4, 1),
+    );
+    b.set_campaign(true);
+    b.configure_mission_houses(Some(0), []);
+    b.assign_mission_house(2, 7);
+    assert!(b.configure(1, gunner(80, 8)));
+    assert!(b.configure(2, unarmed()));
+    b.units[1].hp = 13;
+    b.attack(&[1], 2);
+    b.tick();
+    assert!(b.index_of(2).is_none());
+    assert_eq!(b.settled_wounds().len(), 1);
+    assert_eq!(b.settled_house_hits(), &[(2, 7, 0, 13)]);
+    b.tick();
+    assert!(b.settled_house_hits().is_empty());
+}
+
+#[test]
+fn campaign_house_hits_keep_impact_owners_and_defer_host_damage_once() {
+    let mut b = Battle::new(
+        4,
+        1,
+        vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+            u(2, SIDE_PLAYER, KIND_TANK, 1, 0),
+        ],
+        open_map(4, 1),
+    );
+    b.set_campaign(true);
+    b.assign_mission_house(1, 4);
+    b.assign_mission_house(2, 7);
+    assert_eq!(b.power_damage(2, 5, 1, SIDE_PLAYER, true), 5);
+    b.assign_mission_house(1, 8);
+    b.assign_mission_house(2, 9);
+    assert!(b.settled_house_hits().is_empty());
+    b.finish_wound_tick();
+    assert_eq!(b.settled_house_hits(), &[(2, 7, 4, 5)]);
+    assert_eq!(b.power_damage(2, 6, 1, SIDE_PLAYER, true), 6);
+    b.assign_mission_house(2, 11);
+    b.clear_damage_cues();
+    assert_eq!(b.settled_house_hits(), &[(2, 7, 4, 5)]);
+    b.begin_wound_tick();
+    assert!(b.settled_house_hits().is_empty());
+    b.advance_projectiles();
+    assert_eq!(b.power_damage(2, 7, 1, SIDE_PLAYER, true), 7);
+    b.finish_wound_tick();
+    assert_eq!(b.settled_wounds().len(), 2);
+    assert_eq!(b.settled_house_hits(), &[(2, 9, 8, 6), (2, 11, 8, 7)]);
+    b.begin_wound_tick();
+    b.finish_wound_tick();
+    assert!(b.settled_house_hits().is_empty());
+}
+
+#[test]
+fn house_hits_skip_skirmish_missing_sources_and_shared_or_unassigned_houses() {
+    let mut b = Battle::new(
+        4,
+        1,
+        vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+            u(2, SIDE_ENEMY, KIND_TANK, 1, 0),
+            u(3, SIDE_ENEMY, KIND_TANK, 2, 0),
+        ],
+        open_map(4, 1),
+    );
+    b.assign_mission_house(1, 4);
+    b.assign_mission_house(2, 7);
+    assert_eq!(b.power_damage(2, 1, 1, SIDE_PLAYER, true), 1);
+    b.set_campaign(true);
+    assert_eq!(b.power_damage(2, 1, 0, SIDE_PLAYER, true), 1);
+    assert_eq!(b.power_damage(2, 1, 99, SIDE_PLAYER, true), 1);
+    assert_eq!(b.power_damage(2, 1, 3, SIDE_ENEMY, true), 1);
+    assert_eq!(b.power_damage(3, 1, 1, SIDE_PLAYER, true), 1);
+    b.assign_mission_house(2, 4);
+    assert_eq!(b.power_damage(2, 1, 1, SIDE_PLAYER, true), 1);
+    b.finish_wound_tick();
+    assert_eq!(b.settled_wounds().len(), 6);
+    assert!(b.settled_house_hits().is_empty());
+}
+
+#[test]
 fn campaign_health_records_lethal_combat_including_splash() {
     let mut b = Battle::new(
         6,

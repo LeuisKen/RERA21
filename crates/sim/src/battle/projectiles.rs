@@ -20,7 +20,7 @@ mod fragments;
 pub use animation::ImpactTiming;
 pub use fragments::{FragmentEffect, FragmentSample};
 mod arc;
-mod guidance;
+pub(super) mod guidance;
 mod magnetic;
 pub use magnetic::FieldSpan;
 mod rocket;
@@ -356,6 +356,9 @@ pub(super) struct Projectiles {
     combat_start: usize,
     before_projectiles: bool,
     settled_end: usize,
+    /// Only sourced campaign wounds with two distinct owners enter this list.
+    house_hits: Vec<(u32, u32, u32, i32)>,
+    settled_house_end: usize,
     damage_cues: Vec<DamageCue>,
     settled_cues: usize,
     candidates: Vec<BlastReceiver>,
@@ -693,6 +696,8 @@ impl Battle {
     pub(super) fn begin_wound_tick(&mut self) {
         let p = &mut self.projectiles;
         p.wounds.drain(..p.settled_end);
+        p.house_hits.drain(..p.settled_house_end);
+        p.settled_house_end = 0;
         p.damage_cues.drain(..p.settled_cues);
         p.settled_cues = 0;
         p.settled_end = 0;
@@ -704,6 +709,7 @@ impl Battle {
 
     pub(super) fn finish_wound_tick(&mut self) {
         self.projectiles.settled_end = self.projectiles.wounds.len();
+        self.projectiles.settled_house_end = self.projectiles.house_hits.len();
         self.projectiles.settled_cues = self.projectiles.damage_cues.len();
     }
 
@@ -1500,6 +1506,16 @@ impl Battle {
         &self.projectiles.wounds[..self.projectiles.settled_end]
     }
 
+    /// Campaign damage between different houses in the same window as
+    /// [`Self::settled_wounds`]. Each row is (victim id, victim house, attacking
+    /// house, HP lost). Ownership is resolved at the hit, before capture or culling.
+    pub fn settled_house_hits(&self) -> &[(u32, u32, u32, i32)] {
+        if !self.campaign {
+            return &[];
+        }
+        &self.projectiles.house_hits[..self.projectiles.settled_house_end]
+    }
+
     /// Campaign HP drops for trigger observe: `(id, prev_hp, new_hp, max_hp, is_combat)`.
     ///
     /// Combat detonations (`is_combat=true`) land in this buffer the same tick as
@@ -1559,6 +1575,17 @@ impl Battle {
         self.projectiles
             .wounds
             .push((u.id, u.side, u.kind, firer_id, firer_side, damage));
+        if self.campaign
+            && damage > 0
+            && firer_id != 0
+            && let Some(victim) = self.controlling_house(vi)
+            && let Some(attacker) = self.mission_house(firer_id)
+            && victim != attacker
+        {
+            self.projectiles
+                .house_hits
+                .push((u.id, victim, attacker, damage));
+        }
     }
 
     /// A real source, a source-free combat effect (zero), and a scenario change
@@ -2453,12 +2480,13 @@ impl Battle {
                 if after > 0 {
                     self.scatter_on_wound(vi, flight.from_id, flight.firer_side);
                 }
-                self.record_wound(
-                    vi,
-                    flight.from_id,
-                    flight.firer_side,
-                    before.saturating_sub(after),
-                );
+                // Campaign hostility counts health lost, excluding overkill.
+                let wound = if self.campaign {
+                    before.saturating_sub(after.max(0))
+                } else {
+                    before.saturating_sub(after)
+                };
+                self.record_wound(vi, flight.from_id, flight.firer_side, wound);
                 if self.projectiles.before_projectiles {
                     self.abilities_on_wound(vi, before.saturating_sub(after));
                 }

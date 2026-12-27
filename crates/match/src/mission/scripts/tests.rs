@@ -4403,3 +4403,74 @@ fn team_airlift_empty_quarry_preserves_following_ground_line() {
         }
     ));
 }
+
+#[test]
+fn gather_uses_the_leaders_own_house_and_keeps_a_shared_destination() {
+    let secs = sections(&[
+        (
+            "General",
+            &[("AISafeDistance", "5"), ("RelaxedStray", "1.5")],
+        ),
+        ("BuildingTypes", &[("0", "HQ")]),
+        ("HQ", &[("Strength", "400"), ("Cost", "1000")]),
+        ("ScriptTypes", &[("0", "route")]),
+        ("route", &[("0", "53,0"), ("1", "54,0")]),
+        ("TeamTypes", &[("0", "team")]),
+        ("team", &[("Script", "route"), ("Aggressive", "yes")]),
+    ]);
+    let rules = crate::rules::Rules::new(&secs);
+    assert!(rules.ai_plan.is_none());
+    let mut teams = Teams::new(&secs);
+    teams.bind_patrol(&secs, &rules);
+    let mut b = campaign_battle(vec![
+        unit(1, SIDE_ENEMY, KIND_INFANTRY, 5, 16),
+        unit(2, SIDE_ENEMY, KIND_INFANTRY, 6, 16),
+    ]);
+    b.configure_mission_houses(Some(0), []);
+    b.assign_mission_house(1, 1);
+    b.assign_mission_house(2, 2);
+    let book = teams.rallies.as_mut().unwrap();
+    book.begin(4);
+    assert_eq!(book.stray, 384);
+    assert_eq!(book.distance, 5);
+    book.alternate(1, Some((5, 10)));
+    book.alternate(2, Some((22, 10)));
+    book.alternate(3, Some((12, 10)));
+    book.treaty(2, 3, false);
+    assert_eq!(teams.rally_cell(&mut b, SIDE_ENEMY, &[1], true), None);
+    assert_eq!(
+        teams.rally_cell(&mut b, SIDE_ENEMY, &[2], true),
+        Some((17, 10))
+    );
+    teams.rallies.as_mut().unwrap().treaty(1, 2, false);
+    assert_eq!(
+        teams.rally_cell(&mut b, SIDE_ENEMY, &[1], false),
+        Some((10, 10))
+    );
+    let group = teams.start("team", SIDE_ENEMY);
+    teams.attach(group, 1);
+    let mut locals = HashMap::new();
+    teams.tick(&mut b, &mut locals);
+    assert_eq!(
+        teams.groups[&group].phase,
+        Phase::Gathering {
+            cell: (17, 10),
+            issued: true
+        }
+    );
+    let book = teams.rallies.as_mut().unwrap();
+    book.alternate(2, Some((33, 17)));
+    teams.tick(&mut b, &mut locals);
+    assert_eq!(
+        teams.groups[&group].phase,
+        Phase::Gathering {
+            cell: (17, 10),
+            issued: true
+        }
+    );
+    teams.rallies.as_mut().unwrap().treaty(1, 2, true);
+    assert_eq!(teams.rally_cell(&mut b, SIDE_ENEMY, &[1], true), None);
+    teams.detach(&[1]);
+    teams.tick(&mut b, &mut locals);
+    assert!(!teams.groups.contains_key(&group));
+}

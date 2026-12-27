@@ -1,9 +1,9 @@
 //! Script building / follow / scout target selection for TeamType actions
-//! 1/10/46/47/48/53/54/58/59.
+//! 1/10/46/47/48/58/59.
 //! Preference and BuildingTypes ordinal are packed in `param` for typed picks;
-//! gather/scout/waypoint lines ignore type preference and use nearest / footprint cover.
+//! scout/waypoint lines ignore type preference and use nearest / footprint cover.
 //! FollowFriendlies / Scout are invoked per-member by the team interpreter so each
-//! unit receives its own destination; gather / move-building stay team-anchored.
+//! unit receives its own destination; move-building orders stay team-anchored.
 
 use std::collections::HashMap;
 
@@ -16,8 +16,6 @@ const ACT_FOLLOW_FRIENDLIES: u32 = 10;
 const ACT_ATTACK_ENEMY_BUILDING: u32 = 46;
 const ACT_MOVE_TO_ENEMY_BUILDING: u32 = 47;
 const ACT_SCOUT: u32 = 48;
-const ACT_GATHER_AT_ENEMY: u32 = 53;
-const ACT_GATHER_AT_BASE: u32 = 54;
 const ACT_MOVE_TO_OWN_BUILDING: u32 = 58;
 const ACT_ATTACK_BUILDING_AT_WAYPOINT: u32 = 59;
 
@@ -63,10 +61,7 @@ pub(super) fn choose_with_owners(
             pick_typed(battle, side, members, param, ordinals, Pool::Enemy)
         }
         ACT_MOVE_TO_OWN_BUILDING => pick_typed(battle, side, members, param, ordinals, Pool::Own),
-        // Scout (48) and GatherAtEnemy (53) share nearest enemy building when
-        // the native threat rally path is not wired.
-        ACT_SCOUT | ACT_GATHER_AT_ENEMY => pick_nearest_any(battle, side, members, Pool::Enemy),
-        ACT_GATHER_AT_BASE => pick_nearest_any(battle, side, members, Pool::Own),
+        ACT_SCOUT => pick_nearest_any(battle, side, members, Pool::Enemy),
         ACT_ATTACK_WAYPOINT | ACT_ATTACK_BUILDING_AT_WAYPOINT => {
             pick_waypoint_cover(battle, param, waypoints)
         }

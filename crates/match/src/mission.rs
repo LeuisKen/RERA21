@@ -701,7 +701,11 @@ impl Mission {
                 }
             }
         }
-        let scripted = scripts::Teams::new(sections);
+        let mut scripted = scripts::Teams::new(sections);
+        if let Some(book) = scripted.rallies.as_mut() {
+            book.bind_order(index.get("Houses").unwrap_or_default(), &house_pop_index);
+            book.begin(house_pops.len());
+        }
 
         // Only types named by TechTypeExists / DoesNotExist (60 / 61) are counted.
         let mut tech_types = HashMap::new();
@@ -1444,6 +1448,9 @@ impl Mission {
         resolve: impl Fn(u32) -> Option<&'b str>,
     ) {
         self.player_credits = credits;
+        if let Some(book) = self.scripted.rallies.as_mut() {
+            book.begin(self.house_pops.len());
+        }
         for pop in &mut self.house_pops {
             pop.has_units = false;
             pop.has_buildings = false;
@@ -1467,6 +1474,9 @@ impl Mission {
                 continue;
             };
             if unit.kind == KIND_BASE {
+                if let Some(book) = self.scripted.rallies.as_mut() {
+                    book.building(idx, unit.id);
+                }
                 if !pop.has_buildings {
                     pop.has_buildings = self.losses.counts_building(resolve(unit.id));
                 }

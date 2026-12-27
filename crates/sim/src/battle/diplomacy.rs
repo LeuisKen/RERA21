@@ -389,13 +389,17 @@ impl Battle {
     /// Named houses may share a tactical side. Resolve ownership at target
     /// selection time so captures, mind control and changes of treaty apply.
     pub fn mission_enemy_at(&self, house: u32, index: usize) -> bool {
+        index < self.units.len()
+            && self
+                .controlling_house(index)
+                .is_some_and(|other| self.mission_enemy_house(house, other))
+    }
+
+    pub fn mission_enemy_house(&self, house: u32, other: u32) -> bool {
         self.campaign
-            && index < self.units.len()
-            && self.controlling_house(index).is_some_and(|other| {
-                other != house
-                    && !self.passive_house(other)
-                    && !self.diplomacy.house_links.contains(&(house, other))
-            })
+            && other != house
+            && !self.passive_house(other)
+            && !self.diplomacy.house_links.contains(&(house, other))
     }
 
     /// Evaluate a live contact from the acting house's perspective.
@@ -980,6 +984,41 @@ impl Battle {
         if !self.ai_team_active(side) {
             return false;
         }
+        self.coordinate_team(side, ids, destination, radius, aggressive, first)
+    }
+
+    /// A rally uses the campaign roster and a single shared waypoint. It
+    /// resumes interrupted members without assigning fresh paths to the rest.
+    pub fn script_gather(
+        &mut self,
+        side: u8,
+        ids: &[u32],
+        cell: (i32, i32),
+        radius: u32,
+        aggressive: bool,
+        first: bool,
+    ) -> bool {
+        self.campaign
+            && self.winner.is_none()
+            && self.coordinate_team(
+                side,
+                ids,
+                TeamDestination::Gather(cell.0, cell.1),
+                radius,
+                aggressive,
+                first,
+            )
+    }
+
+    fn coordinate_team(
+        &mut self,
+        side: u8,
+        ids: &[u32],
+        destination: TeamDestination,
+        radius: u32,
+        aggressive: bool,
+        first: bool,
+    ) -> bool {
         let (x, y, goal, allowance) = match destination {
             TeamDestination::Gather(x, y) if self.in_bounds(x, y) => {
                 (x, y, self.rally_point(x, y), 0)
@@ -1014,6 +1053,10 @@ impl Battle {
             let Some(i) = self.index_of(id) else { continue };
             let u = self.units[i];
             if u.hp <= 0 || u.side != side || !self.unit_mobile(i) || self.is_controlled(id) {
+                continue;
+            }
+            if self.campaign && self.grip_blocks_action(i) {
+                moving = true;
                 continue;
             }
             let a = &self.agents[i];
@@ -1055,7 +1098,12 @@ impl Battle {
             }
         }
         if !self.order_ids.is_empty() {
-            self.commit_side_move(x, y, super::MoveSource::Automatic);
+            let source = if self.campaign {
+                super::MoveSource::Script
+            } else {
+                super::MoveSource::Automatic
+            };
+            self.commit_side_move(x, y, source);
         }
         moving
     }

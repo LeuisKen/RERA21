@@ -183,7 +183,36 @@ impl Battle {
         if !self.in_bounds(x, y) || self.width < 3 || self.height < 3 {
             return None;
         }
-        let mode = self.agents[self.index_of(leader)?].mobility;
+        let ui = self.index_of(leader)?;
+        let mode = self.agents[ui].mobility;
+        if self.campaign && mode != MOBILITY_FLY {
+            // A staging cell is the origin of an empty rectangle. Even an
+            // object occupying just one infantry position prevents assembly.
+            let mut probe = self.ground_mover_at(0, mode, None);
+            probe.speed = self.ground_mover_at(leader, mode, Some(ui)).speed;
+            return self.nearby_ground_for(
+                (x, y),
+                &probe,
+                false,
+                0,
+                self.tick.saturating_sub(1),
+                |_, cx, cy| {
+                    (cy..cy + 3)
+                        .all(|ty| {
+                            (cx..cx + 3).all(|tx| {
+                                self.cell_index(tx, ty).is_some_and(|cell| {
+                                    self.cell_playable(tx, ty)
+                                        && self.layer_mark(cell, mode) == 0
+                                        && !self.apron_held_where(tx, ty, |_| true)
+                                        && self.terrain_object_mask(tx, ty).unwrap_or(0) == 0
+                                        && self.ground_cell_ok_at(cell, false, &probe)
+                                })
+                            })
+                        })
+                        .then_some(false)
+                },
+            );
+        }
         let open = |&(cx, cy): &(i32, i32)| {
             (cy - 1..=cy + 1).all(|ty| {
                 (cx - 1..=cx + 1).all(|tx| {

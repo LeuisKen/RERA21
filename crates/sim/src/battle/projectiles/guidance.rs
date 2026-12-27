@@ -148,7 +148,7 @@ pub(in crate::battle) fn bearing(y: i64, x: i64) -> i16 {
     ((RIGHT - angle) * 65_534 / (4 * RIGHT)) as i16
 }
 
-pub(super) fn wave(bearing: i16) -> (i64, i64) {
+pub(in crate::battle) fn wave(bearing: i16) -> (i64, i64) {
     let phase = (QUARTER - 1 - i32::from(bearing)) * QUARTER / 65_534;
     let i = ((phase / 2).rem_euclid(8192) + (phase & 1)).min(8191) as usize;
     phase_wave(i)

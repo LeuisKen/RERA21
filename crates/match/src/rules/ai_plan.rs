@@ -1,7 +1,7 @@
 //! Compile construction and prerequisite tables once, retaining INI list order.
 use super::general::parse_difficulty_triple;
 use super::{
-    PrereqCategory, SectionIndex, Techno, map_get_normalized, parse_bool, parse_i32_floor,
+    General, PrereqCategory, SectionIndex, Techno, map_get_normalized, parse_bool, parse_i32_floor,
     parse_nonneg_minutes_ticks_900,
 };
 use std::collections::BTreeMap;
@@ -106,6 +106,7 @@ impl PlanRules {
     pub(super) fn read(
         lookup: &SectionIndex<'_>,
         types: &BTreeMap<String, Techno>,
+        general: &General,
     ) -> Option<Self> {
         let buildings = lookup.get("BuildingTypes")?;
         if lookup.value("AI", "BuildConst").is_none()
@@ -212,7 +213,7 @@ impl PlanRules {
         }
         Some(Self {
             entries,
-            programs: Programs::read(lookup, types),
+            programs: Programs::read(lookup, types, general),
             ordered,
             groups: GROUPS.map(|(_, key, _)| ai(key)),
             production: GROUPS.map(|(_, _, key)| lookup.value("General", key).map(list)),
@@ -357,7 +358,11 @@ pub(crate) struct Programs {
 }
 
 impl Programs {
-    fn read(lookup: &SectionIndex<'_>, types: &BTreeMap<String, Techno>) -> Self {
+    fn read(
+        lookup: &SectionIndex<'_>,
+        types: &BTreeMap<String, Techno>,
+        general: &General,
+    ) -> Self {
         let mut actions = Vec::new();
         let mut scripts = BTreeMap::new();
         for (_, id) in lookup.get("ScriptTypes").unwrap_or_default() {
@@ -402,13 +407,6 @@ impl Programs {
                 defending: key("IsBaseDefense").is_some_and(|v| parse_bool(v, false)),
             });
         }
-        let radius = |field, default| {
-            let cells = lookup
-                .value("General", field)
-                .and_then(super::parse_number)
-                .unwrap_or(default);
-            (cells * 256.0).clamp(0.0, u32::MAX as f64) as u32
-        };
         Self {
             blocked_missions: RECRUIT_MISSIONS
                 .iter()
@@ -418,8 +416,8 @@ impl Programs {
                         .is_some_and(|v| !parse_bool(v, true))
                 })
                 .fold(0, |mask, (_, mission)| mask | 1 << *mission as u32),
-            stray_256: radius("Stray", 2.0),
-            relaxed_stray_256: radius("RelaxedStray", 3.0),
+            stray_256: general.stray_256,
+            relaxed_stray_256: general.relaxed_stray_256,
             actions,
             teams,
             ids,
@@ -429,10 +427,7 @@ impl Programs {
                 .iter()
                 .map(|(_, id)| map_get_normalized(types, id).map(|t| t.index))
                 .collect(),
-            safe_distance: lookup
-                .value("General", "AISafeDistance")
-                .and_then(super::parse_u32_clamped)
-                .unwrap_or(0),
+            safe_distance: general.safe_distance,
             dissolve_delay: lookup
                 .value("General", "DissolveUnfilledTeamDelay")
                 .and_then(super::parse_u32_clamped)
@@ -441,5 +436,58 @@ impl Programs {
     }
     pub(crate) fn team(&self, id: &str) -> Option<usize> {
         map_get_normalized(&self.ids, id).copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Rules, Sections};
+
+    #[test]
+    fn campaign_team_distances_do_not_require_a_build_plan() {
+        let mut sections = Sections::from([
+            ("BuildingTypes".into(), vec![("0".into(), "YARD".into())]),
+            (
+                "General".into(),
+                vec![
+                    ("AISafeDistance".into(), "11".into()),
+                    ("Stray".into(), "1.75".into()),
+                    ("RelaxedStray".into(), "3.125".into()),
+                ],
+            ),
+        ]);
+        let campaign = Rules::for_session(&sections, true, false);
+        assert!(campaign.ai_plan.is_none());
+        let general = &campaign.general;
+        assert_eq!(general.safe_distance, 11);
+        assert_eq!(general.stray_256, 448);
+        assert_eq!(general.relaxed_stray_256, 800);
+
+        sections.insert("AI".into(), vec![("BuildConst".into(), "YARD".into())]);
+        let programs = Rules::new(&sections).ai_plan.unwrap().programs;
+        assert_eq!(programs.safe_distance, general.safe_distance);
+        assert_eq!(programs.stray_256, general.stray_256);
+        assert_eq!(programs.relaxed_stray_256, general.relaxed_stray_256);
+    }
+
+    #[test]
+    fn team_distances_keep_their_defaults_and_clamp_invalid_ranges() {
+        let defaults = Rules::new(&Sections::new()).general;
+        assert_eq!(defaults.safe_distance, 0);
+        assert_eq!(defaults.stray_256, 512);
+        assert_eq!(defaults.relaxed_stray_256, 768);
+
+        let sections = Sections::from([(
+            "General".into(),
+            vec![
+                ("AISafeDistance".into(), "invalid".into()),
+                ("Stray".into(), "-1.5".into()),
+                ("RelaxedStray".into(), "20000000".into()),
+            ],
+        )]);
+        let general = Rules::new(&sections).general;
+        assert_eq!(general.safe_distance, defaults.safe_distance);
+        assert_eq!(general.stray_256, 0);
+        assert_eq!(general.relaxed_stray_256, u32::MAX);
     }
 }

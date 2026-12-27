@@ -9191,6 +9191,7 @@ fn observe_mission_world(
         Some((type_id, airborne))
     });
     if let Some(rules) = rules {
+        mission.observe_rallies(battle, |id| techno_for(unit_meta, rules, id));
         mission.observe_grid(battle, |id| techno_for(unit_meta, rules, id));
     }
     mission.observe_losses(battle, |id| unit_meta.get(&id)?.type_id.as_deref());

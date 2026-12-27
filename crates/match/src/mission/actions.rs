@@ -678,11 +678,21 @@ impl Mission {
                 if let Some(house) = self.trigger_house_key(idx)
                     && let Some(cell) = self.cell_from_waypoint_param(&action.params[6])
                 {
+                    if let Some(&slot) = self.house_pop_index.get(&house)
+                        && let Some(book) = self.scripted.rallies.as_mut()
+                    {
+                        book.alternate(slot, Some(Self::preferred_cell_xy(cell)));
+                    }
                     self.acts.base_center.insert(house, cell);
                 }
             }
             138 => {
                 if let Some(house) = self.trigger_house_key(idx) {
+                    if let Some(&slot) = self.house_pop_index.get(&house)
+                        && let Some(book) = self.scripted.rallies.as_mut()
+                    {
+                        book.alternate(slot, None);
+                    }
                     self.acts.base_center.remove(&house);
                 }
             }
@@ -766,6 +776,13 @@ impl Mission {
         let other = normalize(&other);
         if other == owner {
             return;
+        }
+        if let (Some(&a), Some(&b), Some(book)) = (
+            self.house_pop_index.get(&owner),
+            self.house_pop_index.get(&other),
+            self.scripted.rallies.as_mut(),
+        ) {
+            book.treaty(a, b, form);
         }
         let pair = ally_pair(&owner, &other);
         if form {

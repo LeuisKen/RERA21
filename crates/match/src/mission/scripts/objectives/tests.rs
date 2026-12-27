@@ -125,7 +125,7 @@ fn only_a_named_type_reaches_neutral_buildings() {
             SIDE_ENEMY,
             &[1],
             Action {
-                kind: ACT_GATHER_AT_ENEMY,
+                kind: super::super::ACT_GATHER_ENEMY,
                 param: 0
             },
             &waypoints,
@@ -248,26 +248,26 @@ fn own_building_gather_and_waypoint_footprint_cover() {
         SIDE_PLAYER,
         &[1],
         Action {
-            kind: ACT_GATHER_AT_BASE,
+            kind: super::super::ACT_GATHER_BASE,
             param: 0,
         },
         &waypoints,
         &ordinals,
     );
-    assert_eq!(gather_own.map(|t| t.0), Some(20));
+    assert_eq!(gather_own, None);
 
     let gather_enemy = choose(
         &b,
         SIDE_PLAYER,
         &[1],
         Action {
-            kind: ACT_GATHER_AT_ENEMY,
+            kind: super::super::ACT_GATHER_ENEMY,
             param: 0,
         },
         &waypoints,
         &ordinals,
     );
-    assert_eq!(gather_enemy, Some((30, 5, 5)));
+    assert_eq!(gather_enemy, None);
 
     let covered = choose(
         &b,
@@ -376,7 +376,7 @@ fn follow_friendly_side_house_and_no_peer() {
 }
 
 #[test]
-fn scout_matches_gather_enemy_building_and_misses() {
+fn only_scout_selects_a_nearest_enemy_building() {
     let b = battle(vec![
         unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
         unit(10, SIDE_ENEMY, KIND_BASE, 4, 0),
@@ -401,14 +401,14 @@ fn scout_matches_gather_enemy_building_and_misses() {
         SIDE_PLAYER,
         &[1],
         Action {
-            kind: ACT_GATHER_AT_ENEMY,
+            kind: super::super::ACT_GATHER_ENEMY,
             param: 0,
         },
         &waypoints,
         &ordinals,
     );
     assert_eq!(scout, Some((10, 4, 0)));
-    assert_eq!(scout, gather);
+    assert_eq!(gather, None);
     // Ally team has no enemy building pool.
     assert_eq!(
         choose(

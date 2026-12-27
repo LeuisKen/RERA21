@@ -712,6 +712,11 @@ pub struct General {
     pub cloaking_stages: u16,
     /// Preserve fractional cell radii for movement, in 1/256 cell units.
     pub close_enough_256: u32,
+    /// Team staging distance in whole cells, independent of base construction.
+    pub(crate) safe_distance: u32,
+    /// Team movement tolerances in 1/256 cell units.
+    pub(crate) stray_256: u32,
+    pub(crate) relaxed_stray_256: u32,
     pub reveal_trigger_radius: u16,
     pub psychic_reveal_radius: u16,
     pub tree_strength: i32,
@@ -801,6 +806,9 @@ impl Default for General {
             cloak_delay: 0,
             cloaking_stages: 9,
             close_enough_256: 576,
+            safe_distance: 0,
+            stray_256: 2 * 256,
+            relaxed_stray_256: 3 * 256,
             reveal_trigger_radius: Self::DEFAULT_TRIGGER_RADIUS,
             psychic_reveal_radius: 0,
             tree_strength: 0,
@@ -1045,12 +1053,20 @@ impl General {
             parse_u16_clamped(lookup.value("General", "CloakingStages").unwrap_or("9"))
                 .unwrap_or(9)
                 .max(1);
-        if let Some(radius) = lookup
-            .value("General", "CloseEnough")
-            .and_then(parse_number)
-        {
-            g.close_enough_256 = (radius * 256.0).clamp(0.0, u32::MAX as f64) as u32;
-        }
+        let radius_256 = |key, default| {
+            lookup
+                .value("General", key)
+                .and_then(parse_number)
+                .map(|cells| (cells * 256.0).clamp(0.0, u32::MAX as f64) as u32)
+                .unwrap_or(default)
+        };
+        g.close_enough_256 = radius_256("CloseEnough", g.close_enough_256);
+        g.stray_256 = radius_256("Stray", g.stray_256);
+        g.relaxed_stray_256 = radius_256("RelaxedStray", g.relaxed_stray_256);
+        g.safe_distance = lookup
+            .value("General", "AISafeDistance")
+            .and_then(super::parse_u32_clamped)
+            .unwrap_or(g.safe_distance);
         g.reveal_trigger_radius = lookup
             .value("General", "RevealTriggerRadius")
             .and_then(Self::trigger_radius)

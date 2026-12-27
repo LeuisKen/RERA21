@@ -37,6 +37,90 @@ fn bind_drive(b: &mut Battle, id: u32, spec: UnitSpec) {
     assert!(b.configure_drive_accel(id, false, 30));
 }
 
+fn water_battery() -> Battle {
+    use crate::battle::{MOBILITY_WATER, NavalProfile, ShipRules};
+    use crate::map::terrain::{Grid, LandKind};
+
+    let mut b = Battle::new(
+        32,
+        32,
+        vec![
+            unit(1, SIDE_PLAYER, KIND_TANK, 4, 13),
+            unit(2, SIDE_ENEMY, KIND_BASE, 20, 12),
+            unit(3, SIDE_ENEMY, KIND_TANK, 24, 8),
+        ],
+        vec![false; 32 * 32],
+    );
+    b.set_campaign(true);
+    let mut grid = Grid::default();
+    grid.resize(32, 32);
+    for tile in grid.cells_mut() {
+        tile.land = LandKind::Water;
+    }
+    assert!(b.bind_terrain(grid));
+    b.set_surfaces(vec![true; 32 * 32], vec![false; 32 * 32]);
+    assert!(b.set_mobility(1, MOBILITY_WATER));
+    assert!(b.set_mobility(3, MOBILITY_WATER));
+    bind_drive(&mut b, 1, spec(10 * 256));
+    assert!(b.configure_naval(
+        1,
+        NavalProfile {
+            naval: true,
+            floats: true,
+            ship: Some(ShipRules::new(true, 30_000, 2_000, 500)),
+            ..Default::default()
+        }
+    ));
+    assert!(b.configure_ballistics(
+        1,
+        Ballistics {
+            style: 1,
+            ..Default::default()
+        },
+        Ballistics::default()
+    ));
+    assert!(b.configure_naval(
+        2,
+        NavalProfile {
+            naval: true,
+            ..Default::default()
+        }
+    ));
+    assert!(b.reserve_starting_site(2, 4, 4));
+    b.ensure_occupancy();
+    b
+}
+
+#[test]
+fn ship_approaches_a_water_structure_from_the_near_side_and_retargets_a_hull() {
+    let mut b = water_battery();
+    b.attack(&[1], 2);
+    assert_eq!(b.agents[0].order, Order::Attack { target: 2 });
+    let goal = b.ordered_firing_destination(0, 1).unwrap();
+    assert!(goal.0 > 4 && goal.0 < 20 && (12..=15).contains(&goal.1));
+    assert!(b.hunt_cell_open(0, goal));
+    assert!(b.fires_from_cell(0, 1, goal));
+    assert_eq!(b.ordered_firing_destination(0, 1), Some(goal));
+    assert_eq!(b.ordered_firing_destination(0, 2), Some((24, 8)));
+    assert_eq!(b.agents[0].firing_goal, None);
+}
+
+#[test]
+fn ship_firing_cell_uses_the_water_below_a_high_bridge_and_rejects_a_low_span() {
+    use crate::map::terrain::{BridgeDeck, LandKind};
+
+    let mut b = water_battery();
+    let (x, y) = b.ordered_firing_destination(0, 1).unwrap();
+    for (span, height) in [(BridgeDeck::High, 4), (BridgeDeck::Low, 0)] {
+        assert!(b.set_terrain_bridge(x, y, span, height, Some(LandKind::Road)));
+        let next = b.ordered_firing_destination(0, 1).unwrap();
+        assert_eq!(next == (x, y), span == BridgeDeck::High);
+        assert!(b.hunt_cell_open(0, next));
+        assert!(b.fires_from_cell(0, 1, next));
+        assert!(!b.hunt_surface(0, next).unwrap().1);
+    }
+}
+
 #[test]
 fn swimming_infantry_approach_an_open_launch_cell_for_a_contact_weapon() {
     use crate::battle::{KIND_INFANTRY, MOBILITY_AMPHIBIOUS, MOBILITY_WATER};
