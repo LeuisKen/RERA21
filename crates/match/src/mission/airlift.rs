@@ -81,7 +81,9 @@ impl Mission {
         if !self.assignment_live(lift) {
             return 0;
         }
-        self.scripted.start_airlift(&lift.team, side)
+        let group = self.scripted.start_airlift(&lift.team, side);
+        self.world.track_tag_flight(group, true);
+        group
     }
 
     pub(crate) fn land_air_member(
@@ -97,6 +99,7 @@ impl Mission {
     }
 
     pub(crate) fn finish_air_team(&mut self, group: u32) {
+        self.world.track_tag_flight(group, false);
         self.scripted.finish_airlift(group);
     }
 }

@@ -2270,3 +2270,34 @@ fn team_tag_transport_filter_checks_passengers_not_unit_category() {
     m.bind_team_tags(&b);
     assert_eq!(m.world.tagged_ids(1), vec![2]);
 }
+
+#[test]
+fn team_tag_reuses_dead_wave_slots_after_delivery_without_keeping_old_latches() {
+    let data = sections(&[
+        ("TeamTypes", &[("0", "wave")]),
+        ("wave", &[("Tag", "loss")]),
+        ("Tags", &[("loss", "1,Loss,watch")]),
+        ("Triggers", &[("watch", "Red,<none>,Watch,0,1,1,1,0")]),
+        ("Events", &[("watch", "1,48,0,0")]),
+    ]);
+    let mut m = Mission::new(&data);
+    let mut b = battle(vec![]);
+    b.set_campaign(true);
+    m.observe_world(&b, |_| None);
+    for id in 1..=256 {
+        let group = m.scripted.start_arrival("wave", SIDE_ENEMY);
+        m.bind_arrival(group, id);
+        m.detach_orders(&[id]);
+        b.record_campaign_event(CampaignEvent::Destroyed { id, attacker: 0 });
+        m.observe_world(&b, |_| None);
+        assert_eq!(m.world.tagged_ids(1), vec![id]);
+        assert_eq!(m.triggers.len(), 2);
+        assert_eq!(m.triggers[1].execution_count, 0);
+        m.advance(id);
+        assert_eq!(m.triggers[1].execution_count, 1);
+        b.clear_campaign_events();
+    }
+    m.observe_world(&b, |_| None);
+    assert_eq!(m.run_order, vec![0]);
+    assert!(m.world.object_tags.is_empty());
+}

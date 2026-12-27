@@ -1086,7 +1086,9 @@ impl Mission {
         if !self.bases_captured {
             self.capture_initial_bases(battle, &resolve);
         }
+        self.recycle_team_tags();
         self.bind_team_tags(battle);
+        self.note_team_losses(battle);
         self.recruits.observe(battle, &resolve);
         self.world.observe(battle, resolve, &self.owner_by_unit);
         // Host path: bridge collapse pulses before conditions / immediate enters.
