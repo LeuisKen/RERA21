@@ -1336,9 +1336,9 @@ impl Art {
     }
 
     pub(super) fn insert_cache(&mut self, key: String, mut entry: CachedSprite) {
-        // Composite layers can extend beyond the depth relief. Index the finished
-        // alpha plane, including shadows, before charging it to the sprite cache.
-        if entry.image.has_relief() {
+        // SHP sheets keep transparent padding around their anchor. Index the
+        // finished alpha plane, including shadows, before charging cache bytes.
+        if entry.image.has_relief() || entry.image.shp_bottom.is_some() {
             entry.image.index_coverage();
             entry.bytes = entry.image.storage_bytes();
         }

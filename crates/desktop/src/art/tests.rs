@@ -1488,6 +1488,59 @@ fn test_art(rules: Ini, art_ini: Ini) -> Art {
     }
 }
 
+#[test]
+fn cached_shp_spans_keep_soft_shadows_and_faded_clipped_pixels() {
+    let mut art = test_art(Ini::default(), Ini::default());
+    let mut raw = Image::new(8, 3, Vec::new());
+    raw.shp_bottom = Some(2);
+    raw.pixels[40..44].copy_from_slice(&[73, 154, 210, 255]);
+    raw.pixels[48..52].copy_from_slice(&[18, 120, 88, 96]);
+    raw.mark_emissive(10);
+    raw.pixels[68..72].copy_from_slice(&[0, 0, 0, SHADOW_A]);
+    art.insert_cache(
+        "sheet".into(),
+        CachedSprite {
+            bytes: raw.storage_bytes(),
+            image: raw.clone(),
+            ox: -4,
+            oy: -1,
+        },
+    );
+    let cached = &art.cache["sheet"];
+    assert_eq!(cached.image.covered_span(0, 0, 8), (0, 0));
+    assert_eq!(cached.image.covered_span(1, 0, 8), (2, 5));
+    assert_eq!(cached.image.covered_span(2, 0, 8), (1, 2));
+    assert_eq!(cached.bytes, cached.image.storage_bytes());
+    assert_eq!(
+        art.cache_bytes,
+        raw.storage_bytes() + 3 * std::mem::size_of::<(u16, u16)>()
+    );
+
+    let mut clipped = cached.image.clone();
+    for occluded in [false, true] {
+        if occluded {
+            // A foreground wall can remove a pixel after the spans were indexed.
+            raw.pixels[43] = 0;
+            clipped.pixels[43] = 0;
+        }
+        for x in [-3, 0, 4] {
+            for opacity in [0, 103, 255] {
+                let render = |image: &Image| {
+                    let mut c = crate::canvas::Canvas {
+                        labels: Default::default(),
+                        w: 8,
+                        h: 3,
+                        pixels: [81, 97, 142, 255].repeat(24),
+                    };
+                    c.blit_faded(image, x, 0, [4320, 3190, 3800], opacity);
+                    c.pixels
+                };
+                assert_eq!(render(&clipped), render(&raw));
+            }
+        }
+    }
+}
+
 fn seed_cache(art: &mut Art) {
     art.cache.insert(
         "x".into(),
