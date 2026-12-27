@@ -213,7 +213,7 @@ impl Battle {
         self.begin_hunt(i);
     }
 
-    fn begin_hunt(&mut self, i: usize) {
+    pub(super) fn begin_hunt(&mut self, i: usize) {
         self.agents[i].garrison_target = None;
         self.agents[i].engineer_target = None;
         self.agents[i].sleeping = false;
@@ -239,7 +239,7 @@ impl Battle {
             return;
         }
         for ui in 0..self.units.len() {
-            if !self.agents[ui].hunting {
+            if !self.agents[ui].hunting || self.parachuting_at(ui) {
                 continue;
             }
             if self.units[ui].hp <= 0 || self.units[ui].kind == KIND_BASE {
@@ -247,7 +247,11 @@ impl Battle {
                 continue;
             }
             let side = self.units[ui].side;
-            if side != SIDE_PLAYER && side != SIDE_ENEMY && !self.is_berserk(self.units[ui].id) {
+            if side != SIDE_PLAYER
+                && side != SIDE_ENEMY
+                && self.controlling_house(ui).is_none()
+                && !self.is_berserk(self.units[ui].id)
+            {
                 self.agents[ui].hunting = false;
                 continue;
             }
@@ -286,6 +290,7 @@ impl Battle {
         let a = &self.agents[ui];
         if a.sleeping
             || a.worker
+            || a.motion.descent.is_some()
             || self.tick < a.scan.visit
             || !matches!(a.order, Order::Attack { .. } | Order::Idle)
         {

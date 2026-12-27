@@ -443,6 +443,19 @@ impl Battle {
         Some(a.activation)
     }
 
+    /// Bind the initial infantry mission after the passenger's owner is known.
+    /// Orders issued under the canopy can replace it before the first search.
+    pub fn assign_drop_mission(&mut self, id: u32) {
+        let Some(i) = self.index_of(id) else { return };
+        if self.parachuting_at(i)
+            && self.units[i].kind == KIND_INFANTRY
+            && self.units[i].hp > 0
+            && self.agents[i].order == Order::Idle
+        {
+            self.agents[i].hunting = !self.person_controlled(i);
+        }
+    }
+
     /// The transport no longer owns the passenger. A casualty terminates
     /// its canopy without creating a replacement on the scheduled landing.
     /// Return true only while this same living unit is still descending.
@@ -462,6 +475,9 @@ impl Battle {
         if let Some(rate) = self.infantry_guard_ticks {
             a.ground_guard = Some(super::targeting::GroundGuard::new(rate));
             a.scan.visit = self.tick.saturating_add(1);
+        }
+        if a.hunting && a.order == Order::Idle {
+            self.begin_hunt(i);
         }
         self.finish_deploy_landing(i);
         let Unit { x, y, .. } = self.units[i];

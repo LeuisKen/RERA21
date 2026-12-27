@@ -2043,7 +2043,8 @@ impl Battle {
             if let Some(layer) = a.motion.descent {
                 mix(a.motion.air_height);
                 mix(u32::from(layer == motion::Descent::Tracked)
-                    | (u32::from(self.landing_for_deploy(ui)) << 1));
+                    | (u32::from(self.landing_for_deploy(ui)) << 1)
+                    | (u32::from(a.hunting) << 2));
             }
             mix((u32::from(a.move_cooldown) << 16) | u32::from(a.cooldown));
             let words = match a.order {

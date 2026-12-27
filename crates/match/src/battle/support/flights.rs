@@ -468,9 +468,12 @@ impl Flights {
                             f.cargo.count -= 1;
                             if let Some(team) = self.teams.get_mut(&id) {
                                 team.released(live.battle, drop.id, &mut f.cargo);
-                            } else if let Some(slot) = live.battle.mission_house(id) {
-                                live.battle.assign_mission_house(drop.id, slot);
-                                self.pending_owners.push((drop.id, slot));
+                            } else {
+                                if let Some(slot) = live.battle.mission_house(id) {
+                                    live.battle.assign_mission_house(drop.id, slot);
+                                    self.pending_owners.push((drop.id, slot));
+                                }
+                                live.battle.assign_drop_mission(drop.id);
                             }
                             self.descents.push(drop);
                             f.right = !f.right;

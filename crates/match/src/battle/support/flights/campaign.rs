@@ -155,6 +155,7 @@ impl Support {
         self.flights.teams.retain(|_, team| {
             for id in team.released.drain(..) {
                 mission.bind_battle_owner(battle, id, &team.owner);
+                battle.assign_drop_mission(id);
                 mission.tag_air_member(&team.lift, team.group, id);
                 mission.claim_air_member(id);
                 registered.insert(id);
