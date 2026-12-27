@@ -4704,8 +4704,22 @@ fn ore_growth_stacks_neighbor_on_interval() {
 #[test]
 fn slave_master_type_requires_enslaves() {
     let rules = test_rules();
-    assert!(!super::is_slave_master_type(&rules, "HARV"));
-    assert!(!super::is_slave_master_type(&rules, "GAREFN"));
+    let mut meta = HashMap::new();
+    insert_meta(&mut meta, 1, "HARV");
+    insert_meta(&mut meta, 2, "GAREFN");
+    let unit = |id, kind, x| Unit {
+        id,
+        side: SIDE_PLAYER,
+        x,
+        y: 1,
+        hp: 100,
+        kind,
+    };
+    let mut b = open_battle(vec![unit(1, KIND_TANK, 8), unit(2, KIND_BASE, 1)]);
+    let mut harvest = Harvest::new(&[]);
+    harvest.prepare(&mut b, &rules, &meta);
+    assert!(!harvest.slaves.is_master(1));
+    assert!(!harvest.slaves.is_master(2));
 }
 
 /// Incremental refresh must not wipe unrelated map-ore cells (main-loop contract).
@@ -4887,19 +4901,25 @@ fn slave_yard_frees_crew_when_master_dies() {
     let mut harvest = Harvest::new(&[[5, 5, 40]]);
     harvest.prepare(&mut b, &rules, &meta);
     assert!(harvest.slaves.is_master(1));
-    let mut pass = OrePass {
-        field: &mut harvest.field,
-        docks: &harvest.docks,
-        income: OreIncome {
-            sides: &mut [0; 256],
-            mission: None,
-        },
-        vision: None,
-    };
-    harvest.slaves.tick_spawn(
-        &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next_id),
-        &mut pass,
-    );
+    b.set_campaign(true);
+    // The depot opens at its first visit and sends the crew out at the next.
+    for _ in 0..20 {
+        b.tick();
+        let mut pass = OrePass {
+            field: &mut harvest.field,
+            docks: &harvest.docks,
+            smoke: &mut harvest.smoke,
+            income: OreIncome {
+                sides: &mut [0; 256],
+                mission: None,
+            },
+            vision: None,
+        };
+        harvest.slaves.tick_spawn(
+            &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next_id),
+            &mut pass,
+        );
+    }
     let crew: Vec<Unit> = b
         .units()
         .iter()

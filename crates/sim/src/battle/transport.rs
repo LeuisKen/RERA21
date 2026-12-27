@@ -4,6 +4,7 @@
 //! first passenger's IFV mode. Parent owns `Battle::transport`, tick wiring, and
 //! Techno defaults (`configure_lift` / match bind).
 
+mod depot;
 mod landing;
 mod manifest;
 
@@ -791,110 +792,6 @@ impl Battle {
                 i += 1;
             }
         }
-    }
-
-    pub fn watch_worker_depot(&mut self, id: u32) {
-        self.transport
-            .depots
-            .entry(id)
-            .or_insert((SIDE_NEUTRAL, None));
-    }
-
-    pub(super) fn note_depot_loss(&mut self, id: u32, attacker: u32) {
-        if self.transport.depots.is_empty() || attacker == 0 {
-            return;
-        }
-        if !matches!(self.transport.depots.get(&id), Some((SIDE_NEUTRAL, _))) {
-            return;
-        }
-        let owner = if let Some(i) = self.index_of(attacker) {
-            (self.units[i].side, self.controlling_house(i))
-        } else if let Some((idx, _, side)) = self.transport.open_rider(attacker) {
-            (
-                side,
-                self.owner_slot(side, self.transport.cargo[idx].agent.house),
-            )
-        } else {
-            return;
-        };
-        self.transport.depots.insert(id, owner);
-    }
-
-    pub fn retire_worker_depot_owner(&mut self, id: u32) -> (u8, Option<u32>) {
-        self.transport
-            .depots
-            .remove(&id)
-            .unwrap_or((SIDE_NEUTRAL, None))
-    }
-
-    pub fn retire_worker_depot(&mut self, id: u32) -> u8 {
-        self.retire_worker_depot_owner(id).0
-    }
-
-    pub fn free_worker(&mut self, id: u32, side: u8) {
-        self.free_worker_to(id, side, None);
-    }
-
-    /// A liberated worker leaves its former harvest mission even when the
-    /// attacker was its owner. Sales and unsourced losses release to neutral.
-    pub fn free_worker_to(&mut self, id: u32, side: u8, house: Option<u32>) {
-        let Some(i) = self.index_of(id) else { return };
-        if self.units[i].hp <= 0 || self.units[i].kind != KIND_INFANTRY || !self.agents[i].worker {
-            return;
-        }
-        self.clear_scenario_orders(i);
-        self.set_worker(id, false);
-        let previous = (self.units[i].side, self.controlling_house(i));
-        self.assign_side(i, side);
-        self.agents[i].house = house.map(|slot| (slot, side));
-        if previous != (side, self.controlling_house(i)) {
-            self.record_campaign_event(super::CampaignEvent::OwnerChanged { id });
-        }
-    }
-
-    /// Move a returning worker out of spatial queries and mobile orders
-    /// without losing its persistent ability data or allocating another ID.
-    pub fn store_worker(&mut self, carrier: u32, worker: u32) -> bool {
-        let (Some(ci), Some(ui)) = (self.index_of(carrier), self.index_of(worker)) else {
-            return false;
-        };
-        let master = self.units[ci];
-        let unit = self.units[ui];
-        if !self.agents[ui].worker
-            || unit.kind != KIND_INFANTRY
-            || unit.hp <= 0
-            || master.hp <= 0
-            || unit.side != master.side
-            || master.id == unit.id
-        {
-            return false;
-        }
-        let (w, h) = self.structure_size(carrier).unwrap_or((1, 1));
-        if !(master.x - 1..=master.x + w).contains(&unit.x)
-            || !(master.y - 1..=master.y + h).contains(&unit.y)
-        {
-            return false;
-        }
-        self.embark_at(ui, 0, carrier, false);
-        self.transport.cargo.last_mut().unwrap().depot = true;
-        true
-    }
-
-    pub fn release_worker(&mut self, carrier: u32, worker: u32, x: i32, y: i32) -> bool {
-        let Some(ci) = self
-            .transport
-            .cargo
-            .iter()
-            .position(|e| e.depot && e.carrier_id == carrier && e.unit.id == worker)
-        else {
-            return false;
-        };
-        if !self.can_place(x, y, 1, 1) {
-            return false;
-        }
-        let entry = self.transport.cargo.remove(ci);
-        self.restore_passenger(entry.unit, entry.agent, entry.ability, x, y);
-        true
     }
 
     /// Living limbo passengers as `(carrier_id, unit)`.
@@ -1988,7 +1885,14 @@ impl Battle {
         self.agents[pos].placed = self.tick;
         // occ_note_insert pads a default ability row; replace with the limbo-owned row
         // so veteran / purchase / auto-repair stay aligned with this id after exit.
-        self.occ_note_insert(pos, x, y);
+        if self
+            .cell_index(x, y)
+            .is_some_and(|cell| self.bare_depot(cell))
+        {
+            self.occ_note_insert_stacked(pos, x, y);
+        } else {
+            self.occ_note_insert(pos, x, y);
+        }
         if pos < self.abilities.rows.len() {
             self.abilities.rows[pos] = ability;
         }

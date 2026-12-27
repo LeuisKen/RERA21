@@ -2063,7 +2063,7 @@ impl BattleSession {
 
     /// Carrying a load or digging, with a deterministic per-action age.
     pub fn worker_animation(&self, id: u32) -> Option<(bool, u32)> {
-        let phase = self.harvest.worker_animation(id)?;
+        let phase = self.harvest.worker_animation(self.battle.as_ref()?, id)?;
         self.visible_body(id)?;
         Some(phase)
     }

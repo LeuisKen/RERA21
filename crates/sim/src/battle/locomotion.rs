@@ -938,6 +938,14 @@ impl Battle {
         if (!source.crusher && !source.omni_crusher) || self.agents[ui].mobility == MOBILITY_FLY {
             return None;
         }
+        // A worker in the door does not open the depot to vehicles.
+        if !upper
+            && self
+                .depot_on(cell)
+                .is_some_and(|depot| self.structure_size(depot).is_some())
+        {
+            return None;
+        }
         let (x, y) = self.cell_xy(cell);
         let slots = if upper {
             self.deck_traffic.get(&cell).map(|d| &d.slots)

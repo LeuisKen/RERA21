@@ -1815,13 +1815,17 @@ impl Battle {
         side: u8,
         house: Option<u32>,
     ) -> bool {
+        let depot = if upper { None } else { self.depot_on(cell) };
+        if depot.is_some_and(|depot| !self.crew_may_cross(depot, cell, id)) {
+            return false;
+        }
         let mark = self.deck_mark(cell, upper);
         if mark != 0 {
             let index = mark as usize - 1;
             let Some(other) = self.units.get(index) else {
                 return false;
             };
-            if other.id != id {
+            if other.id != id && depot != Some(other.id) {
                 if other.kind != KIND_INFANTRY || other.hp <= 0 {
                     return false;
                 }

@@ -38,8 +38,6 @@ use self::dock::{
 use self::dock::{is_refinery, refinery_still_valid};
 use self::ore::{OreField, ResourceKind};
 use self::roster::Roster;
-#[cfg(test)]
-use self::slaves::is_slave_master_type;
 use self::slaves::{OrePass, SlaveYard};
 
 use super::live::LiveBattle;
@@ -483,8 +481,8 @@ impl Harvest {
         self.field.set_growth_flags(tiberium, vein);
     }
 
-    pub(super) fn worker_animation(&self, id: u32) -> Option<(bool, u32)> {
-        self.slaves.animation(id)
+    pub(super) fn worker_animation(&self, b: &Battle, id: u32) -> Option<(bool, u32)> {
+        self.slaves.animation(b, id)
     }
 
     pub(super) fn flush_crew_morphs(
@@ -543,8 +541,10 @@ impl Harvest {
         let mut pass = OrePass {
             field: &mut self.field,
             docks: &self.docks,
+            smoke: &mut self.smoke,
             income,
-            vision,
+            // The search for ore reads the shroud in missions only.
+            vision: vision.filter(|_| b.is_campaign()),
         };
         self.slaves
             .tick_spawn(&mut LiveBattle::new(b, rules, meta, next_id), &mut pass);

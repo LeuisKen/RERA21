@@ -1196,7 +1196,17 @@ impl Battle {
         } else {
             (incoming, prior)
         };
-        self.occ_covered.insert(cell, covered);
+        // A cell keeps one covered mark. Infantry that shares the cell is found
+        // again through its sub-cells. A building or vehicle has no other
+        // record here, so it stays below any number of walkers.
+        let solid_below = self
+            .occ_covered
+            .get(&cell)
+            .and_then(|&mark| self.units.get((mark as usize).checked_sub(1)?))
+            .is_some_and(|u| u.hp > 0 && u.kind != super::KIND_INFANTRY);
+        if !solid_below {
+            self.occ_covered.insert(cell, covered);
+        }
         self.set_layer_mark(cell, MOBILITY_LAND, top);
     }
 
