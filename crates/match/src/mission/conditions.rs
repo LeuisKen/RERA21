@@ -96,21 +96,22 @@ impl Mission {
         self.conds.ambient = Some(centi);
     }
 
-    pub(super) fn conditions_met(&self, idx: usize, tick: u32) -> bool {
+    pub(super) fn conditions_met(&mut self, idx: usize, tick: u32) -> bool {
         let t = &self.triggers[idx];
         if t.finished
             || t.disabled
             || t.destroyed
             || (t.difficulty_bits & self.difficulty_mask) == 0
+            || t.last_executed_tick == Some(tick)
+            || t.events.is_empty()
+            || self.world.tag_expired(idx, tick)
         {
             return false;
         }
-        t.last_executed_tick != Some(tick)
-            && !t.events.is_empty()
-            && !self.world.tag_expired(idx, tick)
-            && t.events
-                .iter()
-                .all(|ev| self.condition_holds(idx, ev, tick))
+        self.world.observe_losses(idx, &t.events);
+        t.events
+            .iter()
+            .all(|ev| self.condition_holds(idx, ev, tick))
     }
 
     /// Evaluate one authored event. Unknown / factory-invalid kinds block the trigger.

@@ -70,8 +70,42 @@ struct TileEnter {
     house: Option<usize>,
 }
 
+#[derive(Default)]
+struct LossPulses {
+    destroy_sourced: HashMap<String, Vec<u32>>,
+    removed: HashMap<String, Vec<u32>>,
+    consumed: HashMap<String, Vec<u32>>,
+}
+
+impl LossPulses {
+    fn clear(&mut self) {
+        self.destroy_sourced.clear();
+        self.removed.clear();
+        self.consumed.clear();
+    }
+
+    fn targets(&self, tag: &str, kind: u32) -> impl Iterator<Item = u32> + '_ {
+        let sources = match kind {
+            7 => [self.destroy_sourced.get(tag), None],
+            29 => [self.removed.get(tag), None],
+            48 => [self.removed.get(tag), self.consumed.get(tag)],
+            _ => [None, None],
+        };
+        sources.into_iter().flatten().flatten().copied()
+    }
+}
+
+/// Loss notifications stay satisfied on the listener that received them.
+/// OnceAll needs the individual targets until any other conditions also hold.
+#[derive(Clone, Default)]
+struct LossHistory {
+    kinds: u64,
+    targets: Vec<u32>,
+}
+
 #[derive(Clone)]
 pub(super) struct TagBind {
+    losses: Option<Box<LossHistory>>,
     /// Authored trigger slot of a team instance; absent on map bindings.
     prototype: Option<usize>,
     /// All attached triggers refer to one instance. Team copies get their own head.
@@ -145,15 +179,10 @@ pub(super) struct WorldEvents {
     attacks: HashMap<String, Vec<AttackPulse>>,
     /// Event 49 uses the collector id even if the reward kills that unit.
     pub(super) crate_pickers: Vec<u32>,
-    /// Event 7: sourced combat `Destroyed` only.
-    destroy_sourced: HashMap<String, Vec<u32>>,
-    /// Events 29 / 48: destruction, capture and sale.
+    losses: LossPulses,
     /// Scripted transfers and synchronous deaths on the executing tag stay
     /// visible to other consumers but must not be replayed as a loss pulse.
     silent_losses: Vec<usize>,
-    removed: HashMap<String, Vec<u32>>,
-    /// Event 48 only: `Consumed` (not ordinary combat / capture loss for 29).
-    consumed: HashMap<String, Vec<u32>>,
     /// Combat health-band pulses: 0=100% (38), 1=50% (39), 2=25% (40).
     health_combat: [HashMap<String, Vec<u32>>; 3],
     /// Any health-band pulses: 0=100% (41), 1=50% (42), 2=25% (43).
@@ -202,6 +231,7 @@ impl WorldEvents {
                     prototype: None,
                     head: start,
                     finished_at: None,
+                    losses: None,
                     tag: tag.clone(),
                     repeat: info.repeat,
                 });
@@ -300,10 +330,8 @@ impl WorldEvents {
             move_by_x: HashMap::new(),
             attacks: HashMap::new(),
             crate_pickers: Vec::new(),
-            destroy_sourced: HashMap::new(),
+            losses: LossPulses::default(),
             silent_losses: Vec::new(),
-            removed: HashMap::new(),
-            consumed: HashMap::new(),
             health_combat: [HashMap::new(), HashMap::new(), HashMap::new()],
             health_any: [HashMap::new(), HashMap::new(), HashMap::new()],
             discovered: HashMap::new(),
@@ -442,9 +470,7 @@ impl WorldEvents {
             self.move_by_x.clear();
         }
         self.attacks.clear();
-        self.destroy_sourced.clear();
-        self.removed.clear();
-        self.consumed.clear();
+        self.losses.clear();
         // Clear pulse vectors in place; keep pre-seeded tag keys (no per-hit String alloc).
         for m in self
             .health_combat
@@ -686,10 +712,10 @@ impl WorldEvents {
                         continue;
                     };
                     // 29 / 48 always; event 7 only when a real firer is present (never 0).
-                    let bucket = self.removed.entry(tag.clone()).or_default();
+                    let bucket = self.losses.removed.entry(tag.clone()).or_default();
                     push_unique(bucket, id);
                     if attacker != 0 {
-                        let sourced = self.destroy_sourced.entry(tag.clone()).or_default();
+                        let sourced = self.losses.destroy_sourced.entry(tag.clone()).or_default();
                         push_unique(sourced, id);
                     }
                 }
@@ -697,14 +723,14 @@ impl WorldEvents {
                     let Some(tag) = self.object_tags.get(&id) else {
                         continue;
                     };
-                    let bucket = self.removed.entry(tag.clone()).or_default();
+                    let bucket = self.losses.removed.entry(tag.clone()).or_default();
                     push_unique(bucket, id);
                 }
                 CampaignEvent::Consumed { id } => {
                     let Some(tag) = self.object_tags.get(&id) else {
                         continue;
                     };
-                    let bucket = self.consumed.entry(tag.clone()).or_default();
+                    let bucket = self.losses.consumed.entry(tag.clone()).or_default();
                     push_unique(bucket, id);
                 }
                 CampaignEvent::Deleted { .. } => {}
@@ -833,6 +859,27 @@ impl WorldEvents {
         }
     }
 
+    /// Called on eligible triggers before evaluating the whole conjunction.
+    /// A timer, for example, can still be running when the object is lost.
+    pub(super) fn observe_losses(&mut self, idx: usize, events: &[TriggerEvent]) {
+        if self.losses.removed.is_empty() && self.losses.consumed.is_empty() {
+            return;
+        }
+        let Some(Some(bind)) = self.binds.get_mut(idx) else {
+            return;
+        };
+        for event in events {
+            for id in self.losses.targets(&bind.tag, event.kind) {
+                let losses = bind.losses.get_or_insert_with(Default::default);
+                losses.kinds |= 1 << event.kind;
+                if bind.repeat != RepeatMode::OnceAll {
+                    break;
+                }
+                push_unique(&mut losses.targets, id);
+            }
+        }
+    }
+
     pub(super) fn matches(&self, idx: usize, kind: u32, param: i64, house: Option<usize>) -> bool {
         if kind == 32 || kind == 57 {
             return self.building_match(kind, param, house);
@@ -868,14 +915,11 @@ impl WorldEvents {
                 .any(|id| self.object_tags.get(id) == Some(&bind.tag)),
             6 => self.attack_match(&bind.tag, None),
             44 => self.attack_match(&bind.tag, house),
-            7 => self
-                .destroy_sourced
-                .get(&bind.tag)
-                .is_some_and(|v| !v.is_empty()),
-            29 => self.removed.get(&bind.tag).is_some_and(|v| !v.is_empty()),
-            48 => {
-                self.removed.get(&bind.tag).is_some_and(|v| !v.is_empty())
-                    || self.consumed.get(&bind.tag).is_some_and(|v| !v.is_empty())
+            7 | 29 | 48 => {
+                bind.losses
+                    .as_ref()
+                    .is_some_and(|losses| losses.kinds & (1 << kind) != 0)
+                    || self.losses.targets(&bind.tag, kind).next().is_some()
             }
             38..=40 => Self::health_match(&self.health_combat, kind - 38, &bind.tag),
             41..=43 => Self::health_match(&self.health_any, kind - 41, &bind.tag),
@@ -959,31 +1003,8 @@ impl WorldEvents {
                         }
                     }
                 }
-                7 => {
-                    if let Some(ids) = self.destroy_sourced.get(&tag) {
-                        for &id in ids {
-                            debit.push(TargetId::Unit(id));
-                        }
-                    }
-                }
-                29 => {
-                    if let Some(ids) = self.removed.get(&tag) {
-                        for &id in ids {
-                            debit.push(TargetId::Unit(id));
-                        }
-                    }
-                }
-                48 => {
-                    if let Some(ids) = self.removed.get(&tag) {
-                        for &id in ids {
-                            debit.push(TargetId::Unit(id));
-                        }
-                    }
-                    if let Some(ids) = self.consumed.get(&tag) {
-                        for &id in ids {
-                            debit.push(TargetId::Unit(id));
-                        }
-                    }
+                7 | 29 | 48 if bind.losses.is_none() => {
+                    debit.extend(self.losses.targets(&tag, ev.kind).map(TargetId::Unit));
                 }
                 4 => {
                     if let Some(targets) = self.discovered.get(&tag) {
@@ -1023,6 +1044,12 @@ impl WorldEvents {
                 _ => {}
             }
         }
+        if let Some(losses) = self.binds[idx]
+            .as_mut()
+            .and_then(|bind| bind.losses.as_mut())
+        {
+            debit.extend(losses.targets.drain(..).map(TargetId::Unit));
+        }
         let remaining = self.once_all.get_mut(&idx).expect("once_all checked");
         for t in debit {
             remaining.remove(&t);
@@ -1056,9 +1083,7 @@ impl WorldEvents {
             self.move_by_x.clear();
         }
         self.attacks.clear();
-        self.destroy_sourced.clear();
-        self.removed.clear();
-        self.consumed.clear();
+        self.losses.clear();
         for m in self
             .health_combat
             .iter_mut()

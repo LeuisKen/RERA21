@@ -1965,9 +1965,9 @@ fn same_tick_enter_then_loss_keeps_order_without_duplicate() {
         "OwnerChanged + Consumed for 48"
     );
     assert!(!world.matches(0, 7, 0, None));
-    let removed = world.removed.get("OBJ").expect("removed");
+    let removed = world.losses.removed.get("OBJ").expect("removed");
     assert_eq!(removed, &vec![8]);
-    let consumed = world.consumed.get("OBJ").expect("consumed");
+    let consumed = world.losses.consumed.get("OBJ").expect("consumed");
     assert_eq!(consumed, &vec![9]);
     assert!(WorldEvents::immediate_entry_events(&[ev(1)]));
     assert!(!WorldEvents::immediate_entry_events(&[ev(1), ev(29)]));
@@ -2023,7 +2023,7 @@ fn bridge_collapse_matches_cell_tag_and_dedups_loss_ids() {
     b.record_campaign_event(CampaignEvent::Destroyed { id: 5, attacker: 0 });
     b.record_campaign_event(CampaignEvent::OwnerChanged { id: 5 });
     world.observe(&b, |_| None, &owners);
-    let removed = world.removed.get("OBJ").expect("removed");
+    let removed = world.losses.removed.get("OBJ").expect("removed");
     assert_eq!(removed, &vec![5], "compound loss pulses dedup by id");
     assert!(
         !world.matches(1, 7, 0, None),
@@ -2371,4 +2371,129 @@ fn team_tag_named_actions_affect_only_existing_instances_of_the_named_trigger() 
     add(&mut m, 5);
     assert!([2, 4, 6, 8, 10].iter().all(|&i| m.triggers[i].disabled));
     assert!(!m.triggers[12].disabled);
+}
+
+#[test]
+fn repeating_losses_belong_to_active_listeners_and_outlive_the_sale_step() {
+    let mut mission = Mission::new(&sections(&[
+        ("Tags", &[("obj", "2,Plant,sold")]),
+        (
+            "Triggers",
+            &[
+                ("sold", "Greece,removed,Sale,0,1,1,1,0"),
+                ("removed", "Greece,late,Loss,0,1,1,1,0"),
+                ("late", "Greece,paused,Timer first,0,1,1,1,0"),
+                ("paused", "Greece,killed,Initially off,1,1,1,1,0"),
+                ("killed", "Greece,<none>,Attacker required,0,1,1,1,0"),
+            ],
+        ),
+        (
+            "Events",
+            &[
+                ("sold", "1,48,0,0"),
+                ("removed", "1,29,0,0"),
+                ("late", "2,13,0,1,48,0,0"),
+                ("paused", "1,48,0,0"),
+                ("killed", "1,7,0,0"),
+            ],
+        ),
+    ]));
+    mission.configure_world(None, &BTreeMap::from([("5".into(), "obj".into())]));
+    mission.observe_world(&battle(vec![unit(5, SIDE_PLAYER, KIND_BASE, 1, 1)]), |_| {
+        None
+    });
+    mission.advance(0);
+    let mut after = battle(vec![]);
+    after.set_campaign(true);
+    after.record_campaign_event(CampaignEvent::Sold { id: 5 });
+    mission.observe_world(&after, |_| None);
+    mission.advance(4);
+    let paused = mission.by_id["PAUSED"];
+    mission.triggers[paused].disabled = false;
+    mission.observe_world(&battle(vec![]), |_| None);
+    for tick in [4, 5, 14, 15, 16, 29, 30] {
+        mission.advance(tick);
+    }
+    let runs = |name: &str| mission.triggers[mission.by_id[name]].execution_count;
+    assert_eq!(runs("SOLD"), 7);
+    assert_eq!(runs("REMOVED"), 7);
+    assert_eq!(runs("LATE"), 2);
+    assert_eq!(runs("PAUSED"), 0);
+    assert_eq!(runs("KILLED"), 0);
+}
+
+#[test]
+fn once_all_losses_keep_their_targets_until_the_other_conditions_hold() {
+    let mut mission = Mission::new(&sections(&[
+        ("Tags", &[("obj", "1,Group,gone")]),
+        ("Triggers", &[("gone", "Greece,<none>,Lost all,0,1,1,1,0")]),
+        ("Events", &[("gone", "2,48,0,0,13,0,1")]),
+    ]));
+    mission.configure_world(
+        None,
+        &BTreeMap::from([("5".into(), "obj".into()), ("6".into(), "obj".into())]),
+    );
+    mission.observe_world(
+        &battle(vec![
+            unit(5, SIDE_PLAYER, KIND_TANK, 1, 1),
+            unit(6, SIDE_PLAYER, KIND_TANK, 2, 2),
+        ]),
+        |_| None,
+    );
+    mission.advance(0);
+    let mut after = battle(vec![unit(6, SIDE_PLAYER, KIND_TANK, 2, 2)]);
+    after.set_campaign(true);
+    after.record_campaign_event(CampaignEvent::Consumed { id: 5 });
+    mission.observe_world(&after, |_| None);
+    mission.advance(4);
+    mission.advance(15);
+    let idx = mission.by_id["GONE"];
+    assert_eq!(mission.triggers[idx].execution_count, 0);
+    assert_eq!(mission.world.once_all[&idx].len(), 1);
+    let mut after = battle(vec![]);
+    after.set_campaign(true);
+    after.record_campaign_event(CampaignEvent::Destroyed {
+        id: 6,
+        attacker: 12,
+    });
+    mission.observe_world(&after, |_| None);
+    mission.advance(16);
+    mission.advance(17);
+    assert_eq!(mission.triggers[idx].execution_count, 1);
+}
+
+#[test]
+fn a_sourced_loss_survives_pause_and_rearms_its_timer() {
+    let mut mission = Mission::new(&sections(&[
+        ("Tags", &[("obj", "2,Vehicle,killed")]),
+        (
+            "Triggers",
+            &[("killed", "Greece,<none>,Destroyed,0,1,1,1,0")],
+        ),
+        ("Events", &[("killed", "2,7,0,0,13,0,1")]),
+    ]));
+    mission.configure_world(None, &BTreeMap::from([("5".into(), "obj".into())]));
+    mission.observe_world(&battle(vec![unit(5, SIDE_PLAYER, KIND_TANK, 1, 1)]), |_| {
+        None
+    });
+    mission.advance(0);
+    let mut after = battle(vec![]);
+    after.set_campaign(true);
+    after.record_campaign_event(CampaignEvent::Destroyed {
+        id: 5,
+        attacker: 12,
+    });
+    mission.observe_world(&after, |_| None);
+    mission.advance(18);
+    let killed = mission.by_id["KILLED"];
+    assert_eq!(mission.triggers[killed].execution_count, 1);
+    mission.triggers[killed].disabled = true;
+    mission.advance(33);
+    assert_eq!(mission.triggers[killed].execution_count, 1);
+    mission.triggers[killed].disabled = false;
+    mission.advance(34);
+    mission.advance(48);
+    assert_eq!(mission.triggers[killed].execution_count, 2);
+    mission.advance(49);
+    assert_eq!(mission.triggers[killed].execution_count, 3);
 }
