@@ -1231,13 +1231,78 @@ fn high_ground_requires_a_projectile_opt_in_for_objects_and_cells() {
             gun.style = style;
             gun.subject_to_elevation = enabled;
             assert!(b.configure_ballistics(1, gun, Ballistics::default()));
-            assert_eq!(b.in_attack_range(0, 1, 7), enabled);
             assert_eq!(b.ground_attack_reach(&[1], 10, 3), Some(enabled));
-            b.prepare_targeting_index();
-            assert_eq!(
-                b.try_nearest_living_in_weapon_range_spatial(0, SIDE_ENEMY),
-                Some(enabled.then_some(2))
-            );
+            // Both distant targets are reachable from high ground, but
+            // only the diagonal one lies inside the normal search square.
+            for (x, y, reachable, found) in [
+                (10, 3, enabled, false),
+                (8, 6, enabled, enabled),
+                (7, 3, true, true),
+            ] {
+                b.test_set_unit_xy(2, x, y);
+                assert_eq!(b.in_attack_range(0, 1, chebyshev(3, 3, x, y)), reachable);
+                b.prepare_targeting_index();
+                let expected = found.then_some(2);
+                assert_eq!(
+                    b.nearest_living_in_weapon_range_scan(0, SIDE_ENEMY),
+                    expected
+                );
+                assert_eq!(
+                    b.try_nearest_living_in_weapon_range_spatial(0, SIDE_ENEMY),
+                    Some(expected)
+                );
+            }
         }
+    }
+}
+
+#[test]
+fn an_elevated_turret_scans_from_its_foundation_center_before_testing_reach() {
+    use crate::battle::MOBILITY_WATER;
+    use crate::map::terrain::{Grid, LandKind};
+    let mut b = Battle::new(
+        24,
+        8,
+        vec![
+            u(1, SIDE_PLAYER, KIND_BASE, 19, 3),
+            u(2, SIDE_ENEMY, KIND_TANK, 5, 3),
+        ],
+        open_map(24, 8),
+    );
+    let mut grid = Grid::default();
+    grid.resize(24, 8);
+    for x in 3..=5 {
+        grid.get_mut(x, 3).unwrap().land = LandKind::Water;
+    }
+    for y in 3..=4 {
+        for x in 19..=20 {
+            grid.get_mut(x, y).unwrap().z = 4;
+        }
+    }
+    assert!(b.bind_terrain(grid));
+    assert!(b.reserve_structure(1, 2, 2));
+    assert!(b.set_mobility(2, MOBILITY_WATER));
+    assert!(b.configure(1, range_spec(15)));
+    b.set_elevation_model(&ElevationModel::from_increments(4, |steps| {
+        (steps * 2).min(2)
+    }));
+    let mut gun = min_ballistics(3);
+    gun.style = 1;
+    gun.subject_to_elevation = true;
+    assert!(b.configure_ballistics(1, gun, Ballistics::default()));
+    assert_eq!(b.guard_cell(0), (20, 4));
+    for x in [5, 4, 3] {
+        b.test_set_unit_xy(2, x, 3);
+        assert!(b.in_attack_range(0, 1, 19 - x));
+        b.prepare_targeting_index();
+        let expected = (x == 5).then_some(2);
+        assert_eq!(
+            b.nearest_living_in_weapon_range_scan(0, SIDE_ENEMY),
+            expected
+        );
+        assert_eq!(
+            b.try_nearest_living_in_weapon_range_spatial(0, SIDE_ENEMY),
+            Some(expected)
+        );
     }
 }
