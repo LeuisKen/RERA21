@@ -1219,7 +1219,15 @@ impl Battle {
             };
             (i64::from(x), i64::from(y), z)
         };
-        let (x, y, z) = position(ui);
+        // A fixed-wing release belongs to the mount sampled before the
+        // aircraft moved. Its approach and projectile use that same sample.
+        let (x, y, z) = if high
+            && let Some(([x, y, _], _, _)) = self.airfield.previous_launch(self.units[ui].id)
+        {
+            (i64::from(x), i64::from(y), 0)
+        } else {
+            position(ui)
+        };
         let (mut tx, mut ty, tz) = position(ti);
         let mut allowance = 0;
         if self.units[ti].kind == KIND_BASE {
