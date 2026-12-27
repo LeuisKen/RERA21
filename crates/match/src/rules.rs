@@ -3292,7 +3292,7 @@ pub(super) fn mission_rate_ticks(raw: &str) -> Option<u32> {
     } else {
         f64::from(value.parse::<f32>().ok()?)
     };
-    (minutes.is_finite() && minutes >= 0.0).then(|| (minutes * 900.0) as u32)
+    (minutes.is_finite() && minutes >= 0.0).then_some((minutes * 900.0) as u32)
 }
 
 /// Non-negative decimal minutes → floor(minutes × 900) ticks without f64.
