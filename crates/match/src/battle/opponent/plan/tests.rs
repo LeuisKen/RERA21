@@ -849,18 +849,42 @@ fn a_shipyard_stays_within_reach_of_the_yard_and_ignores_a_negative_tech_level()
 }
 
 #[test]
-fn legacy_defenses_follow_house_role_and_reach_placement() {
+fn legacy_defenses_follow_primary_weapon_and_reach_placement() {
     let mut config = sections();
     let ai = config.get_mut("AI").unwrap();
     ai.retain(|(key, _)| key != "AlliedBaseDefenses");
-    ai.extend([
-        ("BuildDummy".into(), "Gun".into()),
-        ("BuildAA".into(), "Hidden".into()),
-    ]);
+    ai.push(("MaximumBaseDefenseValue".into(), "55".into()));
+    config.insert(
+        "GunShot".into(),
+        vec![
+            ("Range".into(), "4".into()),
+            ("Warhead".into(), "Round".into()),
+            ("ROF".into(), "26".into()),
+            ("Damage".into(), "50".into()),
+        ],
+    );
+    config.insert(
+        "Round".into(),
+        vec![("Verses".into(), "100%,80%,70%,65%,25%".into())],
+    );
+    config.insert(
+        "AirShot".into(),
+        vec![
+            ("Damage".into(), "40".into()),
+            ("ROF".into(), "20".into()),
+            ("Projectile".into(), "Rocket".into()),
+            ("Warhead".into(), "Round".into()),
+        ],
+    );
+    config.insert(
+        "Rocket".into(),
+        vec![("AA".into(), "yes".into()), ("AG".into(), "no".into())],
+    );
     let gun = config.get_mut("Gun").unwrap();
     gun.retain(|(key, _)| !key.starts_with("Anti"));
     gun.push(("AIBasePlanningSide".into(), "0".into()));
     config.get_mut("Hidden").unwrap().extend([
+        ("Primary".into(), "AirShot".into()),
         ("AIBasePlanningSide".into(), "1".into()),
         ("IsBaseDefense".into(), "yes".into()),
     ]);
@@ -869,8 +893,9 @@ fn legacy_defenses_follow_house_role_and_reach_placement() {
     let gun = rules.get("Gun").unwrap().index;
     let other = rules.get("Hidden").unwrap().index;
     assert_eq!(plan.defenses, [vec![gun], vec![other], vec![]]);
-    assert_eq!(plan.defense(gun), [0, 0, 1]);
-    assert_eq!(plan.defense(other), [1, 0, 0]);
+    assert!(plan.uniform_defense);
+    assert_eq!(plan.defense(gun), [0, 19, 55]);
+    assert_eq!(plan.defense(other), [52, 0, 0]);
     let (mut ai, mut b, mut meta) = house(&rules, 2);
     let mut next = 3;
     let share = StrategyShare::default();
