@@ -11548,6 +11548,34 @@ fn maritime_native_sites_use_physical_tiles_and_real_strength_without_changing_c
             start(&mut session, overlap),
             BattleResponse::error("invalid_layout")
         );
+        let parked = || {
+            let mut parked = request();
+            parked.blocked.push(38);
+            parked.types.insert("2".into(), "BOAT".into());
+            let rules = parked.rules.as_mut().unwrap();
+            rules.insert("VehicleTypes".into(), vec![("0".into(), "BOAT".into())]);
+            rules.insert(
+                "BOAT".into(),
+                vec![
+                    ("Strength".into(), "240".into()),
+                    ("SpeedType".into(), "Hover".into()),
+                    ("Locomotor".into(), "Hover".into()),
+                ],
+            );
+            parked
+        };
+        let mut empty = parked();
+        empty.void_bits = encode_blocked_bits(8, 6, &[38]);
+        assert_eq!(
+            start(&mut session, empty),
+            BattleResponse::error("invalid_layout")
+        );
+        let result = start(&mut session, parked());
+        if campaign {
+            assert!(matches!(result, BattleResponse::State { .. }), "{result:?}");
+        } else {
+            assert_eq!(result, BattleResponse::error("invalid_layout"));
+        }
         let response = start(&mut session, req);
         assert!(
             matches!(response, BattleResponse::State { .. }),

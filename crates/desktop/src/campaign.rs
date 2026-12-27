@@ -391,7 +391,14 @@ where
         } else if mobile
             && in_bounds
             && !occupied.contains(&anchor)
-            && matches!(surface(c.rx, c.ry), SURFACE_LAND | SURFACE_WATER)
+            && match surface(c.rx, c.ry) {
+                SURFACE_LAND | SURFACE_WATER => true,
+                SURFACE_BLOCKED if campaign && c.kind == KIND_TANK => {
+                    rules_field(rules, &c.type_id, "Locomotor")
+                        .is_some_and(rera21_match::rules::hover_locomotor)
+                }
+                _ => false,
+            }
         {
             // A scenario may place a vehicle on a surface it cannot enter
             // by driving. Keep its authored position and lower traffic layer.

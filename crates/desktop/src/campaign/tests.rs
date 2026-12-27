@@ -635,3 +635,26 @@ Player=Greece
     let disabled = req.units.iter().find(|u| (u.x, u.y) == (7, 2)).unwrap();
     assert_eq!(req.map_repair_disabled, [disabled.id]);
 }
+
+#[test]
+fn maritime_parked_hover_uses_its_authored_rock_edge_but_not_a_void_or_taken_cell() {
+    let map = ini(
+        "[Basic]\nPlayer=Greece\n[Greece]\nAllies=\n[Units]\n0=Greece,HOVER,256,1,1,0,Guard,None,0,-1,0,0\n1=Greece,HOVER,256,1,1,0,Guard,None,0,-1,0,0\n2=Greece,HOVER,256,4,4,0,Guard,None,0,-1,0,0\n",
+    );
+    let cells = HashMap::from([
+        ((1, 1), SURFACE_BLOCKED),
+        ((2, 1), SURFACE_WATER),
+        ((4, 3), SURFACE_LAND),
+    ]);
+    let mut rules = tiny_rules();
+    rules
+        .get_mut("HOVER")
+        .unwrap()
+        .push(("Locomotor".into(), "Hover".into()));
+    let mut req = base_req(rules);
+    populate_core(&mut req, &map, 8, 8, land_surface(&cells)).unwrap();
+    assert_eq!(
+        req.units.iter().map(|u| (u.x, u.y)).collect::<Vec<_>>(),
+        [(1, 1), (2, 1), (4, 3)]
+    );
+}

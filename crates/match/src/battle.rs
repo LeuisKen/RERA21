@@ -8287,6 +8287,25 @@ fn prepare_battle(
                     voids.as_deref(),
                     &mut deck_occupied,
                 )?;
+            } else if native
+                && req.campaign
+                && unit.kind == rera21_sim::battle::KIND_TANK
+                && foundation.is_none()
+                && type_id
+                    .as_deref()
+                    .and_then(|id| rules?.get(id))
+                    .is_some_and(|t| t.locomotor == Some(rera21_sim::battle::LocomotorKind::Hover))
+            {
+                // An authored hovercraft may sit on a rock edge. Reserve the
+                // ground layer without opening a route through that terrain.
+                claim_footprint(
+                    (unit.x, unit.y),
+                    (1, 1),
+                    (width, height),
+                    cells,
+                    voids.as_deref(),
+                    &mut occupied,
+                )?;
             } else if (share_spots
                 || ((req.campaign || unit.side == SIDE_NEUTRAL) && !req.infantry_spots.is_empty()))
                 && unit.kind == rera21_sim::battle::KIND_INFANTRY
