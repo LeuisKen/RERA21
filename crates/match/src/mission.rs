@@ -904,6 +904,7 @@ impl Mission {
     /// Map IQ belongs to the individual house, even when several use one country.
     /// Bind both production switches before triggers or team requests can run.
     pub(crate) fn bind_house_iq(&mut self, rules: &crate::rules::Rules) {
+        self.houses.bind_ore_types(rules);
         let ai = &rules.general.skirmish_ai;
         for plan in &mut self.plans {
             if ai.iq_max.is_some_and(|max| plan.iq > max) {
@@ -1024,6 +1025,13 @@ impl Mission {
             }
             self.recruits.observe_ai_house(&name, obs);
         }
+    }
+
+    /// Deliveries occur after world observation but before the team census.
+    /// Transfer the unit out of work in progress without a one-step vacancy.
+    pub(crate) fn register_delivery(&mut self, id: u32, house_slot: u32, type_idx: u32) {
+        self.register_house_slot(id, house_slot);
+        self.recruits.delivered(id, type_idx);
     }
 
     /// Aggregate in-flight recruit factory jobs by house and product.
@@ -1466,6 +1474,7 @@ impl Mission {
         resolve: impl Fn(u32) -> Option<&'b str>,
     ) {
         self.player_credits = credits;
+        self.houses.begin_census();
         if let Some(book) = self.scripted.rallies.as_mut() {
             book.begin(self.house_pops.len());
         }
@@ -1476,6 +1485,9 @@ impl Mission {
         for unit in units {
             if unit.hp <= 0 {
                 continue;
+            }
+            if unit.kind != rera21_sim::battle::KIND_INFANTRY {
+                self.houses.note_ore_candidate(unit.id, || resolve(unit.id));
             }
             let idx = if let Some(&idx) = self.owner_by_unit.get(&unit.id) {
                 idx
@@ -1492,6 +1504,7 @@ impl Mission {
                 continue;
             };
             if unit.kind == KIND_BASE {
+                self.houses.note_building(idx, unit.id);
                 if let Some(book) = self.scripted.rallies.as_mut() {
                     book.building(idx, unit.id);
                 }

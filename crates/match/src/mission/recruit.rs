@@ -65,7 +65,7 @@ struct TaskEntry {
 #[derive(Clone)]
 struct TeamSpec {
     house: String,
-    /// Population slot from `house_pop_index` (resolved each run; `usize::MAX` = unknown).
+    /// Population slot bound to the template house. `usize::MAX` means unknown.
     house_slot: usize,
     task_force: Vec<TaskEntry>,
     full: bool,
@@ -97,8 +97,16 @@ enum PendingKind {
     Request,
 }
 
+struct Creation {
+    key: String,
+    /// None preserves map action and automatic template ownership.
+    owner: Option<usize>,
+    born: u32,
+}
+
 struct Request {
     team_key: String,
+    owner: usize,
     pending: Vec<u32>,
     /// Remaining TaskForce slots by type index.
     remaining: Vec<(u32, u16)>,
@@ -133,14 +141,14 @@ pub(super) struct Recruiter {
     air_claims: HashMap<u32, AirClaim>,
     requests: Vec<Request>,
     /// Accepted creation intents in action order, one entry per instance.
-    waiting: VecDeque<String>,
-    /// Parallel birth seq for `waiting` (same length; capacity reused).
-    waiting_born: VecDeque<u32>,
+    waiting: VecDeque<Creation>,
     /// DestroyTeam team keys to apply on `run` (deduped per queue).
     cancels: Vec<(String, u32)>,
     scratch_ids: Vec<u32>,
     /// Campaign AITrigger engine (switches / conditions / weights / picks).
     ai: HouseAi,
+    /// Size of the append-only population index, including country aliases.
+    bound_names: usize,
     /// Stable house keys for AI enemy walk (capacity reused).
     house_order: Vec<String>,
     /// Parallel pop slots for `house_order` (stable numeric keys).
@@ -314,10 +322,10 @@ impl Recruiter {
             air_claims: HashMap::new(),
             requests: Vec::new(),
             waiting: VecDeque::new(),
-            waiting_born: VecDeque::new(),
             cancels: Vec::new(),
             scratch_ids: Vec::new(),
             ai,
+            bound_names: 0,
             house_order: Vec::new(),
             house_slots: Vec::new(),
             type_count_scratch: HashMap::new(),
@@ -428,14 +436,13 @@ impl Recruiter {
             return;
         }
         match kind {
-            ACT_CREATE_TEAM if self.teams.contains_key(&key) => self.enqueue_instance(key),
+            ACT_CREATE_TEAM if self.teams.contains_key(&key) => self.enqueue_instance(key, None),
             ACT_DESTROY_TEAM => {
-                // Discard only earlier creations. Live groups and reservations
+                // DestroyTeam targets the template across houses and only
+                // affects earlier creations. Live groups and reservations
                 // are released once the battle and script state are available.
                 let before = self.waiting.len();
-                let mut keys = self.waiting.iter();
-                self.waiting_born.retain(|_| keys.next() != Some(&key));
-                self.waiting.retain(|k| k != &key);
+                self.waiting.retain(|intent| intent.key != key);
                 for _ in self.waiting.len()..before {
                     self.record_team_outcome(&key, false);
                 }
@@ -454,22 +461,29 @@ impl Recruiter {
     /// AI picks and periodic scans can both request the same type this pass.
     /// They share the quota and never enqueue a duplicate or undo a cancellation.
     fn queue_automatic(&mut self, key: String, scripted: &Teams) {
+        self.queue_for_house(key, None, scripted);
+    }
+
+    fn queue_for_house(&mut self, key: String, owner: Option<usize>, scripted: &Teams) {
         let Some(spec) = self.teams.get(&key) else {
             return;
         };
+        let slot = owner.unwrap_or(spec.house_slot);
         if self.cancels.iter().any(|(name, _)| *name == key)
-            || self.waiting.contains(&key)
-            || !self.has_automatic_capacity(&key, spec, scripted)
+            || self
+                .waiting
+                .iter()
+                .any(|q| q.key == key && q.owner.unwrap_or(spec.house_slot) == slot)
+            || !self.has_automatic_capacity(&key, spec, scripted, slot)
         {
             return;
         }
-        self.enqueue_instance(key);
+        self.enqueue_instance(key, owner);
     }
 
-    fn enqueue_instance(&mut self, key: String) {
+    fn enqueue_instance(&mut self, key: String, owner: Option<usize>) {
         let born = self.next_born_seq();
-        self.waiting.push_back(key);
-        self.waiting_born.push_back(born);
+        self.waiting.push_back(Creation { key, owner, born });
     }
 
     fn next_born_seq(&mut self) -> u32 {
@@ -480,14 +494,13 @@ impl Recruiter {
         self.born_seq
     }
 
-    fn pop_waiting_front(&mut self) -> Option<String> {
-        let key = self.waiting.pop_front()?;
-        let _ = self.waiting_born.pop_front();
-        Some(key)
+    /// Make a completed factory product available before the next roster pass.
+    pub(super) fn delivered(&mut self, id: u32, type_idx: u32) {
+        self.unit_types.insert(id, type_idx);
     }
 
-    /// Refresh unit type names. Only resolves ids not already cached; drops dead ids.
-    /// Limbo passengers stay cached — boarding is not death.
+    /// Refresh unit type names. Only resolve IDs not already cached.
+    /// Limbo passengers stay cached while they are alive.
     pub(super) fn observe<'a>(
         &mut self,
         battle: &Battle,
@@ -592,7 +605,7 @@ impl Recruiter {
         self.run_house_ai(battle, scripted);
         self.run_autocreate(battle.tick_count(), scripted);
         self.apply_cancels(battle, scripted);
-        self.prune_lost(battle, owner_by_unit, house_pop_index);
+        self.prune_lost(battle, owner_by_unit);
         for &(group, team) in &scripted.losses {
             let key = &scripted.team_order()[team as usize];
             let Some(spec) = self.teams.get(key).filter(|t| t.reinforce) else {
@@ -607,6 +620,7 @@ impl Recruiter {
             }
             self.requests.push(Request {
                 team_key: key.clone(),
+                owner: scripted.recruit_owner(group).unwrap_or(spec.house_slot),
                 pending: Vec::new(),
                 remaining: remaining_from_task_force(&spec.task_force),
                 mode: Mode::Replace { group },
@@ -617,8 +631,8 @@ impl Recruiter {
         if !self.requests.is_empty() || !self.waiting.is_empty() {
             self.index_candidates(battle, owner_by_unit);
             // Give earlier incomplete instances first claim on newly available units.
-            self.progress_requests(battle, scripted, house_pop_index);
-            self.promote_waiting(battle, scripted, house_pop_index);
+            self.progress_requests(battle, scripted);
+            self.promote_waiting(battle, scripted);
         }
         self.rebuild_production_rows(battle, scripted, under_construction);
     }
@@ -655,56 +669,27 @@ impl Recruiter {
         }
     }
 
-    /// Refresh stable house_order / house_slots and TeamType→slot bindings.
+    /// Population slots are append-only for the lifetime of a mission. A late
+    /// owner registration can add a name, but cannot reassign an existing one.
     pub(super) fn refresh_house_order(&mut self, house_pop_index: &HashMap<String, usize>) {
+        if self.bound_names == house_pop_index.len() {
+            return;
+        }
+        self.bound_names = house_pop_index.len();
+        // Prefer the declared house over a country alias for the same slot.
+        // Sort borrowed names so the result is independent of hash iteration.
+        let mut names: Vec<_> = house_pop_index
+            .iter()
+            .map(|(key, &slot)| (slot, !self.ai.is_declared_house(key), key))
+            .collect();
+        names.sort_unstable();
+        names.dedup_by_key(|row| row.0);
         self.house_order.clear();
         self.house_slots.clear();
-        // Stage into the live buffers (capacity reused), then sort + dedupe by slot.
-        for (name, &slot) in house_pop_index {
+        for (slot, _, key) in names {
             self.house_slots.push(slot);
-            self.house_order.push(name.clone());
+            self.house_order.push(key.clone());
         }
-        let n = self.house_order.len();
-        for i in 0..n {
-            let mut best = i;
-            for j in (i + 1)..n {
-                let ord = self.house_slots[j]
-                    .cmp(&self.house_slots[best])
-                    .then_with(|| self.house_order[j].cmp(&self.house_order[best]));
-                if ord == std::cmp::Ordering::Less {
-                    best = j;
-                }
-            }
-            if best != i {
-                self.house_slots.swap(i, best);
-                self.house_order.swap(i, best);
-            }
-        }
-        // Each slot keeps its declared house. A country alias can sort before
-        // the house name used by campaign actions and recruitment requests.
-        let mut write = 0usize;
-        let mut last_slot = usize::MAX;
-        for i in 0..n {
-            let slot = self.house_slots[i];
-            if slot == last_slot {
-                if write > 0
-                    && self.ai.is_declared_house(&self.house_order[i])
-                    && !self.ai.is_declared_house(&self.house_order[write - 1])
-                {
-                    self.house_order.swap(i, write - 1);
-                }
-                continue;
-            }
-            last_slot = slot;
-            if write != i {
-                self.house_slots[write] = slot;
-                self.house_order[write] = std::mem::take(&mut self.house_order[i]);
-            }
-            write += 1;
-        }
-        self.house_slots.truncate(write);
-        self.house_order.truncate(write);
-        // Resolve TeamType → house_slot once per run (House×TeamType numeric key).
         for spec in self.teams.values_mut() {
             spec.house_slot = house_pop_index
                 .get(&spec.house)
@@ -733,7 +718,7 @@ impl Recruiter {
     }
 
     fn run_house_ai(&mut self, battle: &mut Battle, scripted: &mut Teams) {
-        // One-pass merge over live data (dense active counts, requests, waiting).
+        // One-pass merge over live groups, requests and waiting intents.
         // Numeric indices only — no per-entry team_key clone into scratch.
         let max_slot = self.house_slots.iter().copied().max().unwrap_or(0);
         let n_slots = max_slot.saturating_add(1);
@@ -751,30 +736,35 @@ impl Recruiter {
         self.ai.clear_team_reserved();
         self.ai.clear_forced_defense_full();
 
-        // A: dense TeamType index → active group counts (includes pure-script teams).
-        let n_types = scripted
-            .team_order()
-            .len()
-            .min(scripted.active_counts().len());
-        for i in 0..n_types {
-            let c = scripted.active_counts()[i];
-            if c == 0 {
+        // Account by instance, since active groups with the same TeamType
+        // can belong to different houses. Augment and replacement requests
+        // already have a live group and must not consume another slot.
+        for (key, owner) in scripted.active_teams() {
+            let Some((slot, defense)) = self.team_owner_defense(key, owner) else {
+                continue;
+            };
+            self.apply_count_to_slot(slot, defense, 1, n_slots);
+            self.ai.add_team_reserved(key, slot);
+        }
+        for i in 0..self.requests.len() {
+            let req = &self.requests[i];
+            if req.mode != Mode::Forming {
                 continue;
             }
-            self.accumulate_team_counts_at(i, c, n_slots, scripted);
+            let Some(spec) = self.teams.get(&req.team_key) else {
+                continue;
+            };
+            self.ai.add_team_reserved(&req.team_key, req.owner);
+            self.apply_count_to_slot(req.owner, spec.base_defense, 1, n_slots);
         }
-        // B: pending requests by index (borrow team_key in place).
-        let n_req = self.requests.len();
-        for i in 0..n_req {
-            // Augment requests refer to groups already counted as active.
-            if self.requests[i].mode == Mode::Forming {
-                self.accumulate_named_team_counts_i(true, i, 1, n_slots);
-            }
-        }
-        // C: waiting queue by index.
-        let n_wait = self.waiting.len();
-        for i in 0..n_wait {
-            self.accumulate_named_team_counts_i(false, i, 1, n_slots);
+        for i in 0..self.waiting.len() {
+            let q = &self.waiting[i];
+            let Some(spec) = self.teams.get(&q.key) else {
+                continue;
+            };
+            let slot = q.owner.unwrap_or(spec.house_slot);
+            self.ai.add_team_reserved(&q.key, slot);
+            self.apply_count_to_slot(slot, spec.base_defense, 1, n_slots);
         }
 
         for (i, house) in self.house_order.iter().enumerate() {
@@ -823,85 +813,17 @@ impl Recruiter {
         // Index + clone team_id so queue can mutably borrow self without holding last_picks.
         for i in 0..self.last_picks.len() {
             let team_id = self.last_picks[i].team_id.clone();
-            self.queue_automatic(team_id, scripted);
+            let slot = self.last_picks[i].owner;
+            self.queue_for_house(team_id, Some(slot), scripted);
         }
     }
 
-    /// Fold active counts for dense script TeamType index `type_i` (recruit + pure-script).
-    fn accumulate_team_counts_at(
-        &mut self,
-        type_i: usize,
-        count: u32,
-        n_slots: usize,
-        scripted: &Teams,
-    ) {
-        if count == 0 {
-            return;
+    fn team_owner_defense(&self, team: &str, owner: Option<usize>) -> Option<(usize, bool)> {
+        if let Some(spec) = self.teams.get(team) {
+            return Some((owner.unwrap_or(spec.house_slot), spec.base_defense));
         }
-        let Some(team_key) = scripted.team_order().get(type_i) else {
-            return;
-        };
-        if let Some(spec) = self.teams.get(team_key) {
-            let slot = spec.house_slot;
-            let defense = spec.base_defense;
-            self.apply_count_to_slot(slot, defense, count, n_slots);
-            self.ai.add_team_reserved(team_key, count);
-            return;
-        }
-        // Pure-script TeamType: no TaskForce in recruiter; still consumes TotalAITeamCap.
-        let Some((house, defense)) = self
-            .ai
-            .team_house_defense(team_key)
-            .map(|(h, d)| (h.to_string(), d))
-        else {
-            return;
-        };
-        let slot = self.slot_of_house(&house);
-        self.apply_count_to_slot(slot, defense, count, n_slots);
-        self.ai.add_team_reserved(team_key, count);
-    }
-
-    /// Fold one request (`from_req`) or waiting entry by index — no key clone.
-    fn accumulate_named_team_counts_i(
-        &mut self,
-        from_req: bool,
-        index: usize,
-        count: u32,
-        n_slots: usize,
-    ) {
-        if count == 0 {
-            return;
-        }
-        let team_key = if from_req {
-            match self.requests.get(index) {
-                Some(r) => r.team_key.as_str(),
-                None => return,
-            }
-        } else {
-            match self.waiting.get(index) {
-                Some(k) => k.as_str(),
-                None => return,
-            }
-        };
-        let (slot, defense) = if let Some(spec) = self.teams.get(team_key) {
-            (spec.house_slot, spec.base_defense)
-        } else if let Some((house, defense)) = self
-            .ai
-            .team_house_defense(team_key)
-            .map(|(h, d)| (h.to_string(), d))
-        {
-            (self.slot_of_house(&house), defense)
-        } else {
-            return;
-        };
-        self.apply_count_to_slot(slot, defense, count, n_slots);
-        // Re-borrow key after slot write (disjoint from ai).
-        let team_key = if from_req {
-            self.requests[index].team_key.as_str()
-        } else {
-            self.waiting[index].as_str()
-        };
-        self.ai.add_team_reserved(team_key, count);
+        let (house, defense) = self.ai.team_house_defense(team)?;
+        Some((owner.unwrap_or_else(|| self.slot_of_house(house)), defense))
     }
 
     fn apply_count_to_slot(&mut self, slot: usize, defense: bool, count: u32, n_slots: usize) {
@@ -934,7 +856,7 @@ impl Recruiter {
         scripted: &mut Teams,
         battle: &mut Battle,
     ) -> bool {
-        let house_key = normalize(house);
+        let slot = self.slot_of_house(house);
         let mut best_pending: Option<(u32, PendingKind, usize, String)> = None;
         for (i, req) in self.requests.iter().enumerate() {
             if !matches!(req.mode, Mode::Forming) {
@@ -943,7 +865,7 @@ impl Recruiter {
             let Some(spec) = self.teams.get(&req.team_key) else {
                 continue;
             };
-            if !spec.base_defense || spec.house != house_key {
+            if !spec.base_defense || req.owner != slot {
                 continue;
             }
             let cand = (req.born_seq, PendingKind::Request, i, req.team_key.clone());
@@ -952,44 +874,36 @@ impl Recruiter {
                 _ => cand,
             });
         }
-        for (i, key) in self.waiting.iter().enumerate() {
-            let Some(spec) = self.teams.get(key) else {
+        for (i, q) in self.waiting.iter().enumerate() {
+            let Some(spec) = self.teams.get(&q.key) else {
                 continue;
             };
-            if !spec.base_defense || spec.house != house_key {
+            if !spec.base_defense || q.owner.unwrap_or(spec.house_slot) != slot {
                 continue;
             }
-            let born = self.waiting_born.get(i).copied().unwrap_or(0);
-            let cand = (born, PendingKind::Waiting, i, key.clone());
-            best_pending = Some(match best_pending {
-                Some(prev) if prev.0 <= cand.0 => prev,
-                _ => cand,
-            });
+            if best_pending.as_ref().is_none_or(|best| q.born < best.0) {
+                best_pending = Some((q.born, PendingKind::Waiting, i, q.key.clone()));
+            }
         }
         let active_info = scripted
-            .oldest_live_group(|team| {
-                if let Some(spec) = self.teams.get(team) {
-                    return spec.base_defense && spec.house == house_key;
-                }
-                self.ai
-                    .team_house_defense(team)
-                    .is_some_and(|(h, d)| d && (h == house_key || normalize(h) == house_key))
+            .oldest_live_group(|team, owner| {
+                self.team_owner_defense(team, owner) == Some((slot, true))
             })
             .map(|(gid, born, team)| (gid, born, team.to_string()));
 
         match (active_info, best_pending) {
             (Some((gid, born_a, team)), Some((born_p, kind, idx, pteam))) => {
                 if born_a <= born_p {
-                    self.finish_defense_evict_active(gid, &team, scripted, battle)
+                    self.finish_defense_evict_active(gid, &team, slot, scripted, battle)
                 } else {
-                    self.finish_defense_evict_pending(kind, idx, &pteam)
+                    self.finish_defense_evict_pending(kind, idx, &pteam, slot)
                 }
             }
             (Some((gid, _, team)), None) => {
-                self.finish_defense_evict_active(gid, &team, scripted, battle)
+                self.finish_defense_evict_active(gid, &team, slot, scripted, battle)
             }
             (None, Some((_, kind, idx, pteam))) => {
-                self.finish_defense_evict_pending(kind, idx, &pteam)
+                self.finish_defense_evict_pending(kind, idx, &pteam, slot)
             }
             (None, None) => false,
         }
@@ -999,26 +913,30 @@ impl Recruiter {
         &mut self,
         gid: u32,
         team: &str,
+        slot: usize,
         scripted: &mut Teams,
         battle: &mut Battle,
     ) -> bool {
         if !scripted.release_group(gid, battle) {
             return false;
         }
-        self.ai.sub_team_reserved(team, 1);
+        self.ai.sub_team_reserved(team, slot);
         true
     }
 
-    fn finish_defense_evict_pending(&mut self, kind: PendingKind, idx: usize, team: &str) -> bool {
+    fn finish_defense_evict_pending(
+        &mut self,
+        kind: PendingKind,
+        idx: usize,
+        team: &str,
+        slot: usize,
+    ) -> bool {
         match kind {
             PendingKind::Waiting => {
                 if idx >= self.waiting.len() {
                     return false;
                 }
                 self.waiting.remove(idx);
-                if idx < self.waiting_born.len() {
-                    self.waiting_born.remove(idx);
-                }
             }
             PendingKind::Request => {
                 if idx >= self.requests.len() {
@@ -1027,7 +945,7 @@ impl Recruiter {
                 self.remove_request(idx);
             }
         }
-        self.ai.sub_team_reserved(team, 1);
+        self.ai.sub_team_reserved(team, slot);
         self.record_team_outcome(team, false);
         true
     }
@@ -1051,10 +969,7 @@ impl Recruiter {
             let want_slot = self.house_slots[hi];
             let n_req = self.requests.len();
             for ri in 0..n_req {
-                let Some(spec) = self.teams.get(&self.requests[ri].team_key) else {
-                    continue;
-                };
-                if spec.house_slot != want_slot {
+                if self.requests[ri].owner != want_slot {
                     continue;
                 }
                 for &(type_idx, c) in &self.requests[ri].remaining {
@@ -1172,12 +1087,7 @@ impl Recruiter {
         self.cancels = cancels;
     }
 
-    fn prune_lost(
-        &mut self,
-        battle: &Battle,
-        owner_by_unit: &HashMap<u32, usize>,
-        house_pop_index: &HashMap<String, usize>,
-    ) {
+    fn prune_lost(&mut self, battle: &Battle, owner_by_unit: &HashMap<u32, usize>) {
         if self.reserved.is_empty() {
             return;
         }
@@ -1193,16 +1103,7 @@ impl Recruiter {
                 self.scratch_ids.push(id);
                 continue;
             };
-            let Some(spec) = self.teams.get(&req.team_key) else {
-                self.scratch_ids.push(id);
-                continue;
-            };
-            let house_ok = house_pop_index
-                .get(&spec.house)
-                .copied()
-                .zip(owner_by_unit.get(&id).copied())
-                .is_some_and(|(want, got)| want == got);
-            if !house_ok {
+            if owner_by_unit.get(&id) != Some(&req.owner) {
                 self.scratch_ids.push(id);
             }
         }
@@ -1211,24 +1112,23 @@ impl Recruiter {
         }
         let lost = std::mem::take(&mut self.scratch_ids);
         self.detach(&lost);
+        self.scratch_ids = lost;
     }
 
-    fn promote_waiting(
-        &mut self,
-        battle: &Battle,
-        scripted: &mut Teams,
-        house_pop_index: &HashMap<String, usize>,
-    ) {
-        while let Some(team_key) = self.waiting.front().cloned() {
-            let born_front = self.waiting_born.front().copied().unwrap_or(0);
+    fn promote_waiting(&mut self, battle: &Battle, scripted: &mut Teams) {
+        while let Some(Creation {
+            key: team_key,
+            owner,
+            born: born_front,
+        }) = self.waiting.pop_front()
+        {
             let Some(spec) = self.teams.get(&team_key) else {
-                let _ = self.pop_waiting_front();
                 continue;
             };
-            let Some(&house_slot) = house_pop_index.get(&spec.house) else {
-                let _ = self.pop_waiting_front();
+            let house_slot = owner.unwrap_or(spec.house_slot);
+            if house_slot == usize::MAX {
                 continue;
-            };
+            }
             let full = spec.full;
             let mut remaining = remaining_from_task_force(&spec.task_force);
             // Take the reusable buffer so pick_candidates(&self, out) is disjoint.
@@ -1249,7 +1149,6 @@ impl Recruiter {
             let can_start_now = complete || (!full && !picks.is_empty());
 
             if can_start_now {
-                let _ = self.pop_waiting_front();
                 if picks.is_empty() {
                     self.scratch_picks = picks;
                     continue;
@@ -1260,7 +1159,7 @@ impl Recruiter {
                 } else {
                     born_front
                 };
-                let group = scripted.start_with_born(&team_key, side, born);
+                let group = scripted.start_recruited(&team_key, side, born, house_slot);
                 for &id in &picks {
                     scripted.attach(group, id);
                 }
@@ -1269,6 +1168,7 @@ impl Recruiter {
                 if keep_augment {
                     self.requests.push(Request {
                         team_key,
+                        owner: house_slot,
                         pending: Vec::new(),
                         remaining,
                         mode: Mode::Augment { group },
@@ -1282,7 +1182,6 @@ impl Recruiter {
 
             // Admission is final. Reserve partial picks for this instance
             // without blocking unrelated teams queued behind it.
-            let _ = self.pop_waiting_front();
             let req_idx = self.requests.len();
             // Copy ids into the request so scratch_picks keeps its capacity.
             let mut pending = Vec::with_capacity(picks.len());
@@ -1297,6 +1196,7 @@ impl Recruiter {
             };
             self.requests.push(Request {
                 team_key,
+                owner: house_slot,
                 pending,
                 remaining,
                 mode: Mode::Forming,
@@ -1307,22 +1207,18 @@ impl Recruiter {
         }
     }
 
-    fn progress_requests(
-        &mut self,
-        battle: &mut Battle,
-        scripted: &mut Teams,
-        house_pop_index: &HashMap<String, usize>,
-    ) {
+    fn progress_requests(&mut self, battle: &mut Battle, scripted: &mut Teams) {
         let mut idx = 0usize;
         while idx < self.requests.len() {
             let Some(spec) = self.teams.get(&self.requests[idx].team_key) else {
                 self.remove_request(idx);
                 continue;
             };
-            let Some(&house_slot) = house_pop_index.get(&spec.house) else {
+            let house_slot = self.requests[idx].owner;
+            if self.house_slots.binary_search(&house_slot).is_err() {
                 self.remove_request(idx);
                 continue;
-            };
+            }
             let full = spec.full;
             if let Mode::Augment { group } | Mode::Replace { group } = self.requests[idx].mode {
                 if !scripted.group_alive(group) {
@@ -1391,7 +1287,12 @@ impl Recruiter {
                     } else {
                         born
                     };
-                    let group = scripted.start_with_born(&self.requests[idx].team_key, side, born);
+                    let group = scripted.start_recruited(
+                        &self.requests[idx].team_key,
+                        side,
+                        born,
+                        house_slot,
+                    );
                     for &id in &members {
                         scripted.attach(group, id);
                     }
@@ -1599,7 +1500,13 @@ impl Recruiter {
         out.sort_unstable();
     }
 
-    fn has_automatic_capacity(&self, team_key: &str, spec: &TeamSpec, scripted: &Teams) -> bool {
+    fn has_automatic_capacity(
+        &self,
+        team_key: &str,
+        spec: &TeamSpec,
+        scripted: &Teams,
+        slot: usize,
+    ) -> bool {
         if spec.max < 0 {
             return true;
         }
@@ -1607,9 +1514,18 @@ impl Recruiter {
         let forming = self
             .requests
             .iter()
-            .filter(|r| r.mode == Mode::Forming && r.team_key == team_key)
+            .filter(|r| r.mode == Mode::Forming && r.owner == slot && r.team_key == team_key)
             .count();
-        active.saturating_add(forming) < spec.max as usize
+        let cap = spec.max as usize;
+        if forming >= cap {
+            return false;
+        }
+        if active < cap - forming {
+            return true;
+        }
+        // A shared template can reach the global count in other houses.
+        // The per-house tally includes forming requests and script groups.
+        self.ai.reserved(team_key, slot) < spec.max as u32
     }
 
     fn remove_request(&mut self, idx: usize) {

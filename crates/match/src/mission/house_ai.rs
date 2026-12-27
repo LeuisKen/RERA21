@@ -210,6 +210,7 @@ pub(crate) struct TeamPick {
     pub trigger_id: String,
     pub team_id: String,
     pub house: String,
+    pub owner: usize,
 }
 
 /// Deterministic House AI trigger engine.
@@ -238,8 +239,9 @@ pub(crate) struct HouseAi {
     obs: HashMap<String, HouseObs>,
     /// `(house_pop_slot, type_idx)` → living count (filled by `note_type_count`).
     type_counts: HashMap<(u32, u32), u32>,
-    /// TeamType key → reserved (active + pending + waiting) for Max quotas.
-    team_reserved: HashMap<String, u32>,
+    /// Reservations by TeamType and owning population slot. A common
+    /// template can be active for several different houses.
+    team_reserved: HashMap<String, Vec<(usize, u32)>>,
     /// Neutral / civilian pop slots (resolved each pick from house_order / slots).
     neutral_slots: [Option<u32>; 2],
     difficulty: AiDifficulty,
@@ -418,17 +420,13 @@ impl HouseAi {
     }
 
     /// Decrement reserved instance count after an eviction (active / pending).
-    pub(crate) fn sub_team_reserved(&mut self, team_key: &str, count: u32) {
-        if count == 0 || team_key.is_empty() {
-            return;
-        }
-        if let Some(slot) = self.team_reserved.get_mut(team_key) {
-            *slot = slot.saturating_sub(count);
-            return;
-        }
-        let key = normalize(team_key);
-        if let Some(slot) = self.team_reserved.get_mut(&key) {
-            *slot = slot.saturating_sub(count);
+    pub(crate) fn sub_team_reserved(&mut self, team_key: &str, owner: usize) {
+        if let Some((_, count)) = self
+            .team_reserved
+            .get_mut(team_key)
+            .and_then(|counts| counts.iter_mut().find(|(slot, _)| *slot == owner))
+        {
+            *count = count.saturating_sub(1);
         }
     }
 
@@ -569,8 +567,8 @@ impl HouseAi {
 
     /// Zero reserved counts in place (keeps interned keys; no per-tick string rebuild).
     pub(crate) fn clear_team_reserved(&mut self) {
-        for count in self.team_reserved.values_mut() {
-            *count = 0;
+        for counts in self.team_reserved.values_mut() {
+            counts.clear();
         }
     }
 
@@ -587,20 +585,23 @@ impl HouseAi {
     /// Add reserved instances for one TeamType (active / pending / waiting).
     /// `team_key` must already be the recruiter catalog key (normalized).
     /// Reuse interned keys whenever possible.
-    pub(crate) fn add_team_reserved(&mut self, team_key: &str, count: u32) {
-        if count == 0 || team_key.is_empty() {
-            return;
+    pub(crate) fn add_team_reserved(&mut self, team_key: &str, owner: usize) {
+        let counts = match self.team_reserved.get_mut(team_key) {
+            Some(counts) => counts,
+            None => self.team_reserved.entry(team_key.to_owned()).or_default(),
+        };
+        if let Some((_, n)) = counts.iter_mut().find(|(slot, _)| *slot == owner) {
+            *n = n.saturating_add(1);
+        } else {
+            counts.push((owner, 1));
         }
-        if let Some(slot) = self.team_reserved.get_mut(team_key) {
-            *slot = slot.saturating_add(count);
-            return;
-        }
-        let key = normalize(team_key);
-        if let Some(slot) = self.team_reserved.get_mut(&key) {
-            *slot = slot.saturating_add(count);
-            return;
-        }
-        self.team_reserved.insert(key, count);
+    }
+
+    pub(super) fn reserved(&self, team: &str, owner: usize) -> u32 {
+        self.team_reserved
+            .get(team)
+            .and_then(|counts| counts.iter().find(|(slot, _)| *slot == owner))
+            .map_or(0, |&(_, n)| n)
     }
 
     /// Adjust weights after a TeamType finishes (`succeeded`) or fails/cancels.
@@ -718,7 +719,10 @@ impl HouseAi {
                 continue;
             }
 
-            let house_slot = house_slots.get(index).copied().map(|s| s as u32);
+            let Some(&owner) = house_slots.get(index) else {
+                continue;
+            };
+            let house_slot = Some(owner as u32);
             let rival = obs
                 .rival
                 .and_then(|slot| house_slots.iter().position(|&id| id == slot))
@@ -784,7 +788,7 @@ impl HouseAi {
                 {
                     continue;
                 }
-                if !self.team_available(trigger, house_key) {
+                if !self.team_available(trigger, owner) {
                     continue;
                 }
                 self.eligible.push(ti);
@@ -801,6 +805,7 @@ impl HouseAi {
                         trigger_id: trigger.id.clone(),
                         team_id: team_id.clone(),
                         house: house_key.clone(),
+                        owner,
                     });
                     team_total = team_total.saturating_add(1);
                 }
@@ -1056,17 +1061,15 @@ impl HouseAi {
             .unwrap_or(0) as i32
     }
 
-    fn team_available(&self, trigger: &TriggerDef, house: &str) -> bool {
+    fn team_available(&self, trigger: &TriggerDef, owner: usize) -> bool {
         let check = |team_id: &str| -> bool {
             let Some(meta) = self.teams.get(team_id) else {
                 return false;
             };
-            if !meta.house.is_empty() && !self.owner_matches(&meta.house, house) {
-                return false;
-            }
-            // TeamType.Max is per-type reserved (active+pending+waiting), not house total.
+            // Trigger ownership is checked separately. TeamType.House is
+            // the default for creation without a requesting house.
             if meta.max >= 0 {
-                let reserved = self.team_reserved.get(team_id).copied().unwrap_or(0);
+                let reserved = self.reserved(team_id, owner);
                 if reserved >= meta.max as u32 {
                     return false;
                 }

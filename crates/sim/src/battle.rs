@@ -2344,6 +2344,7 @@ impl Battle {
                 self.agents[i].scan.ordered();
                 if stopping {
                     self.agents[i].wing_command = sorties::WingCommand::Ready;
+                    self.stop_ground_track(i);
                     self.stop_drive_mission(i);
                     // Only the accepted hangar request owns a virtual reload.
                     // Stopping a ship's ordinary gun must not rearm it.
@@ -2351,9 +2352,11 @@ impl Battle {
                         self.agents[i].cooldown = 0;
                     }
                 }
-                // Stop drops a sentry's contact, not its post or search timer.
+                // Returning to the post is part of the watch. Stop clears
+                // navigation and contact but preserves its post and clocks.
                 let keep_watch = stopping
                     && (self.agents[i].order == Order::Idle
+                        || self.walking_to_post(i)
                         || (matches!(self.agents[i].order, Order::Guard { .. })
                             && self.is_area_watch(i)));
                 if keep_watch {

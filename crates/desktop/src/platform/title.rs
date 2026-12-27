@@ -1,5 +1,6 @@
 //! This state belongs to the window, not to the replaceable game session.
 use super::{App, ControlFlow, Duration, ElementState, Instant, MouseButton, WindowEvent};
+use crate::branding::{CopyNotice, NOTICE_DURATION};
 use winit::keyboard::{KeyCode, PhysicalKey};
 
 const DISPLAY: Duration = Duration::from_secs(5);
@@ -10,6 +11,8 @@ pub(super) enum Title {
         start: Instant,
         end: Instant,
         small: bool,
+        notice: Option<CopyNotice>,
+        dirty: bool,
     },
     Done,
 }
@@ -37,8 +40,16 @@ impl Title {
                 start: now,
                 end: now + DISPLAY,
                 small,
+                notice: None,
+                dirty: false,
             };
-        } else if let Self::Visible { small: current, .. } = self {
+        } else if let Self::Visible {
+            small: current,
+            dirty,
+            ..
+        } = self
+        {
+            *dirty = false;
             *current = small;
         }
     }
@@ -60,7 +71,35 @@ impl Title {
         None
     }
 
-    pub(super) fn dismiss(&mut self, event: &WindowEvent) -> bool {
+    pub(super) fn handle(
+        &mut self,
+        event: &WindowEvent,
+        cursor: Option<(f64, f64)>,
+        surface: (u32, u32),
+    ) -> bool {
+        let point = match event {
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => cursor,
+            WindowEvent::Touch(touch) if touch.phase == winit::event::TouchPhase::Ended => {
+                Some((touch.location.x, touch.location.y))
+            }
+            _ => None,
+        };
+        if let Self::Visible {
+            notice, end, dirty, ..
+        } = self
+            && let Some((x, y)) = point
+            && let Some(at) = super::logical(surface.0, surface.1, x, y)
+            && let Some(link) = crate::menu::title::contact_at(at)
+        {
+            *notice = Some(link.copy());
+            *end = (*end).max(Instant::now() + NOTICE_DURATION);
+            *dirty = true;
+            return true;
+        }
         let skip = match event {
             WindowEvent::KeyboardInput {
                 event,
@@ -122,8 +161,13 @@ impl App {
         let width = crate::present::fit(self.surface_w, self.surface_h)
             .map_or(self.surface_w, |(_, _, w, _)| w);
         let small = width == 640;
-        if !matches!(self.title, Title::Visible { small: current, .. } if current == small) {
-            self.game.draw_title(&mut self.canvas, width);
+        if !matches!(self.title, Title::Visible { small: current, dirty: false, .. } if current == small)
+        {
+            let notice = match self.title {
+                Title::Visible { notice, .. } => notice,
+                _ => None,
+            };
+            self.game.draw_title(&mut self.canvas, width, notice);
         }
         presenter.present(&self.canvas)?;
         self.title.presented(Instant::now(), small);
@@ -183,7 +227,7 @@ fn capture_installed_titles() {
         let game = Game::new(cfg).unwrap();
         assert!(game.asset_page.is_none());
         let mut canvas = Canvas::new();
-        game.draw_title(&mut canvas, 1280);
+        game.draw_title(&mut canvas, 1280, None);
         let mut overlay = Overlay::new(canvas.w as u32, canvas.h as u32);
         assert!(overlay.update(&canvas.labels));
         let frame = overlay.capture(&canvas);

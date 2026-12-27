@@ -11751,6 +11751,93 @@ fn scripted_sale_keeps_the_site_then_releases_crew_and_credits_to_the_original_h
 }
 
 #[test]
+fn an_authored_shipyard_on_a_shore_launches_only_into_open_water() {
+    for profile in ["ra2", "yuri"] {
+        // A 2 x 2 yard with one land tile and one open berth on its east.
+        let request = || -> StartRequest {
+            serde_json::from_value(json!({
+                "profileId":profile, "width":8, "height":6, "campaign":true, "blocked":[],
+                "waterBits":encode_blocked_bits(8,6,&[17,19,25,26]),
+                "rules":{
+                    "BuildingTypes":[["0","YARD"]],
+                    "VehicleTypes":[["0","FERRY"]],
+                    "YARD":[["WaterBound","yes"],["Naval","yes"],["Factory","UnitType"],
+                            ["Strength","1000"],["Foundation","2x2"]],
+                    "FERRY":[["Naval","yes"],["Locomotor","Hover"],["Strength","240"],
+                             ["Speed","6"],["Prerequisite","YARD"]]
+                },
+                "types":{"3":"YARD"}, "foundations":{"3":[2,2]},
+                "units":[
+                    {"id":1,"side":0,"kind":0,"x":1,"y":1,"hp":100},
+                    {"id":2,"side":1,"kind":1,"x":6,"y":4,"hp":240},
+                    {"id":3,"side":1,"kind":2,"x":1,"y":2,"hp":200}
+                ]
+            }))
+            .unwrap()
+        };
+        let start = |session: &mut BattleSession, req| {
+            let result = session.start_native(
+                req,
+                NativeOpening {
+                    playable: vec![true; 48],
+                    ground_levels: vec![0; 48],
+                    facings: &HashMap::new(),
+                    terrain: Vec::new(),
+                    overlays: Vec::new(),
+                    smudges: Vec::new(),
+                    ramps: Vec::new(),
+                    terrain_objects: Vec::new(),
+                    bridges: Vec::new(),
+                },
+            );
+            assert!(matches!(result, BattleResponse::State { .. }), "{result:?}");
+        };
+        let mut session = BattleSession::new();
+        let mut skirmish = request();
+        skirmish.campaign = false;
+        start(&mut session, skirmish);
+        assert_eq!(session.battle.as_ref().unwrap().structure_size(3), None);
+
+        // A missing tile or a second ground unit cannot be covered by a yard.
+        let mut absent = request();
+        absent.void_bits = encode_blocked_bits(8, 6, &[18]);
+        start(&mut session, absent);
+        assert_eq!(session.battle.as_ref().unwrap().structure_size(3), None);
+        let mut occupied = request();
+        occupied.units[1].x = 2;
+        occupied.units[1].y = 2;
+        start(&mut session, occupied);
+        assert_eq!(session.battle.as_ref().unwrap().structure_size(3), None);
+
+        start(&mut session, request());
+        let b = session.battle.as_mut().unwrap();
+        assert_eq!(b.structure_size(3), Some((2, 2)));
+        assert!(b.structure_on_cell(2, 2));
+        let rules = session.rules.as_ref().unwrap();
+        let ferry = rules.get("FERRY").unwrap();
+        let lane = factory::campaign_slot(rules, ferry).unwrap();
+        assert_eq!(lane, factory::catalog::P_SHIP);
+        let mut live = LiveBattle::new(b, rules, &mut session.unit_meta, &mut session.next_id);
+        let id = session
+            .factory
+            .release_campaign_product(&mut live, ferry, 3, lane, None, |_, _| {})
+            .expect("open water just outside the foundation");
+        let ship = unit_by_sorted_id(live.battle.units(), id).unwrap();
+        assert_eq!((ship.x, ship.y, ship.side), (3, 2, 1));
+        assert!(
+            session
+                .factory
+                .release_campaign_product(&mut live, ferry, 3, lane, None, |_, _| {})
+                .is_none()
+        );
+        assert_eq!(b.scenario_sell(&[3]), [3]);
+        assert!(b.can_place(2, 2, 1, 1));
+        assert!(b.can_place_water(1, 2, 1, 1));
+        assert!(!b.can_place_water(1, 2, 2, 2));
+    }
+}
+
+#[test]
 fn maritime_native_sites_use_physical_tiles_and_real_strength_without_changing_construction() {
     for (profile, campaign) in [("ra2", false), ("yuri", true)] {
         let request = || -> StartRequest {
@@ -11803,6 +11890,10 @@ fn maritime_native_sites_use_physical_tiles_and_real_strength_without_changing_c
         let result = start(&mut session, owned());
         if campaign {
             assert!(matches!(result, BattleResponse::State { .. }), "{result:?}");
+            assert_eq!(
+                session.battle.as_ref().unwrap().structure_size(4),
+                Some((2, 1))
+            );
         } else {
             assert_eq!(result, BattleResponse::error("invalid_layout"));
         }

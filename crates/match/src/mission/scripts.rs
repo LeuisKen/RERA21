@@ -299,6 +299,9 @@ struct Group {
     team: String,
     /// Dense TeamType index for O(1) active counts (House×TeamType key).
     team_idx: u32,
+    /// Recruitment owns an instance independently of its shared TeamType.
+    /// Direct script arrivals use the template's declared house.
+    recruit_owner: Option<usize>,
     side: u8,
     script: usize,
     index: usize,
@@ -528,14 +531,20 @@ impl Teams {
         out.append(&mut self.pending_outcomes);
     }
 
-    /// Dense TeamTypes list order (parallel to [`Self::active_counts`]).
+    /// Dense TeamTypes list order.
     pub(super) fn team_order(&self) -> &[String] {
         &self.team_order
     }
 
-    /// Live non-done group counts by dense TeamType index.
-    pub(super) fn active_counts(&self) -> &[u32] {
-        &self.active_by_team
+    pub(super) fn active_teams(&self) -> impl Iterator<Item = (&str, Option<usize>)> {
+        self.groups
+            .values()
+            .filter(|g| g.alive())
+            .map(|g| (g.team.as_str(), g.recruit_owner))
+    }
+
+    pub(super) fn recruit_owner(&self, group: u32) -> Option<usize> {
+        self.groups.get(&group)?.recruit_owner
     }
 
     fn push_team_outcome(&mut self, team: String, succeeded: bool) {
@@ -588,6 +597,7 @@ impl Teams {
                 lost_member: false,
                 team: key,
                 team_idx,
+                recruit_owner: None,
                 side,
                 script,
                 index: 0,
@@ -613,12 +623,19 @@ impl Teams {
     }
 
     /// Like [`Self::start`], stamping `born_seq` for AI team-cap eviction age.
-    pub(super) fn start_with_born(&mut self, team_id: &str, side: u8, born_seq: u32) -> u32 {
+    pub(super) fn start_recruited(
+        &mut self,
+        team_id: &str,
+        side: u8,
+        born_seq: u32,
+        owner: usize,
+    ) -> u32 {
         let id = self.start(team_id, side);
         if id != 0
             && let Some(g) = self.groups.get_mut(&id)
         {
             g.born_seq = born_seq;
+            g.recruit_owner = Some(owner);
         }
         id
     }
@@ -902,15 +919,15 @@ impl Teams {
         ids
     }
 
-    /// Oldest live group admitted by `admit(team_key)`.
+    /// Oldest live group admitted by `admit(team_key, recruit_owner)`.
     /// Returns `(group_id, born_seq, team_key)`; `born_seq` falls back to group id.
     pub(super) fn oldest_live_group(
         &self,
-        mut admit: impl FnMut(&str) -> bool,
+        mut admit: impl FnMut(&str, Option<usize>) -> bool,
     ) -> Option<(u32, u32, &str)> {
         let mut best: Option<(u32, u32, &str)> = None;
         for (&gid, g) in &self.groups {
-            if g.done || !admit(&g.team) {
+            if !g.alive() || !admit(&g.team, g.recruit_owner) {
                 continue;
             }
             let born = if g.born_seq == 0 { gid } else { g.born_seq };
@@ -2952,6 +2969,7 @@ impl Teams {
             return;
         }
         let team_key = self.team_order[param as usize].clone();
+        let recruit_owner = self.recruit_owner(group_id);
         let Some(team_ref) = self.teams.get(&team_key).cloned() else {
             if let Some(g) = self.groups.get_mut(&group_id) {
                 g.phase = Phase::LineHold;
@@ -3050,6 +3068,7 @@ impl Teams {
                 lost_member: false,
                 team: team_key,
                 team_idx,
+                recruit_owner,
                 side,
                 script,
                 index: 0,

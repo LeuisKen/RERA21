@@ -78,6 +78,7 @@ pub(super) fn shipyard_anchor(
     rules: &Rules,
     primary: &PrimaryState,
     rallies: Option<&super::RallyBook>,
+    product: &Techno,
 ) -> Option<(i32, i32, u32)> {
     find_preferred_anchor(
         b,
@@ -88,7 +89,12 @@ pub(super) fn shipyard_anchor(
         is_shipyard,
         |u, tid, _| {
             let (w, h) = live_foundation(b, u.id, Some(tid));
-            b.shipyard_exit(u.x, u.y, w, h, rallies.and_then(|book| book.assigned(u.id)))
+            b.shipyard_exit_for(
+                (u.x, u.y, w, h),
+                rallies.and_then(|book| book.assigned(u.id)),
+                product.mobility,
+                product.speed_class,
+            )
         },
     )
 }
@@ -140,7 +146,9 @@ pub(super) fn find_factory_anchor(
             is_aircraft_factory,
             |u, _, _| Some((u.x, u.y)),
         ),
-        KIND_VEHICLE if needs_shipyard(product) => shipyard_anchor(b, meta, rules, primary, None),
+        KIND_VEHICLE if needs_shipyard(product) => {
+            shipyard_anchor(b, meta, rules, primary, None, product)
+        }
         KIND_VEHICLE => find_preferred_anchor(
             b,
             meta,

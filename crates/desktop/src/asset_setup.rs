@@ -10,6 +10,7 @@ mod tests;
 mod view;
 
 use self::discovery::Discovery;
+use crate::branding::{Contact, CopyNotice, NOTICE_DURATION};
 use crate::canvas::Canvas;
 use crate::library::{Library, ProfileId};
 use crate::menu::dialogs::{Rect, contains};
@@ -28,6 +29,7 @@ enum Tab {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
+    Contact(Contact),
     Language,
     AskScan,
     AllowScan,
@@ -99,6 +101,7 @@ pub(crate) struct Page {
     index: usize,
     hover: Option<(i32, i32)>,
     pressed: Option<Action>,
+    notice: Option<(CopyNotice, std::time::Instant)>,
     status: Option<(String, bool)>,
     job: Option<Job>,
     discovery: Discovery,
@@ -156,6 +159,7 @@ impl Page {
             index,
             hover: None,
             pressed: None,
+            notice: None,
             status,
             job: None,
             discovery: Discovery::Idle,
@@ -302,7 +306,8 @@ impl Page {
             .buttons()
             .into_iter()
             .find(|b| contains((x, y), b.rect))
-            .map(|b| b.id);
+            .map(|b| b.id)
+            .or_else(|| view::contact_at(self.zh, (x, y)).map(Action::Contact));
         match action {
             "down" => self.pressed = hit,
             "up" => {
@@ -361,6 +366,13 @@ impl Page {
     }
 
     fn activate(&mut self, id: Action) {
+        // A footer click is independent of the selected folder, pending job and dialog.
+        if let Action::Contact(contact) = id {
+            if self.interactive {
+                self.notice = Some((contact.copy(), std::time::Instant::now() + NOTICE_DURATION));
+            }
+            return;
+        }
         if self.discovery.active() {
             self.scan_action(id);
             return;
@@ -376,7 +388,7 @@ impl Page {
         match id {
             Action::Language => self.zh = !self.zh,
             Action::AskScan if self.interactive => self.discovery = Discovery::Prompt(None),
-            Action::AskScan | Action::AllowScan | Action::UseFound => {}
+            Action::AskScan | Action::AllowScan | Action::UseFound | Action::Contact(_) => {}
             Action::Back => self.leave = true,
             Action::Mod(command) => self.mod_action(command),
             Action::Tab(Tab::Mods) => self.show_mods(),

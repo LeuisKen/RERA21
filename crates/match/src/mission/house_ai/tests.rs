@@ -314,7 +314,7 @@ fn large_house_and_team_catalogs_keep_updates_to_late_rows() {
     for i in 0..600 {
         ai.add_team_reserved(&format!("TEAM{i}"), 1);
     }
-    assert_eq!(ai.team_reserved.get("TEAM599"), Some(&1));
+    assert_eq!(ai.reserved("TEAM599", 1), 1);
 }
 
 #[test]
@@ -434,7 +434,7 @@ fn team_max_uses_reserved_not_house_total() {
     assert_eq!(ai.pick(&mut battle, 0, &houses, &slots).len(), 1);
     ai.next_tick.insert("SOVIETS".into(), 0);
     ai.clear_team_reserved();
-    ai.add_team_reserved("ATKTEAM", 1);
+    ai.add_team_reserved("ATKTEAM", 0);
     assert!(
         ai.pick(&mut battle, 1, &houses, &slots).is_empty(),
         "Max=1 blocks when this TeamType is already reserved"
@@ -597,5 +597,52 @@ fn a_blocked_secondary_excludes_the_whole_pick_and_obeys_scenario_overrides() {
             expected,
             "{naval} {seats} {target:?}"
         );
+    }
+}
+
+#[test]
+fn trigger_owner_and_both_team_limits_follow_the_requesting_house() {
+    for (owner, blocked, expected) in [
+        ("<all>", None, 2usize),
+        ("North", None, 1),
+        ("Elsewhere", None, 0),
+        ("<all>", Some("PATROL"), 1),
+        ("<all>", Some("ESCORT"), 1),
+    ] {
+        let row =
+            trigger_csv("patrol", owner, -1, "<none>").replace(",<none>,1,1,1", ",escort,1,1,1");
+        let map = sections(&[
+            ("TeamTypes", &[("0", "patrol"), ("1", "escort")]),
+            (
+                "patrol",
+                &[("House", "Foreign"), ("Max", "1"), ("IsBaseDefense", "yes")],
+            ),
+            (
+                "escort",
+                &[
+                    ("House", "Elsewhere"),
+                    ("Max", "1"),
+                    ("IsBaseDefense", "yes"),
+                ],
+            ),
+            ("AITriggerTypes", &[("shared", &row)]),
+            ("AITriggerTypesEnable", &[("shared", "yes")]),
+        ]);
+        let (mut ai, _, _) = fresh_ai(&map);
+        let mut battle = Battle::new(1, 1, vec![], vec![false]);
+        for h in ["North", "South"] {
+            ai.set_ai_triggers(h, true);
+        }
+        if let Some(team) = blocked {
+            ai.add_team_reserved(team, 9);
+        }
+        let picks = ai.pick(&mut battle, 0, &["NORTH".into(), "SOUTH".into()], &[5, 9]);
+        assert_eq!(picks.len(), expected * 2);
+        for (idx, pair) in picks.chunks_exact(2).enumerate() {
+            assert_eq!(pair[0].owner, [5, 9][idx]);
+            assert_eq!(pair[0].owner, pair[1].owner);
+            assert_eq!(pair[0].team_id, "PATROL");
+            assert_eq!(pair[1].team_id, "ESCORT");
+        }
     }
 }

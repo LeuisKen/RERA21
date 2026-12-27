@@ -1098,7 +1098,11 @@ impl ApplicationHandler for App {
 
         if self.showing_title()
             && self.visibility.accepts_input(self.focused)
-            && self.title.dismiss(&event)
+            && self.title.handle(
+                &event,
+                self.cursor_physical,
+                (self.surface_w, self.surface_h),
+            )
         {
             if let Some(window) = &self.window {
                 window.request_redraw();

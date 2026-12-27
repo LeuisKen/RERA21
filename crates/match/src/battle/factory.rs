@@ -1057,6 +1057,7 @@ impl Factory {
                 rules,
                 &self.primary,
                 Some(&self.rallies),
+                techno,
             )
             .ok_or_else(|| naval::launch_refusal(live.battle, live.meta, rules, SIDE_PLAYER))?;
             let id = launch_vessel(
@@ -2143,7 +2144,7 @@ fn launch_vessel(
     automatic: Option<(i32, i32)>,
 ) -> Result<u32, &'static str> {
     let berth = (x, y);
-    let id = spawn_named_exact_side(live, &product.id, berth, side)?;
+    let id = spawn_named_at(live, &product.id, berth, side, Placement::Berth)?;
     live.battle.note_unit_created(producer);
     live.battle.face_factory_exit(id);
     let destination = assigned
@@ -2173,27 +2174,25 @@ impl Factory {
         &mut self,
         live: &mut LiveBattle<'_>,
         product: &Techno,
-        side: u8,
         producer: u32,
         lane: usize,
         base: Option<HomeBase>,
+        on_copy: impl FnMut(&mut Battle, u32),
     ) -> Option<u32> {
         let building = live_unit(live.battle, producer)?;
+        let side = building.side;
         let anchor = (building.x, building.y, producer);
         match lane {
-            catalog::P_INFANTRY => {
-                let id = release_infantry(
-                    live,
-                    product,
-                    producer,
-                    side,
-                    RecruitOrders::Guard(base),
-                    &mut self.doorway_births,
-                )
-                .ok()?;
-                live.battle.note_unit_created(producer);
-                Some(id)
-            }
+            catalog::P_INFANTRY => barracks_release_with_copies(
+                live,
+                product,
+                producer,
+                side,
+                RecruitOrders::Guard(base),
+                &mut self.doorway_births,
+                on_copy,
+            )
+            .ok(),
             catalog::P_WAR => {
                 match spawn_via_war_factory(live, product, side, Some(producer), None) {
                     WarExit::Spawned { vehicle } => Some(vehicle),
@@ -2203,9 +2202,12 @@ impl Factory {
             }
             catalog::P_SHIP => {
                 let (w, h) = live.battle.structure_size(producer)?;
-                let (x, y) = live
-                    .battle
-                    .shipyard_exit(building.x, building.y, w, h, None)?;
+                let (x, y) = live.battle.shipyard_exit_for(
+                    (building.x, building.y, w, h),
+                    None,
+                    product.mobility,
+                    product.speed_class,
+                )?;
                 let id = launch_vessel(live, product, side, (x, y, producer), None, None).ok()?;
                 self.record_launch(producer, live.battle.tick_count());
                 Some(id)
@@ -2242,7 +2244,12 @@ pub(super) fn release_computer_product(
         |unit, tid, _| {
             if slot == catalog::P_SHIP {
                 let (w, h) = live_foundation(live.battle, unit.id, Some(tid));
-                live.battle.shipyard_exit(unit.x, unit.y, w, h, None)
+                live.battle.shipyard_exit_for(
+                    (unit.x, unit.y, w, h),
+                    None,
+                    product.mobility,
+                    product.speed_class,
+                )
             } else {
                 Some((unit.x, unit.y))
             }
@@ -2326,8 +2333,28 @@ fn barracks_release(
     orders: RecruitOrders<'_>,
     doorway_births: &mut Vec<(u32, i32, i32)>,
 ) -> Result<u32, &'static str> {
+    barracks_release_with_copies(
+        live,
+        techno,
+        producer,
+        side,
+        orders,
+        doorway_births,
+        |_, _| {},
+    )
+}
+
+fn barracks_release_with_copies(
+    live: &mut LiveBattle<'_>,
+    techno: &Techno,
+    producer: u32,
+    side: u8,
+    orders: RecruitOrders<'_>,
+    doorway_births: &mut Vec<(u32, i32, i32)>,
+    mut on_copy: impl FnMut(&mut Battle, u32),
+) -> Result<u32, &'static str> {
     let rules = live.rules;
-    // Only the purchased recruit completes a queue or satisfies an AI request.
+    // Only the purchased recruit completes a paid queue.
     // Commit its door first so a refusal cannot mint a set of copies.
     let recruit = release_infantry(live, techno, producer, side, orders, doorway_births)?;
     live.battle.note_unit_created(producer);
@@ -2340,10 +2367,18 @@ fn barracks_release(
         producer_slot(t) == Some(catalog::P_INFANTRY)
             && !rules.abilities(t.index).is_some_and(|a| a.cloning)
     }) {
+        let owner = live.battle.mission_house(producer);
         let mut cursor = 0;
         while let Some(site) = live.battle.next_cloning_site(side, &mut cursor) {
+            // Several campaign houses can share a tactical side.
+            if live.battle.mission_house(site.id) != owner {
+                continue;
+            }
             // A refused copy has no paid queue to hold or retry.
-            let _ = release_infantry(live, techno, site.id, side, orders, doorway_births);
+            if let Ok(copy) = release_infantry(live, techno, site.id, side, orders, doorway_births)
+            {
+                on_copy(live.battle, copy);
+            }
         }
     }
     Ok(recruit)
@@ -2466,6 +2501,7 @@ fn spawn_named_exact_side(
 }
 
 enum Placement {
+    Berth,
     Near,
     Exact,
     /// Inside this producer, on an infantry spot of the doorway cell.
@@ -2497,6 +2533,9 @@ fn spawn_named_at(
         kind,
     };
     let placed = match placement {
+        Placement::Berth => live
+            .battle
+            .launch_at(unit, techno.mobility, techno.speed_class),
         Placement::Exact => live.battle.reinforce_exact(unit, techno.mobility),
         Placement::Near => live.battle.reinforce_as(unit, techno.mobility),
         Placement::Door(producer, spot) => {

@@ -38,8 +38,23 @@ enum Stage {
     InProduction,
 }
 
+/// Mobile production is decided separately from the strategy timer.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ProductionCadence {
+    EveryStep,
+    #[default]
+    EveryEighthStep,
+}
+
+impl ProductionCadence {
+    pub fn due(self, frame: u32) -> bool {
+        self == Self::EveryStep || frame.is_multiple_of(8)
+    }
+}
+
 #[derive(Debug)]
 pub struct CampaignHouse {
+    cadence: ProductionCadence,
     automated: bool,
     first_attack: u32,
     strategy_due: u32,
@@ -54,11 +69,17 @@ impl CampaignHouse {
         let span = battle.scenario_rng.range(450..=1800);
         Self {
             automated,
+            cadence: ProductionCadence::default(),
             first_attack: delay(span),
             strategy_due: 0,
             low_funds: false,
             selected: [None; 3],
         }
+    }
+
+    pub fn with_production_cadence(mut self, cadence: ProductionCadence) -> Self {
+        self.cadence = cadence;
+        self
     }
 
     pub fn first_attack_frame(&self) -> u32 {
@@ -86,7 +107,7 @@ impl CampaignHouse {
 
     /// Whether the house picks a new product of this class in this frame.
     pub fn decides(&self, class: FactoryClass, frame: u32) -> bool {
-        self.automated && Self::production_turn(frame) && self.choice(class).is_none()
+        self.automated && self.cadence.due(frame) && self.choice(class).is_none()
     }
 
     /// A factory accepted the job. The team may lose its need before delivery.
@@ -105,11 +126,6 @@ impl CampaignHouse {
                 *choice = None;
             }
         }
-    }
-
-    /// House production is selected on the first frame and every eighth frame thereafter.
-    pub fn production_turn(frame: u32) -> bool {
-        frame % 8 == 0
     }
 
     /// Called after the units' turn. Frame zero is the first completed turn.
@@ -142,7 +158,7 @@ impl CampaignHouse {
                 }
                 *choice = None;
             }
-            if !Self::production_turn(frame) {
+            if !self.cadence.due(frame) {
                 continue;
             }
             let (product, stage) = match gatherer {

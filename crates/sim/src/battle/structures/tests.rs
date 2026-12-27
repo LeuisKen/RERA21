@@ -881,6 +881,38 @@ fn shipyard_uses_centre_rings_and_a_user_rally_ray() {
 }
 
 #[test]
+fn shipyard_uses_the_delivery_step_and_the_products_shore_speed() {
+    use crate::battle::MOBILITY_AMPHIBIOUS;
+    use crate::map::terrain::{Grid, LandKind, LandSpeeds};
+    let mut b = wet_duel(3, 3);
+    assert!(b.reserve_structure(1, 2, 2));
+    let mut terrain = [9; 100];
+    terrain[35] = 10;
+    b.water[35] = false;
+    assert!(b.bind_terrain(Grid::from_surface(10, 10, &terrain, &[0; 100]).unwrap()));
+    let yard = (3, 3, 2, 2);
+    let hover =
+        |b: &Battle| b.shipyard_exit_for(yard, None, MOBILITY_AMPHIBIOUS, Some(SpeedClass::Hover));
+    // The first ring visits (3,5), (4,5), (5,3), (5,5), (5,4).
+    b.tick = 2;
+    assert_eq!(hover(&b), Some((5, 3)));
+    assert_eq!(b.shipyard_exit(3, 3, 2, 2, None), Some((5, 5)));
+    let mut speeds = LandSpeeds::default();
+    speeds.set(LandKind::Beach, SpeedClass::Hover, 0);
+    b.terrain_grid_mut().unwrap().set_land_speeds(speeds);
+    assert_eq!(hover(&b), Some((5, 5)));
+    let vessel = u(3, SIDE_PLAYER, KIND_TANK, 5, 3);
+    assert!(!b.launch_at(vessel, MOBILITY_AMPHIBIOUS, Some(SpeedClass::Hover)));
+    assert!(b.launch_at(vessel, MOBILITY_WATER, Some(SpeedClass::FloatBeach)));
+    assert!(!b.launch_at(
+        u(4, SIDE_PLAYER, KIND_TANK, 5, 3),
+        MOBILITY_WATER,
+        Some(SpeedClass::FloatBeach)
+    ));
+    assert_eq!(hover(&b), Some((5, 5)));
+}
+
+#[test]
 fn water_exit_row_major_ring_and_sealed_none() {
     let mut b = wet_duel(3, 3);
     assert!(b.reserve_structure(1, 2, 2)); // covers (3,3)(4,3)(3,4)(4,4)

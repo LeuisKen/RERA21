@@ -67,6 +67,8 @@ pub(super) struct Track {
     // Budget before the first sample of this leg. A negative value is debt.
     start: i16,
     speed: u16,
+    // Fraction already drawn when a stop changed the remaining travel time.
+    stopped_at: Option<(u16, core::num::NonZeroU16)>,
     // Only a leg admitted at this deadline shares the terminal payment.
     pub(super) handoff_tick: u32,
     // From rest the simulation pays once before the first frame is drawn.
@@ -167,6 +169,12 @@ impl Track {
     }
 
     pub(super) fn start_leg(&mut self, carry: i16, pace: u16, diagonal: bool) -> (u16, i16) {
+        // A bend is one commitment, even when its exit changes cells.
+        let pace = if self.stopped_at.take().is_some() && self.exiting() {
+            self.speed.min(pace)
+        } else {
+            pace
+        };
         self.start = carry;
         self.speed = pace;
         let Some(bend) = self.bend else {
@@ -184,6 +192,21 @@ impl Track {
 
     fn budget(self, elapsed: u16) -> i32 {
         i32::from(self.start) + i32::from(elapsed) * i32::from(self.speed)
+    }
+
+    fn brake(&mut self, elapsed: u16, stride: u16, pace: u16, diagonal: bool) -> (u16, i16) {
+        let first = u16::from(self.paid_on_entry);
+        let phase = core::num::NonZeroU16::new(stride - first).map(|d| (elapsed - first, d));
+        // Reprice only the unpaid points. The second leg's budget already
+        // includes the handoff, which start_leg will add back exactly once.
+        let mut paid = self.budget(elapsed);
+        if let Some(bend) = self.bend.filter(|b| b.second) {
+            paid -= bend.profile().handoff * 7;
+        }
+        let budget = self.start_leg(paid as i16, pace, diagonal);
+        self.stopped_at = phase;
+        self.paid_on_entry = false;
+        budget
     }
 
     fn sample(self, step: Step, elapsed: u16) -> TravelSample {
@@ -232,6 +255,12 @@ impl Track {
         let first = u16::from(self.paid_on_entry);
         let duration = i32::from(stride.saturating_sub(first).max(1));
         let age = i32::from(elapsed.saturating_sub(first)).min(duration);
+        let (age, duration) = if let Some((elapsed, stride)) = self.stopped_at {
+            let (paid, total) = (i32::from(elapsed), i32::from(stride.get()));
+            (paid * duration + age * (total - paid), total * duration)
+        } else {
+            (age, duration)
+        };
         let offset = if let Some(bend) = self.bend {
             let p = bend.profile();
             let (start, end) = if bend.second {
@@ -268,6 +297,37 @@ impl Track {
 }
 
 impl Battle {
+    /// Cancel future navigation, but finish an admitted drive at no more
+    /// than 30% of its rated speed. Repeated stops never compound the cap.
+    pub(super) fn stop_ground_track(&mut self, i: usize) {
+        let a = &self.agents[i];
+        let m = &a.motion;
+        if a.move_cooldown == 0
+            || !m.track_clock
+            || m.track.handoff_tick == 0
+            || a.move_cooldown > m.stride.saturating_sub(u16::from(m.track.paid_on_entry))
+            || !self.fixed_ground_drive(i)
+        {
+            return;
+        }
+        let Some(spec) = a.spec else { return };
+        let rated = self.rated_track_pace(i, spec.speed);
+        let pace = (u32::from(rated) * 3 / 10).max(1) as u16;
+        if m.track.speed() <= pace {
+            return;
+        }
+        let u = self.units[i];
+        let diagonal = u.x != i32::from(m.from_x) && u.y != i32::from(m.from_y);
+        let a = &mut self.agents[i];
+        let m = &mut a.motion;
+        let age = m.stride - a.move_cooldown;
+        let (remaining, balance) = m.track.brake(age, m.stride, pace, diagonal);
+        m.track.handoff_tick = self.tick.saturating_add(u32::from(remaining));
+        m.carry = balance as u16;
+        m.stride = remaining;
+        a.move_cooldown = remaining;
+    }
+
     pub(super) fn admit_drive_bend(&mut self, ui: usize, at: (i32, i32)) {
         if !(self.fixed_ground_drive(ui) || self.is_ship_drive(ui))
             || !(matches!(self.agents[ui].order, Order::Move { .. })

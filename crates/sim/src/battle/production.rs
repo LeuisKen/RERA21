@@ -666,12 +666,34 @@ impl Battle {
         }
     }
 
+    /// Place a completed naval product, retaining its actual movement mode
+    /// even when a shore-capable vessel starts outside the water mask.
+    pub fn launch_at(
+        &mut self,
+        unit: Unit,
+        mode: u8,
+        speed: Option<crate::map::terrain::SpeedClass>,
+    ) -> bool {
+        self.admit_reinforcement(unit, mode, None, None, speed)
+    }
+
     fn reinforce_at(
         &mut self,
         unit: Unit,
         mode: u8,
         producer: Option<Interior>,
         report: Option<u16>,
+    ) -> bool {
+        self.admit_reinforcement(unit, mode, producer, report, None)
+    }
+
+    fn admit_reinforcement(
+        &mut self,
+        unit: Unit,
+        mode: u8,
+        producer: Option<Interior>,
+        report: Option<u16>,
+        speed: Option<crate::map::terrain::SpeedClass>,
     ) -> bool {
         if mode > super::MOBILITY_AMPHIBIOUS {
             return false;
@@ -733,6 +755,15 @@ impl Battle {
             }
             // Survivors and depot crews may share this cell. Only the first
             // covers the building. The others take the ordinary infantry slots.
+        } else if let Some(speed) = speed {
+            let Some(cell) = self.cell_index(unit.x, unit.y) else {
+                return false;
+            };
+            let mut mover = self.ground_mover_at(unit.id, mode, None);
+            mover.speed = speed;
+            if self.layer_mark(cell, mode) != 0 || !self.ground_cell_ok_at(cell, false, &mover) {
+                return false;
+            }
         } else if !self.spawn_cell_open_ready(unit.x, unit.y, mode) {
             return false;
         }
@@ -741,7 +772,9 @@ impl Battle {
         let y = unit.y;
         let pos = self.units.partition_point(|u| u.id < id);
         self.units.insert(pos, unit);
-        self.agents.insert(pos, agent_with_mobility(mode));
+        let mut agent = agent_with_mobility(mode);
+        agent.speed_class = speed;
+        self.agents.insert(pos, agent);
         self.note_spawned_id(id);
         if stack_over_building {
             self.occ_note_insert_stacked(pos, x, y);

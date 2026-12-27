@@ -230,9 +230,18 @@ fn production_session(scenario: Value) -> BattleSession {
 /// `extra` lists more objects of the remote house: id, type, kind and cell.
 /// `ore` lists cells with their amounts.
 fn production_session_with(
+    scenario: Value,
+    extra: &[(u32, &str, u8, i32, i32)],
+    ore: &[[i32; 3]],
+) -> BattleSession {
+    production_with(scenario, extra, ore, |_| {})
+}
+
+fn production_with(
     mut scenario: Value,
     extra: &[(u32, &str, u8, i32, i32)],
     ore: &[[i32; 3]],
+    customize: impl FnOnce(&mut Value),
 ) -> BattleSession {
     scenario["Basic"] = json!([["Player", "Local"]]);
     scenario["Houses"] = json!([["0", "Local"], ["1", "Remote"]]);
@@ -273,6 +282,7 @@ fn production_session_with(
         request["owners"][id.to_string()] = json!("Remote");
         request["types"][id.to_string()] = json!(name);
     }
+    customize(&mut request);
     let mut session = BattleSession::new();
     let response = session.handle(&serde_json::to_vec(&request).unwrap());
     assert!(
@@ -303,20 +313,24 @@ fn production_log(mut session: BattleSession, end: u32) -> (Vec<(u32, String)>, 
     (log, plan.credits)
 }
 
-#[test]
-fn triggered_teams_fill_from_parallel_factories_and_stop_after_delivery() {
-    let session = production_session(json!({
+fn training_requests(infantry: u32, tanks: u32) -> Value {
+    json!({
         "Remote":[["Credits","100"],["IQ","1"]],
         "ScriptTypes":[["0","move"]],"move":[["0","42,2"]],
         "TaskForces":[["0","squad"],["1","column"]],
-        "squad":[["0","5,SOLDIER"]],"column":[["0","2,TANK"]],
+        "squad":[["0",format!("{infantry},SOLDIER")]],"column":[["0",format!("{tanks},TANK")]],
         "TeamTypes":[["0","foot"],["1","armor"]],
         "foot":[["House","Remote"],["TaskForce","squad"],["Script","move"],["Full","yes"]],
         "armor":[["House","Remote"],["TaskForce","column"],["Script","move"],["Full","yes"]],
         "Triggers":[["start","Remote,<none>,training,0,1,1,1,0"],["ask","Remote,<none>,request,0,1,1,1,0"]],
         "Events":[["start","1,47,0,1"],["ask","1,47,0,5"]],
         "Actions":[["start","1,3,0,1,0,0,0,0,A"],["ask","2,4,1,foot,0,0,0,0,A,4,1,armor,0,0,0,0,A"]]
-    }));
+    })
+}
+
+#[test]
+fn triggered_teams_fill_from_parallel_factories_and_stop_after_delivery() {
+    let session = production_session(training_requests(5, 2));
     let (log, credits) = production_log(session, 1600);
     let expected = [
         (190, "SOLDIER"),
@@ -329,6 +343,136 @@ fn triggered_teams_fill_from_parallel_factories_and_stop_after_delivery() {
     ];
     assert_eq!(log, expected.map(|(tick, name)| (tick, name.to_owned())));
     assert_eq!(credits, 7600);
+}
+
+fn add_factory(request: &mut Value, name: &str, house: &str, x: u32, y: u32) {
+    let units = request["units"].as_array_mut().unwrap();
+    let id = units.len() + 1;
+    units.push(json!({"id":id,"side":1,"kind":2,"x":x,"y":y,"hp":500}));
+    request["types"][id.to_string()] = json!(name);
+    request["owners"][id.to_string()] = json!(house);
+}
+
+fn parallel_training(
+    infantry: u32,
+    tanks: u32,
+    customize: impl FnOnce(&mut Value),
+) -> BattleSession {
+    production_with(training_requests(infantry, tanks), &[], &[], |request| {
+        request["rules"]["General"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(["MultipleFactory", ".8"]));
+        add_factory(request, "BARRACKS", "Remote", 12, 18);
+        add_factory(request, "PLANT", "Remote", 16, 18);
+        customize(request);
+    })
+}
+
+#[test]
+fn simultaneous_exits_count_before_the_next_factory_turn() {
+    let session = parallel_training(6, 4, |_| {});
+    let (log, credits) = production_log(session, 1600);
+    let times = |kind: &str| {
+        log.iter()
+            .filter_map(|(tick, name)| (name == kind).then_some(*tick))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(times("SOLDIER"), [136, 136, 192, 192, 248, 248]);
+    assert_eq!(times("TANK"), [568, 568, 1056, 1056]);
+    assert_eq!(credits, 6000);
+}
+
+#[test]
+fn classic_houses_choose_every_step_but_each_factory_acts_only_once() {
+    let session = parallel_training(6, 2, |request| {
+        request["profileId"] = json!("ra2");
+    });
+    let (log, credits) = production_log(session, 1000);
+    let soldiers: Vec<_> = log
+        .iter()
+        .filter_map(|(tick, kind)| (kind == "SOLDIER").then_some(*tick))
+        .collect();
+    assert_eq!(soldiers, [131, 131, 187, 187, 243, 243]);
+    assert_eq!(credits, 7400);
+}
+
+#[test]
+fn one_remaining_request_still_starts_all_idle_producers() {
+    let (log, credits) = production_log(parallel_training(5, 3, |_| {}), 1600);
+    assert_eq!(log.iter().filter(|(_, name)| name == "SOLDIER").count(), 6);
+    assert_eq!(log.iter().filter(|(_, name)| name == "TANK").count(), 4);
+    assert_eq!(credits, 6000);
+}
+
+#[test]
+fn free_copies_use_only_this_houses_sites_and_count_toward_the_request() {
+    let session = parallel_training(4, 2, |request| {
+        request["scenario"]["Houses"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(["2", "Neighbor"]));
+        request["scenario"]["Neighbor"] = json!([["IQ", "1"]]);
+        request["rules"]["BuildingTypes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(["7", "VAT"]));
+        request["rules"]["VAT"] = json!([
+            ["Cloning", "yes"],
+            ["Strength", "500"],
+            ["Foundation", "2x2"],
+            ["TechLevel", "-1"]
+        ]);
+        add_factory(request, "VAT", "Remote", 5, 14);
+        add_factory(request, "VAT", "Remote", 5, 20);
+        add_factory(request, "VAT", "Neighbor", 5, 26);
+    });
+    let (log, credits) = production_log(session, 1000);
+    assert_eq!(log.len(), 6, "{log:?}");
+    assert_eq!(
+        log.iter()
+            .filter(|(tick, name)| *tick == 136 && name == "SOLDIER")
+            .count(),
+        4
+    );
+    assert_eq!(credits, 8200);
+}
+
+#[test]
+fn factories_share_the_live_balance_and_resume_without_reopening_jobs() {
+    let mut session = parallel_training(2, 2, |request| {
+        request["scenario"]["Remote"] = json!([["Credits", "2"], ["IQ", "1"]]);
+    });
+    assert!(products(&mut session, 400).is_empty());
+    let mission = session.mission.as_mut().unwrap();
+    assert_eq!(mission.recruit_jobs.len(), 2);
+    let plan = mission
+        .plans
+        .iter_mut()
+        .find(|p| p.owner == "REMOTE")
+        .unwrap();
+    let paid = mission
+        .recruit_jobs
+        .iter()
+        .map(|job| 200 - job.charge.unpaid())
+        .sum::<u32>();
+    assert_eq!(paid + plan.credits, 200);
+    plan.credits += 200;
+    assert_eq!(products(&mut session, 160), ["SOLDIER"; 2]);
+    assert!(session.mission.as_ref().unwrap().recruit_jobs.is_empty());
+}
+
+#[test]
+fn a_captured_barracks_returns_its_own_installments_without_resetting_its_peer() {
+    let mut session = parallel_training(2, 2, |_| {});
+    assert!(session.advance_saved(110, &[]));
+    let mission = session.mission.as_mut().unwrap();
+    assert_eq!(mission.recruit_jobs.len(), 4);
+    mission.bind_battle_owner(session.battle.as_mut().unwrap(), 5, "Local");
+    let (log, credits) = production_log(session, 1000);
+    assert_eq!(log.first(), Some(&(26, "SOLDIER".to_owned())));
+    assert_eq!(log.len(), 4, "{log:?}");
+    assert_eq!(credits, 8200);
 }
 
 #[test]
