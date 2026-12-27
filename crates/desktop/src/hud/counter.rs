@@ -260,8 +260,8 @@ mod tests {
         // A shared non-box digit, a placeholder and a unique square letter.
         data.extend_from_slice(&[2, 192]);
         data.resize(DATA + 33, 0);
-        for _ in 0..2 {
-            data.push(14);
+        for width in [14, 14] {
+            data.push(width);
             for y in 0..16 {
                 data.extend_from_slice(&match y {
                     0 | 15 => [0, 0],
