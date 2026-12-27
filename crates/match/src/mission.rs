@@ -734,7 +734,7 @@ impl Mission {
             .any(|t| t.actions.iter().any(|a| a.kind == 130));
 
         Self {
-            delays: delays::Delays::new(&triggers),
+            delays: delays::Delays::new(&triggers, &world, index.get("Tags").unwrap_or_default()),
             triggers,
             by_id,
             run_order,

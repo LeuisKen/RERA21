@@ -19,7 +19,11 @@ pub(super) struct Delays {
 }
 
 impl Delays {
-    pub(super) fn new(triggers: &[TriggerInst]) -> Self {
+    pub(super) fn new(
+        triggers: &[TriggerInst],
+        world: &super::world::WorldEvents,
+        tags: &[(String, String)],
+    ) -> Self {
         let mut delays = Self::default();
         for (slot, t) in triggers.iter().enumerate() {
             if !t.events.iter().any(|e| matches!(e.kind, 13 | 51)) {
@@ -40,6 +44,23 @@ impl Delays {
                     slots.push(slot);
                 }
             }
+        }
+        // At map load tags construct their triggers in [Tags] order, including
+        // disabled ones. Keep ties and unbound timers in authored order. Later
+        // re-arms follow the order of the actions that caused them.
+        if delays.pending.len() > 1 && !tags.is_empty() {
+            let order: HashMap<_, _> = tags
+                .iter()
+                .enumerate()
+                .map(|(i, (id, _))| (super::normalize(id), i))
+                .collect();
+            delays.pending.sort_by_key(|&(slot, _)| {
+                world
+                    .bind(slot)
+                    .and_then(|bind| order.get(&bind.tag))
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            });
         }
         delays
     }
@@ -99,6 +120,45 @@ impl Mission {
 mod tests {
     use super::*;
     use crate::mission::tests::sections;
+
+    #[test]
+    fn opening_draws_follow_tag_order_without_reordering_polls_or_rearms() {
+        let mut m = Mission::new(&sections(&[
+            (
+                "Tags",
+                &[
+                    ("z", "2,First,first"),
+                    ("a", "2,Second,second"),
+                    ("b", "2,Reserve,reserve"),
+                ],
+            ),
+            (
+                "Triggers",
+                &[
+                    ("first", "A,<none>,First,0,1,1,1,0"),
+                    ("reserve", "A,<none>,Reserve,1,1,1,1,0"),
+                    ("second", "A,<none>,Second,0,1,1,1,0"),
+                ],
+            ),
+            (
+                "Events",
+                &[
+                    ("first", "1,51,0,300"),
+                    ("reserve", "1,51,0,500"),
+                    ("second", "1,51,0,500"),
+                ],
+            ),
+        ]));
+        assert_eq!(m.run_order, [0, 1, 2]);
+        let mut rolls = [156, 311, 338].into_iter();
+        m.delays.roll(&mut m.triggers, |_| rolls.next().unwrap());
+        assert_eq!(m.triggers[0].random_ticks, 4590);
+        assert_eq!(m.triggers[2].random_ticks, 8415);
+        assert_eq!(m.triggers[1].random_ticks, 8820);
+        m.restart_timer(1, 100);
+        m.restart_timer(2, 100);
+        assert_eq!(m.delays.pending, [(1, 500), (2, 500)]);
+    }
 
     #[test]
     fn random_delay_is_armed_once_per_change_and_includes_both_whole_second_bounds() {
