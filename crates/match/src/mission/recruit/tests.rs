@@ -1138,3 +1138,35 @@ fn unattached_inventory_offsets_production_before_the_next_team_visit() {
         assert_eq!(teams.busy(2), scripted);
     }
 }
+
+#[test]
+fn partial_supply_preserves_the_first_request_for_each_type() {
+    let mut secs = catalog_two_houses(true, 2);
+    let other = secs.get_mut("enemyTeam").unwrap();
+    for (key, value) in other {
+        match key.as_str() {
+            "House" => *value = "Greece".into(),
+            "TaskForce" => *value = "second".into(),
+            _ => {}
+        }
+    }
+    secs.get_mut("TaskForces")
+        .unwrap()
+        .push(("1".into(), "second".into()));
+    secs.insert("second".into(), vec![("0".into(), "1,E2".into())]);
+    let mut rec = Recruiter::new(&secs);
+    let mut teams = Teams::new(&secs);
+    let (owners, houses) = owners_two_houses();
+    let mut battle = campaign_battle(Vec::new());
+    rec.set_production("Greece", true);
+    for name in ["allyTeam", "enemyTeam", "allyTeam"] {
+        rec.queue(ACT_CREATE_TEAM, name);
+        rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
+    }
+    let (a, b) = (rec.type_index["E1"], rec.type_index["E2"]);
+    assert_eq!(needs(&rec), [(a, 2), (b, 1), (a, 2)]);
+    rec.run(&mut battle, &mut teams, &owners, &houses, &[(0, a, 3)]);
+    assert_eq!(needs(&rec), [(a, 1), (b, 1)]);
+    rec.run(&mut battle, &mut teams, &owners, &houses, &[(0, a, 4)]);
+    assert_eq!(needs(&rec), [(b, 1)]);
+}

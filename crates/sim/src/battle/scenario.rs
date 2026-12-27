@@ -59,7 +59,7 @@ impl Battle {
         let (mut x, mut y, mut n) = (0_i64, 0_i64, 0_i64);
         for &id in members {
             let Some(i) = self.index_of(id) else { continue };
-            if self.units[i].hp <= 0 || self.is_carried(id) || !include(i) {
+            if !self.on_recruit_roster(i) || self.is_carried(id) || !include(i) {
                 continue;
             }
             let [px, py, _] = self.surface_position_at(i).0;
@@ -115,11 +115,19 @@ impl Battle {
         together
     }
 
+    fn on_recruit_roster(&self, i: usize) -> bool {
+        let u = &self.units[i];
+        u.hp > 0 && !u.in_parasite_limbo()
+    }
+
     /// Only used while filling a team slot. Read live orders so a wake, cancel
     /// or new command can restore eligibility without a second mission clock.
     pub fn recruit_mission(&self, id: u32, exclude_engaged: bool) -> Option<RecruitMission> {
         let i = self.index_of(id)?;
         let a = &self.agents[i];
+        if !self.on_recruit_roster(i) {
+            return None;
+        }
         let entering = self.entry_pending_unit(id);
         if exclude_engaged
             && (entering
@@ -140,7 +148,9 @@ impl Battle {
     /// The production census asks about current orders only. A temporary
     /// inability to join a particular group does not create a new vacancy.
     pub fn inventory_mission(&self, id: u32) -> Option<RecruitMission> {
-        Some(self.mobile_mission(self.index_of(id)?, self.entry_pending_unit(id)))
+        let i = self.index_of(id)?;
+        self.on_recruit_roster(i)
+            .then(|| self.mobile_mission(i, self.entry_pending_unit(id)))
     }
 
     fn mobile_mission(&self, i: usize, entering: bool) -> RecruitMission {

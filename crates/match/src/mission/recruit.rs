@@ -1083,7 +1083,7 @@ impl Recruiter {
                 *slot = slot.saturating_add(u16::try_from(free).unwrap_or(u16::MAX));
             }
         }
-        // Deduct all available supply in row order (FIFO for each house and type).
+        // Production and delivery use the same house and product keys.
         for &(house_slot, type_idx, c) in under_construction {
             if c == 0 {
                 continue;
@@ -1095,21 +1095,17 @@ impl Recruiter {
             *slot = slot.saturating_add(c);
         }
         if !self.under_scratch.is_empty() {
-            let mut write = 0usize;
-            for i in 0..self.production_rows.len() {
-                let (house_slot, type_idx, mut count) = self.production_rows[i];
-                if let Some(queued) = self.under_scratch.get_mut(&(house_slot, type_idx)) {
-                    let take = (*queued).min(count);
-                    *queued = queued.saturating_sub(take);
-                    count = count.saturating_sub(take);
+            // Priority belongs to the oldest request for a product, even
+            // when some of its total demand is already covered. Keep that
+            // row until the last unit is accounted for.
+            for (house, kind, count) in self.production_rows.iter_mut().rev() {
+                if let Some(supply) = self.under_scratch.get_mut(&(*house, *kind)) {
+                    let take = (*supply).min(*count);
+                    *supply -= take;
+                    *count -= take;
                 }
-                if count == 0 {
-                    continue;
-                }
-                self.production_rows[write] = (house_slot, type_idx, count);
-                write += 1;
             }
-            self.production_rows.truncate(write);
+            self.production_rows.retain(|&(_, _, count)| count > 0);
         }
     }
 
@@ -1443,7 +1439,7 @@ impl Recruiter {
             ids.clear();
         }
         for (index, unit) in battle.units().iter().enumerate() {
-            if unit.hp <= 0 || unit.kind == KIND_BASE {
+            if unit.hp <= 0 || unit.kind == KIND_BASE || unit.in_parasite_limbo() {
                 continue;
             }
             let Some(&kind) = self.unit_types.get(&unit.id) else {

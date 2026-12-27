@@ -652,3 +652,23 @@ fn poison_keeps_source_seat_pre_clear_survives_advance() {
     assert_eq!(ch.len(), 1, "poison health once: {ch:?}");
     assert_eq!(ch[0], (2, 80.min(max), hp_after.min(max), max, true));
 }
+
+#[test]
+fn an_attached_parasite_has_no_recruitment_order_or_world_position() {
+    let mut b = Battle::new(
+        8,
+        4,
+        vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 0, 1),
+            u(2, SIDE_ENEMY, KIND_TANK, 1, 1),
+            u(3, SIDE_PLAYER, KIND_TANK, 2, 1),
+        ],
+        open(8, 4),
+    );
+    assert!(b.inventory_mission(1).is_some());
+    assert!(b.status_infest(0, 1, ParasiteBite::default()));
+    assert!(b.inventory_mission(1).is_none());
+    assert!(b.recruit_mission(1, false).is_none());
+    assert_eq!(b.script_recruit_center(&[1]), None);
+    assert_eq!(b.script_team_center(&[1, 3]), b.script_team_center(&[3]));
+}
