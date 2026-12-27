@@ -1288,7 +1288,7 @@ impl Decor {
 
 /// Only omit a sprite when the final mask covers its entire rectangle.
 /// Feathered edges count as visible. Empty row data means fog is disabled.
-fn shrouded(rows: &[(u16, u16)], x: i32, y: i32, w: i32, h: i32) -> bool {
+pub(crate) fn shrouded(rows: &[(u16, u16)], x: i32, y: i32, w: i32, h: i32) -> bool {
     if rows.is_empty() || x + w > VIEW_W {
         return false;
     }

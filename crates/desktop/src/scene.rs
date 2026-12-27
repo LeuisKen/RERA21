@@ -212,6 +212,8 @@ pub(crate) struct Scene<'a> {
     pub cam: (i32, i32),
     pub poses: &'a [Pose],
     pub drawn: DrawnFeet<'a>,
+    /// Structures under the shroud. [`draw`] fills them in.
+    pub shrouded: &'a [(Pose, UnitDto)],
 }
 
 impl<'a> Scene<'a> {
@@ -308,6 +310,11 @@ pub(crate) fn draw(
             );
         }
     }
+    let shrouded = shrouded_structures(view, art, fog.visible_rows());
+    let scene = &Scene {
+        shrouded: &shrouded,
+        ..*scene
+    };
     let markers = draw_units(c, lib, art, fog, scene, view, &mut decks);
     // Alpha sprites composite after the objects that receive their light.
     decor.draw_alpha_layer(c, view);
@@ -415,6 +422,7 @@ const AIR_LAYER: u32 = 2 * 104;
 fn visible_order<'a>(
     poses: &'a [Pose],
     units: &'a [UnitDto],
+    shrouded: &'a [(Pose, UnitDto)],
     art: &Art,
     on_deck: impl Fn(&UnitDto) -> bool,
 ) -> (Vec<(&'a Pose, &'a UnitDto)>, usize) {
@@ -436,6 +444,7 @@ fn visible_order<'a>(
             }
         }
     }
+    order.extend(shrouded.iter().map(|(pose, unit)| (pose, unit)));
     // Deck and aircraft pivots are lifted on screen. Sort within each surface,
     // keeping the deck between a vehicle below and one crossing above it.
     order.sort_by_key(|(pose, unit)| depth_key(pose, unit.sortie));
@@ -450,6 +459,25 @@ fn visible_order<'a>(
     });
     order.extend(above);
     (order, first_above)
+}
+
+/// Structures whose cells are all unexplored. The shroud painted later covers
+/// the cells, but the body and the shadow can reach explored ground. Leave out
+/// those whose whole surroundings are covered.
+fn shrouded_structures(view: &View<'_>, art: &Art, rows: &[(u16, u16)]) -> Vec<(Pose, UnitDto)> {
+    let at = |x, y| view.on_canvas(view.land.world(x, y));
+    let near = |type_id: &str, x, y| {
+        let (fw, fh, height) = art.building_shape(type_id);
+        let (x, y) = at(x, y);
+        let pad = building_view_pad(fw, fh, height);
+        near_view_with_pad(x, y, pad)
+            && !crate::decor::shrouded(rows, x - pad, y - pad, 2 * pad, 2 * pad)
+    };
+    let units = view.session.map(|s| s.shrouded_structures(near));
+    let units = units.unwrap_or_default().into_iter();
+    units
+        .map(|unit| (Pose::of_structure(unit.id, at(unit.x, unit.y)), unit))
+        .collect()
 }
 
 /// Preserve input and control-group order. The usual sorted selection is borrowed.
@@ -529,6 +557,7 @@ fn draw_units<'a>(
         input,
         poses,
         drawn,
+        shrouded,
         ..
     } = scene;
     let View {
@@ -539,9 +568,11 @@ fn draw_units<'a>(
         light,
     } = *view;
     let units = Snapshot::from(scene.state).map_or(&[][..], |snap| snap.units);
-    let (order, first_above) = visible_order(poses, units, art, |unit| {
+    let (order, first_above) = visible_order(poses, units, shrouded, art, |unit| {
         !decks.is_empty() && session.is_some_and(|s| s.deck_elevation(unit.id, unit.x, unit.y) != 0)
     });
+    // The pointer and the status marks above the shroud ignore these.
+    let is_shrouded = |id| shrouded.iter().any(|(_, hidden)| hidden.id == id);
 
     // Pass 0: BibShape under every body — infantry / vehicles always above pads.
     // Not used for hover, selection, HP pips, or hit tests. Delivery keeps pads.
@@ -573,7 +604,7 @@ fn draw_units<'a>(
                 255,
             );
         }
-        if let Some(session) = session {
+        if let Some(session) = session.filter(|_| !is_shrouded(unit.id)) {
             door::plan_factory_door(
                 lib,
                 art,
@@ -825,6 +856,13 @@ fn draw_units<'a>(
             };
             let uniform = infantry_uniform(session, unit);
             if let Some((img, ox, oy)) = unit_sprite(lib, art, view, poses, unit, pose, uniform) {
+                let (left, top) = (pose.x + ox, pose.y + oy);
+                let (w, h) = (img.w as i32, img.h as i32);
+                if is_shrouded(unit.id)
+                    && crate::decor::shrouded(fog.visible_rows(), left, top, w, h)
+                {
+                    continue;
+                }
                 let mut shade = false;
                 let on_ground = index < first_above && unit.kind != KIND_BASE;
                 // The pose of a hovercraft or an aircraft includes its height.
@@ -860,21 +898,23 @@ fn draw_units<'a>(
                         ground_depth_lift(unit.kind, lift)
                     });
                 }
-                // A ground sprite may extend far outside its selectable cells.
-                // Flying objects also have a body above the surface, which
-                // the pointer finds behind a structure as well.
-                if unit.air_height != 0 {
-                    hover.body(index, pose, unit, (img, ox, oy));
-                }
-                if hover.point.is_some() {
-                    let anchor = if unit.air_height == 0
-                        && matches!(unit.kind, KIND_VEHICLE | KIND_INFANTRY)
-                    {
-                        drawn.anchor(pose, cam)
-                    } else {
-                        (pose.x, pose.y)
-                    };
-                    hover.ground_from(index, order, size, anchor);
+                if !is_shrouded(unit.id) {
+                    // A ground sprite may extend far outside its selectable cells.
+                    // Flying objects also have a body above the surface, which
+                    // the pointer finds behind a structure as well.
+                    if unit.air_height != 0 {
+                        hover.body(index, pose, unit, (img, ox, oy));
+                    }
+                    if hover.point.is_some() {
+                        let anchor = if unit.air_height == 0
+                            && matches!(unit.kind, KIND_VEHICLE | KIND_INFANTRY)
+                        {
+                            drawn.anchor(pose, cam)
+                        } else {
+                            (pose.x, pose.y)
+                        };
+                        hover.ground_from(index, order, size, anchor);
+                    }
                 }
                 let img = visible.as_ref();
                 // Sprite already embeds soft shadow + real shape for SHP/VXL.
@@ -935,7 +975,7 @@ fn draw_units<'a>(
             && unit_buildup(session, unit).is_none()
         {
             art.paint_damage_fires(c, lib, unit, game, (pose.x, pose.y));
-            if game.repairing_structure(unit.id) {
+            if game.repairing_structure(unit.id) && !is_shrouded(unit.id) {
                 // The marker belongs to the north corner of the anchor cell.
                 markers.status.push(StatusMark::Wrench {
                     center: (pose.x, pose.y - crate::art::BUILDING_TOP_DY),

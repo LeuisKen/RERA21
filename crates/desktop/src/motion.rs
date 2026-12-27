@@ -96,6 +96,23 @@ pub struct Pose {
 }
 
 impl Pose {
+    /// A structure stands still, so its pose needs no motion history.
+    pub(crate) fn of_structure(id: u32, (x, y): (i32, i32)) -> Self {
+        Self {
+            id,
+            x,
+            y,
+            facing: 0,
+            frame: 0,
+            flash_q8: 0,
+            cell_offset: (0, 0),
+            surface: None,
+            shadow_drop: 0,
+            idle_ticks: 0,
+            occupied: false,
+        }
+    }
+
     /// Round absolute height once for the hull and once for its contact shadow.
     fn apply_hover(&mut self, floor: i32, clearance: u32) {
         let z = f64::from(floor);

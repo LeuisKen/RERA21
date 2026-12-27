@@ -8679,6 +8679,41 @@ fn prism_head_age_survives_hidden_visits_without_revealing_the_tower() {
 }
 
 #[test]
+fn shrouded_structures_list_only_what_the_snapshot_leaves_out() {
+    let unit = |id, kind, x| Unit {
+        id,
+        side: 1,
+        kind,
+        x,
+        y: 4,
+        hp: 100,
+    };
+    let mut session = BattleSession::new();
+    session.battle = Some(Battle::new(
+        8,
+        6,
+        vec![unit(1, KIND_BASE, 1), unit(2, KIND_BASE, 4), unit(3, 1, 6)],
+        vec![false; 48],
+    ));
+    for id in 1..=3 {
+        let meta = session.unit_meta.entry(id).or_default();
+        meta.type_id = Some("TOWER".into());
+    }
+    let ids = |session: &BattleSession, x: i32| {
+        let near = |kind: &str, cx: i32, _: i32| kind == "TOWER" && cx >= x;
+        let units = session.shrouded_structures(near);
+        units.iter().map(|u| u.id).collect::<Vec<_>>()
+    };
+    // Without a shroud nothing is missing.
+    assert!(ids(&session, 0).is_empty());
+    session.vision = Some(vision_revealing(&[(7, 0)]));
+    assert_eq!(ids(&session, 0), [1, 2]);
+    assert_eq!(ids(&session, 2), [2]);
+    session.vision = Some(vision_revealing(&[(1, 4)]));
+    assert_eq!(ids(&session, 0), [2]);
+}
+
+#[test]
 fn selected_structure_uses_live_producer_and_grid_rules() {
     let mut session = BattleSession::new();
     let mut body = start_body();
@@ -8921,6 +8956,8 @@ fn buildup_and_structure_size_respect_visibility() {
         Some((0, 54)),
         "sim retains fog enemy buildup"
     );
+    // It is missing in the list of structures to draw while it goes up.
+    assert!(session.shrouded_structures(|_, _, _| true).is_empty());
     assert_eq!(session.structure_size(2), None);
     assert_eq!(session.buildup(2), None);
     assert_eq!(session.building_operational(2, false), None);

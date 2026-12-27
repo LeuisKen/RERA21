@@ -2005,6 +2005,29 @@ impl BattleSession {
         unit_visible_at(&units[i], i, self.vision.as_ref(), battle).then_some(battle)
     }
 
+    /// Structures that the snapshot leaves out because none of their cells is
+    /// explored. For drawing only, never for the pointer. `near` takes the type
+    /// and the cell, and keeps structures away from the view out of the copy.
+    /// Construction and the state of a weapon stay undisclosed, so a structure
+    /// that is still going up is missing.
+    pub fn shrouded_structures(&self, near: impl Fn(&str, i32, i32) -> bool) -> Vec<UnitDto> {
+        let (Some(battle), Some(vision)) = (self.battle.as_ref(), self.vision.as_ref()) else {
+            return Vec::new();
+        };
+        let units = battle.units().iter().enumerate();
+        units
+            .filter(|&(_, unit)| unit.kind == KIND_BASE && unit.hp > 0)
+            .filter_map(|(index, unit)| {
+                let meta = self.unit_meta.get(&unit.id)?;
+                (near(meta.type_id.as_deref()?, unit.x, unit.y)
+                    && !unit_visible_at(unit, index, Some(vision), battle)
+                    && battle.body_visible_at(SIDE_PLAYER, index)
+                    && battle.buildup(unit.id).is_none())
+                .then(|| unit_dto(unit, Some(meta), false, 0, 0, 0, 0))
+            })
+            .collect()
+    }
+
     pub fn locomotion_active(&self, id: u32) -> bool {
         self.visible_body(id)
             .is_some_and(|battle| battle.locomotion_active(id))
@@ -5136,6 +5159,7 @@ impl BattleSession {
         // Validate the full request first. A rejected recipient must not lose
         // its script, boarding reservation, or current order to a mixed move.
         ids.retain(|&id| !battle.infantry_holds_ground(id));
+        let ids = battle.units_with_a_way(&ids, (x, y));
         if ids.is_empty() {
             return self.snapshot_shots(Vec::new(), Vec::new());
         }

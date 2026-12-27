@@ -458,6 +458,7 @@ impl Battle {
 
     /// Explicit diplomatic changes affect the two named houses only.
     pub fn set_house_alliance(&mut self, a: u32, b: u32, form: bool) {
+        self.flow.invalidate();
         for edge in [(a, b), (b, a)] {
             if form {
                 self.diplomacy.house_links.insert(edge);
@@ -475,6 +476,9 @@ impl Battle {
                 self.cancel_capture(&[id]);
             }
             self.agents[i].house = owner;
+            if self.units[i].kind == KIND_BASE {
+                self.flow.invalidate();
+            }
         } else {
             self.assign_cargo_house(id, slot);
         }
@@ -808,6 +812,7 @@ impl Battle {
     /// MakeAlly also clears `from→to` anger; MakeEnemy sets anger and breaks the pair.
     /// Named campaign participants use their own declarations instead.
     pub fn set_campaign_alliance(&mut self, from: u8, to: u8, form: bool) -> bool {
+        self.flow.invalidate();
         if form {
             self.diplomacy.set_anger(from, None);
             self.diplomacy.set_campaign_ally(from, to, true)

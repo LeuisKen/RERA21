@@ -33,6 +33,14 @@ pub(super) enum Maneuver {
     Hold,
     /// Temporary repositioning under Guard. No player line or change of mission.
     GuardMove,
+    /// Destroying a structure that closes the way to this cell. The move, or
+    /// the attack-move, goes on afterwards.
+    Breach {
+        target: u32,
+        x: i32,
+        y: i32,
+        advance: bool,
+    },
     /// Contact weapon walking to a building. A fresh attack may fire from
     /// rest without first receiving a destination.
     ChargeApproach {
@@ -738,6 +746,12 @@ impl Battle {
                     }
                 }
                 Maneuver::Advance { x, y } => self.update_advance(ui, x, y),
+                Maneuver::Breach {
+                    target,
+                    x,
+                    y,
+                    advance,
+                } => self.update_breach(ui, target, (x, y), advance),
                 Maneuver::Hold => self.update_hold(ui),
             }
         }
@@ -823,6 +837,7 @@ impl Battle {
                         y: dest_y,
                     };
                     self.agents[ui].retaliate = false;
+                    self.renew_way(ui);
                 }
             }
             Order::Move { .. } | Order::Idle => {
@@ -837,6 +852,7 @@ impl Battle {
                         y: dest_y,
                     };
                     self.agents[ui].retaliate = false;
+                    self.renew_way(ui);
                 }
             }
             Order::Attack { .. }

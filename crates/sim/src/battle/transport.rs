@@ -1346,7 +1346,7 @@ impl Battle {
         })
     }
 
-    fn transport_pending_passenger(&self, id: u32) -> bool {
+    pub(super) fn transport_pending_passenger(&self, id: u32) -> bool {
         self.transport.pending.iter().any(|p| p.passenger_id == id)
     }
 

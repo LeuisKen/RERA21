@@ -121,6 +121,14 @@ impl Battle {
                 .is_some_and(|i| self.units[i].kind == KIND_TANK)
     }
 
+    /// Whether some vehicle can drive over a part of the foundation.
+    pub(in crate::battle) fn has_driveway(&self, ti: usize) -> bool {
+        self.abilities
+            .rows
+            .get(ti)
+            .is_some_and(|row| row.dock.impassable_rows.is_some())
+    }
+
     pub(super) fn service_owner(&self, ti: usize, side: u8) -> bool {
         let owner = self.units[ti].side;
         owner == side || self.allied(owner, side)

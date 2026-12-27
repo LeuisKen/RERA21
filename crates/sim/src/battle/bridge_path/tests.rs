@@ -69,7 +69,8 @@ fn mixed_formation_keeps_a_skipped_deck_for_a_compatible_vehicle() {
     b.terrain_grid_mut().unwrap().set_land_speeds(speeds);
     assert!(b.configure_speed_class(1, Some(SpeedClass::Wheel)));
     assert!(b.configure_speed_class(2, Some(SpeedClass::Track)));
-    b.move_to(&[2, 1], 1, 0);
+    b.order_ids = vec![1, 2];
+    b.assign_move_destinations(1, 0);
     assert_eq!(b.dests, [(0, 0), (1, 0)]);
 }
 
@@ -188,8 +189,10 @@ fn simultaneous_orders_cross_above_a_ship_without_overwriting_it() {
     assert!(b.set_mobility(2, MOBILITY_WATER));
     assert!(b.configure_motion(1, 100));
     assert!(b.configure_motion(2, 100));
+    // An order to the bridge means its road, so only the tank accepts it.
     b.move_to(&[2, 1], 1, 0);
-    assert_eq!(b.dests, [(1, 0), (1, 0)]);
+    assert_eq!(b.dests, [(1, 0)]);
+    b.agents[1].order = crate::battle::Order::Move { x: 1, y: 0 };
     for _ in 0..32 {
         b.tick();
         if b.units.iter().all(|u| u.x == 1) {
