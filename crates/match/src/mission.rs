@@ -392,6 +392,7 @@ struct TriggerAction {
     params: [String; 7],
 }
 
+#[derive(Clone)]
 struct TriggerInst {
     disabled: bool,
     finished: bool,
@@ -675,7 +676,8 @@ impl Mission {
             }
         }
 
-        let world = world::WorldEvents::new(sections, &by_id);
+        let mut world = world::WorldEvents::new(sections, &by_id);
+        world.index_team_tags(&triggers);
 
         let mut recruits = recruit::Recruiter::new(sections);
         recruits.set_ai_difficulty(recruit::AiDifficulty::from_mask_label(difficulty));
@@ -1084,6 +1086,9 @@ impl Mission {
         if !self.bases_captured {
             self.capture_initial_bases(battle, &resolve);
         }
+        self.recycle_team_tags();
+        self.bind_team_tags(battle);
+        self.note_team_losses(battle);
         self.recruits.observe(battle, &resolve);
         self.world.observe(battle, resolve, &self.owner_by_unit);
         // Host path: bridge collapse pulses before conditions / immediate enters.
@@ -1160,15 +1165,16 @@ impl Mission {
 
     /// A scripted reveal can raise object discovery inside the current
     /// logic step. Do not run the mission clock or unrelated triggers again.
-    pub(crate) fn discover_revealed(
+    pub(crate) fn discover_revealed(&mut self, visible: impl Fn(i32, i32) -> bool) -> bool {
+        self.world.discover_objects(false, |_, x, y| visible(x, y))
+    }
+
+    pub(crate) fn deliver_discovery(
         &mut self,
         tick: u32,
-        visible: impl Fn(i32, i32) -> bool,
-        arrivals: &mut Vec<Arrival>,
+        apply: &mut impl FnMut(&mut Self, &mut Vec<Arrival>),
     ) -> bool {
-        if !self.world.discover_objects(false, |_, x, y| visible(x, y)) {
-            return false;
-        }
+        let mut arrivals = Vec::new();
         let mut fired = false;
         for slot in 0..self.run_order.len() {
             let idx = self.run_order[slot];
@@ -1178,7 +1184,7 @@ impl Mission {
                 && self.conditions_met(idx, tick)
                 && self.world.consume(idx, &trigger.events)
             {
-                self.fire_trigger(idx, tick, arrivals);
+                self.fire_trigger(idx, tick, &mut arrivals, apply);
                 fired = true;
             }
         }
@@ -1240,6 +1246,7 @@ impl Mission {
             &self.house_pop_index,
             &self.recruit_under_scratch,
         );
+        self.bind_team_tags(battle);
         let tick = battle.tick_count();
         let Mission {
             scripted,
@@ -1263,6 +1270,7 @@ impl Mission {
             // One-pass superweapon gate sync (no per-side owner rescans).
             scripted.sync_support_gates_from_owners(support, battle, owner_by_unit);
         }
+        let first_event = battle.campaign_events().len();
         scripted.tick_with_targets(
             battle,
             locals,
@@ -1281,6 +1289,8 @@ impl Mission {
                 support,
             },
         );
+        // A scripted change of house does not remove the team member.
+        world.note_transfers(battle, first_event);
         // BeginProduction (29) → House AI production latch via numeric pop slot.
         // Rust 2024: no explicit ref patterns inside implicitly-borrowing matches.
         for slot in scripted.take_production_houses() {
@@ -1387,6 +1397,10 @@ impl Mission {
     /// Unregistered side-0 units default to `Basic.Player`. Other sides are
     /// ignored unless `register_owner` named their House — never guessed.
     pub fn observe_population(&mut self, units: &[Unit], credits: u32) {
+        self.observe_population_iter(units.iter(), credits);
+    }
+
+    fn observe_population_iter<'a>(&mut self, units: impl Iterator<Item = &'a Unit>, credits: u32) {
         self.player_credits = credits;
         for pop in &mut self.house_pops {
             pop.units = 0;
@@ -1443,8 +1457,14 @@ impl Mission {
             return;
         }
         for tid in live {
-            let key = normalize(tid);
-            if let Some(obs) = self.tech_types.get_mut(&key) {
+            let key;
+            let tid = if tid.as_bytes().iter().any(u8::is_ascii_lowercase) {
+                key = normalize(tid);
+                &key
+            } else {
+                tid.trim()
+            };
+            if let Some(obs) = self.tech_types.get_mut(tid) {
                 obs.count = obs.count.saturating_add(1);
             }
         }
@@ -1510,6 +1530,16 @@ impl Mission {
     }
 
     pub fn advance(&mut self, tick: u32) -> Vec<Arrival> {
+        self.advance_with(tick, &mut |_, _| {})
+    }
+
+    /// The live host commits actions in their authored order. A later trigger
+    /// must see only successful changes, including those in forced chains.
+    pub(crate) fn advance_with(
+        &mut self,
+        tick: u32,
+        apply: &mut impl FnMut(&mut Self, &mut Vec<Arrival>),
+    ) -> Vec<Arrival> {
         if self.last_tick.is_some_and(|last| tick < last) {
             return Vec::new();
         }
@@ -1523,7 +1553,10 @@ impl Mission {
 
         // EnterObject-only triggers fire immediately after observe (capture path:
         // Enter → actions → OwnerChanged) before the ordinary candidate walk.
-        let mut arrivals = self.deliver_immediate_entries(tick);
+        if !self.effects.is_empty() {
+            apply(self, &mut Vec::new());
+        }
+        let mut arrivals = self.deliver_immediate_entries(tick, apply);
 
         // Evaluate each slot once, against the state left by previous actions.
         // Enabling a later slot can satisfy a zero delay immediately. An earlier
@@ -1537,7 +1570,7 @@ impl Mission {
             if !self.world.consume(idx, &self.triggers[idx].events) {
                 continue;
             }
-            self.fire_trigger(idx, tick, &mut arrivals);
+            self.fire_trigger(idx, tick, &mut arrivals, apply);
         }
 
         // Every trigger has had its look at the expired countdown.
@@ -1549,7 +1582,13 @@ impl Mission {
         arrivals
     }
 
-    fn fire_trigger(&mut self, idx: usize, tick: u32, arrivals: &mut Vec<Arrival>) {
+    fn fire_trigger(
+        &mut self,
+        idx: usize,
+        tick: u32,
+        arrivals: &mut Vec<Arrival>,
+        apply: &mut impl FnMut(&mut Self, &mut Vec<Arrival>),
+    ) {
         if idx >= self.triggers.len() {
             return;
         }
@@ -1570,7 +1609,7 @@ impl Mission {
         self.triggers[idx].last_executed_tick = Some(tick);
         // Attached-trigger chains may inherit the parent's tag repeat mode.
         let repeat = self.world.repeat(idx).unwrap_or(self.triggers[idx].repeat);
-        self.run_trigger_actions(idx, tick, arrivals);
+        self.run_trigger_actions(idx, tick, arrivals, apply);
 
         match repeat {
             RepeatMode::Repeat => {
@@ -1594,7 +1633,13 @@ impl Mission {
 
     /// Execute nested force actions depth first. The same-tick latch bounds
     /// this walk by the authored triggers, including self and mutual cycles.
-    fn run_trigger_actions(&mut self, root: usize, tick: u32, arrivals: &mut Vec<Arrival>) {
+    fn run_trigger_actions(
+        &mut self,
+        root: usize,
+        tick: u32,
+        arrivals: &mut Vec<Arrival>,
+        apply: &mut impl FnMut(&mut Self, &mut Vec<Arrival>),
+    ) {
         let mut parents = Vec::new();
         let mut idx = root;
         let mut actions = mem::take(&mut self.triggers[idx].actions);
@@ -1611,6 +1656,9 @@ impl Mission {
             next += 1;
             if action.kind != 22 {
                 self.run_action(idx, action, tick, arrivals);
+                if !self.effects.is_empty() || !arrivals.is_empty() {
+                    apply(self, arrivals);
+                }
                 continue;
             }
             // ForceTrigger bypasses normal conditions and the disabled flag,

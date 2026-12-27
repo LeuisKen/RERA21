@@ -1384,9 +1384,19 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
     // A spin stage replaces both live weapon slots. Keep the building's
     // sockets and tracking requirements when the rate of fire changes.
     if let (Some(spin), Some(ground), Some(air)) = (&mut spin, &primary, &secondary) {
-        for (_, first, second) in spin.stages.iter_mut().chain(&mut spin.elite) {
-            first.ballistics.mount = ground.ballistics.mount;
-            second.ballistics.mount = air.ballistics.mount;
+        for (elite, stages) in [(false, &mut spin.stages), (true, &mut spin.elite)] {
+            let mut sockets = [ground.ballistics.mount, air.ballistics.mount];
+            if elite {
+                for (i, socket) in sockets.iter_mut().enumerate() {
+                    if let Some(flh) = weapons::elite_flh(lookup, section, i != 0) {
+                        socket.flh = flh;
+                    }
+                }
+            }
+            for (_, first, second) in stages {
+                first.ballistics.mount = sockets[0];
+                second.ballistics.mount = sockets[1];
+            }
         }
     }
     // Wing slots follow pre-strip weapon_pair occupancy (carriers are not Spawned).

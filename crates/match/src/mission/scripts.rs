@@ -167,6 +167,8 @@ struct TeamScriptRef {
     idx: u32,
     /// Index into `scripts` catalog; absent / empty → group 0.
     script: Option<usize>,
+    tag: Option<String>,
+    on_trans_only: bool,
     capture_decision: u8,
     group: i32,
     priority: i32,
@@ -315,6 +317,9 @@ pub(super) struct Teams {
     teams: HashMap<String, TeamScriptRef>,
     /// TeamTypes list order for ChangeTeam (18) operands — not HashMap walk order.
     team_order: Vec<String>,
+    /// Group, unit and TeamType index, in membership order. The script may
+    /// finish or the unit may be detached before the next world observation.
+    pending_tags: Vec<(u32, u32, u32)>,
     /// Live non-done group counts by dense TeamType index (capacity reused).
     active_by_team: Vec<u32>,
     waypoints: HashMap<u32, (i32, i32)>,
@@ -410,13 +415,27 @@ impl Teams {
     pub(super) fn new(sections: &super::Sections) -> Self {
         let index = SectionIndex::new(sections);
         let waypoints = super::waypoint_cells(index.get("Waypoints"));
-        let (scripts, script_ids) = read_scripts(&index);
-        let (teams, team_order) = read_team_scripts(&index, &script_ids);
+        let (mut scripts, script_ids) = read_scripts(&index);
+        let (mut teams, team_order) = read_team_scripts(&index, &script_ids);
+        // A team may carry a tag without any executable orders. Give its
+        // members a group identity until the normal empty-script exit.
+        let empty = scripts.len();
+        for spec in teams.values_mut() {
+            if spec.tag.is_some() && spec.script.is_none() {
+                spec.script = Some(empty);
+                if scripts.len() == empty {
+                    scripts.push(ScriptDef {
+                        actions: Vec::new(),
+                    });
+                }
+            }
+        }
         let active_by_team = vec![0u32; team_order.len()];
         Self {
             scripts,
             teams,
             team_order,
+            pending_tags: Vec::new(),
             active_by_team,
             waypoints,
             stray: 2 * 256,
@@ -488,7 +507,7 @@ impl Teams {
         if self
             .scripts
             .get(script)
-            .is_none_or(|s| s.actions.is_empty())
+            .is_none_or(|s| s.actions.is_empty() && team.tag.is_none())
         {
             return 0;
         }
@@ -847,6 +866,26 @@ impl Teams {
         self.scratch_ids = ids;
     }
 
+    pub(super) fn drain_tags(&mut self, mut bind: impl FnMut(u32, u32, &str, bool)) {
+        for (group, id, index) in self.pending_tags.drain(..) {
+            let team = &self.teams[&self.team_order[index as usize]];
+            if let Some(tag) = team.tag.as_deref() {
+                bind(group, id, tag, team.on_trans_only);
+            }
+        }
+    }
+
+    // Cargo receives its tag when the object is created. It does not join
+    // the ground roster until a successful, unclaimed touchdown.
+    pub(super) fn tag_air_member(&mut self, group: u32, team: &str, id: u32) {
+        if group != 0
+            && let Some(spec) = self.teams.get(team)
+            && spec.tag.is_some()
+        {
+            self.pending_tags.push((group, id, spec.idx));
+        }
+    }
+
     pub(super) fn attach(&mut self, group: u32, id: u32) {
         if group == 0 {
             return;
@@ -857,9 +896,10 @@ impl Teams {
         if g.done {
             return;
         }
-        if let Some(spec) = self.teams.get(&g.team) {
+        let tag_idx = self.teams.get(&g.team).and_then(|spec| {
             spec.assign(&mut self.recruitment, id);
-        }
+            spec.tag.as_ref().map(|_| spec.idx)
+        });
         if let Some(prev) = self.unit_group.insert(id, group) {
             if prev == group {
                 return;
@@ -868,6 +908,9 @@ impl Teams {
                 old.members.retain(|&m| m != id);
                 old.deploy_retry.retain(|&m| m != id);
             }
+        }
+        if let Some(idx) = tag_idx {
+            self.pending_tags.push((group, id, idx));
         }
         if let Some(g) = self.groups.get_mut(&group)
             && !g.members.contains(&id)
@@ -1644,6 +1687,16 @@ impl Teams {
             }
             return false;
         };
+
+        // Attack by category makes a single acquisition attempt on entry.
+        // The flight's carrier is outside the roster. With no deployed
+        // attackers the line completes empty, even if a target appears later.
+        if in_transit && !has_members && action.kind == ACT_ATTACK {
+            if let Some(g) = self.groups.get_mut(&group_id) {
+                g.phase = Phase::JumpPending { index: index + 1 };
+            }
+            return false;
+        }
 
         // Team clocks and script control flow do not require an on-map
         // member. Never issue ground orders to passengers still in transit.
@@ -2698,7 +2751,7 @@ impl Teams {
         if self
             .scripts
             .get(script)
-            .is_none_or(|s| s.actions.is_empty())
+            .is_none_or(|s| s.actions.is_empty() && team_ref.tag.is_none())
         {
             if let Some(g) = self.groups.get_mut(&group_id) {
                 g.phase = Phase::LineHold;
@@ -2769,6 +2822,9 @@ impl Teams {
         for &uid in &members {
             self.unit_group.insert(uid, new_id);
             team_ref.assign(&mut self.recruitment, uid);
+            if team_ref.tag.is_some() {
+                self.pending_tags.push((new_id, uid, team_ref.idx));
+            }
         }
         let team_idx = team_ref.idx;
         self.groups.insert(
@@ -3207,6 +3263,10 @@ fn read_team_scripts(
                 idx,
                 script,
                 full,
+                tag: field("Tag")
+                    .map(normalize)
+                    .filter(|key| !key.is_empty() && !is_none(key)),
+                on_trans_only: field("OnTransOnly").is_some_and(parse_bool_flag),
                 capture_decision,
                 group,
                 priority,

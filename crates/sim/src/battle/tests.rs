@@ -2113,8 +2113,13 @@ fn minimum_range_blocks_too_close_equal_ok_manual_and_auto() {
     let near = b.index_of(2).unwrap();
     let far = b.index_of(3).unwrap();
     assert!(!b.in_attack_range(ai, near, 1));
+    // A cell-search hint must never override the physical weapon distance.
+    assert!(!b.in_attack_range(ai, near, 3));
+    b.units[near].x = 2;
     assert!(!b.in_attack_range(ai, near, 2));
+    b.units[near].x = 3;
     assert!(b.in_attack_range(ai, near, 3), "equal to minimum may fire");
+    b.units[near].x = 1;
     assert!(b.in_attack_range(ai, far, 4));
 
     // Manual attack on too-close target: no shot, no approach.
@@ -2266,8 +2271,9 @@ fn secondary_ballistics_minimum_applies_when_selected() {
     let ai = b.index_of(1).unwrap();
     let ti = b.index_of(2).unwrap();
     assert!(!b.in_attack_range(ai, ti, 1));
-    assert!(b.in_attack_range(ai, ti, 3));
+    assert!(!b.in_attack_range(ai, ti, 3));
     b.units[ti].x = 3;
+    assert!(b.in_attack_range(ai, ti, 3));
     b.attack(&[1], 2);
     b.tick();
     assert_eq!(b.shots().len(), 1);

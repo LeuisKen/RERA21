@@ -72,9 +72,7 @@ impl Battle {
             leg.station_heading()
                 .unwrap_or_else(|| JetHeading::new(DriveTurn::heading(body.yaw32)))
         } else {
-            // A fresh flight begins facing east independently of the
-            // soldier's pose on the ground.
-            JetHeading::new(16_384)
+            JetHeading::takeoff()
         };
         let Some(spot) = self.hover_spot(x, y) else {
             return false;
@@ -102,9 +100,27 @@ impl Battle {
 
     /// Sustained hover uses the same flight path to approach a weapon target
     /// and to move. The combat order stays live when the craft reaches range.
-    fn rotor_goal(&self, ui: usize, profile: JumpjetProfile) -> Option<(i32, i32)> {
-        match self.agents[ui].order {
+    pub(super) fn rotor_goal(&self, ui: usize, profile: JumpjetProfile) -> Option<(i32, i32)> {
+        let a = &self.agents[ui];
+        match a.order {
             Order::Move { x, y } => Some((x, y)),
+            order
+                if super::has_attack_order(order)
+                    && self.units[ui].kind != KIND_INFANTRY
+                    && a.motion.guard_station.is_some() =>
+            {
+                // The world destination stays fixed as the craft crosses
+                // the boundary into its reserved hover cell.
+                if let Some(turn) = a.motion.jet_leg.turn {
+                    return Some(turn.destination);
+                }
+                let station = a.motion.guard_station?;
+                let unit = self.units[ui];
+                Some((
+                    unit.x + i32::from(station.dx),
+                    unit.y + i32::from(station.dy),
+                ))
+            }
             Order::Attack { target } if profile.balloon_hover => {
                 let ti = self.index_of(target)?;
                 let (a, t) = (self.units[ui], self.units[ti]);
@@ -158,6 +174,7 @@ impl Battle {
         }
         if a.motion.jet_leg.turn.is_some() {
             if matches!(a.order, Order::Move { .. })
+                || (super::has_attack_order(a.order) && a.motion.guard_station.is_some())
                 || (profile.balloon_hover && matches!(a.order, Order::Idle | Order::Attack { .. }))
             {
                 return true;
@@ -183,8 +200,10 @@ impl Battle {
         let offset = self.jumpjet_samples(ui).map_or((0, 0), |s| s[0]);
         // At lift-off the controller owns an eastward bearing independent
         // of the parked hull. Retargeting in flight retains the live heading.
-        let heading = if profile.balloon_hover && a.motion.air_height == 0 {
-            JetHeading::new(DriveTurn::heading(270 * 32))
+        let heading = if (profile.balloon_hover || a.motion.guard_station.is_some())
+            && a.motion.air_height == 0
+        {
+            JetHeading::takeoff()
         } else {
             JetHeading::new(DriveTurn::heading(body.yaw32))
         };
@@ -403,6 +422,7 @@ impl Battle {
                 self.agents[ui].motion.jet_leg.turn = None;
             } else {
                 self.agents[ui].motion.jet_leg = FlightLeg::default();
+                self.agents[ui].motion.guard_station = None;
             }
             if moving {
                 // Revalidate from the settled subcell. A lost attack has no

@@ -23,9 +23,11 @@ impl Battle {
         let (slot, weapon) = self.tracked_weapon(ai, ti)?;
         let gun = self.agents[ai].ballistics[usize::from(slot)];
         if !gun.subject_to_cliffs
-            || !self
-                .vehicle_reach(ai, ti)
-                .allows(weapon.range_256, gun.minimum_256, gun.style == 1)
+            || !self.weapon_reach(ai, ti, gun.cell_rangefinding).allows_gun(
+                weapon.range_256,
+                &gun,
+                &self.elevation,
+            )
             || self.has_clear_shot(ai, ti, gun)
         {
             return None;
@@ -52,10 +54,10 @@ impl Battle {
             let upper = deck && cell.has_bridge();
             let origin = [x * 256, y * 256, cell.surface_z(upper, 0, 0)];
             if !self.cell_playable(x, y)
-                || !self.vehicle_reach_from(ai, ti, origin).allows(
+                || !self.vehicle_reach_from(ai, ti, origin).allows_gun(
                     weapon.range_256,
-                    gun.minimum_256,
-                    gun.style == 1,
+                    &gun,
+                    &self.elevation,
                 )
                 || !self.ground_edge_ok(from, to, self.agents[ai].mobility, a.id)
                 || !self.clear_from(x, y, upper, ti, gun)

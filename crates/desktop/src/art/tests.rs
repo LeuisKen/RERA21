@@ -134,12 +134,12 @@ fn art_fire_flh_picks_slot_without_kind_guess() {
         )
         .unwrap(),
     );
-    assert_eq!(art.fire_flh("Optics", 0), Some((48, 0, 184)));
-    assert_eq!(art.fire_flh("DESO", 0), Some((0, 0, 120)));
-    assert_eq!(art.fire_flh("DESO", 1), Some((5, 5, 40)));
+    assert_eq!(art.fire_flh("Optics", 0, false), Some((48, 0, 184)));
+    assert_eq!(art.fire_flh("DESO", 0, false), Some((0, 0, 120)));
+    assert_eq!(art.fire_flh("DESO", 1, false), Some((5, 5, 40)));
     assert_eq!(art.turret_offset_leptons("DESO"), 16);
-    assert_eq!(art.fire_flh("MISSING", 0), None);
-    assert_eq!(art.fire_flh("", 0), None);
+    assert_eq!(art.fire_flh("MISSING", 0, false), None);
+    assert_eq!(art.fire_flh("", 0, false), None);
     assert_eq!(art.turret_offset_leptons("MISSING"), 0);
 }
 

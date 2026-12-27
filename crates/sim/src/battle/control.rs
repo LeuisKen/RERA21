@@ -462,6 +462,11 @@ impl Battle {
                 previous_side: original_side,
             },
         );
+        self.record_campaign_event(super::CampaignEvent::Controlled {
+            target: target_id,
+            controller: owner_id,
+            controller_house: link.controller_house,
+        });
         self.control.links.push(link);
         self.control_changed(link, ti);
     }

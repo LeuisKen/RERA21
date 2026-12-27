@@ -15,6 +15,7 @@ mod passive;
 mod reach;
 pub use candidates::SearchTraits;
 pub(super) use passive::{GroundGuard, PassiveScan};
+pub use reach::ElevationModel;
 
 use alloc::vec::Vec;
 
@@ -185,6 +186,10 @@ impl Battle {
     /// Use the body's location for the walk and keep the index conservative.
     fn guard_cell(&self, i: usize) -> (i32, i32) {
         let u = self.units[i];
+        if u.kind == super::KIND_BASE {
+            let [x, y, _] = self.object_center_256(i);
+            return ((x + 128).div_euclid(256), (y + 128).div_euclid(256));
+        }
         if self.agents[i].move_cooldown == 0 {
             return (u.x, u.y);
         }
@@ -302,13 +307,13 @@ impl Battle {
             if origin.x < 0 || origin.y < 0 || origin.x >= self.width || origin.y >= self.height {
                 return None;
             }
-            let mut bound = radius?.saturating_add(state.walk_margin);
-            if self.is_ground_drive(attacker) {
-                bound = bound
-                    .saturating_add(1)
-                    .saturating_add(state.structure_span.max(1));
-            }
-            let (gx, gy) = area.map_or((origin.x, origin.y), |s| s.post);
+            // Occupancy indexes the anchor, while any weapon may reach
+            // a foundation through its near edge or a moving body's old cell.
+            let bound = radius?
+                .saturating_add(state.walk_margin)
+                .saturating_add(1)
+                .saturating_add(state.structure_span);
+            let (gx, gy) = (ax, ay);
             if !self.in_bounds(gx, gy) {
                 return None;
             }
@@ -610,8 +615,17 @@ impl Battle {
                     // Search both classes. Floor only after combining fractional
                     // cells. The selected slot and actual height decide the hit.
                     let air = self.agents[ui].target_range(max_range, true);
-                    u16::try_from(max_range.max(air).saturating_add(self.bunker_range(ui)) / 256)
-                        .ok()
+                    let ground = if self.agents[ui]
+                        .ballistics
+                        .iter()
+                        .any(|gun| gun.subject_to_elevation)
+                    {
+                        let z = self.surface_position_at(ui).0[2];
+                        max_range.saturating_add(self.elevation.bonus(z, 0, false))
+                    } else {
+                        max_range
+                    };
+                    u16::try_from(ground.max(air).saturating_add(self.bunker_range(ui)) / 256).ok()
                 }
             }
             None => u16::try_from(kind_stats(self.units[ui].kind).range).ok(),

@@ -1137,3 +1137,53 @@ fn rad_color_beam_and_ground_paths_agree_custom_and_illegal() {
         Some(super::DEFAULT_CHRONO_BEAM)
     );
 }
+
+#[test]
+fn promoted_projectiles_keep_each_socket_and_accept_zero_or_custom_offsets() {
+    let weapon = [("Damage", "20"), ("Range", "5"), ("Burst", "2")];
+    for (key, primary, secondary) in [
+        (("Other", "0"), [150, 25, 100], [5, 7, 9]),
+        (("ElitePrimaryFireFLH", "0,0,0"), [0; 3], [5, 7, 9]),
+        (
+            ("EliteSecondaryFireFLH", "10,-3,5"),
+            [150, 25, 100],
+            [10, -3, 5],
+        ),
+        (
+            ("ElitePrimaryFireFLH", "invalid"),
+            [150, 25, 100],
+            [5, 7, 9],
+        ),
+    ] {
+        let rows = sections(&[
+            ("VehicleTypes", &[("0", "Shooter")]),
+            (
+                "Shooter",
+                &[
+                    ("Primary", "Gun"),
+                    ("Secondary", "Gun"),
+                    ("ElitePrimary", "Pair"),
+                    ("PrimaryFireFLH", "150,25,100"),
+                    ("SecondaryFireFLH", "5,7,9"),
+                    ("TurretOffset", "-12"),
+                    key,
+                ],
+            ),
+            ("Gun", &weapon),
+            ("Pair", &weapon),
+        ]);
+        let rules = Rules::new(&rows);
+        let u = rules.get("Shooter").unwrap();
+        let (_, _, a, b) = rules
+            .abilities(u.index)
+            .unwrap()
+            .elite_weapon_pack(u.primary.as_ref(), u.secondary.as_ref())
+            .unwrap();
+        assert_eq!((a.mount.flh, b.mount.flh), (primary, secondary));
+        assert_eq!((a.mount.pivot, b.mount.pivot), (-12, -12));
+        assert_eq!(
+            u.primary.as_ref().unwrap().ballistics.mount.flh,
+            [150, 25, 100]
+        );
+    }
+}

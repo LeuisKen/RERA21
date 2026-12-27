@@ -2,7 +2,7 @@
 //! capture, cloak, and bunker overlays. Flat `Rules` fields stay for existing
 //! callers; new consumers should prefer [`General`].
 
-use rera21_sim::battle::{ChronoRules, RadiationRules, VeteranRate, VeteranRules};
+use rera21_sim::battle::{ChronoRules, ElevationModel, RadiationRules, VeteranRate, VeteranRules};
 
 use super::{
     SectionIndex, clamp_name, parse_bool, parse_i32_floor, parse_list, parse_millipercent,
@@ -120,6 +120,7 @@ pub struct CombatGlobals {
     pub bunker_damage_1000: u16,
     pub bunker_rof_1000: u16,
     pub bunker_range_bonus_cells: i32,
+    pub elevation: ElevationModel,
     pub iron_curtain_frames: u32,
     pub bridge_strength: u16,
     pub force_shield_frames: u32,
@@ -150,6 +151,7 @@ impl Default for CombatGlobals {
             bunker_damage_1000: 1000,
             bunker_rof_1000: 1000,
             bunker_range_bonus_cells: 0,
+            elevation: ElevationModel::default(),
             iron_curtain_frames: 0,
             bridge_strength: 1000,
             force_shield_frames: 0,
@@ -1287,6 +1289,25 @@ fn parse_veteran(lookup: &SectionIndex<'_>) -> VeteranGlobals {
     v
 }
 
+fn parse_elevation(lookup: &SectionIndex<'_>) -> ElevationModel {
+    let increment = lookup
+        .value("ElevationModel", "ElevationIncrement")
+        .and_then(parse_i32_floor)
+        .unwrap_or_default()
+        .max(0) as u32;
+    let per_step = lookup
+        .value("ElevationModel", "ElevationIncrementBonus")
+        .and_then(parse_number)
+        .unwrap_or(1.0);
+    let cap = lookup
+        .value("ElevationModel", "ElevationBonusCap")
+        .and_then(parse_number)
+        .unwrap_or_default();
+    ElevationModel::from_increments(increment, |steps| {
+        (f64::from(steps) * per_step).min(cap).max(0.0) as u32
+    })
+}
+
 fn parse_combat(lookup: &SectionIndex<'_>) -> CombatGlobals {
     let iron_curtain_frames = trunc_u32_clamped(
         lookup
@@ -1370,6 +1391,7 @@ fn parse_combat(lookup: &SectionIndex<'_>) -> CombatGlobals {
             u16::MAX,
         )
         .max(1),
+        elevation: parse_elevation(lookup),
         bunker_range_bonus_cells: parse_i32_floor(
             lookup
                 .value("CombatDamage", "BunkerWeaponRangeBonus")

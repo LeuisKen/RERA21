@@ -56,6 +56,12 @@ impl Mission {
         }
     }
 
+    pub(crate) fn tag_air_member(&mut self, lift: &AirInsertion, group: u32, id: u32) {
+        if self.assignment_live(lift) {
+            self.scripted.tag_air_member(group, &lift.team, id);
+        }
+    }
+
     pub(crate) fn claim_air_member(&mut self, id: u32) {
         self.recruits.claim_air_member(id);
     }
@@ -75,7 +81,9 @@ impl Mission {
         if !self.assignment_live(lift) {
             return 0;
         }
-        self.scripted.start_airlift(&lift.team, side)
+        let group = self.scripted.start_airlift(&lift.team, side);
+        self.world.track_tag_flight(group, true);
+        group
     }
 
     pub(crate) fn land_air_member(
@@ -91,6 +99,7 @@ impl Mission {
     }
 
     pub(crate) fn finish_air_team(&mut self, group: u32) {
+        self.world.track_tag_flight(group, false);
         self.scripted.finish_airlift(group);
     }
 }

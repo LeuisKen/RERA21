@@ -156,7 +156,7 @@ pub enum InstantAim {
 /// `burst` 0/1 = single shot. Longer volleys use the full configured shot count.
 /// `burst_delays[i]` is the cooldown after shot `i+1`. Additional intervals are
 /// bound by [`Battle::configure_burst_tail`]. Zero draws a 3..=5 tick delay from the scenario.
-/// `minimum_256`: Chebyshev×256 below this cannot fire (equal OK). `launch_ticks`: prep before travel;
+/// `minimum_256`: Minimum distance in leptons, inclusive. `launch_ticks`: prep before travel;
 /// when positive, aim like style 1 at the launch-time ground cell.
 /// `acceleration_q8`: missile accel in 1/256 lepton/tick²; 0 = no ramp (immediate speed cap).
 /// `beam`: weapon-slot `IsRadBeam` RGB (independent of `RadLevel`); `None` = no beam tracer.
@@ -178,6 +178,7 @@ pub struct Ballistics {
     /// Image discharge stage for this weapon slot, standing and prone.
     /// Animation strip selection is resolved at bind time.
     pub infantry_discharge: [i16; 2],
+    pub subject_to_elevation: bool,
     pub subject_to_cliffs: bool,
     pub subject_to_walls: bool,
     pub wall: bool,

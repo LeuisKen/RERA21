@@ -3593,35 +3593,18 @@ impl BattleSession {
             // Bridges already seeded → observe_bridges baselines event 31 at first read.
             observe_mission_world(mission, &prepared, rules.as_ref(), &unit_meta);
             mission.observe_types(rules.as_ref(), live_type_ids(prepared.units(), &unit_meta));
-            let arrivals = mission.advance(0);
-            // Observe consumed prior-window events; clear before effects may record new ones.
             prepared.clear_campaign_events();
-            let tech_changed = effects::apply(
-                &mut prepared,
-                rules.as_mut(),
-                &mut unit_meta,
-                &mut next_id,
-                mission,
-                &mut registered_owners,
-                &mut support,
-            );
-            if tech_changed && let Some(rules_ref) = rules.as_ref() {
-                factory.refresh_after_tech_change(&prepared, rules_ref, &unit_meta);
+            effects::ActionPass {
+                battle: &mut prepared,
+                rules: rules.as_mut(),
+                meta: &mut unit_meta,
+                next_id: &mut next_id,
+                registered: &mut registered_owners,
+                support: &mut support,
+                bindings: &mut session_bindings,
+                factory: &mut factory,
             }
-            let mut bare = None;
-            let known = rules
-                .as_ref()
-                .unwrap_or_else(|| &*bare.insert(Rules::default()));
-            spawn_bound_arrivals(
-                &mut LiveBattle::new(&mut prepared, known, &mut unit_meta, &mut next_id),
-                Some(MissionHouses {
-                    mission,
-                    registered: &mut registered_owners,
-                }),
-                &mut support,
-                &mut session_bindings,
-                arrivals,
-            );
+            .advance(mission, &mut effects::Changes::default());
             // After tick-0 reinforcements: resolve pending team/building flashes.
             bind_session_flashes(mission, &prepared, &unit_meta);
             // Arrival-granted pads join ownership after spawn.
@@ -4872,10 +4855,9 @@ impl BattleSession {
                 );
             }
         }
-        let (arrivals, sight) = {
+        {
             let vision = self.vision.as_ref();
             let battle = self.battle.as_mut().expect("checked above");
-            let tick = battle.tick_count();
             let credits = battle.credits();
             let units: &[Unit] = &self.alive_roster;
             let pop_units: &[Unit] = if self.crew_skip.is_empty() {
@@ -4911,18 +4893,16 @@ impl BattleSession {
                 |x, y| vision.is_some_and(|v| v.is_explored(x, y)),
             );
             mission.observe_types(rules, live_type_ids(units, unit_meta));
-            let arrivals = mission.advance(tick);
-            let sight = mission.drain_sight();
-            (arrivals, sight)
-        };
+            // New events emitted by actions belong to the next observe window.
+            battle.clear_campaign_events();
+        }
         self.registered_owners.extend(defaults);
-        // Only the ordinary step consumes the preceding event window.
-        self.battle
-            .as_mut()
-            .expect("checked above")
-            .clear_campaign_events();
+        let mut changes = effects::Changes::default();
+        let (mut pass, mission) = self.mission_pass();
+        pass.advance(mission, &mut changes);
+        let sight = mission.drain_sight();
         self.apply_map_view();
-        self.apply_mission_actions(arrivals);
+        self.finish_mission_actions(changes);
         // After advance + spawn: run team scripts once; stop once the campaign ended.
         if !self.campaign_ended() {
             if let (Some(battle), Some(mission), Some(rules)) = (
@@ -4942,114 +4922,61 @@ impl BattleSession {
         sight
     }
 
+    fn mission_pass(&mut self) -> (effects::ActionPass<'_>, &mut Mission) {
+        (
+            effects::ActionPass {
+                battle: self.battle.as_mut().expect("active campaign"),
+                rules: self.rules.as_mut(),
+                meta: &mut self.unit_meta,
+                next_id: &mut self.next_id,
+                registered: &mut self.registered_owners,
+                support: &mut self.support,
+                bindings: &mut self.bindings,
+                factory: &mut self.factory,
+            },
+            self.mission.as_mut().expect("active campaign"),
+        )
+    }
+
     fn apply_mission_sight(&mut self, mut effects: Vec<SightEffect>) {
-        if effects.is_empty() {
-            return;
-        }
-        let (Some(vision), Some(screen), Some(battle), Some(mission)) = (
-            &mut self.vision,
-            &mut self.screen_sight,
-            &self.battle,
-            &mut self.mission,
-        ) else {
-            return;
-        };
-        let mut arrivals = Vec::new();
+        let mut changes = effects::Changes::default();
         let mut fired = false;
         // Nested reveals precede the next action. Each delivery retires
         // at least one object, including for cyclic trigger graphs.
         effects.reverse();
         while let Some(effect) = effects.pop() {
+            let (Some(vision), Some(screen), Some(battle), Some(mission)) = (
+                &mut self.vision,
+                &mut self.screen_sight,
+                &self.battle,
+                &mut self.mission,
+            ) else {
+                return;
+            };
             let reveals = !matches!(effect, SightEffect::Hide { .. } | SightEffect::Reset);
             apply_sight_effects(vision, Some(screen), battle, [effect]);
-            if reveals
-                && mission.discover_revealed(
-                    battle.tick_count(),
-                    |x, y| screen.discovers(battle, x, y),
-                    &mut arrivals,
-                )
-            {
-                fired = true;
-                effects.extend(mission.drain_sight().into_iter().rev());
+            if reveals && mission.discover_revealed(|x, y| screen.discovers(battle, x, y)) {
+                let (mut pass, mission) = self.mission_pass();
+                if pass.discover(mission, &mut changes) {
+                    fired = true;
+                    effects.extend(mission.drain_sight().into_iter().rev());
+                }
             }
         }
         if fired {
-            self.apply_mission_actions(arrivals);
+            self.finish_mission_actions(changes);
             self.settle_campaign();
         }
     }
 
-    fn apply_mission_actions(&mut self, arrivals: Vec<Arrival>) {
-        let owner_changed: Vec<u32> = {
-            let battle = self.battle.as_mut().expect("checked above");
-            let mission = self.mission.as_mut().expect("checked above");
-            let prior_events = battle.campaign_events().len();
-            let tech_changed = effects::apply(
-                battle,
-                self.rules.as_mut(),
-                &mut self.unit_meta,
-                &mut self.next_id,
-                mission,
-                &mut self.registered_owners,
-                &mut self.support,
-            );
-            if tech_changed && let Some(rules) = self.rules.as_ref() {
-                self.factory
-                    .refresh_after_tech_change(battle, rules, &self.unit_meta);
-            }
-            // Occupation / transfer OwnerChanged → AllyReveal for the new owner's allies.
-            battle
-                .campaign_events()
-                .iter()
-                .skip(prior_events)
-                .filter_map(|e| match *e {
-                    CampaignEvent::OwnerChanged { id } => Some(id),
-                    _ => None,
-                })
-                .collect()
-        };
-        for id in owner_changed {
-            self.apply_ally_reveal_for_unit(id);
+    fn finish_mission_actions(&mut self, changes: effects::Changes) {
+        if changes.arrivals && self.bindings.is_live() {
+            let battle = self.battle.as_mut().expect("active campaign");
+            self.bindings
+                .rebind_roster(battle, self.rules.as_ref(), &self.unit_meta);
         }
-        if !arrivals.is_empty() {
-            let spawned_ids: Vec<u32> = {
-                let max_before = self
-                    .battle
-                    .as_ref()
-                    .and_then(|b| b.units().iter().map(|u| u.id).max())
-                    .unwrap_or(0);
-                let battle = self.battle.as_mut().expect("checked above");
-                let mut bare = None;
-                let known = self
-                    .rules
-                    .as_ref()
-                    .unwrap_or_else(|| &*bare.insert(Rules::default()));
-                spawn_bound_arrivals(
-                    &mut LiveBattle::new(battle, known, &mut self.unit_meta, &mut self.next_id),
-                    self.mission.as_mut().map(|mission| MissionHouses {
-                        mission,
-                        registered: &mut self.registered_owners,
-                    }),
-                    &mut self.support,
-                    &mut self.bindings,
-                    arrivals,
-                );
-                battle
-                    .units()
-                    .iter()
-                    .filter(|u| u.id > max_before)
-                    .map(|u| u.id)
-                    .collect()
-            };
-            if self.bindings.is_live() {
-                let battle = self.battle.as_mut().expect("checked above");
-                self.bindings
-                    .rebind_roster(battle, self.rules.as_ref(), &self.unit_meta);
-            }
-            // Birth AllyReveal for newly placed bases.
-            for id in spawned_ids {
-                self.apply_ally_reveal_for_unit(id);
-            }
+        for id in changes.reveal {
+            self.apply_ally_reveal_for_unit(id);
         }
         // Mission actions 85/86 rewrite growth gates — push into harvest once per tick.
         if let Some(mission) = self.mission.as_ref() {

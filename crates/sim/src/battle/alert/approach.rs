@@ -266,15 +266,20 @@ impl Battle {
             return false;
         };
         let Some(ti) = ti else {
-            return Self::cell_reach_from(origin, target).allows(
-                range,
-                gun.minimum_256,
-                gun.style == 1,
-            ) && (!(gun.subject_to_cliffs || gun.subject_to_walls)
-                || self.clear_to_cell(point.0, point.1, deck, cell_at(target[0], target[1]), gun));
+            return self
+                .ground_weapon_reach_from(origin, target, self.air_target(ai))
+                .allows_gun(range, &gun, &self.elevation)
+                && (!(gun.subject_to_cliffs || gun.subject_to_walls)
+                    || self.clear_to_cell(
+                        point.0,
+                        point.1,
+                        deck,
+                        cell_at(target[0], target[1]),
+                        gun,
+                    ));
         };
         self.vehicle_reach_from(ai, ti, origin)
-            .allows(range, gun.minimum_256, gun.style == 1)
+            .allows_gun(range, &gun, &self.elevation)
             && (!(gun.subject_to_cliffs || gun.subject_to_walls)
                 || self.clear_from(point.0, point.1, deck, ti, gun))
     }

@@ -595,6 +595,7 @@ fn repaint_moves_with_the_camera_without_restarting_a_flash_or_advancing_a_shell
     let origin = project(shell.at);
     art.effects.rounds.flashes.push(Flash {
         at: origin,
+        cell: (2, 2),
         id: shell.id,
         tick: shell.tick,
         clock: 0,
@@ -604,13 +605,30 @@ fn repaint_moves_with_the_camera_without_restarting_a_flash_or_advancing_a_shell
     art.effects.rounds.flying.push(shell);
     let land = crate::terrain::test_terrain_with_map(8, 8, [0, 0, 8, 8], vec![(2, 2, 0, 13)]);
     let mut canvas = Canvas::new();
-    art.paint_rounds(&mut canvas, &land, origin, 90_000);
+    let mut dusk = View::unlit(&land, origin, 90_000);
+    dusk.light = crate::lighting::FrameLight::test_ambient(512);
+    art.effects.rounds.flashes[0].at.0 += 10;
+    for (normal, red) in [(false, 40), (true, 80)] {
+        art.reset_effect_report();
+        Rc::get_mut(&mut art.effects.rounds.flashes[0].clip)
+            .unwrap()
+            .full_light = normal;
+        art.paint_rounds(&mut canvas, &dusk);
+        assert_eq!(canvas.pixels[(480 * canvas.w + 566) * 4], red);
+        assert_eq!(canvas.pixels[(480 * canvas.w + 556) * 4], 80);
+    }
+    art.effects.rounds.flashes[0].at = origin;
+    art.reset_effect_report();
+    art.paint_rounds(&mut canvas, &View::unlit(&land, origin, 90_000));
     assert_eq!(
         art.effect_report(),
         [(7, "Flash", 0, 556, 480), (7, "Body", 0, 556, 480)]
     );
     art.reset_effect_report();
-    art.paint_rounds(&mut canvas, &land, (origin.0 + 10, origin.1), 90_000);
+    art.paint_rounds(
+        &mut canvas,
+        &View::unlit(&land, (origin.0 + 10, origin.1), 90_000),
+    );
     assert_eq!(
         art.effect_report(),
         [(7, "Flash", 0, 546, 480), (7, "Body", 0, 546, 480)]
@@ -620,7 +638,7 @@ fn repaint_moves_with_the_camera_without_restarting_a_flash_or_advancing_a_shell
     let now = project(shell.at);
     assert_ne!(now, origin);
     art.reset_effect_report();
-    art.paint_rounds(&mut canvas, &land, now, 90_004);
+    art.paint_rounds(&mut canvas, &View::unlit(&land, now, 90_004));
     assert_eq!(art.effect_report(), [(7, "Body", 0, 556, 480)]);
 }
 

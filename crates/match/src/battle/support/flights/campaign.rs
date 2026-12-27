@@ -148,6 +148,7 @@ impl Support {
         self.flights.teams.retain(|_, team| {
             for id in team.released.drain(..) {
                 mission.bind_battle_owner(battle, id, &team.owner);
+                mission.tag_air_member(&team.lift, team.group, id);
                 mission.claim_air_member(id);
                 registered.insert(id);
                 if team.lift.veteran_percent != 0 {

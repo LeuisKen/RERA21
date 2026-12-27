@@ -350,37 +350,36 @@ impl Mission {
                     self.timer_label = Some(raw.to_string());
                 }
             }
-            53 => {
-                let target = self
-                    .find_trigger(&action.params[1])
-                    .filter(|&t| self.difficulty_allows(t) && !self.triggers[t].destroyed);
-                if let Some(tidx) = target {
-                    let was_finished = {
-                        let t = &mut self.triggers[tidx];
-                        // Every enable restarts relative time, including
-                        // an already-running countdown. Preserve live tag progress.
-                        t.timer_origin = tick;
-                        let was_finished = t.finished;
-                        if t.disabled || was_finished {
-                            t.disabled = false;
-                            t.fired_edge = false;
-                            t.finished = false;
-                        }
-                        was_finished
-                    };
-                    if was_finished {
-                        self.world.restart_once_all(tidx);
+            12 | 53 | 54 => {
+                let Some(source) = self.find_trigger(&action.params[1]) else {
+                    return;
+                };
+                // Address the map instance and every active team instance.
+                // Each owns its latch and OnceAll progress.
+                for position in self.trigger_family(source) {
+                    let slot = self.run_order[position];
+                    if action.kind == 12 {
+                        self.destroy_trigger_permanent(slot);
+                        continue;
                     }
-                }
-            }
-            54 => {
-                if let Some(tidx) = self.find_trigger(&action.params[1]) {
-                    self.triggers[tidx].disabled = true;
-                }
-            }
-            12 => {
-                if let Some(tidx) = self.find_trigger(&action.params[1]) {
-                    self.destroy_trigger_permanent(tidx);
+                    if action.kind == 54 {
+                        self.triggers[slot].disabled = true;
+                        continue;
+                    }
+                    if !self.difficulty_allows(slot) || self.triggers[slot].destroyed {
+                        continue;
+                    }
+                    let t = &mut self.triggers[slot];
+                    t.timer_origin = tick;
+                    let was_finished = t.finished;
+                    if t.disabled || was_finished {
+                        t.disabled = false;
+                        t.fired_edge = false;
+                        t.finished = false;
+                    }
+                    if was_finished {
+                        self.world.restart_once_all(slot);
+                    }
                 }
             }
             70 => {

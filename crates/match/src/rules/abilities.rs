@@ -538,12 +538,26 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
         resolve_weapon(lookup, &elite_primary_name, &burst_delays, Some(section));
     let mut elite_secondary_weapon =
         resolve_weapon(lookup, &elite_secondary_name, &burst_delays, Some(section));
-    if kind == rera21_sim::battle::KIND_INFANTRY {
-        if let Some(weapon) = &mut elite_primary_weapon {
-            super::bind_infantry_action(lookup, section, false, weapon);
+    for (secondary, elite, regular) in [
+        (false, &mut elite_primary_weapon, &techno.primary),
+        (true, &mut elite_secondary_weapon, &techno.secondary),
+    ] {
+        let flh = super::weapons::elite_flh(lookup, section, secondary);
+        if elite.is_none() && flh.is_some() {
+            elite.clone_from(regular);
         }
-        if let Some(weapon) = &mut elite_secondary_weapon {
-            super::bind_infantry_action(lookup, section, true, weapon);
+        if let Some(weapon) = elite {
+            let mount = &mut weapon.ballistics.mount;
+            *mount = regular.as_ref().map_or_else(
+                || super::weapons::mount(lookup, section, secondary, kind == 2),
+                |w| w.ballistics.mount,
+            );
+            if let Some(offset) = flh {
+                mount.flh = offset;
+            }
+            if kind == rera21_sim::battle::KIND_INFANTRY {
+                super::bind_infantry_action(lookup, section, secondary, weapon);
+            }
         }
     }
 

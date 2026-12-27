@@ -56,7 +56,7 @@ impl Battle {
             || a.motion.descent.is_some()
             || a.special.engineer
             || a.special.capacity > 0
-            || (a.mobility == MOBILITY_FLY && !self.deck_aircraft(u.id))
+            || (a.mobility == MOBILITY_FLY && a.motion.jet == 0 && !self.deck_aircraft(u.id))
             || self.is_berserk(u.id)
             || self.factory_delivering(ui)
             || self.building_up(ui)
@@ -145,10 +145,13 @@ impl Battle {
     fn ground_weapon_reaches(&self, ui: usize, x: i32, y: i32, slot: u8, reach: i32) -> bool {
         let a = &self.agents[ui];
         let gun = a.ballistics[usize::from(slot)];
-        let origin = self.surface_position_at(ui).0;
+        let origin = self.weapon_origin(ui, gun.cell_rangefinding);
         let dest = self.ground_weapon_point(&gun, x, y);
         let range = a.target_range(reach, false);
-        if !Self::cell_reach_from(origin, dest).allows(range, gun.minimum_256, gun.style == 1) {
+        if !self
+            .ground_weapon_reach_from(origin, dest, self.air_target(ui))
+            .allows_gun(range, &gun, &self.elevation)
+        {
             return false;
         }
         if !gun.subject_to_cliffs && !gun.subject_to_walls {

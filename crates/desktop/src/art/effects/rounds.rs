@@ -4,6 +4,7 @@ use super::{
 };
 use crate::canvas::{as_pixels, as_pixels_mut};
 use crate::motion::{height_pixels, project_leptons};
+use crate::scene::View;
 use rera21_assets::{ini::Ini, pal::Palette};
 use rera21_match::battle::{MissileSample, RoundBatch, RoundHold, ShotDto, UnitDto};
 use std::{cell::OnceCell, collections::HashMap, rc::Rc};
@@ -108,6 +109,7 @@ struct Flash {
     clock: u64,
     age: u32,
     at: Point,
+    cell: Point,
     clip: Rc<Clip>,
 }
 
@@ -579,6 +581,10 @@ impl Art {
         if let Some(Some(clip)) = plan.flashes.get(index) {
             let (x, y) = project(at);
             self.effects.rounds.flashes.push(Flash {
+                cell: (
+                    (at.0 as i32 + 128).div_euclid(256),
+                    (at.2 as i32 + 128).div_euclid(256),
+                ),
                 id: shot.from,
                 tick: shot.tick,
                 clock: shot.animation_id,
@@ -796,7 +802,8 @@ impl Art {
         }
     }
 
-    pub(crate) fn paint_rounds(&mut self, c: &mut Canvas, land: &Terrain, cam: Point, now: u32) {
+    pub(crate) fn paint_rounds(&mut self, c: &mut Canvas, view: &View<'_>) {
+        let (land, cam, now) = (view.land, view.cam, view.tick);
         let fx = &mut self.effects;
         let offset = (556 - cam.0, 480 - cam.1);
         for flash in &fx.rounds.flashes {
@@ -808,14 +815,14 @@ impl Art {
             let Some(frame) = flash.clip.index(age, false) else {
                 continue;
             };
-            paint(
+            super::paint_at(
                 c,
                 &mut fx.drawn,
                 &flash.clip,
                 flash.id,
                 frame,
-                flash.at.0 + offset.0,
-                flash.at.1 + offset.1,
+                view.on_canvas(flash.at),
+                Some((view, view.ground(flash.cell.0, flash.cell.1))),
             );
         }
         for round in &fx.rounds.flying {

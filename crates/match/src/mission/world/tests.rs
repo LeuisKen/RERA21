@@ -2137,3 +2137,243 @@ fn delivered_entry_peer_compound_still_debits_enter() {
             .contains(&TargetId::Unit(20))
     );
 }
+
+#[test]
+fn team_tag_control_uses_capture_house_after_orders_detach_and_does_not_damage() {
+    let secs = sections(&[
+        ("Basic", &[("Player", "Blue")]),
+        ("Houses", &[("7", "Blue"), ("2", "Red")]),
+        ("Blue", &[("Country", "Blue")]),
+        ("Red", &[("Country", "Red")]),
+        ("TeamTypes", &[("0", "escort")]),
+        ("escort", &[("Tag", " obj "), ("Script", "wait")]),
+        ("ScriptTypes", &[("0", "wait")]),
+        ("wait", &[("0", "5,8")]),
+        ("Tags", &[("Obj", "0,Watch,hurt")]),
+        (
+            "Triggers",
+            &[
+                ("hurt", "Red,taken,Hurt,0,1,1,1,0"),
+                ("taken", "Red,<none>,Taken,0,1,1,1,0"),
+            ],
+        ),
+        ("Events", &[("hurt", "1,41,0,0"), ("taken", "1,44,0,7")]),
+        (
+            "Actions",
+            &[
+                ("hurt", "1,2,0,7,0,0,0,0,A"),
+                ("taken", "1,1,0,7,0,0,0,0,A"),
+            ],
+        ),
+    ]);
+    let mut m = Mission::new(&secs);
+    let group = m.scripted.start_arrival("escort", SIDE_ENEMY);
+    let mut b = battle(vec![
+        unit(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+        unit(2, SIDE_ENEMY, KIND_INFANTRY, 2, 1),
+    ]);
+    b.set_campaign(true);
+    m.bind_arrival(group, 2);
+    m.detach_orders(&[2]);
+    let blue = m.house_slot("Blue").unwrap();
+    let red = m.house_slot("Red").unwrap();
+    m.register_owner(1, "Red");
+    m.observe_world(&b, |_| Some(("Foot", false))); // opening population, before any attack
+    for (tick, house) in [red, blue].into_iter().enumerate() {
+        b.record_campaign_event(CampaignEvent::Controlled {
+            target: 2,
+            controller: 1,
+            controller_house: Some(house),
+        });
+        m.observe_world(&b, |_| Some(("Foot", false)));
+        m.advance(tick as u32);
+        b.clear_campaign_events();
+        assert_eq!(
+            m.ending.map(|result| result.won),
+            (house == blue).then_some(true)
+        );
+    }
+    assert!(b.settled_wounds().is_empty());
+    assert_eq!(m.triggers.iter().map(|t| t.execution_count).sum::<u32>(), 1);
+}
+
+#[test]
+fn team_tag_once_all_keeps_instances_and_static_objects_independent() {
+    let data = sections(&[
+        ("TeamTypes", &[("0", "group")]),
+        ("group", &[("Tag", "loss")]),
+        ("Tags", &[("loss", "1,Loss,watch")]),
+        ("Triggers", &[("watch", "Red,<none>,Watch,0,1,1,1,0")]),
+        ("Events", &[("watch", "1,48,0,0")]),
+    ]);
+    let mut m = Mission::new(&data);
+    m.world
+        .configure(None, &BTreeMap::from([("4".into(), "loss".into())]));
+    let first = m.scripted.start_arrival("group", SIDE_ENEMY);
+    let second = m.scripted.start_arrival("group", SIDE_ENEMY);
+    let mut b = battle(
+        (1..=4)
+            .map(|id| unit(id, SIDE_ENEMY, KIND_INFANTRY, id as i32, 1))
+            .collect(),
+    );
+    b.set_campaign(true);
+    m.bind_arrival(first, 1);
+    m.bind_arrival(first, 2);
+    m.bind_arrival(second, 3);
+    m.observe_world(&b, |_| Some(("Foot", false))); // opening population, before any death
+    assert_eq!(m.world.tagged_ids(0), vec![4]);
+    assert_eq!(m.world.tagged_ids(1), vec![1, 2]);
+    assert_eq!(m.world.tagged_ids(2), vec![3]);
+    for (tick, (id, counts)) in [
+        (1, [0, 0, 0]),
+        (3, [0, 0, 1]),
+        (2, [0, 1, 1]),
+        (4, [1, 1, 1]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        b.record_campaign_event(CampaignEvent::Destroyed { id, attacker: 0 });
+        m.observe_world(&b, |_| Some(("Foot", false)));
+        m.advance(tick as u32);
+        b.clear_campaign_events();
+        assert_eq!(
+            m.triggers
+                .iter()
+                .map(|t| t.execution_count)
+                .collect::<Vec<_>>(),
+            counts
+        );
+    }
+}
+
+#[test]
+fn team_tag_transport_filter_checks_passengers_not_unit_category() {
+    let data = sections(&[
+        ("TeamTypes", &[("0", "column")]),
+        ("column", &[("Tag", "loss"), ("OnTransOnly", "yes")]),
+        ("Tags", &[("loss", "0,Loss,watch")]),
+        ("Triggers", &[("watch", "Red,<none>,Watch,0,1,1,1,0")]),
+        ("Events", &[("watch", "1,48,0,0")]),
+    ]);
+    let mut m = Mission::new(&data);
+    let group = m.scripted.start_arrival("column", SIDE_ENEMY);
+    let mut b = battle(vec![
+        unit(1, SIDE_ENEMY, KIND_TANK, 1, 1),
+        unit(2, SIDE_ENEMY, KIND_TANK, 2, 1),
+    ]);
+    b.set_campaign(true);
+    assert!(b.configure_lift(1, 0, 1, 1));
+    assert!(b.configure_lift(2, 2, 1, 1));
+    m.bind_arrival(group, 1);
+    m.bind_arrival(group, 2);
+    m.bind_team_tags(&b);
+    assert_eq!(m.world.tagged_ids(1), vec![2]);
+}
+
+#[test]
+fn team_tag_reuses_dead_wave_slots_after_delivery_without_keeping_old_latches() {
+    let data = sections(&[
+        ("TeamTypes", &[("0", "wave")]),
+        ("wave", &[("Tag", "loss")]),
+        ("Tags", &[("loss", "1,Loss,watch")]),
+        ("Triggers", &[("watch", "Red,<none>,Watch,0,1,1,1,0")]),
+        ("Events", &[("watch", "1,48,0,0")]),
+    ]);
+    let mut m = Mission::new(&data);
+    let mut b = battle(vec![]);
+    b.set_campaign(true);
+    m.observe_world(&b, |_| None);
+    for id in 1..=256 {
+        let group = m.scripted.start_arrival("wave", SIDE_ENEMY);
+        m.bind_arrival(group, id);
+        m.detach_orders(&[id]);
+        b.record_campaign_event(CampaignEvent::Destroyed { id, attacker: 0 });
+        m.observe_world(&b, |_| None);
+        assert_eq!(m.world.tagged_ids(1), vec![id]);
+        assert_eq!(m.triggers.len(), 2);
+        assert_eq!(m.triggers[1].execution_count, 0);
+        m.advance(id);
+        assert_eq!(m.triggers[1].execution_count, 1);
+        b.clear_campaign_events();
+    }
+    m.observe_world(&b, |_| None);
+    assert_eq!(m.run_order, vec![0]);
+    assert!(m.world.object_tags.is_empty());
+}
+
+#[test]
+fn team_tag_named_actions_affect_only_existing_instances_of_the_named_trigger() {
+    let data = sections(&[
+        ("TeamTypes", &[("0", "wave")]),
+        ("wave", &[("Tag", "visitors")]),
+        ("Tags", &[("visitors", "1,Visitors,watch")]),
+        (
+            "Triggers",
+            &[
+                ("timer", "Blue,<none>,Clock,0,1,1,1,0"),
+                ("watch", "Red,peer,Watch,1,1,1,1,0"),
+                ("peer", "Red,<none>,Peer,0,1,1,1,0"),
+            ],
+        ),
+        (
+            "Events",
+            &[
+                ("timer", "1,13,0,10"),
+                ("watch", "1,48,0,0"),
+                ("peer", "1,6,0,0"),
+            ],
+        ),
+    ]);
+    let mut m = Mission::new(&data);
+    let b = battle(vec![]);
+    let add = |m: &mut Mission, id| {
+        let group = m.scripted.start_arrival("wave", SIDE_ENEMY);
+        m.bind_arrival(group, id);
+        m.bind_team_tags(&b);
+    };
+    let act = |m: &mut Mission, name: &str, kind, tick| {
+        let mut params = std::array::from_fn(|_| String::new());
+        params[1] = name.into();
+        m.run_action(
+            0,
+            &crate::mission::TriggerAction { kind, params },
+            tick,
+            &mut Vec::new(),
+        );
+    };
+    add(&mut m, 1);
+    assert!(m.triggers[3].disabled);
+    act(&mut m, "Watch", 53, 4);
+    assert_eq!(m.triggers[3].timer_origin, 4);
+    add(&mut m, 2);
+    assert!([1, 3].iter().all(|&i| !m.triggers[i].disabled));
+    assert!(m.triggers[5].disabled);
+    act(&mut m, "Watch", 54, 5);
+    add(&mut m, 3);
+    assert!([1, 3, 5, 7].iter().all(|&i| m.triggers[i].disabled));
+    act(&mut m, "Watch", 53, 6);
+    assert!(
+        [1, 3, 5, 7]
+            .iter()
+            .all(|&i| !m.triggers[i].disabled && m.triggers[i].timer_origin == 6)
+    );
+    act(&mut m, "Watch", 12, 7);
+    add(&mut m, 4);
+    act(&mut m, "Watch", 53, 8);
+    assert!(
+        [1, 3, 5, 7]
+            .iter()
+            .all(|&i| m.triggers[i].destroyed && m.triggers[i].disabled)
+    );
+    assert!(!m.triggers[9].destroyed && !m.triggers[9].disabled);
+    assert!(
+        [0, 2, 4, 6, 8, 10]
+            .iter()
+            .all(|&i| !m.triggers[i].disabled && !m.triggers[i].destroyed)
+    );
+    act(&mut m, "Peer", 54, 9);
+    add(&mut m, 5);
+    assert!([2, 4, 6, 8, 10].iter().all(|&i| m.triggers[i].disabled));
+    assert!(!m.triggers[12].disabled);
+}
