@@ -151,7 +151,7 @@ impl TriggerEngine {
             }
         }
         let before = group.ids.len();
-        let center = c.b.script_team_center(&group.ids);
+        let center = c.b.script_recruit_center(&group.ids);
         let mut changed = lost;
         open.exiting.retain(|&(id, index)| {
             let row = &mut open.rows[index];

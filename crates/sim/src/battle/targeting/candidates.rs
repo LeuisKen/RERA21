@@ -55,10 +55,7 @@ impl Battle {
 
     fn searchable(&self, target: usize) -> bool {
         let traits = self.agents[target].search;
-        // New arrivals can be queried before their first object visit.
-        (self.agents[target].search_entered
-            || !self.has_playable_mask()
-            || self.reached_search_area(target))
+        self.entered_play_area(target)
             && !self.units[target].in_parasite_limbo()
             && !traits.barred
             && (!traits.insignificant || self.taken_from_the_map(target))

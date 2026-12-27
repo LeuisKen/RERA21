@@ -159,7 +159,7 @@ pub(super) struct Recruiter {
     scratch_queue: Vec<String>,
     /// Ordered fill rows `(house_slot, type_idx, count)` — house_order × request order.
     production_rows: Vec<(u32, u32, u16)>,
-    /// Products still in production or under factory control, by house and type.
+    /// Spare units, queued products and factory deliveries by house and type.
     under_scratch: HashMap<(u32, u32), u16>,
     /// AI picks of the current pass (capacity reused).
     last_picks: Vec<TeamPick>,
@@ -611,7 +611,7 @@ impl Recruiter {
             self.progress_requests(battle, scripted, house_pop_index);
             self.promote_waiting(battle, scripted, house_pop_index);
         }
-        self.rebuild_production_rows(under_construction);
+        self.rebuild_production_rows(battle, scripted, under_construction);
     }
 
     /// Replay campaign-control flags after the recruiter is rebuilt (`with_rules`).
@@ -1024,9 +1024,13 @@ impl Recruiter {
     }
 
     /// Rebuild missing TaskForce slots for houses with production latch on.
-    /// Walks `house_order` then requests in queue order; deducts under-construction
-    /// counts so factory enqueue does not double-book the same vacancy.
-    fn rebuild_production_rows(&mut self, under_construction: &[(u32, u32, u16)]) {
+    /// Count vacancies in house and request order after this visit's attachments.
+    fn rebuild_production_rows(
+        &mut self,
+        battle: &Battle,
+        scripted: &Teams,
+        under_construction: &[(u32, u32, u16)],
+    ) {
         self.production_rows.clear();
         let n_houses = self.house_order.len();
         for hi in 0..n_houses {
@@ -1057,7 +1061,29 @@ impl Recruiter {
                 }
             }
         }
-        // Deduct under-construction in row order (FIFO for each house and type).
+        // A team visits only one member per entry. Spare units can cover
+        // later visits already. Consume each requested bucket once, keeping
+        // its allocation for the next roster pass, even for non-adjacent rows.
+        for &(house, kind, _) in &self.production_rows {
+            let Some(ids) = self.candidates.get_mut(&(house as usize, kind)) else {
+                continue;
+            };
+            let free = ids
+                .drain(..)
+                .filter(|&id| {
+                    !self.reserved.contains_key(&id)
+                        && scripted.spare_for_production(id)
+                        && battle
+                            .inventory_mission(id)
+                            .is_some_and(|m| self.blocked_missions & (1 << m as u32) == 0)
+                })
+                .count();
+            if free > 0 {
+                let slot = self.under_scratch.entry((house, kind)).or_default();
+                *slot = slot.saturating_add(u16::try_from(free).unwrap_or(u16::MAX));
+            }
+        }
+        // Deduct all available supply in row order (FIFO for each house and type).
         for &(house_slot, type_idx, c) in under_construction {
             if c == 0 {
                 continue;
@@ -1465,7 +1491,8 @@ impl Recruiter {
             .origin
             .filter(|_| !matches!(mode, Mode::Replace { .. }))
             .or_else(|| {
-                battle.script_team_center(active.map_or(pending, |g| scripted.forming_members(g)))
+                battle
+                    .script_recruit_center(active.map_or(pending, |g| scripted.forming_members(g)))
             });
 
         // Slots of the same type are merged. Pending members are reserved.
@@ -1522,7 +1549,9 @@ impl Recruiter {
                 else {
                     continue;
                 };
-                center = Some(at);
+                if battle.script_recruit_center(&[id]).is_some() {
+                    center = Some(at);
+                }
                 first = Some(id);
                 out.push(id);
                 want -= 1;
@@ -1530,7 +1559,7 @@ impl Recruiter {
             if want == 0 {
                 continue;
             }
-            let Some(at) = center else { continue };
+            let at = center.unwrap_or([-128, -128]);
             let scores = bucket.iter().filter_map(|&id| {
                 if Some(id) == first {
                     return None;

@@ -766,6 +766,16 @@ impl Teams {
         Some(self.recruitment.get(&id).copied().unwrap_or_default())
     }
 
+    /// Inventory cannot borrow from lower-priority teams and is independent
+    /// of a requesting team's group or autocreate setting.
+    pub(super) fn spare_for_production(&self, id: u32) -> bool {
+        !self.busy(id)
+            && self
+                .recruitment
+                .get(&id)
+                .is_none_or(|policy| policy.scripted)
+    }
+
     pub(super) fn forming_members(&self, group: u32) -> &[u32] {
         self.groups
             .get(&group)

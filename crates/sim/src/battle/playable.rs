@@ -32,6 +32,12 @@ impl Battle {
         true
     }
 
+    /// New arrivals can be queried before their first object visit.
+    #[inline]
+    pub(super) fn entered_play_area(&self, ui: usize) -> bool {
+        self.agents[ui].search_entered || !self.has_playable_mask() || self.reached_search_area(ui)
+    }
+
     /// Check the actual occupied cell, not a reservation for the next stride.
     pub(super) fn reached_search_area(&self, ui: usize) -> bool {
         let u = &self.units[ui];

@@ -46,10 +46,20 @@ impl Battle {
     /// Mean field position, snapped to the centre of the containing cell.
     /// Cargo stays in the team but contributes no independent position.
     pub fn script_team_center(&self, members: &[u32]) -> Option<[i32; 2]> {
+        self.team_center(members, |_| true)
+    }
+
+    /// Units waiting outside the open map can be recruited. They do not
+    /// anchor a search for other members until they enter the play area.
+    pub fn script_recruit_center(&self, members: &[u32]) -> Option<[i32; 2]> {
+        self.team_center(members, |i| self.entered_play_area(i))
+    }
+
+    fn team_center(&self, members: &[u32], include: impl Fn(usize) -> bool) -> Option<[i32; 2]> {
         let (mut x, mut y, mut n) = (0_i64, 0_i64, 0_i64);
         for &id in members {
             let Some(i) = self.index_of(id) else { continue };
-            if self.units[i].hp <= 0 || self.is_carried(id) {
+            if self.units[i].hp <= 0 || self.is_carried(id) || !include(i) {
                 continue;
             }
             let [px, py, _] = self.surface_position_at(i).0;
@@ -124,7 +134,19 @@ impl Battle {
         {
             return None;
         }
-        Some(if a.sleeping {
+        Some(self.mobile_mission(i, entering))
+    }
+
+    /// The production census asks about current orders only. A temporary
+    /// inability to join a particular group does not create a new vacancy.
+    pub fn inventory_mission(&self, id: u32) -> Option<RecruitMission> {
+        Some(self.mobile_mission(self.index_of(id)?, self.entry_pending_unit(id)))
+    }
+
+    fn mobile_mission(&self, i: usize, entering: bool) -> RecruitMission {
+        let a = &self.agents[i];
+        let id = self.units[i].id;
+        if a.sleeping {
             RecruitMission::Sleep
         } else if entering || self.scenario_pending(id) {
             RecruitMission::Enter
@@ -145,7 +167,7 @@ impl Battle {
                 _ if a.worker && a.ground_guard.is_none() => RecruitMission::Harvest,
                 _ => RecruitMission::Guard,
             }
-        })
+        }
     }
 }
 

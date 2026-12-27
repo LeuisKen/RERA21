@@ -1071,3 +1071,70 @@ fn factory_recruit_loss_reopens_exactly_one_slot_in_its_house() {
     rec.run(&mut b, &mut teams, &owners, &houses, &[]);
     assert_eq!(rec.production_rows(), &[(0, tank, 1)]);
 }
+
+#[test]
+fn only_members_in_the_open_area_anchor_recruitment() {
+    for (entered, second) in [(false, 3), (true, 2)] {
+        let secs = catalog_two_houses(false, 1);
+        let mut rec = Recruiter::new(&secs);
+        let mut teams = Teams::new(&secs);
+        let (mut owners, houses) = owners_two_houses();
+        owners.insert(3, 0);
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 1, 9),
+            unit(2, SIDE_PLAYER, KIND_INFANTRY, 3, 9),
+            unit(3, SIDE_PLAYER, KIND_INFANTRY, 9, 2),
+        ]);
+        let mut mask = vec![true; 40 * 40];
+        mask[9 * 40 + 1] = entered;
+        assert!(battle.set_playable(mask));
+        rec.observe(&battle, |_| Some(("E1", false)));
+        rec.queue(ACT_CREATE_TEAM, "allyTeam");
+        rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
+        assert_eq!(teams.members_for_flash("allyTeam"), [1]);
+        rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
+        assert_eq!(teams.members_for_flash("allyTeam"), [1, second]);
+    }
+}
+
+#[test]
+fn unattached_inventory_offsets_production_before_the_next_team_visit() {
+    use super::super::Recruitment;
+    for (scripted, automatic, asleep, need) in [
+        (true, false, false, 0),
+        (false, true, false, 1),
+        (true, true, true, 1),
+    ] {
+        let mut secs = catalog_two_houses(true, 1);
+        secs.insert("Sleep".into(), vec![("Recruitable".into(), "no".into())]);
+        let mut rec = Recruiter::new(&secs);
+        let mut teams = Teams::new(&secs);
+        teams.seed_recruitment(&[(
+            2,
+            Recruitment {
+                scripted,
+                automatic,
+                ..Default::default()
+            },
+        )]);
+        let (owners, houses) = owners_two_houses();
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+            unit(2, SIDE_PLAYER, KIND_INFANTRY, 2, 1),
+            unit(10, SIDE_ENEMY, KIND_INFANTRY, 3, 1),
+        ]);
+        if asleep {
+            battle.scenario_sleep(&[2]);
+        }
+        rec.observe(&battle, |_| Some(("E1", false)));
+        rec.set_production("Greece", true);
+        rec.queue(ACT_CREATE_TEAM, "allyTeam");
+        rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
+        assert_eq!(rec.requests[0].pending, [1]);
+        assert_eq!(needs(&rec).len(), need);
+        battle.scenario_wake(&[2]);
+        rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
+        assert_eq!(needs(&rec).len(), usize::from(!scripted));
+        assert_eq!(teams.busy(2), scripted);
+    }
+}
