@@ -1069,7 +1069,9 @@ impl Battle {
                 && (!aircraft || a.motion.air_height == 0 || (u.x, u.y) == (x, y));
             if near {
                 if let Order::Move { x: nx, y: ny } = a.order {
+                    // A jumpjet ends its flight on its own.
                     if !in_stride
+                        && a.motion.jet == 0
                         && within(
                             pos,
                             self.rally_point(nx, ny),

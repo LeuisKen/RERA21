@@ -1,7 +1,7 @@
 use super::super::tests::craft;
 use super::*;
 use crate::battle::{CampaignEvent, KIND_TANK, SIDE_PLAYER, Unit};
-use alloc::vec;
+use alloc::{vec, vec::Vec};
 
 fn airframe() -> Battle {
     let mut b = Battle::new(
@@ -53,23 +53,12 @@ fn script_flight_same_path_inside_playable_area() {
 }
 
 #[test]
-fn script_flight_mask_permission_is_limited_to_active_move() {
+fn only_a_script_flight_ends_outside_the_playable_mask() {
     let mut b = airframe();
-    let mut playable = vec![true; 28 * 24];
-    for y in 0..24 {
-        for x in 14..28 {
-            playable[y * 28 + x] = false;
-        }
-    }
-    assert!(b.set_playable(playable));
-    let mut voids = vec![false; 28 * 24];
-    voids[10 * 28 + 25] = true;
-    b.set_surfaces(vec![], voids);
-    assert!(!b.rotor_cell_open(0, 18, 10));
+    let mask = (0..28 * 24).map(|i| i % 28 < 14).collect();
+    assert!(b.set_playable(mask));
+    assert_eq!(b.order_move(&[1], 18, 10, false), 0);
     b.script_move(SIDE_PLAYER, &[1], 18, 10);
-    assert!(b.rotor_cell_open(0, 18, 10));
-    assert!(!b.rotor_cell_open(0, 25, 10));
-    assert!(!b.rotor_cell_open(0, 28, 10));
     for _ in 0..300 {
         b.tick();
         if b.script_move_settled(1) {
@@ -85,18 +74,22 @@ fn script_flight_mask_permission_is_limited_to_active_move() {
         }]
     );
     assert!(!b.agents[0].path_outside);
-    assert!(!b.rotor_cell_open(0, 18, 10));
-    b.script_move(SIDE_PLAYER, &[1], 12, 10);
-    assert!(b.rotor_cell_open(0, 16, 10));
-    b.stop(&[1]);
-    assert!(!b.rotor_cell_open(0, 16, 10));
+    // The way back needs no permission.
+    assert_eq!(b.order_move(&[1], 12, 10, false), 1);
+    for _ in 0..300 {
+        b.tick();
+    }
+    assert_eq!((b.units[0].x, b.units[0].y), (12, 10));
+    assert_eq!(b.air_height(1), 0);
 }
 
+/// A force move takes the authority over from a script. It flies the same
+/// line as a plain move.
 #[test]
-fn script_flight_force_move_keeps_its_own_path_in_both_modes() {
-    use crate::battle::{KIND_BASE, SIDE_ENEMY};
+fn script_flight_force_move_takes_over_in_both_modes() {
+    use crate::battle::{KIND_BASE, MoveSource, SIDE_ENEMY};
 
-    for campaign in [false, true] {
+    let field = |campaign: bool| {
         let mut b = airframe();
         assert!(b.reinforce_exact(
             Unit {
@@ -114,26 +107,154 @@ fn script_flight_force_move_keeps_its_own_path_in_both_modes() {
         let mut playable = vec![true; 28 * 24];
         playable[10 * 28 + 18] = false;
         assert!(b.set_playable(playable));
+        b
+    };
+    for campaign in [false, true] {
+        let (mut b, mut plain) = (field(campaign), field(campaign));
         if campaign {
             b.script_move(SIDE_PLAYER, &[1], 18, 10);
-            assert!(b.script_rotor_move(0));
-            assert!(b.rotor_cell_open(0, 18, 10));
+            assert_eq!(b.agents[0].outside_source, MoveSource::Script);
         }
         // Input validation rejects a target outside the playable mask.
         // Rejection must preserve an existing script order. A legal
         // player order, on the other hand, must replace its authority.
         assert_eq!(b.order_force_move(&[1], 18, 10, false), 0);
-        assert_eq!(b.script_rotor_move(0), campaign);
-        assert_eq!(b.order_force_move(&[1], 17, 10, false), 1);
-        assert!(b.rotor_cell_open(0, 17, 10));
-        assert!(b.agents[0].path_outside);
-        assert!(!b.script_rotor_move(0));
-        assert!(!b.rotor_cell_open(0, 18, 10));
-        assert!(!b.prepare_rotor_turn(0, craft()));
-        assert!(b.agents[0].motion.jet_leg.turn.is_none());
-        if campaign {
-            b.script_move(SIDE_PLAYER, &[1], 18, 10);
-            assert!(b.script_rotor_move(0));
+        assert_eq!(b.agents[0].path_outside, campaign);
+        assert_eq!(b.order_force_move(&[1], 17, 7, false), 1);
+        assert_eq!(b.agents[0].outside_source, MoveSource::Player);
+        assert_eq!(plain.order_move(&[1], 17, 7, false), 1);
+        for _ in 0..300 {
+            b.tick();
+            plain.tick();
+            assert_eq!(b.surface_position(1), plain.surface_position(1));
+            assert_eq!(b.air_height(1), plain.air_height(1));
+        }
+        assert_eq!((b.units[0].x, b.units[0].y), (17, 7));
+        assert!(!b.agents[0].path_outside);
+    }
+}
+
+/// Craft that never land: an airship, a Siege Chopper and a Rocketeer.
+const HOVERING: [(u8, bool); 3] = [(KIND_TANK, true), (KIND_TANK, false), (KIND_INFANTRY, true)];
+
+fn fleet((kind, balloon_hover): (u8, bool), cells: &[(i32, i32)]) -> Battle {
+    let units = (1..)
+        .zip(cells)
+        .map(|(id, &(x, y))| Unit {
+            id,
+            side: SIDE_PLAYER,
+            kind,
+            hp: 100,
+            x,
+            y,
+        })
+        .collect();
+    let mut b = Battle::new(28, 24, units, vec![false; 28 * 24]);
+    b.set_campaign(true);
+    b.seed_scenario(5);
+    for id in 1..=cells.len() as u32 {
+        assert!(b.configure_motion(id, 100));
+        assert!(b.configure_body_turn(id, 180));
+        assert!(b.seed_body_yaw(id, 64));
+        assert!(b.configure_jumpjet(
+            id,
+            JumpjetProfile {
+                balloon_hover,
+                deploy_to_land: !balloon_hover,
+                ..craft()
+            }
+        ));
+    }
+    b
+}
+
+fn play_area(b: &mut Battle, open: impl Fn(i32, i32) -> bool) {
+    let mask = (0..24 * 28).map(|i| open(i % 28, i / 28)).collect();
+    assert!(b.set_playable(mask));
+}
+
+fn run(b: &mut Battle, ticks: u32) {
+    for _ in 0..ticks {
+        b.tick();
+    }
+}
+
+#[test]
+fn hovering_craft_fly_the_line_of_a_player_order_for_a_script() {
+    for craft in HOVERING {
+        let mut direct = fleet(craft, &[(5, 15)]);
+        let mut scripted = fleet(craft, &[(5, 15)]);
+        assert_eq!(direct.order_move(&[1], 21, 9, false), 1);
+        scripted.script_move(SIDE_PLAYER, &[1], 21, 9);
+        for _ in 0..400 {
+            direct.tick();
+            scripted.tick();
+            let (at, _) = scripted.surface_position(1).unwrap();
+            assert_eq!(direct.surface_position(1).unwrap().0, at);
+            assert_eq!(direct.air_height(1), scripted.air_height(1));
+            // Stay within one cell of the line between both ends.
+            let (dx, dy) = (at[0] - 5 * CELL, at[1] - 15 * CELL);
+            assert!((dx * 6 + dy * 16).abs() < CELL * 17, "{craft:?} {at:?}");
+        }
+        assert_eq!((scripted.units[0].x, scripted.units[0].y), (21, 9));
+        assert!(!scripted.agents[0].path_outside);
+    }
+}
+
+#[test]
+fn hovering_craft_cross_the_edge_of_the_play_area_without_a_detour() {
+    // The straight line cuts the closed corner twice as wide as a cell.
+    for craft in HOVERING {
+        for (from, to) in [((3, 12), (20, 5)), ((20, 5), (3, 12))] {
+            let mut open = fleet(craft, &[from]);
+            let mut masked = fleet(craft, &[from]);
+            play_area(&mut masked, |x, y| x >= 8 && !(x < 14 && y > 7));
+            open.script_move(SIDE_PLAYER, &[1], to.0, to.1);
+            masked.script_move(SIDE_PLAYER, &[1], to.0, to.1);
+            for _ in 0..400 {
+                open.tick();
+                masked.tick();
+                assert_eq!(open.surface_position(1), masked.surface_position(1));
+            }
+            assert_eq!((masked.units[0].x, masked.units[0].y), to);
+        }
+    }
+}
+
+/// Reinforcements lift off by themselves. The order of their script follows.
+#[test]
+fn a_rocketeer_does_not_jump_when_its_order_follows_the_lift_off() {
+    let mut b = fleet((KIND_INFANTRY, true), &[(12, 12)]);
+    let mut last = None;
+    for tick in 0..120 {
+        if tick == 3 {
+            b.script_move(SIDE_PLAYER, &[1], 20, 9);
+        }
+        b.tick();
+        if b.air_height(1) == 0 {
+            continue;
+        }
+        let (at, _) = b.surface_position(1).unwrap();
+        let old = last.replace(at).unwrap_or(at);
+        let step = (at[0] - old[0]).pow(2) + (at[1] - old[1]).pow(2);
+        assert!(step <= 31 * 31, "{tick} {old:?} {at:?}");
+    }
+}
+
+#[test]
+fn craft_that_share_a_waypoint_end_in_separate_cells() {
+    for craft in HOVERING {
+        let mut b = fleet(craft, &[(4, 10), (4, 11), (4, 12), (4, 13)]);
+        b.script_move(SIDE_PLAYER, &[1, 2, 3, 4], 18, 12);
+        run(&mut b, 600);
+        let mut cells: Vec<_> = b.units.iter().map(|u| (u.x, u.y)).collect();
+        assert!(cells.contains(&(18, 12)));
+        cells.sort_unstable();
+        cells.dedup();
+        assert_eq!(cells.len(), 4, "{craft:?}");
+        for i in 0..4 {
+            assert_eq!(b.agents[i].order, Order::Idle);
+            assert!(b.script_move_settled(i as u32 + 1));
         }
     }
 }

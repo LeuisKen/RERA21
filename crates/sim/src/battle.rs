@@ -697,7 +697,7 @@ pub const MOBILITY_FLY: u8 = 2;
 pub const MOBILITY_AMPHIBIOUS: u8 = 3;
 
 /// Permission to leave the playable mask is independent of who issued the order.
-/// Only an authored movement command may enter script flight navigation.
+/// Ships on their way to a script waypoint keep to the waters inside the mask.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MoveSource {
     Script,
