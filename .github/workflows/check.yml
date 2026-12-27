@@ -81,5 +81,5 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo test --locked --release --no-fail-fast -p rera21-match -p rera21-desktop
-      - run: cargo build --locked --release -p rera21-match --bin rera21-match
+      # The integration tests of rera21-match need this program, so cargo test has built it.
       - run: ./target/release/rera21-match.exe --launch examples/platform.json
