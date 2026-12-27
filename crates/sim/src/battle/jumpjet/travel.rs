@@ -5,7 +5,9 @@ use super::{
     Order,
 };
 use crate::battle::airfield::steering::displacement;
-use crate::battle::turret::{DriveTurn, YAW_CIRCLE, flight_vector, turn_toward, yaw32_from_delta};
+use crate::battle::infantry_scatter::scatter_delta;
+use crate::battle::rings::Rings;
+use crate::battle::turret::{DriveTurn, YAW_CIRCLE};
 
 const CELL: i32 = 256;
 
@@ -31,6 +33,8 @@ pub(super) struct RotorTurn {
     pub(super) hold: bool,
     takeoff: Takeoff,
     next_spot: Option<u8>,
+    /// The leg ends in the cell in which it was ordered.
+    stopping: bool,
 }
 
 impl RotorTurn {
@@ -179,7 +183,7 @@ impl Battle {
     fn hover_route(&mut self, ui: usize, profile: JumpjetProfile, (x, y): (i32, i32)) -> bool {
         let a = &self.agents[ui];
         let Some(body) = a.body else { return false };
-        if !profile.balloon_hover || profile.speed == 0 || body.scripted || a.path_outside {
+        if !profile.balloon_hover || profile.speed == 0 || body.scripted {
             return false;
         }
         let leg = a.motion.jet_leg;
@@ -193,14 +197,17 @@ impl Battle {
         if (x, y) == (unit.x, unit.y) && leg.turn.is_none() {
             return false;
         }
-        let offset = self.jumpjet_samples(ui).map_or_else(
-            || {
+        let airborne = a.mobility == MOBILITY_FLY && a.motion.air_height != 0;
+        let offset = match self.jumpjet_samples(ui) {
+            Some(pair) => pair[0],
+            // An order after the lift-off finds the craft over the center.
+            None if airborne => (0, 0),
+            None => {
                 // The first lift-off rises from the soldier's own spot.
                 let (x, y) = self.walk_spot_offset(ui);
                 (x as i16, y as i16)
-            },
-            |pair| pair[0],
-        );
+            }
+        };
         let heading = if a.mobility == MOBILITY_FLY && a.motion.guard_station.is_none() {
             leg.station_heading()
                 .unwrap_or_else(|| JetHeading::new(DriveTurn::heading(body.yaw32)))
@@ -232,6 +239,7 @@ impl Battle {
                 } else {
                     Takeoff::Travelling
                 },
+                stopping: (x, y) == (unit.x, unit.y),
                 ..Default::default()
             }),
             station: super::station::Approach::cruise(heading, cruise),
@@ -285,7 +293,10 @@ impl Battle {
                 let ti = self.index_of(target)?;
                 let (a, t) = (self.units[ui], self.units[ti]);
                 let distance = crate::battle::chebyshev(a.x, a.y, t.x, t.y);
+                // Reinforcements outside the play area do not approach a
+                // target until a Move has brought them in.
                 if t.hp <= 0
+                    || !self.entered_play_area(ui)
                     || (!self.combat_may_target(ui, ti) && !self.directed_fire(ui, ti))
                     || !self.can_engage_target(ui, ti)
                     || self.in_attack_range(ui, ti, distance)
@@ -300,19 +311,81 @@ impl Battle {
         }
     }
 
-    fn script_rotor_move(&self, ui: usize) -> bool {
-        let a = &self.agents[ui];
-        self.campaign
-            && a.path_outside
-            && a.outside_source == crate::battle::MoveSource::Script
-            && matches!(a.order, Order::Move { .. })
+    /// Whether a craft that makes room may hover over the cell. An airship can
+    /// slip over the border of the play area. The other types stay inside.
+    fn spare_hover_cell(&self, ui: usize, x: i32, y: i32) -> bool {
+        let airship = self.units[ui].kind != KIND_INFANTRY && self.jet_profile(ui).balloon_hover;
+        (airship || self.agents[ui].path_outside || self.player_dest_playable(x, y))
+            && self.terrain_passable(x, y, MOBILITY_FLY)
     }
 
-    /// Script navigation may use real cells outside the playable mask.
-    /// The flight controller still rejects voids and the physical map edge.
-    fn rotor_cell_open(&self, ui: usize, x: i32, y: i32) -> bool {
-        (self.script_rotor_move(ui) || self.player_dest_playable(x, y))
-            && self.terrain_passable(x, y, MOBILITY_FLY)
+    /// Whether another craft hovers in the cell of this one. Craft that only
+    /// pass through do not hold the air.
+    fn hover_cell_held(&self, ui: usize) -> bool {
+        let unit = self.units[ui];
+        let Some(cell) = self.cell_index(unit.x, unit.y) else {
+            return false;
+        };
+        let own = ui as u32 + 1;
+        let hovers = |mark: u32| {
+            let a = &self.agents[mark as usize - 1];
+            let leg = &a.motion.jet_leg;
+            mark != own
+                && a.motion.jet != 0
+                && a.motion.air_height != 0
+                && (leg.turn.is_none() || leg.velocity == 0)
+                && !matches!(a.order, Order::Move { .. })
+        };
+        self.air_occ.get(&cell).is_some_and(|&mark| hovers(mark))
+            || self
+                .air_transit
+                .get(&cell)
+                .is_some_and(|stack| stack.iter().any(|&mark| hovers(mark)))
+    }
+
+    /// A cell has air for one hovering craft. The next one to arrive leaves
+    /// for a random neighbour, so a team with one shared waypoint spreads out.
+    /// Infantry that only stop where they are share the cell.
+    fn next_hover_cell(&mut self, ui: usize, stopping: bool) -> Option<(i32, i32)> {
+        let profile = self.jet_profile(ui);
+        if !(profile.balloon_hover || profile.deploy_to_land)
+            || (stopping && self.units[ui].kind == KIND_INFANTRY)
+            || !self.hover_cell_held(ui)
+        {
+            return None;
+        }
+        let unit = self.units[ui];
+        let first = self.scenario_rng.range(0..=7) as usize;
+        (0..8).find_map(|n| {
+            let (dx, dy) = scatter_delta(first, n);
+            let (x, y) = (unit.x + dx, unit.y + dy);
+            self.spare_hover_cell(ui, x, y).then_some((x, y))
+        })
+    }
+
+    /// The flight of a hovering craft whose team stops ends over the cell below
+    /// it, or over the nearest one inside the play area. Rotorcraft that land
+    /// have their own approach, and infantry on patrol pick a local hover slot.
+    pub(in crate::battle) fn settle_hover(&mut self, ui: usize) {
+        let motion = &self.agents[ui].motion;
+        if motion.jet == 0 || motion.jet_leg.turn.is_none() || motion.jet_leg.velocity == 0 {
+            return;
+        }
+        let profile = self.jet_profile(ui);
+        let unit = self.units[ui];
+        if !(profile.balloon_hover || profile.deploy_to_land)
+            || (unit.kind == KIND_INFANTRY && self.hover_patrol(ui))
+        {
+            return;
+        }
+        let Some((x, y)) = Rings::new(unit.x, unit.y, self.width, self.height).find(|&(x, y)| {
+            self.player_dest_playable(x, y) && self.terrain_passable(x, y, MOBILITY_FLY)
+        }) else {
+            return;
+        };
+        let a = &mut self.agents[ui];
+        a.order = Order::Move { x, y };
+        a.path_outside = (x, y) != (unit.x, unit.y);
     }
 
     pub(super) fn prepare_rotor_turn(&mut self, ui: usize, profile: JumpjetProfile) -> bool {
@@ -322,13 +395,7 @@ impl Battle {
             self.agents[ui].motion.jet_leg.turn = None;
             return false;
         };
-        if unit.kind == KIND_INFANTRY
-            || profile.speed == 0
-            || body.step32 == 0
-            || body.scripted
-            || (a.path_outside
-                && (profile.balloon_hover || profile.deploy_to_land || !self.script_rotor_move(ui)))
-        {
+        if unit.kind == KIND_INFANTRY || profile.speed == 0 || body.step32 == 0 || body.scripted {
             self.agents[ui].motion.jet_leg.turn = None;
             return false;
         }
@@ -346,17 +413,9 @@ impl Battle {
         let Some((x, y)) = self.rotor_goal(ui, profile) else {
             return false;
         };
-        let vertical = (x, y) == (unit.x, unit.y);
-        if (body.turning && !profile.balloon_hover) || (vertical && !self.hover_patrol(ui)) {
-            return false;
-        }
-        let desired = yaw32_from_delta(x - unit.x, y - unit.y);
-        // Near a blocked edge keep the existing pivot and routed stride.
-        let bearing = turn_toward(body.yaw32, desired, YAW_CIRCLE / 4);
-        let (dx, dy) = flight_vector(bearing, CELL);
-        let tx = unit.x + (dx + CELL / 2).div_euclid(CELL);
-        let ty = unit.y + (dy + CELL / 2).div_euclid(CELL);
-        if !vertical && !self.rotor_cell_open(ui, tx, ty) {
+        if (body.turning && !profile.balloon_hover)
+            || ((x, y) == (unit.x, unit.y) && !self.hover_patrol(ui))
+        {
             return false;
         }
         let offset = self.jumpjet_samples(ui).map_or((0, 0), |s| s[0]);
@@ -388,6 +447,7 @@ impl Battle {
                 next_spot: None,
                 heading,
                 destination: (x, y),
+                stopping: false,
             }),
             velocity,
             ..FlightLeg::default()
@@ -450,7 +510,13 @@ impl Battle {
         if profile.deploy_to_land && self.changing_deployment(ui) {
             return true;
         }
-        let height = a.motion.air_height;
+        // Lower ground ahead lets a craft sink below its cruise height. The
+        // climb is over all the same, so the flight goes on and can arrive.
+        let height = match a.motion.air_height {
+            0 => 0,
+            height if height >= a.motion.jet_target_height => height.max(profile.height),
+            height => height,
+        };
         let unit = self.units[ui];
         if turn.hold {
             turn.delta = (0, 0);
@@ -598,19 +664,11 @@ impl Battle {
         let unit = self.units[ui];
         let px = unit.x * CELL + i32::from(turn.offset.0) + vx;
         let py = unit.y * CELL + i32::from(turn.offset.1) + vy;
-        let nx = (px + CELL / 2).div_euclid(CELL);
-        let ny = (py + CELL / 2).div_euclid(CELL);
+        // Only the destination has to lie in the play area. The way there may
+        // cross any border. Beyond the grid the nearest cell stays claimed.
+        let nx = (px + CELL / 2).div_euclid(CELL).clamp(0, self.width - 1);
+        let ny = (py + CELL / 2).div_euclid(CELL).clamp(0, self.height - 1);
         if (nx, ny) != (unit.x, unit.y) {
-            if !self.rotor_cell_open(ui, nx, ny) {
-                // No surface exists beyond the playable edge. Turn in place
-                // with the fractional position intact until the arc is clear.
-                turn.delta = (0, 0);
-                let motion = &mut self.agents[ui].motion;
-                motion.jet_leg.turn = Some(turn);
-                motion.jet_leg.velocity = 0;
-                motion.pace = 0;
-                return true;
-            }
             let from = self.cell_index(unit.x, unit.y).unwrap();
             let to = self.cell_index(nx, ny).unwrap();
             let mark = ui as u32 + 1;
@@ -638,7 +696,10 @@ impl Battle {
             if self.hover_patrol(ui) {
                 self.agents[ui].firing_goal = None;
             }
-            if moving {
+            self.agents[ui].motion.pace = 0;
+            if moving && let Some((x, y)) = self.next_hover_cell(ui, turn.stopping) {
+                self.agents[ui].order = Order::Move { x, y };
+            } else if moving {
                 // Revalidate from the settled subcell. A lost attack has no
                 // chase destination and the saved Move has already arrived.
                 let target = self.agents[ui]
@@ -651,7 +712,6 @@ impl Battle {
                 self.agents[ui].path_outside = false;
                 self.clear_maneuver(ui);
             }
-            self.agents[ui].motion.pace = 0;
         } else {
             turn.offset = ((px - nx * CELL) as i16, (py - ny * CELL) as i16);
             turn.delta = (vx as i16, vy as i16);
@@ -663,6 +723,9 @@ impl Battle {
         true
     }
 }
+
+#[cfg(test)]
+mod border_flights;
 
 #[cfg(test)]
 mod script_flights;

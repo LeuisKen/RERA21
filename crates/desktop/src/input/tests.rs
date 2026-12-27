@@ -303,9 +303,7 @@ fn painted_miss_cannot_select_through_a_covering_surface() {
                 lift: 0,
             }),
             None,
-            None,
             Some(PaintedPick(None)),
-            None,
         );
         assert!(req.is_none() && input.selected.is_empty());
     }
@@ -380,7 +378,6 @@ fn mobile_selection_uses_the_anchor_then_the_visible_cell_even_between_frames() 
                     &[p],
                     surface,
                     &session,
-                    &land,
                     sampled,
                 );
                 assert_eq!(
@@ -772,7 +769,7 @@ fn marquee_ending_on_parked_hull_does_not_deploy_it() {
     };
     let poses = [pose(1, 400, 400), pose(2, 400, 385)];
     let release = |i: &mut Input, y| {
-        i.release_gated(
+        i.release_with(
             400,
             y,
             false,
@@ -781,7 +778,6 @@ fn marquee_ending_on_parked_hull_does_not_deploy_it() {
             &poses,
             Some((3, 3)),
             Some(&session),
-            &|_, _| true,
         )
     };
     input.down(354, 358);
@@ -896,14 +892,13 @@ fn click_select_and_move_attack_and_cancel() {
 #[test]
 fn the_small_map_gives_orders_but_does_not_select() {
     let (session, mut state) = session_with_neutral_shelter();
-    let land = crate::terrain::test_terrain_with_map(16, 16, [2, 2, 10, 8], vec![]);
     let order = |mode: Mode, selected: &[u32], unit, (x, y), state: &BattleResponse| {
         let mut input = Input {
             mode,
             selected: selected.to_vec(),
             ..Default::default()
         };
-        let request = input.order_on_map(unit, Some((x, y)), false, false, state, &session, &land);
+        let request = input.order_on_map(unit, Some((x, y)), false, false, state, &session);
         request.map(|r| format!("{r:?}"))
     };
     let expect = |r: Request| Some(format!("{r:?}"));
@@ -980,7 +975,6 @@ fn the_small_map_does_not_deploy_the_selected_unit() {
     let BattleResponse::State { units, .. } = &state else {
         panic!("expected state, got {state:?}")
     };
-    let land = crate::terrain::test_terrain_with_map(16, 16, [2, 2, 10, 8], vec![]);
     let mut input = Input {
         selected: vec![1],
         ..Default::default()
@@ -990,7 +984,7 @@ fn the_small_map_does_not_deploy_the_selected_unit() {
         input.target_action(&units[0], &session, None),
         TargetAction::Command(Request::Deploy { id: 1 })
     ));
-    let order = input.order_on_map(Some(1), Some((6, 6)), false, false, &state, &session, &land);
+    let order = input.order_on_map(Some(1), Some((6, 6)), false, false, &state, &session);
     assert!(order.is_none(), "{order:?}");
 }
 
@@ -1804,17 +1798,7 @@ fn structure_size_beats_catalog_one_by_one_for_pick_and_box() {
     // Session structure_size(3×2) covers the deck without hardcoding the type name.
     input.selected.clear();
     input.down(441, 505);
-    let _ = input.release_gated(
-        441,
-        505,
-        false,
-        false,
-        &st,
-        &poses,
-        None,
-        Some(&session),
-        &|_, _| true,
-    );
+    let _ = input.release_with(441, 505, false, false, &st, &poses, None, Some(&session));
     assert_eq!(
         input.selected,
         vec![1],
@@ -1832,17 +1816,7 @@ fn structure_size_beats_catalog_one_by_one_for_pick_and_box() {
     );
     input.down(430, 490);
     input.motion(450, 530);
-    let _ = input.release_gated(
-        450,
-        530,
-        false,
-        false,
-        &st,
-        &poses,
-        None,
-        Some(&session),
-        &|_, _| true,
-    );
+    let _ = input.release_with(450, 530, false, false, &st, &poses, None, Some(&session));
     assert!(
         input.selected.is_empty(),
         "roof overlap alone is not a band hit"
@@ -1851,95 +1825,41 @@ fn structure_size_beats_catalog_one_by_one_for_pick_and_box() {
     // An empty band ending on the deck falls through to the release click.
     input.down(430, 490);
     input.motion(450, 520);
-    let _ = input.release_gated(
-        450,
-        520,
-        false,
-        false,
-        &st,
-        &poses,
-        None,
-        Some(&session),
-        &|_, _| true,
-    );
+    let _ = input.release_with(450, 520, false, false, &st, &poses, None, Some(&session));
     assert_eq!(input.selected, [1]);
 }
 
+/// An airship that makes room can end up over the border of the play area.
+/// The player still sees it there, and everything in view can be picked.
 #[test]
-fn playable_feet_gate_select_box_keeps_roof_and_orders() {
-    let yard = with_type(unit(1, SIDE_PLAYER, KIND_BASE, 10, 10), "GACNST");
-    let poses = vec![pose(1, 390, 480)];
-    let st = state(vec![yard]);
-    let allow = |x: i32, y: i32| (x, y) == (10, 10);
-    let deny = |_: i32, _: i32| false;
+fn a_craft_outside_the_play_area_can_be_selected_and_attacked() {
+    let land = crate::terrain::test_terrain_with_map(16, 16, [2, 2, 10, 8], vec![]);
+    let outside = (1..15).find(|&x| !land.in_playable(x, 1)).unwrap();
+    let poses = vec![pose(1, 100, 100), pose(2, 500, 500), pose(9, 700, 500)];
+    let st = state(vec![
+        unit(1, SIDE_PLAYER, KIND_VEHICLE, 8, 8),
+        unit(2, SIDE_PLAYER, KIND_VEHICLE, outside, 1),
+        unit(9, SIDE_ENEMY, KIND_VEHICLE, outside, 1),
+    ]);
+    let session = BattleSession::new();
+    let press = press_target((500, 500), &st, &poses, &session, &land, None, (0, 0));
+    assert_eq!(press, Some(2));
 
-    // Out-of-playable feet: click on roof must not select.
     let mut input = Input::default();
-    input.down(441, 505);
-    let _ = input.release_gated(441, 505, false, false, &st, &poses, None, None, &deny);
-    assert!(
-        input.selected.is_empty(),
-        "unplayable feet block select even on roof"
-    );
+    input.down(500, 500);
+    let _ = input.release_with(500, 500, false, false, &st, &poses, None, None);
+    assert_eq!(input.selected, [2]);
 
-    // In-playable feet: roof still selectable (gate is feet, not click cell).
-    input.down(441, 505);
-    let _ = input.release_gated(441, 505, false, false, &st, &poses, None, None, &allow);
-    assert_eq!(
-        input.selected,
-        vec![1],
-        "playable foundation keeps roof pick"
-    );
-
-    // Box-select skips unplayable feet.
     input.selected.clear();
-    input.down(350, 450);
-    input.motion(500, 550);
-    let _ = input.release_gated(500, 550, false, false, &st, &poses, None, None, &deny);
-    assert!(
-        input.selected.is_empty(),
-        "box must not take unplayable building"
-    );
+    input.down(450, 450);
+    input.motion(560, 560);
+    let _ = input.release_with(560, 560, false, false, &st, &poses, None, None);
+    assert_eq!(input.selected, [2]);
 
-    // Capture of an in-playable neutral site stays legal.
-    let cap_st = state(vec![
-        with_type(unit(2, SIDE_PLAYER, KIND_INFANTRY, 5, 5), "ENGINEER"),
-        with_type(unit(8, SIDE_NEUTRAL, KIND_BASE, 15, 15), "CUSTSITE"),
-    ]);
-    let cap_poses = vec![pose(2, 100, 100), pose(8, 500, 500)];
-    let cap_ok = |x: i32, y: i32| matches!((x, y), (5, 5) | (15, 15));
-    let mut cap = Input {
-        selected: vec![2],
-        ..Default::default()
-    };
-    cap.down(500, 500);
-    let r = cap.release_gated(
-        500, 500, false, false, &cap_st, &cap_poses, None, None, &cap_ok,
-    );
-    assert!(matches!(r, Some(Request::Capture { id: 2, target: 8 })));
-
-    // Attack of an in-playable enemy building stays legal.
-    let atk_st = state(vec![
-        with_type(unit(2, SIDE_PLAYER, KIND_INFANTRY, 5, 5), "E1"),
-        with_type(unit(9, SIDE_ENEMY, KIND_BASE, 20, 20), "NACNST"),
-    ]);
-    let atk_poses = vec![pose(2, 100, 100), pose(9, 500, 500)];
-    let atk_ok = |x: i32, y: i32| matches!((x, y), (5, 5) | (20, 20));
-    let mut atk = Input {
-        selected: vec![2],
-        ..Default::default()
-    };
-    atk.down(500, 500);
-    let r = atk.release_gated(
-        500, 500, false, false, &atk_st, &atk_poses, None, None, &atk_ok,
-    );
-    assert!(matches!(
-        r,
-        Some(Request::Attack {
-            ids,
-            target: 9
-        }) if ids == vec![2]
-    ));
+    input.selected = vec![1];
+    input.down(700, 500);
+    let order = input.release_with(700, 500, false, false, &st, &poses, None, None);
+    assert!(matches!(order, Some(Request::Attack { target: 9, .. })));
 }
 
 fn session_with_neutral_shelter() -> (BattleSession, BattleResponse) {
@@ -2102,17 +2022,7 @@ fn inspection_is_visible_only_and_never_commandable() {
             input.down(100, 100);
             assert!(
                 input
-                    .release_gated(
-                        100,
-                        100,
-                        false,
-                        false,
-                        &st,
-                        &pos,
-                        None,
-                        Some(&session),
-                        &|_, _| true
-                    )
+                    .release_with(100, 100, false, false, &st, &pos, None, Some(&session),)
                     .is_none()
             );
             if side == SIDE_PLAYER {
@@ -2155,17 +2065,7 @@ fn mirage_or_empty_ground_preserves_inspection_until_a_new_selection() {
         input.down(x, y);
         assert!(
             input
-                .release_gated(
-                    x,
-                    y,
-                    false,
-                    false,
-                    &st,
-                    &pos,
-                    Some((2, 2)),
-                    Some(&session),
-                    &|_, _| true,
-                )
+                .release_with(x, y, false, false, &st, &pos, Some((2, 2)), Some(&session),)
                 .is_none()
         );
         assert_eq!(input.inspected, expected);
@@ -2229,7 +2129,7 @@ fn boarding_click_uses_live_capacity_and_pending_seats() {
     ];
     input.down(450, 200);
     let order = input
-        .release_gated(
+        .release_with(
             450,
             200,
             false,
@@ -2238,7 +2138,6 @@ fn boarding_click_uses_live_capacity_and_pending_seats() {
             &poses,
             Some((6, 2)),
             Some(&session),
-            &|_, _| true,
         )
         .unwrap();
     assert!(matches!(&order, Request::Board { ids, target: 2 } if ids == &[1]));
@@ -2262,7 +2161,7 @@ fn boarding_click_uses_live_capacity_and_pending_seats() {
     input.down(450, 200);
     assert!(
         input
-            .release_gated(
+            .release_with(
                 450,
                 200,
                 false,
@@ -2271,7 +2170,6 @@ fn boarding_click_uses_live_capacity_and_pending_seats() {
                 &poses,
                 Some((6, 2)),
                 Some(&session),
-                &|_, _| true,
             )
             .is_none()
     );
@@ -2288,7 +2186,7 @@ fn boarding_click_uses_live_capacity_and_pending_seats() {
     input.down(450, 200);
     assert!(
         input
-            .release_gated(
+            .release_with(
                 450,
                 200,
                 false,
@@ -2297,7 +2195,6 @@ fn boarding_click_uses_live_capacity_and_pending_seats() {
                 &poses,
                 Some((6, 2)),
                 Some(&session),
-                &|_, _| true,
             )
             .is_none()
     );
@@ -2317,7 +2214,7 @@ fn boarding_click_uses_live_capacity_and_pending_seats() {
     let state = session.handle(&serde_json::to_vec(&allied).unwrap());
     input.down(450, 200);
     let command = input
-        .release_gated(
+        .release_with(
             450,
             200,
             false,
@@ -2326,7 +2223,6 @@ fn boarding_click_uses_live_capacity_and_pending_seats() {
             &poses,
             Some((6, 2)),
             Some(&session),
-            &|_, _| true,
         )
         .unwrap();
     assert!(matches!(&command, Request::Board { ids, target: 2 } if ids == &[4]));
@@ -2381,7 +2277,7 @@ fn modifier_feedback_and_release_share_the_live_target() {
     assert_eq!(fire.icon(), crate::cursor::Icon::AttackInRange);
     input.down(200, 200);
     let order = input
-        .release_gated(
+        .release_with(
             200,
             200,
             false,
@@ -2390,7 +2286,6 @@ fn modifier_feedback_and_release_share_the_live_target() {
             &poses,
             Some((1, 1)),
             Some(&session),
-            &|_, _| true,
         )
         .unwrap();
     assert!(matches!(&order, Request::ForceAttack { ids, target:4 } if ids == &[1]));
@@ -2404,7 +2299,7 @@ fn modifier_feedback_and_release_share_the_live_target() {
     );
     input.down(30, 30);
     let order = input
-        .release_gated(
+        .release_with(
             30,
             30,
             false,
@@ -2413,7 +2308,6 @@ fn modifier_feedback_and_release_share_the_live_target() {
             &poses,
             Some((3, 2)),
             Some(&session),
-            &|_, _| true,
         )
         .unwrap();
     assert!(matches!(&order, Request::AttackGround { ids, x:3, y:2 } if ids == &[1]));
@@ -2437,7 +2331,7 @@ fn modifier_feedback_and_release_share_the_live_target() {
     input.down(200, 200);
     assert!(
         input
-            .release_gated(
+            .release_with(
                 200,
                 200,
                 false,
@@ -2446,7 +2340,6 @@ fn modifier_feedback_and_release_share_the_live_target() {
                 &poses,
                 Some((1, 1)),
                 Some(&session),
-                &|_, _| true,
             )
             .is_none()
     );
@@ -2471,7 +2364,7 @@ fn ctrl_shift_tracks_hostiles_and_keeps_area_orders_for_terrain() {
             crate::cursor::Icon::Attack
         );
         input.down(x, y);
-        let order = input.release_gated(
+        let order = input.release_with(
             x,
             y,
             true,
@@ -2480,14 +2373,13 @@ fn ctrl_shift_tracks_hostiles_and_keeps_area_orders_for_terrain() {
             &poses,
             Some((5, 6)),
             Some(&session),
-            &|_, _| true,
         );
         assert!(
             matches!(order, Some(Request::Attack { ids, target }) if ids == [1] && target == id)
         );
     }
     input.down(10, 10);
-    let order = input.release_gated(
+    let order = input.release_with(
         10,
         10,
         true,
@@ -2496,7 +2388,6 @@ fn ctrl_shift_tracks_hostiles_and_keeps_area_orders_for_terrain() {
         &poses,
         Some((5, 6)),
         Some(&session),
-        &|_, _| true,
     );
     assert!(matches!(order, Some(Request::AttackMove { ids, x: 5, y: 6 }) if ids == [1]));
     assert_eq!(input.selected, [1]);
@@ -2562,7 +2453,7 @@ fn a_plain_click_attacks_civilians_unless_nobody_carries_a_weapon() {
     }
     let click = |input: &mut Input, y, chase| {
         input.down(300, y);
-        input.release_gated(
+        input.release_with(
             300,
             y,
             chase,
@@ -2571,7 +2462,6 @@ fn a_plain_click_attacks_civilians_unless_nobody_carries_a_weapon() {
             &poses,
             Some((5, 6)),
             Some(&session),
-            &|_, _| true,
         )
     };
     for chase in [false, true] {
@@ -2641,7 +2531,6 @@ fn garrison_issues_after_board_before_engineer_keeps_attack() {
         pose(9, 700, 500),
     ];
     let st = state(dto);
-    let feet = |_: i32, _: i32| true;
 
     assert!(session.can_garrison(&[1], 3));
 
@@ -2651,17 +2540,7 @@ fn garrison_issues_after_board_before_engineer_keeps_attack() {
         ..Default::default()
     };
     input.down(500, 500);
-    let r = input.release_gated(
-        500,
-        500,
-        false,
-        false,
-        &st,
-        &poses,
-        None,
-        Some(&session),
-        &feet,
-    );
+    let r = input.release_with(500, 500, false, false, &st, &poses, None, Some(&session));
     assert!(matches!(
         r,
         Some(Request::Garrison {
@@ -2676,17 +2555,7 @@ fn garrison_issues_after_board_before_engineer_keeps_attack() {
         ..Default::default()
     };
     bare.down(500, 500);
-    let r = bare.release_gated(
-        500,
-        500,
-        false,
-        false,
-        &st,
-        &poses,
-        Some((6, 6)),
-        None,
-        &feet,
-    );
+    let r = bare.release_with(500, 500, false, false, &st, &poses, Some((6, 6)), None);
     assert!(
         !matches!(r, Some(Request::Garrison { .. })),
         "no session → no Garrison, got {r:?}"
@@ -2698,17 +2567,7 @@ fn garrison_issues_after_board_before_engineer_keeps_attack() {
         ..Default::default()
     };
     atk.down(700, 500);
-    let r = atk.release_gated(
-        700,
-        500,
-        false,
-        false,
-        &st,
-        &poses,
-        None,
-        Some(&session),
-        &feet,
-    );
+    let r = atk.release_with(700, 500, false, false, &st, &poses, None, Some(&session));
     assert!(matches!(
         r,
         Some(Request::Attack {

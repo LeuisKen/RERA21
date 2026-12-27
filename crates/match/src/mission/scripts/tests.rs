@@ -1218,6 +1218,69 @@ fn waypoint_radius_is_inclusive_per_member_and_respects_playable_edges() {
     }
 }
 
+/// An airship ends the line on its way, 2.7 cells before the waypoint at this
+/// height. A helicopter has to land there first.
+#[test]
+fn a_craft_that_never_lands_takes_the_next_line_in_flight() {
+    use rera21_sim::battle::JumpjetProfile;
+    for (line, balloon_hover) in [("3,0", true), ("16,0", true), ("3,0", false)] {
+        let mut teams = Teams::new(&sections(&[
+            ("Waypoints", &[("0", "10020"), ("1", "24020")]),
+            ("ScriptTypes", &[("0", "route")]),
+            ("route", &[("0", line), ("1", "39,1"), ("2", "3,1")]),
+            ("TeamTypes", &[("0", "wing")]),
+            ("wing", &[("Script", "route")]),
+        ]));
+        let mut b = campaign_battle(vec![unit(1, SIDE_ENEMY, KIND_TANK, 6, 10)]);
+        assert!(b.configure_motion(1, 100));
+        assert!(b.configure_body_turn(1, 180));
+        assert!(b.configure_jumpjet(
+            1,
+            JumpjetProfile {
+                height: 750,
+                climb: 10,
+                crash: None,
+                speed: 25,
+                acceleration: 2,
+                turn_rate: 4,
+                guard_ticks: 27,
+                ground_fire_up: 2,
+                fire_frames: 6,
+                hover_frames: 6,
+                balloon_hover,
+                deploy_to_land: false,
+                deploy_frames: 0,
+                deploy_frame_ticks: 0,
+                walk_rate: 1,
+                idle_rate: 0,
+                hover_attack: true,
+                turn_to_fire: false,
+            }
+        ));
+        let group = teams.start("wing", SIDE_ENEMY);
+        teams.attach(group, 1);
+        let mut locals = HashMap::new();
+        let mut nearest = i32::MAX;
+        for _ in 0..900 {
+            b.tick();
+            teams.tick(&mut b, &mut locals);
+            let ([x, y, _], _) = b.surface_position(1).unwrap();
+            let distance = (x - 20 * 256).pow(2) + (y - 10 * 256).pow(2);
+            if !locals.contains_key(&1) {
+                assert!(!balloon_hover || distance > 672 * 672, "{line} {x} {y}");
+            }
+            nearest = nearest.min(distance);
+        }
+        assert!(locals.contains_key(&1));
+        if balloon_hover {
+            assert!(nearest > 256 * 256, "the flight turns before the waypoint");
+        } else {
+            assert_eq!(nearest, 0);
+        }
+        assert_eq!((b.units()[0].x, b.units()[0].y), (20, 24));
+    }
+}
+
 #[test]
 fn arrival_waypoint_success_and_local_use_separate_visits() {
     let mut teams = Teams::new(&sections(&[

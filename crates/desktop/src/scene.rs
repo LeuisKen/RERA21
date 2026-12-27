@@ -731,9 +731,7 @@ fn draw_units<'a>(
         // The descent pass owns this passenger's body and shadow. Retain
         // the projected hit target without painting a second flying sprite.
         if descending && (unit.kind == KIND_INFANTRY || unit.side == SIDE_PLAYER) {
-            if land.in_playable(unit.x, unit.y) {
-                hover.ground_from(index, order, (1, 1), (pose.x, pose.y));
-            }
+            hover.ground_from(index, order, (1, 1), (pose.x, pose.y));
             continue;
         }
 
@@ -764,7 +762,7 @@ fn draw_units<'a>(
                 type_id,
             };
             if decor.paint_disguise(c, view, form, (pose.x, pose.y), opacity) {
-                if hover.point.is_some() && land.in_playable(unit.x, unit.y) {
+                if hover.point.is_some() {
                     hover.ground_from(index, order, (1, 1), drawn.anchor(pose, cam));
                 }
                 continue;
@@ -862,23 +860,21 @@ fn draw_units<'a>(
                         ground_depth_lift(unit.kind, lift)
                     });
                 }
-                if land.in_playable(unit.x, unit.y) {
-                    // A ground sprite may extend far outside its selectable cells.
-                    // Flying objects also have a body above the surface, which
-                    // the pointer finds behind a structure as well.
-                    if unit.air_height != 0 {
-                        hover.body(index, pose, unit, (img, ox, oy));
-                    }
-                    if hover.point.is_some() {
-                        let anchor = if unit.air_height == 0
-                            && matches!(unit.kind, KIND_VEHICLE | KIND_INFANTRY)
-                        {
-                            drawn.anchor(pose, cam)
-                        } else {
-                            (pose.x, pose.y)
-                        };
-                        hover.ground_from(index, order, size, anchor);
-                    }
+                // A ground sprite may extend far outside its selectable cells.
+                // Flying objects also have a body above the surface, which
+                // the pointer finds behind a structure as well.
+                if unit.air_height != 0 {
+                    hover.body(index, pose, unit, (img, ox, oy));
+                }
+                if hover.point.is_some() {
+                    let anchor = if unit.air_height == 0
+                        && matches!(unit.kind, KIND_VEHICLE | KIND_INFANTRY)
+                    {
+                        drawn.anchor(pose, cam)
+                    } else {
+                        (pose.x, pose.y)
+                    };
+                    hover.ground_from(index, order, size, anchor);
                 }
                 let img = visible.as_ref();
                 // Sprite already embeds soft shadow + real shape for SHP/VXL.

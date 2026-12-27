@@ -689,7 +689,7 @@ fn helicopter_climbs_before_travel_and_lands_after_the_last_stride() {
     let mut b = runway(KIND_TANK);
     assert!(b.configure_jumpjet(1, craft()));
     assert!(b.configure_body_turn(1, 6 * 45));
-    assert!(b.seed_body_yaw(1, 192));
+    assert!(b.seed_body_yaw(1, 64));
     b.tick();
     assert_eq!(b.air_height(1), 0);
     b.move_to(&[1], 10, 0);

@@ -584,6 +584,22 @@ impl Battle {
         })
     }
 
+    /// A craft that never lands ends a script line in flight. It has arrived
+    /// inside the stray distance of the waypoint, which doubles in the air.
+    /// The distance includes the height.
+    pub fn script_hover_arrived(&self, id: u32, (x, y): (i32, i32), stray: u32) -> bool {
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        if self.agents[i].motion.jet == 0 || !self.jet_profile(i).balloon_hover {
+            return false;
+        }
+        let radius = u64::from(stray) * if self.air_target(i) { 2 } else { 1 };
+        let (at, goal) = (self.object_center_256(i), self.rally_point(x, y));
+        let squared = (0..3).map(|axis| u64::from(at[axis].abs_diff(goal[axis])).pow(2));
+        super::range_square(squared.sum()) < radius.pow(2)
+    }
+
     pub(super) fn infantry_flight_leg(&self, i: usize) -> bool {
         let a = &self.agents[i];
         a.motion.jet != 0

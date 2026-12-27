@@ -301,12 +301,11 @@ impl Input {
         self.last_select = None;
     }
 
-    /// Battlefield left release with live structure footprints and playable feet.
+    /// Battlefield left release with live structure footprints.
     ///
     /// Living kind-2 hits prefer [`BattleSession::structure_size`]; unknown sizes
-    /// keep the catalog / type-table path. Select, box-select, attack, and capture
-    /// gate on the target's map feet via [`Terrain::in_playable`] (roof clicks on
-    /// an in-playable foundation still resolve).
+    /// keep the catalog / type-table path. What the player can see outside the
+    /// play area can be picked as well, such as an airship above its border.
     #[allow(clippy::too_many_arguments)] // fixed battlefield release signature
     pub fn release(
         &mut self,
@@ -318,7 +317,6 @@ impl Input {
         poses: &[Pose],
         surface: Option<SurfaceCell>,
         session: &BattleSession,
-        land: &Terrain,
         sprite_hit: Option<PaintedPick>,
     ) -> Option<Request> {
         self.finish(
@@ -330,10 +328,7 @@ impl Input {
             poses,
             surface,
             Some(session),
-            Some(land),
             sprite_hit,
-            #[cfg(test)]
-            None,
         )
     }
 
@@ -360,15 +355,13 @@ impl Input {
             cell.map(|xy| SurfaceCell { xy, lift: 0 }),
             None,
             None,
-            None,
-            None,
         )
     }
 
-    /// Test helper: optional session size + explicit feet predicate (no Terrain load).
+    /// Test helper: optional session size, no Terrain load.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    fn release_gated(
+    fn release_with(
         &mut self,
         x: i32,
         y: i32,
@@ -378,7 +371,6 @@ impl Input {
         poses: &[Pose],
         cell: Option<(i32, i32)>,
         session: Option<&BattleSession>,
-        feet_ok: &dyn Fn(i32, i32) -> bool,
     ) -> Option<Request> {
         self.finish(
             x,
@@ -390,8 +382,6 @@ impl Input {
             cell.map(|xy| SurfaceCell { xy, lift: 0 }),
             session,
             None,
-            None,
-            Some(feet_ok),
         )
     }
 
@@ -406,9 +396,7 @@ impl Input {
         poses: &[Pose],
         surface: Option<SurfaceCell>,
         session: Option<&BattleSession>,
-        land: Option<&Terrain>,
         sprite_hit: Option<PaintedPick>,
-        #[cfg(test)] feet_gate: Option<&dyn Fn(i32, i32) -> bool>,
     ) -> Option<Request> {
         self.hover = (x, y);
         let press = self.press.take();
@@ -432,9 +420,6 @@ impl Input {
             deployed: deployed.as_deref(),
             catalog: catalog.as_slice(),
             session,
-            land,
-            #[cfg(test)]
-            feet_gate,
         };
 
         // A captured band can finish over chrome. The clamped endpoint is
@@ -569,7 +554,6 @@ impl Input {
         ctrl: bool,
         state: &BattleResponse,
         session: &BattleSession,
-        land: &Terrain,
     ) -> Option<Request> {
         let BattleResponse::State {
             units,
@@ -617,9 +601,6 @@ impl Input {
                     deployed: deployed.as_deref(),
                     catalog: catalog.as_slice(),
                     session: Some(session),
-                    land: Some(land),
-                    #[cfg(test)]
-                    feet_gate: None,
                 };
                 self.handle_click(target, shift, ctrl, &world, cell)
                     .filter(small_map_gives)
@@ -1173,7 +1154,6 @@ impl Input {
         for unit in world.units {
             if unit.hp <= 0
                 || unit.sortie
-                || !feet_playable(unit, world)
                 || passengers.as_ref().is_some_and(|p| p.contains(&unit.id))
             {
                 continue;
@@ -1575,10 +1555,6 @@ struct WorldView<'a> {
     deployed: Option<&'a [u32]>,
     catalog: &'a [Card],
     session: Option<&'a BattleSession>,
-    land: Option<&'a Terrain>,
-    /// Test-only feet gate; when set, overrides [`Terrain::in_playable`].
-    #[cfg(test)]
-    feet_gate: Option<&'a dyn Fn(i32, i32) -> bool>,
 }
 
 impl<'a> WorldView<'a> {
@@ -1597,15 +1573,9 @@ impl<'a> WorldView<'a> {
         surface: Option<SurfaceCell>,
     ) -> Option<&'a UnitDto> {
         match rendered {
-            Some(PaintedPick(id)) => {
-                id.and_then(|id| unit_by_sorted_id(self.units, id))
-                    .filter(|u| {
-                        u.hp > 0
-                            && !u.sortie
-                            && feet_playable(u, self)
-                            && !unit_is_passenger(self.cargo, u.id)
-                    })
-            }
+            Some(PaintedPick(id)) => id
+                .and_then(|id| unit_by_sorted_id(self.units, id))
+                .filter(|u| u.hp > 0 && !u.sortie && !unit_is_passenger(self.cargo, u.id)),
             None => hit_unit(x, y, self, surface),
         }
     }
@@ -1639,9 +1609,6 @@ pub(crate) fn press_target(
         deployed: deployed.as_deref(),
         catalog,
         session: Some(session),
-        land: Some(land),
-        #[cfg(test)]
-        feet_gate: None,
     };
     let surface = if rendered.is_none() {
         let (wx, wy) = crate::game::screen_to_world(camera, point.0, point.1);
@@ -1652,18 +1619,6 @@ pub(crate) fn press_target(
     world
         .pick(point.0, point.1, rendered, surface)
         .map(|u| u.id)
-}
-
-/// Select / box / hostile pick: require map feet inside playable when land is bound.
-fn feet_playable(unit: &UnitDto, world: &WorldView<'_>) -> bool {
-    #[cfg(test)]
-    if let Some(gate) = world.feet_gate {
-        return gate(unit.x, unit.y);
-    }
-    match world.land {
-        Some(land) => land.in_playable(unit.x, unit.y),
-        None => true,
-    }
 }
 
 /// Lookup in id-ascending [`Motion::poses`] (dead ids omitted; sparse ok).
@@ -1746,7 +1701,7 @@ fn hit_unit<'a>(
 ) -> Option<&'a UnitDto> {
     let mut best = None;
     for (idx, unit) in world.units.iter().enumerate() {
-        if unit.hp <= 0 || unit.sortie || !feet_playable(unit, world) {
+        if unit.hp <= 0 || unit.sortie {
             continue;
         }
         let Some(pose) = pose_by_id(world.poses, unit.id) else {
