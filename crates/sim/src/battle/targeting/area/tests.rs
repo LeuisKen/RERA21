@@ -264,6 +264,70 @@ fn stop_drops_contact_but_preserves_post_and_next_search() {
 }
 
 #[test]
+fn moving_gun_does_not_consume_the_post_search_during_a_stopped_crossing() {
+    let mut b = patrol(7);
+    b.agents[0].opportunity_fire = true;
+    b.agents[0].move_cooldown = 2;
+    b.agents[0].scan.next = b.tick;
+    b.agents[0].scan.visit = b.tick + 1;
+    let rng = b.scenario_rng.clone();
+    b.visit_opportunity(0);
+    assert_eq!(b.scenario_rng, rng);
+    assert_eq!(b.agents[0].scan.next, b.tick);
+    b.tick();
+    assert_eq!(b.agents[0].order, Order::Guard { target: 2 });
+}
+
+#[test]
+fn stopped_walker_returns_at_footfall_and_keeps_the_watch_on_a_second_stop() {
+    let mut b = patrol(7);
+    b.interrupt_watch(0);
+    b.abilities.rows[0].guard_area = false;
+    b.set_infantry_guard_ticks(26, 35, 26, 36);
+    assert_eq!(b.order_guard(&[1], false), 1);
+    b.tick();
+    assert_eq!(b.agents[0].order, Order::Guard { target: 2 });
+    b.tick();
+    let arrival = b.agents[0].motion.walk_arrival;
+    let visit = b.agents[0].scan.visit;
+    let search = b.agents[0].scan.next;
+    assert!(b.tick < arrival && arrival < visit);
+    assert_eq!(b.order_stop(&[1]), 1);
+    while b.tick < arrival {
+        assert_eq!(b.agents[0].order, Order::Idle);
+        b.tick();
+    }
+    assert!(b.walking_to_post(0));
+    assert_eq!(b.agents[0].order, Order::Move { x: 2, y: 2 });
+    b.tick();
+    assert!(b.agents[0].move_cooldown > 0);
+    assert_eq!(b.order_stop(&[1]), 1);
+    assert!(b.is_area_watch(0));
+    assert_eq!(b.agents[0].order, Order::Idle);
+    assert_eq!(b.agents[0].scan.visit, visit);
+    assert_eq!(b.agents[0].scan.next, search);
+    while b.tick < visit {
+        b.tick();
+    }
+    assert_eq!(b.agents[0].order, Order::Guard { target: 2 });
+}
+
+#[test]
+fn a_manual_route_replaces_the_watch_even_if_it_leads_to_the_same_post() {
+    let mut b = chasing_sentry();
+    b.tick();
+    assert_eq!(b.order_move(&[1], 2, 2, false), 1);
+    assert!(!b.is_area_watch(0));
+    assert_eq!(b.order_stop(&[1]), 1);
+    assert!(!b.is_area_watch(0));
+    let arrival = b.agents[0].motion.walk_arrival;
+    while b.tick < arrival {
+        b.tick();
+    }
+    assert!(!b.walking_to_post(0));
+}
+
+#[test]
 fn a_foot_sentry_approaches_a_firing_cell_without_cell_rangefinding() {
     let mut b = patrol(7);
     b.agents[0].spec.as_mut().unwrap().range_256 = 4 * 256;

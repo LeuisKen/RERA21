@@ -34,6 +34,12 @@ const PARASITE_LIMBO: (i32, i32) = (i32::MIN, i32::MIN);
 const BOARDING_WINDOW: u32 = 20;
 
 impl Unit {
+    /// A launched or attached actor keeps its ID for the effect that owns it,
+    /// but has no position for a new shot, repair or pursuit.
+    pub(in crate::battle) fn has_combat_position(&self) -> bool {
+        self.hp > 0 && !self.in_parasite_limbo()
+    }
+
     pub fn in_parasite_limbo(&self) -> bool {
         (self.x, self.y) == PARASITE_LIMBO
     }

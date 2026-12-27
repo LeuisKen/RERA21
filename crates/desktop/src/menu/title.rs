@@ -4,13 +4,53 @@ use super::{
     font::{bold_line_width as line_width, label},
     loading::{blit_dest, load_shp_frame},
 };
-use crate::branding::{LICENSE, REPOSITORY, RIGHTS};
+use crate::branding::{Contact, CopyNotice, LICENSE, RIGHTS};
 use crate::library::ProfileId;
+use crate::menu::dialogs::{Rect, contains};
 use std::sync::LazyLock;
 
-fn left_notices() -> [&'static str; 2] {
-    static LICENSE_LINE: LazyLock<String> = LazyLock::new(|| format!("{LICENSE} {REPOSITORY}"));
-    [RIGHTS, LICENSE_LINE.as_str()]
+const MARGIN: i32 = 18;
+const ROWS: [(&str, Contact); 2] = [(RIGHTS, Contact::Group), (LICENSE, Contact::Project)];
+const GAP: i32 = 16;
+
+struct Notices {
+    size: u32,
+    links: [Rect; 2],
+}
+
+static NOTICES: LazyLock<Notices> = LazyLock::new(|| {
+    let span = crate::present::CONTENT_WIDTH as i32 - MARGIN * 2;
+    let size = (8..=22)
+        .rev()
+        .find(|&s| {
+            ROWS.into_iter().zip(RIGHT).all(|((text, link), right)| {
+                line_width(text, s)
+                    + GAP
+                    + line_width(link.label(true), s)
+                    + 24
+                    + line_width(right, s)
+                    <= span
+            })
+        })
+        .unwrap_or(8);
+    let links = std::array::from_fn(|i| {
+        let (left, contact) = ROWS[i];
+        (
+            MARGIN + line_width(left, size) + GAP,
+            crate::present::CONTENT_HEIGHT as i32 - 62 + 32 * i as i32,
+            line_width(contact.label(true), size),
+            30,
+        )
+    });
+    Notices { size, links }
+});
+
+pub(crate) fn contact_at(point: (i32, i32)) -> Option<Contact> {
+    NOTICES
+        .links
+        .into_iter()
+        .position(|area| contains(point, area))
+        .map(|i| ROWS[i].1)
 }
 
 const RIGHT: [&str; 2] = [
@@ -32,9 +72,15 @@ fn sheets(profile: ProfileId, width: u32) -> ([&'static str; 2], &'static str) {
 }
 
 impl Menu {
-    pub(crate) fn draw_title(&self, lib: &Library, c: &mut Canvas, width: u32) {
+    pub(crate) fn draw_title(
+        &self,
+        lib: &Library,
+        c: &mut Canvas,
+        width: u32,
+        notice: Option<CopyNotice>,
+    ) {
         let status = self.maps.caption("gui:loadingex", "Loading...");
-        draw(lib, c, width, status);
+        draw(lib, c, width, notice.map_or(status, |m| m.message(true)));
     }
 }
 
@@ -55,28 +101,17 @@ fn draw(lib: &Library, c: &mut Canvas, width: u32, status: &str) {
         let alpha = ((y - footer + 10) * 9).min(150) as u8;
         c.rect(0, y, c.w as i32, 1, [0, 0, 0, alpha]);
     }
-    let margin = 18;
-    let span = c.w as i32 - 2 * margin;
-    text(c, status, margin, 14, span, 27);
-    let size = footer_size(span);
-    for (row, (left, right)) in left_notices().into_iter().zip(RIGHT).enumerate() {
-        let y = footer + 32 * row as i32;
+    let span = c.w as i32 - 2 * MARGIN;
+    text(c, status, MARGIN, 14, span, 27);
+    let size = NOTICES.size;
+    for (row, ((left, contact), right)) in ROWS.into_iter().zip(RIGHT).enumerate() {
+        let (x, y, w, _) = NOTICES.links[row];
         let right_w = line_width(right, size);
-        text(c, left, margin, y, span - right_w - 24, size);
-        text(c, right, margin + span - right_w, y, right_w + 2, size);
+        text(c, left, MARGIN, y, x - MARGIN, size);
+        text(c, contact.label(true), x, y, w + 2, size);
+        c.rect(x, y + size as i32 + 3, w, 1, [255, 255, 255, 180]);
+        text(c, right, MARGIN + span - right_w, y, right_w + 2, size);
     }
-}
-
-fn footer_size(span: i32) -> u32 {
-    (10..=22)
-        .rev()
-        .find(|&size| {
-            left_notices()
-                .into_iter()
-                .zip(RIGHT)
-                .all(|(left, right)| line_width(left, size) + line_width(right, size) + 24 <= span)
-        })
-        .unwrap_or(10)
 }
 
 fn text(c: &mut Canvas, s: &str, x: i32, y: i32, w: i32, size: u32) {
@@ -102,10 +137,12 @@ mod tests {
 
     #[test]
     fn each_pair_of_notices_fits_without_truncating_the_address() {
-        let span = 1280 - 2 * 18;
-        let size = footer_size(span);
-        for (left, right) in left_notices().into_iter().zip(RIGHT) {
-            assert!(line_width(left, size) + line_width(right, size) + 24 <= span);
+        for (i, (_, contact)) in ROWS.into_iter().enumerate() {
+            let (x, y, w, h) = NOTICES.links[i];
+            assert!(x + w + 24 + line_width(RIGHT[i], NOTICES.size) <= 1280 - MARGIN);
+            assert_eq!(contact_at((x + w / 2, y + h / 2)), Some(contact));
+            assert_eq!(contact_at((x - 1, y)), None);
+            assert_eq!(contact_at((x + w, y)), None);
         }
     }
 }

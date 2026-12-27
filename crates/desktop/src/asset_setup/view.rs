@@ -3,7 +3,7 @@
 use super::manager::Command as Mod;
 use super::skin::{self, ALERT, DIM, GOLD, Key, LIGHT, RULE, TEXT};
 use super::{Action, Canvas, Discovery, Page, ProfileId, Rect, Relaxed, Tab, contains};
-use crate::branding::{LICENSE, REPOSITORY, RIGHTS};
+use crate::branding::{Contact, CopyNotice, LICENSE, RIGHTS};
 use crate::menu::font::{label, label_wrap, line_width};
 use std::sync::LazyLock;
 
@@ -16,7 +16,7 @@ pub(super) fn fitted_size(text: &str, width: i32, max: u32) -> u32 {
         .unwrap_or(16)
 }
 
-fn draw_notices(c: &mut Canvas, zh: bool) {
+fn draw_notices(c: &mut Canvas, zh: bool, hover: Option<(i32, i32)>, notice: Option<CopyNotice>) {
     let lines = if zh {
         ["“RERA21”只是游戏引擎，", "需要依赖游戏美术资源导入"]
     } else {
@@ -41,31 +41,101 @@ fn draw_notices(c: &mut Canvas, zh: bool) {
         );
     }
 
+    let f = footer(zh);
+    let size = f.size;
+    let y = 919 - size as i32 / 2;
+    label(
+        c,
+        f.rights,
+        MARGIN,
+        y,
+        f.links[0].1.0 - MARGIN - 12,
+        size,
+        false,
+        TEXT,
+    );
+    for (contact, rect @ (x, _, w, _)) in f.links {
+        let message = notice.filter(|m| m.contact == contact);
+        let text = message.map_or_else(|| contact.label(zh), |m| m.message(zh));
+        let color = match message {
+            Some(m) if !m.ok => ALERT,
+            Some(_) => LIGHT,
+            None if hover.is_some_and(|at| contains(at, rect)) => LIGHT,
+            None => GOLD,
+        };
+        label(c, text, x, y, w + 2, size, message.is_some(), color);
+        if hover.is_some_and(|at| contains(at, rect)) {
+            c.rect(x, y + size as i32 + 2, w, 1, color);
+        }
+    }
+}
+
+const MARGIN: i32 = 108;
+
+struct Footer {
+    rights: &'static str,
+    size: u32,
+    links: [(Contact, Rect); 2],
+}
+
+fn footer(zh: bool) -> &'static Footer {
+    static ZH: LazyLock<Footer> = LazyLock::new(|| layout(true));
+    static EN: LazyLock<Footer> = LazyLock::new(|| layout(false));
+    if zh { &ZH } else { &EN }
+}
+
+fn layout(zh: bool) -> Footer {
     static ZH_NOTICE: LazyLock<String> = LazyLock::new(|| format!("{RIGHTS}。{LICENSE}。"));
     let rights = if zh {
         ZH_NOTICE.as_str()
     } else {
         "RERA21 developers and contributors hold the engine rights. You may modify it under the MIT License."
     };
-    let margin = 108;
-    let span = c.w as i32 - margin * 2;
-    let size = (10..=18)
+    let right = crate::present::CONTENT_WIDTH as i32 - MARGIN;
+    let gap = 20;
+    let size = (8..=18)
         .rev()
-        .find(|&s| line_width(rights, s) + line_width(REPOSITORY, s) + 24 <= span)
-        .unwrap_or(10);
-    let url_w = line_width(REPOSITORY, size);
-    let y = 919 - size as i32 / 2;
-    label(c, rights, margin, y, span - url_w - 24, size, false, TEXT);
-    label(
-        c,
-        REPOSITORY,
-        margin + span - url_w,
-        y,
-        url_w + 2,
+        .find(|&s| {
+            line_width(rights, s)
+                + line_width(Contact::Project.label(zh), s)
+                + line_width(Contact::Group.label(zh), s)
+                + gap * 2
+                <= right - MARGIN
+        })
+        .unwrap_or(8);
+    let url = line_width(Contact::Project.label(zh), size);
+    let group = line_width(Contact::Group.label(zh), size);
+    Footer {
+        rights,
         size,
-        false,
-        GOLD,
-    );
+        links: [
+            (Contact::Project, (right - group - gap - url, 906, url, 27)),
+            (Contact::Group, (right - group, 906, group, 27)),
+        ],
+    }
+}
+
+pub(super) fn contact_at(zh: bool, point: (i32, i32)) -> Option<Contact> {
+    footer(zh)
+        .links
+        .into_iter()
+        .find(|(_, area)| contains(point, *area))
+        .map(|(id, _)| id)
+}
+
+#[test]
+fn both_footer_links_fit_and_ignore_the_gap() {
+    for zh in [true, false] {
+        let f = footer(zh);
+        let [(_, url), (_, group)] = f.links;
+        assert!(MARGIN + line_width(f.rights, f.size) <= url.0);
+        assert!(url.0 + url.2 < group.0);
+        assert_eq!(contact_at(zh, (group.0 - 1, 919)), None);
+        for (expected, (x, y, w, h)) in f.links {
+            assert_eq!(contact_at(zh, (x + w / 2, y + h / 2)), Some(expected));
+            assert_eq!(contact_at(zh, (x + w, y)), None);
+        }
+    }
 }
 
 pub(super) struct Button {
@@ -355,7 +425,11 @@ impl Page {
         let text = |c: &mut Canvas, s: &str, x, y, w, size, color| {
             label(c, s, x, y, w, size, false, color)
         };
-        draw_notices(c, self.zh);
+        let notice = self
+            .notice
+            .filter(|(_, until)| std::time::Instant::now() < *until)
+            .map(|(m, _)| m);
+        draw_notices(c, self.zh, self.hover, notice);
         let storage = self.tab == Tab::Storage;
         let (title, subtitle) = match self.discovery {
             Discovery::Prompt(_) => (

@@ -376,9 +376,14 @@ impl Game {
         Ok(game)
     }
 
-    pub(crate) fn draw_title(&self, c: &mut Canvas, width: u32) {
+    pub(crate) fn draw_title(
+        &self,
+        c: &mut Canvas,
+        width: u32,
+        notice: Option<crate::branding::CopyNotice>,
+    ) {
         if let Some(menu) = &self.menu {
-            menu.draw_title(&self.lib, c, width);
+            menu.draw_title(&self.lib, c, width, notice);
         }
     }
 

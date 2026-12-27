@@ -586,9 +586,13 @@ impl Battle {
         self.advance_waypoint_after_commit(ui, to);
     }
 
-    pub(super) fn ground_track_pace(&self, ui: usize, speed: u16) -> u16 {
+    pub(super) fn rated_track_pace(&self, ui: usize, speed: u16) -> u16 {
         let base = (speed.min(100) * 256 / 100).min(255);
-        self.drive_track_pace(ui, self.veteran_speed_at(ui).apply_u16(base))
+        self.veteran_speed_at(ui).apply_u16(base)
+    }
+
+    pub(super) fn ground_track_pace(&self, ui: usize, speed: u16) -> u16 {
+        self.drive_track_pace(ui, self.rated_track_pace(ui, speed))
     }
 
     /// Account for one step at the destination. A restored passenger already
@@ -623,7 +627,7 @@ impl Battle {
                 0
             };
             motion.carry = balance as u16;
-            motion.pace = pace;
+            motion.pace = motion.track.speed();
             motion.stride = ticks;
             return remaining;
         }

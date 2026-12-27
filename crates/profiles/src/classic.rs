@@ -110,6 +110,8 @@ pub struct ClassicRts {
     pub extended_cell_entry: bool,
     /// Keep units engaged in facility entry, siphoning, bunkering or a lift out of teams.
     pub exclude_engaged_recruits: bool,
+    /// Campaign houses can choose the next product on every simulation step.
+    pub continuous_production: bool,
     /// Rules section that binds the canopy animation for a paradrop passenger.
     pub parachute_section: &'static str,
     /// Section that supplies the ordered building damage animation list.
@@ -191,6 +193,7 @@ pub const RA2: Profile<ClassicRts> = Profile {
         require_both_defense_teams: true,
         extended_cell_entry: false,
         exclude_engaged_recruits: false,
+        continuous_production: true,
         parachute_section: "AudioVisual",
         damage_fire_section: "AudioVisual",
         ore_twinkle_section: "AudioVisual",
@@ -222,6 +225,7 @@ pub const YURI: Profile<ClassicRts> = Profile {
         require_both_defense_teams: false,
         extended_cell_entry: true,
         exclude_engaged_recruits: true,
+        continuous_production: false,
         parachute_section: "General",
         damage_fire_section: "General",
         ore_twinkle_section: "General",

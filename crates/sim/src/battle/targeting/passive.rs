@@ -680,6 +680,23 @@ impl Battle {
             }
             return;
         }
+        // A walker finishes its reserved stride even if the contact was
+        // cleared in transit. Returning to the post starts at that footfall,
+        // independent of the mission clock. A fresh contact can redirect it.
+        if a.motion.walk_arrival == self.tick
+            && self.tick != 0
+            && foot
+            && !teleport
+            && !a.sleeping
+            && !a.hunting
+            && a.order == Order::Idle
+            && a.maneuver == Maneuver::None
+            && let Watch::Area((x, y)) = watch
+            && (self.units[i].x, self.units[i].y) != (x, y)
+        {
+            a.order = Order::Move { x, y };
+            a.maneuver = Maneuver::GuardMove;
+        }
         if !a.sleeping && !a.hunting && self.tick >= a.scan.visit {
             let cooldown = a.cooldown;
             // A deployed sentry checks its current gun on the mission clock.
@@ -795,6 +812,9 @@ impl Battle {
         let eligible = agent.opportunity_fire
             && !agent.sleeping
             && !agent.hunting
+            // The area mission owns this search deadline, including the
+            // unfinished part of a crossing after its target was dropped.
+            && !self.is_area_watch(ui)
             && !agent.special.engineer
             && self.units[ui].kind != KIND_BASE
             && !self.refuses_passive_acquire(ui)

@@ -3122,7 +3122,8 @@ impl BattleSession {
         let mut support =
             support::Support::for_session(req.rules.as_ref(), req.faction, rules.as_ref());
         support.configure_airspace(&req, rules.as_ref());
-        let campaign_houses = houses::initialize(&mut prepared, &req);
+        let campaign_houses =
+            houses::initialize(&mut prepared, &req, profile.module.continuous_production);
         if opening.is_some() {
             prepared.start_object_visits(&req.placement_order);
         }
@@ -3325,15 +3326,7 @@ impl BattleSession {
             .unwrap_or(0)
             .saturating_add(1);
 
-        // Reserve footprints for every living building so placement cannot crush
-        // the construction yard. Terrain conflicts are ignored so campaigns start.
-        reserve_starting_structures(
-            &mut prepared,
-            &unit_meta,
-            &footprints,
-            rules.as_ref(),
-            native,
-        );
+        reserve_starting_structures(&mut prepared, &unit_meta, &footprints, rules.as_ref());
         if let Some(rules_ref) = rules.as_ref() {
             factory::register_starting_aprons(&mut prepared, rules_ref, &unit_meta);
         }
@@ -8192,11 +8185,19 @@ fn apply_skirmish_teams(battle: &mut Battle, seats: &[SkirmishSeat]) -> Result<(
     Ok(())
 }
 
+/// Carry the anchor's surface policy through to the full foundation. An
+/// authored site occupies real tiles even where new construction is illegal.
+#[derive(Clone, Copy)]
+struct StartingFootprint {
+    size: (i32, i32),
+    authored: bool,
+}
+
 fn prepare_battle(
     req: &StartRequest,
     rules: Option<&Rules>,
     unit_meta: &mut HashMap<u32, UnitMeta>,
-    footprints: &mut HashMap<u32, (i32, i32)>,
+    footprints: &mut HashMap<u32, StartingFootprint>,
     native: bool,
     share_spots: bool,
 ) -> Result<Battle, &'static str> {
@@ -8309,7 +8310,13 @@ fn prepare_battle(
                 excluded,
                 &mut occupied,
             )?;
-            footprints.insert(unit.id, (w, h));
+            footprints.insert(
+                unit.id,
+                StartingFootprint {
+                    size: (w, h),
+                    authored: native,
+                },
+            );
             pending.push((unit.clone(), type_id));
         } else {
             if unit.side == SIDE_NEUTRAL {
@@ -8340,12 +8347,13 @@ fn prepare_battle(
                 // A scenario can author an occupied building on a cliff or
                 // other impassable terrain. Its anchor still needs a real tile
                 // and cannot overlap another anchor. Construction is separate.
-                let excluded =
-                    if native && req.campaign && techno.is_some_and(|t| t.kind == unit.kind) {
-                        voids.as_deref()
-                    } else {
-                        Some(blocked.as_slice())
-                    };
+                let authored =
+                    native && req.campaign && techno.is_some_and(|t| t.kind == unit.kind);
+                let excluded = if authored {
+                    voids.as_deref()
+                } else {
+                    Some(blocked.as_slice())
+                };
                 claim_footprint(
                     (unit.x, unit.y),
                     (1, 1),
@@ -8354,7 +8362,13 @@ fn prepare_battle(
                     excluded,
                     &mut occupied,
                 )?;
-                footprints.insert(unit.id, (w, h));
+                footprints.insert(
+                    unit.id,
+                    StartingFootprint {
+                        size: (w, h),
+                        authored,
+                    },
+                );
             } else if air {
                 claim_air_anchor_cell(
                     (unit.x, unit.y),
@@ -8365,8 +8379,14 @@ fn prepare_battle(
                     voids.as_deref(),
                     &mut air_occupied,
                 )?;
-                if let Some((w, h)) = foundation {
-                    footprints.insert(unit.id, (w, h));
+                if let Some(size) = foundation {
+                    footprints.insert(
+                        unit.id,
+                        StartingFootprint {
+                            size,
+                            authored: false,
+                        },
+                    );
                 }
             } else if on_deck.contains(&unit.id) {
                 claim_air_anchor_cell(
@@ -8427,8 +8447,14 @@ fn prepare_battle(
                     &blocked,
                     &mut occupied,
                 )?;
-                if let Some((w, h)) = foundation {
-                    footprints.insert(unit.id, (w, h));
+                if let Some(size) = foundation {
+                    footprints.insert(
+                        unit.id,
+                        StartingFootprint {
+                            size,
+                            authored: false,
+                        },
+                    );
                 }
             }
             pending.push((unit.clone(), type_id));
@@ -8673,24 +8699,27 @@ fn claim_footprint(
 fn reserve_starting_structures(
     battle: &mut Battle,
     unit_meta: &HashMap<u32, UnitMeta>,
-    footprints: &HashMap<u32, (i32, i32)>,
+    footprints: &HashMap<u32, StartingFootprint>,
     rules: Option<&Rules>,
-    native: bool,
 ) {
     let mut reserves: Vec<_> = battle
         .units()
         .iter()
         .filter(|unit| unit.hp > 0 && unit.kind == 2)
         .map(|unit| {
-            let (w, h) = footprints.get(&unit.id).copied().unwrap_or_else(|| {
+            let footprint = footprints.get(&unit.id).copied().unwrap_or_else(|| {
                 // Prepare always records kind-2 sizes; fallback keeps old clients working.
                 let type_id = unit_meta
                     .get(&unit.id)
                     .and_then(|meta| meta.type_id.as_deref())
                     .unwrap_or("");
-                factory::foundation_of(type_id, unit.kind)
+                StartingFootprint {
+                    size: factory::foundation_of(type_id, unit.kind),
+                    authored: false,
+                }
             });
-            (unit.id, w, h, native && unit.side == SIDE_NEUTRAL)
+            let (w, h) = footprint.size;
+            (unit.id, w, h, footprint.authored)
         })
         .collect();
     reserves.sort_by(|a, b| {

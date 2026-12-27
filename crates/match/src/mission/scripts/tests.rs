@@ -1544,7 +1544,7 @@ fn change_team_sparse_index_transfers_members_and_defers_start() {
         ("tmNew", &[("Script", "scNew")]),
     ]);
     let mut teams = Teams::new(&secs_ct);
-    let old = teams.start("tmOld", SIDE_ENEMY);
+    let old = teams.start_recruited("tmOld", SIDE_ENEMY, 1, 7);
     let mut battle = campaign_battle(vec![
         unit(1, SIDE_ENEMY, KIND_INFANTRY, 1, 1),
         unit(2, SIDE_ENEMY, KIND_INFANTRY, 2, 2),
@@ -1567,6 +1567,7 @@ fn change_team_sparse_index_transfers_members_and_defers_start() {
     assert_ne!(teams.unit_group.get(&3), Some(&new_id));
     let g = teams.groups.get(&new_id).unwrap();
     assert_eq!(g.team, "TMNEW");
+    assert_eq!(g.recruit_owner, Some(7));
     assert_eq!(g.phase, Phase::ResumePending);
     assert_eq!(g.members, vec![1, 2]);
 

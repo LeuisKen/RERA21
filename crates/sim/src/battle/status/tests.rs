@@ -672,3 +672,35 @@ fn an_attached_parasite_has_no_recruitment_order_or_world_position() {
     assert_eq!(b.script_recruit_center(&[1]), None);
     assert_eq!(b.script_team_center(&[1, 3]), b.script_team_center(&[3]));
 }
+
+#[test]
+fn a_locked_boarder_stops_being_a_world_target_during_launch() {
+    use crate::battle::Order;
+    for order in [Order::Attack { target: 2 }, Order::Guard { target: 2 }] {
+        let mut b = Battle::new(
+            9,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 6, 1),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 7, 1),
+            ],
+            open(9, 4),
+        );
+        b.agents[0].order = order;
+        assert!(b.can_engage_target(0, 1));
+        b.start_boarding(1, 3);
+        // An existing contact may be visited before the next acquisition pass.
+        b.resolve_movers(0..1, false);
+        assert_eq!(b.agents[0].order, Order::Idle);
+        assert!(!b.can_engage_target(0, 1));
+        assert!(b.units[1].hp > 0 && b.units[1].in_parasite_limbo());
+        b.agents[0].order = order;
+        b.collect_actor_shot(0);
+        assert_eq!(b.agents[0].order, Order::Idle);
+        assert!(b.shot_buf.is_empty());
+        b.agents[0].order = order;
+        b.clear_stale_attack_orders();
+        assert_eq!(b.agents[0].order, Order::Idle);
+    }
+}

@@ -31,9 +31,9 @@ fn shared_country_keeps_declared_names_and_first_registered_action_owner() {
     ]);
     let by_country = super::super::countries::resolve(&map, Some(&rules)).unwrap();
     assert_eq!(by_country[&0], "ZULU");
-    let mut recruiter = Recruiter::with_rules(&map, Some(&rules));
     for alias_slot in [0, 1] {
-        let population = HashMap::from([
+        let mut recruiter = Recruiter::with_rules(&map, Some(&rules));
+        let mut population = HashMap::from([
             ("COMMON".to_owned(), alias_slot),
             ("NORTH".to_owned(), 0),
             ("ZULU".to_owned(), 1),
@@ -42,6 +42,10 @@ fn shared_country_keeps_declared_names_and_first_registered_action_owner() {
         assert_eq!(recruiter.house_order_keys(), ["NORTH", "ZULU"]);
         assert_eq!(recruiter.house_order_slots(), [0, 1]);
         assert_eq!(recruiter.house_order_keys()[1], by_country[&0]);
+        population.insert("LATE".to_owned(), 2);
+        recruiter.refresh_house_order(&population);
+        assert_eq!(recruiter.house_order_keys(), ["NORTH", "ZULU", "LATE"]);
+        assert_eq!(recruiter.house_order_slots(), [0, 1, 2]);
     }
 }
 
@@ -261,8 +265,10 @@ fn automatic_teams_keep_fifo_order_and_reject_duplicate_polls() {
     }
     recruiter.queue_automatic("T12".into(), &scripted);
     assert_eq!(recruiter.waiting.len(), 129);
-    assert_eq!(recruiter.waiting_born.len(), 129);
-    assert_eq!(recruiter.waiting.back().map(String::as_str), Some("T128"));
+    assert_eq!(
+        recruiter.waiting.back().map(|q| q.key.as_str()),
+        Some("T128")
+    );
 }
 
 #[test]
@@ -688,7 +694,6 @@ fn explicit_instances_reserve_independently_and_cancel_only_earlier_work() {
     rec.queue(ACT_CREATE_TEAM, "allyTeam");
     rec.queue_automatic("ALLYTEAM".into(), &teams);
     assert_eq!(rec.waiting.len(), 1);
-    assert_eq!(rec.waiting_born.len(), 1);
     rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
     assert_eq!(teams.active_count("allyTeam"), 0);
     rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
@@ -895,7 +900,7 @@ fn destroy_cancels_pending_without_killing() {
     rec.queue(ACT_DESTROY_TEAM, "allyTeam");
     rec.run(&mut battle, &mut scripted, &owners, &houses, &[]);
     assert!(rec.requests.iter().all(|r| r.team_key != "ALLYTEAM"));
-    assert!(rec.waiting.iter().all(|k| k != "ALLYTEAM"));
+    assert!(rec.waiting.iter().all(|q| q.key != "ALLYTEAM"));
     assert_eq!(
         battle.units().iter().find(|u| u.id == 1).unwrap().hp,
         default_hp(KIND_INFANTRY)
@@ -1243,4 +1248,133 @@ fn partial_supply_preserves_the_first_request_for_each_type() {
     assert_eq!(needs(&rec), [(a, 1), (b, 1)]);
     rec.run(&mut battle, &mut teams, &owners, &houses, &[(0, a, 4)]);
     assert_eq!(needs(&rec), [(b, 1)]);
+}
+
+fn shared_defense_catalog() -> Sections {
+    let mut map = catalog_two_houses(true, 1);
+    map.get_mut("allyTeam").unwrap().extend([
+        ("IsBaseDefense".into(), "yes".into()),
+        ("Reinforce".into(), "yes".into()),
+    ]);
+    map.insert("sc".into(), vec![("0".into(), "5,500".into())]);
+    let csv = format!(
+        "Shared,allyTeam,<all>,0,-1,<none>,{},50,0,100,0,0,0,0,<none>,1,1,1",
+        "00".repeat(32)
+    );
+    map.insert("AITriggerTypes".into(), vec![("Shared".into(), csv)]);
+    map.insert(
+        "AITriggerTypesEnable".into(),
+        vec![("Shared".into(), "yes".into())],
+    );
+    map
+}
+
+#[test]
+fn automatic_team_and_explicit_creation_use_separate_owners_through_assembly() {
+    let map = shared_defense_catalog();
+    let mut rec = Recruiter::new(&map);
+    let mut teams = Teams::new(&map);
+    let (owners, houses) = owners_two_houses();
+    let mut b = campaign_battle(vec![
+        unit(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+        unit(10, SIDE_ENEMY, KIND_INFANTRY, 18, 10),
+    ]);
+    rec.set_ai_triggers("Russians", true);
+    rec.set_production("Russians", true);
+    rec.set_production("Greece", true);
+    rec.queue(ACT_CREATE_TEAM, "allyTeam");
+    rec.observe(&b, |_| Some(("E1", false)));
+    rec.run(&mut b, &mut teams, &owners, &houses, &[]);
+    let kind = rec.type_index["E1"];
+    assert_eq!(rec.production_rows(), &[(0, kind, 1), (1, kind, 1)]);
+    assert_eq!(rec.reserved.get(&1), Some(&0));
+    assert_eq!(rec.reserved.get(&10), Some(&1));
+    let mut b = campaign_battle(vec![
+        unit(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+        unit(2, SIDE_PLAYER, KIND_INFANTRY, 2, 1),
+        unit(10, SIDE_ENEMY, KIND_INFANTRY, 18, 10),
+        unit(11, SIDE_ENEMY, KIND_INFANTRY, 19, 10),
+    ]);
+    rec.observe(&b, |_| Some(("E1", false)));
+    rec.run(&mut b, &mut teams, &owners, &houses, &[]);
+    assert_eq!(teams.active_count("allyTeam"), 2);
+    assert_eq!(teams.members_for_flash("allyTeam"), [1, 2, 10, 11]);
+    assert!(rec.production_rows().is_empty());
+    rec.run(&mut b, &mut teams, &owners, &houses, &[]);
+    assert_eq!(rec.team_total_scratch, [1, 1]);
+    assert_eq!(rec.team_defense_scratch, [1, 1]);
+    assert!(rec.remove_oldest_defense_team("RUSSIANS", &mut teams, &mut b));
+    assert_eq!(teams.members_for_flash("allyTeam"), [1, 2]);
+    assert_eq!(rec.ai.reserved("ALLYTEAM", 0), 1);
+    assert_eq!(rec.ai.reserved("ALLYTEAM", 1), 0);
+}
+
+#[test]
+fn shared_ai_team_replaces_casualties_only_from_its_own_house() {
+    let map = shared_defense_catalog();
+    let mut rec = Recruiter::new(&map);
+    let mut teams = Teams::new(&map);
+    let (mut owners, houses) = owners_two_houses();
+    owners.insert(12, 1);
+    let mut b = campaign_battle(vec![
+        unit(1, SIDE_PLAYER, KIND_INFANTRY, 19, 9),
+        unit(10, SIDE_ENEMY, KIND_INFANTRY, 20, 8),
+        unit(11, SIDE_ENEMY, KIND_INFANTRY, 20, 9),
+        unit(12, SIDE_ENEMY, KIND_INFANTRY, 30, 9),
+    ]);
+    rec.set_ai_triggers("Russians", true);
+    rec.observe(&b, |_| Some(("E1", false)));
+    for _ in 0..2 {
+        rec.run(&mut b, &mut teams, &owners, &houses, &[]);
+    }
+    let members = teams.members_for_flash("allyTeam");
+    assert_eq!(members.len(), 2);
+    assert!(!teams.busy(1));
+    teams.tick(&mut b, &mut HashMap::new());
+    b.scenario_destroy(&[members[0]]);
+    rec.observe(&b, |_| Some(("E1", false)));
+    rec.run(&mut b, &mut teams, &owners, &houses, &[]);
+    assert_eq!(teams.members_for_flash("allyTeam").len(), 2);
+    assert!(!teams.busy(1));
+    assert_eq!(rec.team_total_scratch, [0, 1]);
+    assert!(rec.requests.is_empty());
+}
+
+#[test]
+fn destroy_team_releases_all_owners_of_that_type_and_allows_later_creation() {
+    for complete in [false, true] {
+        let map = shared_defense_catalog();
+        let mut rec = Recruiter::new(&map);
+        let mut teams = Teams::new(&map);
+        let (owners, houses) = owners_two_houses();
+        let mut units = vec![
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+            unit(2, SIDE_PLAYER, KIND_INFANTRY, 2, 1),
+            unit(10, SIDE_ENEMY, KIND_INFANTRY, 18, 10),
+        ];
+        if complete {
+            units.push(unit(11, SIDE_ENEMY, KIND_INFANTRY, 19, 10));
+        }
+        let mut b = campaign_battle(units);
+        rec.set_ai_triggers("Russians", true);
+        rec.set_production("Russians", true);
+        rec.queue(ACT_CREATE_TEAM, "allyTeam");
+        rec.observe(&b, |_| Some(("E1", false)));
+        for _ in 0..2 {
+            rec.run(&mut b, &mut teams, &owners, &houses, &[]);
+        }
+        assert!(teams.busy(1));
+        assert_eq!(teams.busy(10), complete);
+        assert_eq!(rec.reserved.contains_key(&10), !complete);
+        rec.queue_through(ACT_DESTROY_TEAM, "allyTeam", teams.last_group_id());
+        rec.run(&mut b, &mut teams, &owners, &houses, &[]);
+        assert!(teams.members_for_flash("allyTeam").is_empty());
+        assert!(rec.reserved.is_empty());
+        assert!(rec.production_rows().is_empty());
+        rec.queue(ACT_CREATE_TEAM, "allyTeam");
+        for _ in 0..2 {
+            rec.run(&mut b, &mut teams, &owners, &houses, &[]);
+        }
+        assert_eq!(teams.members_for_flash("allyTeam"), [1, 2]);
+    }
 }

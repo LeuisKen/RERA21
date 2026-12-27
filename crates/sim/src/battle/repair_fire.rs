@@ -103,8 +103,8 @@ impl Battle {
             || t.side == SIDE_NEUTRAL
             || u.kind == KIND_BASE
             || t.kind == KIND_BASE
-            || u.hp <= 0
-            || t.hp <= 0
+            || !u.has_combat_position()
+            || !t.has_combat_position()
             || t.hp >= self.unit_max_hp(ti)
             || !self.orders_allied(u.side, t.side)
             || source.mobility == MOBILITY_FLY

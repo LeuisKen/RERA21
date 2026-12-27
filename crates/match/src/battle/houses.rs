@@ -2,7 +2,7 @@
 
 use super::gatherers::{DEFAULT_IQ_HARVESTER, GathererPolicy, OreFleet};
 use super::{Battle, Mission, MissionSections, Rules, StartRequest, Unit, UnitMeta, section_entry};
-use rera21_sim::battle::houses::{CampaignHouse, FactoryClass, Need};
+use rera21_sim::battle::houses::{CampaignHouse, FactoryClass, Need, ProductionCadence};
 use std::collections::{BTreeMap, HashMap};
 
 /// A paid product leaves on the house visit after its last installment.
@@ -56,15 +56,24 @@ struct House {
     next_repair: u32,
     plan: Option<usize>,
     needs: [Vec<Need>; 3],
+    /// Land and naval producers share a vehicle choice. A different building
+    /// cannot consume a replacement choice in the turn the old one left.
+    released_at: [u32; 3],
     /// See [`GathererPolicy::ore_short`].
     ore_short: bool,
     /// Counted only in a frame in which the house decides on a vehicle.
     fleet: Option<OreFleet>,
+    /// Living sites in the order of the current population census.
+    buildings: Vec<u32>,
     /// No factory could take the ordered ore gatherer.
     postponed: bool,
 }
 
 impl House {
+    fn available(&self, class: FactoryClass, frame: Option<u32>) -> bool {
+        frame.is_none_or(|f| self.released_at[class as usize] != f + 1)
+    }
+
     fn can_train(&self, level: i32) -> bool {
         (0..=self.tech_level).contains(&level)
     }
@@ -72,6 +81,9 @@ impl House {
 
 #[derive(Default)]
 pub(crate) struct Houses {
+    cadence: ProductionCadence,
+    ore_types: Vec<String>,
+    ore_candidates: Vec<u32>,
     rows: Vec<House>,
     by_slot: Vec<Option<usize>>,
     plan_count: usize,
@@ -92,8 +104,15 @@ fn entries<'a>(sections: &'a MissionSections, key: &str) -> &'a [(String, String
 
 /// House constructors run in map order, before placing any of the map's units.
 /// A missing Country uses the first country type, even for a named civilian house.
-pub(super) fn initialize(battle: &mut Battle, req: &StartRequest) -> Houses {
-    let mut houses = Houses::default();
+pub(super) fn initialize(battle: &mut Battle, req: &StartRequest, continuous: bool) -> Houses {
+    let mut houses = Houses {
+        cadence: if continuous {
+            ProductionCadence::EveryStep
+        } else {
+            ProductionCadence::EveryEighthStep
+        },
+        ..Houses::default()
+    };
     let Some(map) = req.scenario.as_ref().filter(|_| req.campaign) else {
         return houses;
     };
@@ -132,7 +151,8 @@ pub(super) fn initialize(battle: &mut Battle, req: &StartRequest) -> Houses {
         let automated = !player.eq_ignore_ascii_case(name) && !player_control && !passive;
         let state = CampaignHouse::new(battle, automated, |base| {
             (f64::from(base) * f64::from(delay)) as u32
-        });
+        })
+        .with_production_cadence(houses.cadence);
         houses.rows.push(House {
             name: name.to_ascii_uppercase(),
             country: country.to_owned(),
@@ -146,8 +166,10 @@ pub(super) fn initialize(battle: &mut Battle, req: &StartRequest) -> Houses {
             next_repair: 0,
             plan: None,
             needs: Default::default(),
+            released_at: [0; 3],
             ore_short: false,
             fleet: None,
+            buildings: Vec::new(),
             postponed: false,
         });
     }
@@ -278,7 +300,50 @@ impl Houses {
             .map(|h| (h.name.as_str(), h.country.as_str()))
     }
 
-    /// One pass over the units serves all houses that decide in this frame.
+    pub(crate) fn bind_ore_types(&mut self, rules: &Rules) {
+        self.ore_types.clear();
+        for techno in rules.iter() {
+            let mut fleet = OreFleet::default();
+            fleet.note(rules, techno);
+            if fleet != OreFleet::default() {
+                self.ore_types.push(techno.id.clone());
+            }
+        }
+    }
+
+    pub(crate) fn begin_census(&mut self) {
+        self.ore_candidates.clear();
+        for house in &mut self.rows {
+            house.buildings.clear();
+        }
+    }
+
+    pub(crate) fn note_building(&mut self, slot: usize, id: u32) {
+        if let Some(&Some(index)) = self.by_slot.get(slot) {
+            self.rows[index].buildings.push(id);
+        }
+    }
+
+    pub(super) fn buildings(&self, slot: usize) -> Option<&[u32]> {
+        let index = (*self.by_slot.get(slot)?)?;
+        Some(&self.rows[index].buildings)
+    }
+
+    pub(crate) fn note_ore_candidate<'a>(
+        &mut self,
+        id: u32,
+        resolve: impl FnOnce() -> Option<&'a str>,
+    ) {
+        if !self.ore_types.is_empty()
+            && let Some(name) = resolve()
+            && self.ore_types.iter().any(|t| t.eq_ignore_ascii_case(name))
+        {
+            self.ore_candidates.push(id);
+        }
+    }
+
+    /// The shared census found the candidates. Check the current controller
+    /// here, after captures and deliveries, and ignore embarked units.
     fn count_fleets(
         &mut self,
         battle: &Battle,
@@ -295,13 +360,11 @@ impl Houses {
         if !open {
             return;
         }
-        for unit in battle.units() {
-            if unit.hp > 0
-                && unit.kind != rera21_sim::battle::KIND_INFANTRY
-                && let Some(slot) = battle.mission_house(unit.id)
+        for &id in &self.ore_candidates {
+            if let Some(slot) = battle.mission_house(id)
                 && let Some(&Some(index)) = self.by_slot.get(slot as usize)
                 && let Some(fleet) = &mut self.rows[index].fleet
-                && let Some(techno) = super::techno_for(meta, rules, unit.id)
+                && let Some(techno) = super::techno_for(meta, rules, id)
             {
                 fleet.note(rules, techno);
             }
@@ -448,10 +511,10 @@ impl Houses {
         // Trigger actions can change a type after the last strategy visit.
         let house = &self.rows[index];
         house.can_train(level)
-            && self
-                .catalog
-                .get(name)
-                .is_some_and(|&(class, _)| house.state.choice(class) == Some(product))
+            && self.catalog.get(name).is_some_and(|&(class, _)| {
+                house.available(class, self.last_frame)
+                    && house.state.choice(class) == Some(product)
+            })
     }
 
     /// Reuse the house strategy clock. The economy pass precedes effect settlement.
@@ -461,6 +524,11 @@ impl Houses {
             .iter()
             .filter(move |_| current)
             .map(|&(side, slot)| (side, slot, self.difficulty))
+    }
+
+    pub(super) fn production_turn(&self, tick: u32) -> bool {
+        tick.checked_sub(1)
+            .is_some_and(|frame| self.cadence.due(frame))
     }
 
     pub(super) fn production_row(&self, index: usize) -> usize {
@@ -479,6 +547,7 @@ impl Houses {
             .zip(&self.by_slot)
             .filter_map(|(slot, &index)| Some((slot, &self.rows[index?])))
             .filter(move |(_, house)| turn || !house.postponed)
+            .filter(|(_, house)| house.available(FactoryClass::Vehicle, self.last_frame))
             .filter_map(|(slot, house)| Some((slot, house.state.ordered_gatherer()?)))
     }
 
@@ -501,8 +570,17 @@ impl Houses {
     }
 
     /// The factory opens its door, or it is lost with the product.
-    pub(super) fn finished(&mut self, slot: u32, product: u32) {
+    pub(super) fn finished(&mut self, slot: u32, product: u32, tick: u32) {
         if let Some(house) = self.house_mut(slot) {
+            for class in [
+                FactoryClass::Vehicle,
+                FactoryClass::Infantry,
+                FactoryClass::Aircraft,
+            ] {
+                if house.state.choice(class) == Some(product) {
+                    house.released_at[class as usize] = tick;
+                }
+            }
             house.state.finished(product);
         }
     }
@@ -565,7 +643,7 @@ mod tests {
             rules: Some(defs),
             ..Default::default()
         };
-        mission.houses = initialize(&mut battle, &req);
+        mission.houses = initialize(&mut battle, &req, false);
         mission.bind_house_iq(&rules);
         let plans: Vec<_> = mission.plans.iter().map(|p| (p.iq, p.enabled)).collect();
         assert_eq!(
@@ -615,7 +693,7 @@ mod tests {
             scenario: Some(map),
             ..Default::default()
         };
-        mission.houses = initialize(&mut b, &req);
+        mission.houses = initialize(&mut b, &req, false);
         b.initialize_reports(&[(2, 0), (4, 0), (5, 0), (6, 0), (1, 0), (3, 0)]);
         assert_eq!(b.report_index(2, 65536), Some(55788));
         assert_eq!(b.report_index(3, 65536), Some(40741));
@@ -664,9 +742,9 @@ mod tests {
             rules: Some(rules),
             ..Default::default()
         };
-        assert!(initialize(&mut b, &req).rows.is_empty());
+        assert!(initialize(&mut b, &req, false).rows.is_empty());
         req.campaign = true;
-        m.houses = initialize(&mut b, &req);
+        m.houses = initialize(&mut b, &req, false);
         let timers: Vec<_> = m
             .houses
             .rows
@@ -690,7 +768,7 @@ mod tests {
         // The next constructor must see the same stream after a repeated visit.
         let mut control = scene();
         let mut other = Mission::new(req.scenario.as_ref().unwrap());
-        other.houses = initialize(&mut control, &req);
+        other.houses = initialize(&mut control, &req, false);
         control.tick();
         advance(&mut control, &mut other, None, &HashMap::new());
         let next =
@@ -730,7 +808,7 @@ mod tests {
             rules: Some(defs),
             ..Default::default()
         };
-        m.houses = initialize(&mut b, &req);
+        m.houses = initialize(&mut b, &req, false);
         m.advance(0);
         m.tick_teams(&mut b);
         assert_eq!(m.recruit_production_row_count(), 2);
@@ -748,7 +826,11 @@ mod tests {
         assert!(!m.houses.chose(slot, "HEAVY", product, -1));
         m.houses.started(slot, product);
         assert!(m.houses.chose(slot, "HEAVY", product, 1));
-        m.houses.finished(slot, product);
-        assert_eq!(m.houses.rows[1].state.choice(FactoryClass::Vehicle), None);
+        m.houses.finished(slot, product, b.tick_count());
+        let house = &m.houses.rows[1];
+        assert_eq!(house.state.choice(FactoryClass::Vehicle), None);
+        assert!(!house.available(FactoryClass::Vehicle, Some(0)));
+        assert!(house.available(FactoryClass::Infantry, Some(0)));
+        assert!(house.available(FactoryClass::Vehicle, Some(1)));
     }
 }

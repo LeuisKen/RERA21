@@ -4,6 +4,7 @@
 //! [`Battle::deploy_ai_base`] / [`Battle::can_deploy_ai_at`]; campaign TeamType Deploy uses
 //! [`Battle::script_deploy_vehicle`] (shared occupancy commit).
 
+use crate::map::terrain::SpeedClass;
 use alloc::vec::Vec;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -310,18 +311,36 @@ impl Battle {
         h: i32,
         rally: Option<(i32, i32)>,
     ) -> Option<(i32, i32)> {
+        self.shipyard_exit_for((x, y, w, h), rally, MOBILITY_WATER, None)
+    }
+
+    /// Test the product's movement class, independently of the construction
+    /// surface of its producer. A hovercraft can use a beach a hull cannot.
+    pub fn shipyard_exit_for(
+        &self,
+        (x, y, w, h): (i32, i32, i32, i32),
+        rally: Option<(i32, i32)>,
+        mode: u8,
+        speed: Option<SpeedClass>,
+    ) -> Option<(i32, i32)> {
         /// The nearby-cell search gives up beyond this ring.
         const REACH: i32 = 32;
         /// It also compares no more than this many cells of one ring.
         const CHOICES: usize = 24;
-        if !self.rect_extent_ok(x, y, w, h) {
+        if !self.surfaces || !self.rect_extent_ok(x, y, w, h) {
             return None;
+        }
+        let mut vessel = self.ground_mover_at(0, mode, None);
+        if let Some(class) = speed {
+            vessel.speed = class;
         }
         let (cx, cy) = (x + w / 2, y + h / 2);
         let free = |&(tx, ty): &(i32, i32)| {
             chebyshev_to_rect(tx, ty, x, y, w, h) != 0
                 && self.cell_playable(tx, ty)
-                && self.structure_water_terrain_ok(tx, ty)
+                && self.cell_index(tx, ty).is_some_and(|cell| {
+                    !self.blocked[cell] && self.ground_cell_ok_at(cell, false, &vessel)
+                })
                 && !self.cell_held_by_other(tx, ty, None)
         };
         if let Some((rx, ry)) = rally.filter(|&p| p != (x, y)) {
@@ -340,7 +359,9 @@ impl Battle {
             let mut berths = launch_ring(cx, cy, r).filter(free).take(CHOICES);
             let count = berths.clone().count();
             if count != 0 {
-                return berths.nth(self.tick.saturating_sub(1) as usize % count);
+                // The house pays and releases the product on the current
+                // step. No render or subsequent object visit advances this draw.
+                return berths.nth(self.tick as usize % count);
             }
         }
         None

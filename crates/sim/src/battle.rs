@@ -2248,7 +2248,7 @@ impl Battle {
         let Some(ti) = self.index_of(target) else {
             return;
         };
-        if self.units[ti].hp <= 0 {
+        if !self.units[ti].has_combat_position() {
             return;
         }
         for &id in ids {
@@ -2344,6 +2344,7 @@ impl Battle {
                 self.agents[i].scan.ordered();
                 if stopping {
                     self.agents[i].wing_command = sorties::WingCommand::Ready;
+                    self.stop_ground_track(i);
                     self.stop_drive_mission(i);
                     // Only the accepted hangar request owns a virtual reload.
                     // Stopping a ship's ordinary gun must not rearm it.
@@ -2351,9 +2352,11 @@ impl Battle {
                         self.agents[i].cooldown = 0;
                     }
                 }
-                // Stop drops a sentry's contact, not its post or search timer.
+                // Returning to the post is part of the watch. Stop clears
+                // navigation and contact but preserves its post and clocks.
                 let keep_watch = stopping
                     && (self.agents[i].order == Order::Idle
+                        || self.walking_to_post(i)
                         || (matches!(self.agents[i].order, Order::Guard { .. })
                             && self.is_area_watch(i)));
                 if keep_watch {
@@ -2479,7 +2482,7 @@ impl Battle {
         let Some(ti) = self.index_of(target) else {
             return;
         };
-        if self.units[ti].hp <= 0 {
+        if !self.units[ti].has_combat_position() {
             return;
         }
         self.issue_team_attack(side, ids, target, ti);
@@ -2621,7 +2624,7 @@ impl Battle {
             }
             Order::Attack { target } => {
                 let ti = self.index_of(target)?;
-                if self.units[ti].hp <= 0 {
+                if !self.units[ti].has_combat_position() {
                     return None;
                 }
                 if self.c4_pair(i, ti) {
@@ -3032,7 +3035,7 @@ impl Battle {
                         self.agents[ui].order = Order::Idle;
                         continue;
                     };
-                    if self.units[ti].hp <= 0 {
+                    if !self.units[ti].has_combat_position() {
                         self.agents[ui].order = Order::Idle;
                         continue;
                     }
@@ -3588,7 +3591,7 @@ impl Battle {
             self.release_weapon_contact(ui);
             return;
         };
-        if self.units[ti].hp <= 0 {
+        if !self.units[ti].has_combat_position() {
             self.release_weapon_contact(ui);
             return;
         }
@@ -3879,7 +3882,11 @@ impl Battle {
             let Some(target) = a.scan.tracking(a.order) else {
                 continue;
             };
-            if self.units.binary_search_by_key(&target, |u| u.id).is_err() {
+            if !self
+                .units
+                .binary_search_by_key(&target, |u| u.id)
+                .is_ok_and(|ti| self.units[ti].has_combat_position())
+            {
                 a.order = Order::Idle;
                 if self.targeting_delay != 0 {
                     a.scan.lost(self.tick, &mut self.scenario_rng);
@@ -4389,7 +4396,10 @@ impl Battle {
         if attacker >= self.units.len() || target >= self.units.len() {
             return false;
         }
-        if self.parachuting_at(attacker)
+        // Retaliation also queries weapon compatibility for a death blast.
+        // A launched actor, however, has no map position for weapon selection.
+        if self.units[target].in_parasite_limbo()
+            || self.parachuting_at(attacker)
             || self.bunker_vehicle_link(target).is_some()
             || self.grip_blocks_action(attacker)
             || self.agents[attacker].motion.bridge_fall != 0

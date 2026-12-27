@@ -406,6 +406,64 @@ fn fixed_track_pays_on_admission_and_once_per_tick_through_a_handoff() {
 }
 
 #[test]
+fn stop_reprices_only_the_unpaid_track_and_redirect_resumes_normal_speed() {
+    for (speed, cap) in [(5, 3), (7, 5), (8, 6)] {
+        for dy in [0, 1] {
+            let mut b = ground_vehicle(speed, 100);
+            b.move_to(&[1], 8, 1 + 7 * dy);
+            for _ in 0..4 {
+                b.tick();
+            }
+            let before = b.surface_position(1);
+            let drawn = b.drive_samples(1).unwrap().offsets[0];
+            let pace = b.agents[0].motion.track.speed();
+            assert_eq!(b.order_stop(&[1]), 1);
+            assert_eq!(b.surface_position(1), before);
+            assert_eq!(b.drive_samples(1).unwrap().offsets[0], drawn);
+            assert_eq!(b.agents[0].motion.track.speed(), cap);
+            let cost = if dy == 0 { 24 } else { 32 } * 7;
+            let remaining = (cost - 4 * pace) / cap + 1;
+            assert_eq!(b.agents[0].move_cooldown, remaining);
+            b.tick();
+            b.stop(&[1]);
+            assert_eq!(b.agents[0].move_cooldown, remaining - 1);
+            b.move_to(&[1], 5, 1 + 4 * dy);
+            for _ in 1..remaining {
+                assert_eq!(b.agents[0].motion.track.speed(), cap);
+                assert_eq!(b.units[0].x, 2);
+                b.tick();
+            }
+            assert_eq!(b.units[0].x, 3);
+            assert_eq!(b.agents[0].motion.track.speed(), pace);
+        }
+    }
+}
+
+#[test]
+fn stopping_inside_a_bend_finishes_both_halves_at_the_reduced_pace() {
+    for issued in [3, 14] {
+        let mut b = bending_vehicle();
+        for _ in 0..issued {
+            b.tick();
+        }
+        let position = b.surface_position(1);
+        let drawn = b.drive_samples(1).unwrap().offsets[0];
+        b.stop(&[1]);
+        assert_eq!(b.surface_position(1), position);
+        assert_eq!(b.drive_samples(1).unwrap().offsets[0], drawn);
+        let remaining = (55 * 7 - 17 * issued) / 5 + 1;
+        for _ in 0..remaining {
+            assert_eq!(b.agents[0].motion.track.speed(), 5);
+            assert!(b.agents[0].motion.track.bending());
+            b.tick();
+        }
+        assert_eq!(b.agents[0].move_cooldown, 0);
+        assert_eq!((b.units[0].x, b.units[0].y), (2, 1));
+        assert!(!b.agents[0].motion.track.bending());
+    }
+}
+
+#[test]
 fn diagonal_restarts_retain_sample_credit_without_banking_idle_ticks() {
     let mut b = ground_vehicle(5, 100);
     for (cell, offset, wait) in [(1, 13, 10), (2, 14, 13), (3, 16, 2)] {

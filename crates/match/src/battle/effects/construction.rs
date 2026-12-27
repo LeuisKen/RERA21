@@ -59,11 +59,6 @@ pub(super) fn update(
     enqueue_recruit_needs(live.battle, rules, live.meta, houses.mission, tick);
 }
 
-fn production_turn(tick: u32) -> bool {
-    tick.checked_sub(1)
-        .is_some_and(rera21_sim::battle::houses::CampaignHouse::production_turn)
-}
-
 fn update_base_plans(live: &mut LiveBattle<'_>, houses: &mut MissionHouses<'_>, tick: u32) {
     let rules = live.rules;
     let mut plans = mem::take(&mut houses.mission.plans);
@@ -122,7 +117,7 @@ fn update_base_plans(live: &mut LiveBattle<'_>, houses: &mut MissionHouses<'_>, 
             }
             continue;
         }
-        if !production_turn(tick) {
+        if !houses.mission.houses.production_turn(tick) {
             continue;
         }
         for (idx, node) in plan.nodes.iter().enumerate() {
@@ -210,6 +205,11 @@ fn complete_recruit_jobs(
 ) {
     let rules = live.rules;
     let mut jobs = mem::take(&mut houses.mission.recruit_jobs);
+    // A factory that delivered this turn has already acted. It may take
+    // another product on its next visit, even when its house decides each step.
+    let busy = &mut houses.mission.recruit_busy_scratch;
+    busy.clear();
+    busy.extend(jobs.iter().map(|job| job.producer_id));
     jobs.retain_mut(|job| {
         let Some(index) = plan_index_of(houses.mission, &job.owner) else {
             return false;
@@ -230,25 +230,46 @@ fn complete_recruit_jobs(
             lane,
         ) {
             job.charge.cancel(&mut houses.mission.plans[index].credits);
-            houses.mission.houses.finished(job.house_slot, job.type_idx);
+            houses
+                .mission
+                .houses
+                .finished(job.house_slot, job.type_idx, tick);
             return false;
         }
         let plan = &mut houses.mission.plans[index];
         if tick < job.retry || !job.charge.advance(&mut plan.credits, tick) {
             return true;
         }
-        let side = plan.side;
         // The house is free to decide again even if the exit is blocked.
-        houses.mission.houses.finished(job.house_slot, job.type_idx);
+        houses
+            .mission
+            .houses
+            .finished(job.house_slot, job.type_idx, tick);
         let base = houses.mission.recruit_base(job.house_slot);
-        let Some(id) =
-            factory.release_campaign_product(live, product, side, job.producer_id, lane, base)
-        else {
+        let mut register = |battle: &mut Battle, id| {
+            battle.assign_mission_house(id, job.house_slot);
+            houses
+                .mission
+                .register_delivery(id, job.house_slot, job.type_idx);
+            houses.registered.insert(id);
+        };
+        let Some(id) = factory.release_campaign_product(
+            live,
+            product,
+            job.producer_id,
+            lane,
+            base,
+            &mut register,
+        ) else {
             job.retry = tick.saturating_add(RETRY_TICKS);
             return true;
         };
+        register(live.battle, id);
+        houses
+            .mission
+            .houses
+            .note_ore_candidate(id, || Some(&product.id));
         houses.mission.plans[index].credits -= job.charge.unpaid();
-        houses.assign(live.battle, id, &job.owner);
         if starts_in_vain(rules, product) {
             let mission = &mut *houses.mission;
             mission
@@ -267,7 +288,7 @@ fn enqueue_recruit_needs(
     mission: &mut Mission,
     tick: u32,
 ) {
-    let turn = production_turn(tick);
+    let turn = mission.houses.production_turn(tick);
     let gatherers: Vec<_> = mission.houses.ordered_gatherers(turn).collect();
     let n_rows = if turn {
         mission.recruit_production_row_count()
@@ -277,9 +298,7 @@ fn enqueue_recruit_needs(
     if n_rows == 0 && gatherers.is_empty() {
         return;
     }
-    mission.recruit_busy_scratch.clear();
-    let busy = mission.recruit_jobs.iter().map(|job| job.producer_id);
-    mission.recruit_busy_scratch.extend(busy);
+    let mut busy = mem::take(&mut mission.recruit_busy_scratch);
     for (house_slot, type_idx) in gatherers {
         // The house can decide before its production begins. The order then
         // starts in the same step as the production.
@@ -287,7 +306,7 @@ fn enqueue_recruit_needs(
             continue;
         }
         let order = (house_slot, type_idx);
-        if !start_product(battle, rules, meta, mission, order, tick) {
+        if !start_product(battle, rules, meta, mission, order, tick, &mut busy) {
             mission.houses.postpone_gatherer(house_slot);
         }
     }
@@ -310,8 +329,17 @@ fn enqueue_recruit_needs(
         {
             continue;
         }
-        start_product(battle, rules, meta, mission, (house_slot, type_idx), tick);
+        start_product(
+            battle,
+            rules,
+            meta,
+            mission,
+            (house_slot, type_idx),
+            tick,
+            &mut busy,
+        );
     }
+    mission.recruit_busy_scratch = busy;
 }
 
 /// Start the product that a house has decided on, given as house slot and type
@@ -323,6 +351,7 @@ fn start_product(
     mission: &mut Mission,
     (house_slot, type_idx): (u32, u32),
     tick: u32,
+    busy: &mut Vec<u32>,
 ) -> bool {
     let name = mission.recruit_type_name(type_idx);
     let Some(product) = name.and_then(|name| rules.get(name)) else {
@@ -337,40 +366,32 @@ fn start_product(
     if mission.plans[i].side == 0 || mission.plans[i].credits < START_FUNDS {
         return false;
     }
-    // A class runs one queue per house. Multiple producers speed up its clock.
-    let lane = factory::campaign_slot(rules, product);
-    if mission.recruit_jobs.iter().any(|job| {
-        job.house_slot == house_slot
-            && rules
-                .get(&job.type_id)
-                .and_then(|p| factory::campaign_slot(rules, p))
-                == lane
-    }) {
+    // A house picks a product once. Each idle producer starts its own job.
+    // Include busy sites in the same pass for power and build speed.
+    let occupied = busy.len();
+    let Some(site) = visit_product_producers(battle, meta, mission, owner, rules, product, |id| {
+        if !busy[..occupied].contains(&id) {
+            busy.push(id);
+        }
+    }) else {
+        return false;
+    };
+    if busy.len() == occupied {
         return false;
     }
-    let Some(site) = find_product_producer_free(
-        battle,
-        meta,
-        mission,
-        owner,
-        rules,
-        product,
-        &mission.recruit_busy_scratch,
-    ) else {
-        return false;
-    };
-    let job = UnitProdJob {
-        owner: owner.to_owned(),
-        type_id: product.id.clone(),
-        house_slot,
-        type_idx,
-        producer_id: site.id,
-        charge: site.charge(rules, product, tick),
-        retry: 0,
-    };
-    mission.recruit_busy_scratch.push(site.id);
+    let charge = site.charge(rules, product, tick);
+    for &producer_id in &busy[occupied..] {
+        mission.recruit_jobs.push(UnitProdJob {
+            owner: mission.plans[i].owner.clone(),
+            type_id: product.id.clone(),
+            house_slot,
+            type_idx,
+            producer_id,
+            charge,
+            retry: 0,
+        });
+    }
     mission.houses.started(house_slot, type_idx);
-    mission.recruit_jobs.push(job);
     true
 }
 
@@ -478,20 +499,38 @@ fn find_product_producer_free(
     product: &Techno,
     busy: &[u32],
 ) -> Option<ProductionSite> {
+    let mut selected = None;
+    let mut site = visit_product_producers(battle, meta, mission, owner, rules, product, |id| {
+        if selected.is_none() && !busy.contains(&id) {
+            selected = Some(id);
+        }
+    })?;
+    site.id = selected?;
+    Some(site)
+}
+
+fn visit_product_producers(
+    battle: &Battle,
+    meta: &HashMap<u32, UnitMeta>,
+    mission: &Mission,
+    owner: &str,
+    rules: &Rules,
+    product: &Techno,
+    mut visit: impl FnMut(u32),
+) -> Option<ProductionSite> {
     let lane = factory::campaign_slot(rules, product)?;
     let mut site = ProductionSite::default();
-    let mut selected = None;
-    for unit in battle.units() {
+    let mut consider = |unit: &rera21_sim::battle::Unit| {
         if unit.hp <= 0
             || unit.kind != KIND_BUILDING
             || !mission.owns(unit.id, owner)
             || battle.buildup(unit.id).is_some()
             || !battle.is_building_turned_on(unit.id)
         {
-            continue;
+            return;
         }
         let Some(producer) = super::super::techno_for(meta, rules, unit.id) else {
-            continue;
+            return;
         };
         if producer.power > 0 {
             site.output = site.output.saturating_add(producer.power);
@@ -500,17 +539,27 @@ fn find_product_producer_free(
         }
         if producer_slot(producer) == Some(lane) {
             site.factories += 1;
-            if selected.is_none()
-                && !busy.contains(&unit.id)
-                && (lane != factory::catalog::P_AIR
-                    || factory::available_pad(battle, rules, product, unit.side, Some(unit.id))
-                        .is_some())
+            if lane != factory::catalog::P_AIR
+                || factory::available_pad(battle, rules, product, unit.side, Some(unit.id))
+                    .is_some()
             {
-                selected = Some(unit.id);
+                visit(unit.id);
             }
         }
+    };
+    if let Some(buildings) = mission
+        .production_house_slot(owner)
+        .and_then(|slot| mission.houses.buildings(slot))
+    {
+        for &id in buildings {
+            if let Some(unit) = factory::live_unit(battle, id) {
+                consider(&unit);
+            }
+        }
+    } else {
+        // Standalone missions can have plans without a strategic house roster.
+        battle.units().iter().for_each(consider);
     }
-    site.id = selected?;
     Some(site)
 }
 

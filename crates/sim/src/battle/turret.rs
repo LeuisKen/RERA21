@@ -1047,16 +1047,15 @@ impl Battle {
                     let Some(ti) = self.index_of(target) else {
                         continue;
                     };
-                    if self.hull_free_fire(ui, ti) {
+                    if !self.units[ti].has_combat_position() || self.hull_free_fire(ui, ti) {
                         continue;
                     }
                     let contact = matches!(self.agents[ui].order, Order::Attack { .. })
                         && self.charge_weapon_vs(ui, ti);
-                    if self.units[ti].hp <= 0
-                        || (!contact
-                            && !self.mending(ui)
-                            && !self.combat_may_target(ui, ti)
-                            && !self.directed_fire(ui, ti))
+                    if !contact
+                        && !self.mending(ui)
+                        && !self.combat_may_target(ui, ti)
+                        && !self.directed_fire(ui, ti)
                     {
                         continue;
                     }
