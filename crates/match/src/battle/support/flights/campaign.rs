@@ -148,6 +148,10 @@ impl Support {
         mission: &mut Mission,
         registered: &mut HashSet<u32>,
     ) {
+        for (id, slot) in self.flights.pending_owners.drain(..) {
+            mission.register_crew_owner(id, slot);
+            registered.insert(id);
+        }
         self.flights.teams.retain(|_, team| {
             for id in team.released.drain(..) {
                 mission.bind_battle_owner(battle, id, &team.owner);
