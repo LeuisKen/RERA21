@@ -132,7 +132,7 @@ pub(super) fn adopt_neutral_sites(
         if next_id > MAX_SITE_ID {
             break;
         }
-        if !building_types.contains(&row.type_id.to_ascii_lowercase()) {
+        if row.health == 0 || !building_types.contains(&row.type_id.to_ascii_lowercase()) {
             continue;
         }
         let (fw, fh) = site_foundation(rules, &row.type_id);
@@ -162,7 +162,7 @@ pub(super) fn adopt_neutral_sites(
             continue;
         }
         // LocalSize restricts player orders, not the map author's structures.
-        // Every tile of a border foundation must still exist on usable ground.
+        // A map may put an existing building across water or impassable rock.
         // Sites are never written into blocked masks (removable entities stay soft).
         if !footprint_clear(
             (width, height),
@@ -211,9 +211,9 @@ pub(super) fn adopt_neutral_sites(
     map_health
 }
 
-/// Open pad cell on the physical map, including its non-playable fringe.
+/// A physical tile is required even outside the playable rectangle.
 fn cell_open_for_site(land: &Terrain, x: i32, y: i32) -> bool {
-    !super::cell_placement_blocked(land, x, y)
+    land.surface(x, y) != crate::terrain::SURFACE_VOID
 }
 
 /// Final entity id for a neutral base already sitting on `(rx, ry)`.

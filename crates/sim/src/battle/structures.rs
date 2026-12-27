@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SiteUse {
+    Authored,
     MapObject,
     Movement,
     Construction,
@@ -382,16 +383,22 @@ impl Battle {
     /// Cells already held by the same id are allowed (self-occupancy).
     /// Water-bound buildings (`agent.mobility == MOBILITY_WATER`) use water placement rules.
     pub fn reserve_structure(&mut self, id: u32, w: i32, h: i32) -> bool {
-        self.reserve_footprint(id, w, h, false)
+        self.reserve_footprint(id, w, h, false, SiteUse::MapObject)
+    }
+
+    /// An existing map site may straddle rocks and water. Keep all surface
+    /// masks intact so removal exposes the original terrain.
+    pub fn reserve_starting_site(&mut self, id: u32, w: i32, h: i32) -> bool {
+        self.tick == 0 && self.reserve_footprint(id, w, h, false, SiteUse::Authored)
     }
 
     /// A scenario can start with a mobile on an existing producer's bib.
     /// New placements still need the entire foundation to be vacant.
     pub fn reserve_starting_factory(&mut self, id: u32, w: i32, h: i32) -> bool {
-        self.tick == 0 && w > 1 && self.reserve_footprint(id, w, h, true)
+        self.tick == 0 && w > 1 && self.reserve_footprint(id, w, h, true, SiteUse::MapObject)
     }
 
-    fn reserve_footprint(&mut self, id: u32, w: i32, h: i32, bib: bool) -> bool {
+    fn reserve_footprint(&mut self, id: u32, w: i32, h: i32, bib: bool, usage: SiteUse) -> bool {
         if w <= 0 || h <= 0 {
             return false;
         }
@@ -417,10 +424,8 @@ impl Battle {
                     self.foundation_cell(x, y, false, SiteUse::MapObject)
                         && !self.cell_held_where(x, y, |u| u.id != id && u.kind == KIND_BASE)
                 })
-        } else if water {
-            self.can_place_water_map_ignoring(unit.x, unit.y, w, h, Some(id))
         } else {
-            self.can_place_map_ignoring(unit.x, unit.y, w, h, Some(id))
+            self.can_place_rect((unit.x, unit.y, w, h), Some(id), water, usage)
         };
         if !place_ok {
             return false;
@@ -1254,6 +1259,11 @@ impl Battle {
     }
 
     fn foundation_cell(&self, x: i32, y: i32, water: bool, usage: SiteUse) -> bool {
+        if usage == SiteUse::Authored {
+            return self
+                .cell_index(x, y)
+                .is_some_and(|cell| !self.surfaces || !self.voids[cell]);
+        }
         let surface = if water {
             self.structure_water_terrain_ok(x, y)
         } else {
@@ -1291,17 +1301,6 @@ impl Battle {
         ignore_id: Option<u32>,
     ) -> bool {
         self.can_place_rect((x, y, w, h), ignore_id, false, SiteUse::MapObject)
-    }
-
-    fn can_place_water_map_ignoring(
-        &self,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        ignore_id: Option<u32>,
-    ) -> bool {
-        self.can_place_rect((x, y, w, h), ignore_id, true, SiteUse::MapObject)
     }
 
     fn can_place_rect(

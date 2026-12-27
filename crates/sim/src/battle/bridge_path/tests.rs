@@ -405,3 +405,120 @@ fn bridge_structure_without_a_lane_is_not_a_destination() {
     assert_eq!(b.move_surface(1, 0, MOBILITY_LAND, Some(1)), None);
     assert_eq!(b.ground_step((0, 0), (3, 0), 1), None);
 }
+
+/// A three-cell-wide span with a single ramp at its northern end. Both the
+/// floor and the road are passable to the same movement class.
+fn hover_span(starts: &[(i32, i32)]) -> Battle {
+    let boats = starts
+        .iter()
+        .enumerate()
+        .map(|(i, &(x, y))| Unit {
+            y,
+            ..unit(i as u32 + 1, x, KIND_TANK)
+        })
+        .collect();
+    let mut b = Battle::new(12, 12, boats, vec![false; 144]);
+    b.set_campaign(true);
+    let mut g = Grid::default();
+    g.resize(12, 12);
+    let mut water = vec![true; 144];
+    for tile in g.cells_mut() {
+        tile.land = LandKind::Water;
+    }
+    for x in 1..=7 {
+        let tile = g.get_mut(x, 1).unwrap();
+        tile.land = LandKind::Clear;
+        tile.z = (x - 1).min(4) as u8;
+        water[12 + x as usize] = false;
+    }
+    for y in 2..=9 {
+        for x in 5..=7 {
+            assert!(g.set_bridge(x, y, BridgeDeck::High, 4, Some(LandKind::Road)));
+        }
+    }
+    b.set_surfaces(water, vec![false; 144]);
+    assert!(b.bind_terrain(g));
+    for id in 1..=starts.len() as u32 {
+        assert!(b.set_mobility(id, MOBILITY_AMPHIBIOUS));
+        assert!(b.configure_locomotor(id, super::super::LocomotorKind::Hover));
+        assert!(b.configure_speed_class(id, Some(SpeedClass::Hover)));
+    }
+    b
+}
+
+#[test]
+fn hover_bridge_move_uses_the_ramp_even_from_the_cell_below_the_goal() {
+    for start in [(2, 6), (6, 6)] {
+        let mut b = hover_span(&[start]);
+        assert_eq!(b.order_move(&[1], 6, 6, false), 1);
+        let mut via_ramp = false;
+        for _ in 0..180 {
+            b.tick();
+            let u = b.units[0];
+            via_ramp |= u.y == 1 && u.x >= 5;
+            if b.unit_on_bridge(1) {
+                assert!(via_ramp);
+            }
+        }
+        assert!(via_ramp);
+        assert_eq!((b.units[0].x, b.units[0].y), (6, 6));
+        assert!(b.unit_on_bridge(1));
+        assert_eq!(b.player_order_target(1), None);
+        assert_eq!(b.order_stop(&[1]), 1);
+    }
+}
+
+#[test]
+fn hover_underpass_remains_open_for_transit_and_stop_does_not_cancel_waypoints() {
+    let mut b = hover_span(&[(2, 6), (2, 8)]);
+    assert_eq!(b.order_move(&[1], 10, 6, false), 1);
+    assert_eq!(b.order_move(&[1], 10, 8, true), 1);
+    let mut crossed = false;
+    for _ in 0..100 {
+        b.tick();
+        if b.units[0].x == 6 && !crossed {
+            assert!(!b.unit_on_bridge(1));
+            assert_eq!(b.order_stop(&[1, 2]), 1);
+            assert_eq!(b.unit_order_depth(1), 1);
+            assert_eq!(b.agents[0].order, super::super::Order::Move { x: 10, y: 6 });
+            crossed = true;
+        }
+    }
+    assert!(crossed);
+    assert_eq!((b.units[0].x, b.units[0].y), (10, 8));
+    assert_eq!(b.order_stop(&[1]), 1);
+}
+
+#[test]
+fn hover_group_keeps_slots_on_the_clicked_level_and_respects_closed_decks() {
+    let mut b = hover_span(&[(1, 4), (2, 4), (1, 5), (2, 5), (1, 6), (2, 6)]);
+    let ids = [1, 2, 3, 4, 5, 6];
+    assert_eq!(b.order_move(&ids, 4, 6, false), 6);
+    assert!(b.dests.iter().all(|&(x, _)| x < 5));
+    for i in 0..6 {
+        assert!(!b.dests[..i].contains(&b.dests[i]));
+    }
+    for _ in 0..120 {
+        b.tick();
+    }
+    assert!(b.units.iter().all(|u| u.x < 5 && b.order_idle(u.id)));
+    assert_eq!(b.order_move(&ids, 5, 6, false), 6);
+    assert!(b.dests.iter().all(|&(x, y)| {
+        b.terrain_grid()
+            .unwrap()
+            .get(x, y)
+            .unwrap()
+            .is_high_bridge()
+    }));
+    let mut speeds = LandSpeeds::default();
+    speeds.set(LandKind::Road, SpeedClass::Hover, 0);
+    b.terrain_grid_mut().unwrap().set_land_speeds(speeds);
+    assert_eq!(b.move_surface(5, 6, MOBILITY_AMPHIBIOUS, Some(1)), None);
+    let mut b = hover_span(&[(2, 6)]);
+    assert_eq!(b.order_move(&[1], 5, 6, false), 1);
+    b.terrain_grid_mut().unwrap().set_land_speeds(speeds);
+    assert_eq!(b.ground_step((2, 6), (5, 6), 1), None);
+    assert_eq!(b.order_move(&[1], 10, 6, false), 1);
+    assert_eq!(b.ground_step((2, 6), (10, 6), 1), Some((3, 6)));
+    assert!(!b.last_path_on_bridge());
+}

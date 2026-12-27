@@ -110,6 +110,7 @@ pub fn civilian_structure(rules: &crate::mission::Sections, name: &str) -> bool 
     let yes = |key| parse_bool(field(key), false);
     (yes("Insignificant")
         || yes("Nominal")
+        || parse_bool(field("WaterBound"), yes("Naval"))
         || parse_i32_floor(field("TechLevel")).is_some_and(|n| n < 0))
         && parse_i32_floor(field("Strength")).is_some_and(|hp| hp > 0)
         && !yes("Wall")

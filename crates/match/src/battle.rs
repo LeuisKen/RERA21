@@ -3080,6 +3080,7 @@ impl BattleSession {
             rules.as_ref(),
             &mut unit_meta,
             &mut footprints,
+            native,
             share_spots,
         ) {
             Ok(battle) => battle,
@@ -3288,7 +3289,13 @@ impl BattleSession {
 
         // Reserve footprints for every living building so placement cannot crush
         // the construction yard. Terrain conflicts are ignored so campaigns start.
-        reserve_starting_structures(&mut prepared, &unit_meta, &footprints, rules.as_ref());
+        reserve_starting_structures(
+            &mut prepared,
+            &unit_meta,
+            &footprints,
+            rules.as_ref(),
+            native,
+        );
         if let Some(rules_ref) = rules.as_ref() {
             factory::register_starting_aprons(&mut prepared, rules_ref, &unit_meta);
         }
@@ -8074,6 +8081,7 @@ fn prepare_battle(
     rules: Option<&Rules>,
     unit_meta: &mut HashMap<u32, UnitMeta>,
     footprints: &mut HashMap<u32, (i32, i32)>,
+    native: bool,
     share_spots: bool,
 ) -> Result<Battle, &'static str> {
     let width = req.width;
@@ -8170,12 +8178,19 @@ fn prepare_battle(
                 return Err("invalid_units");
             }
             let (w, h) = resolve_start_foundation(foundation, Some(techno), tid, unit.kind);
+            // Authored sites need physical tiles, not a buildable surface.
+            // Keep the blocked-mask contract for external layouts.
+            let excluded = if native {
+                voids.as_deref()
+            } else {
+                Some(blocked.as_slice())
+            };
             claim_footprint(
                 (unit.x, unit.y),
                 (w, h),
                 (width, height),
                 cells,
-                &blocked,
+                excluded,
                 &mut occupied,
             )?;
             footprints.insert(unit.id, (w, h));
@@ -8473,13 +8488,13 @@ fn claim_air_anchor_cell(
     Ok(())
 }
 
-/// Mark every cell of an axis-aligned footprint; reject OOB, blocked, or overlap.
+/// Claim a site only within the physical map and outside other footprints.
 fn claim_footprint(
     (x, y): (i32, i32),
     (w, h): (i32, i32),
     (width, height): (i32, i32),
     cells: usize,
-    blocked: &[bool],
+    excluded: Option<&[bool]>,
     occupied: &mut HashSet<usize>,
 ) -> Result<(), &'static str> {
     if x < 0 || y < 0 || w > width - x || h > height - y {
@@ -8496,7 +8511,7 @@ fn claim_footprint(
                 .checked_mul(width as usize)
                 .and_then(|row| row.checked_add(cx as usize))
                 .ok_or("invalid_layout")?;
-            if cell >= cells || blocked[cell] {
+            if cell >= cells || excluded.is_some_and(|mask| mask[cell]) {
                 return Err("invalid_layout");
             }
             if !occupied.insert(cell) {
@@ -8515,8 +8530,9 @@ fn reserve_starting_structures(
     unit_meta: &HashMap<u32, UnitMeta>,
     footprints: &HashMap<u32, (i32, i32)>,
     rules: Option<&Rules>,
+    native: bool,
 ) {
-    let mut reserves: Vec<(u32, i32, i32)> = battle
+    let mut reserves: Vec<_> = battle
         .units()
         .iter()
         .filter(|unit| unit.hp > 0 && unit.kind == 2)
@@ -8529,7 +8545,7 @@ fn reserve_starting_structures(
                     .unwrap_or("");
                 factory::foundation_of(type_id, unit.kind)
             });
-            (unit.id, w, h)
+            (unit.id, w, h, native && unit.side == SIDE_NEUTRAL)
         })
         .collect();
     reserves.sort_by(|a, b| {
@@ -8537,7 +8553,7 @@ fn reserve_starting_structures(
         let area_b = b.1.saturating_mul(b.2);
         area_b.cmp(&area_a).then_with(|| a.0.cmp(&b.0))
     });
-    for (id, w, h) in reserves {
+    for (id, w, h, site) in reserves {
         let bib = rules.is_some_and(|rules| {
             techno_for(unit_meta, rules, id)
                 .and_then(|t| rules.factory_lane(t.index))
@@ -8545,6 +8561,8 @@ fn reserve_starting_structures(
         });
         if bib && w > 1 {
             battle.reserve_starting_factory(id, w, h);
+        } else if site {
+            battle.reserve_starting_site(id, w, h);
         } else {
             battle.reserve_structure(id, w, h);
         }

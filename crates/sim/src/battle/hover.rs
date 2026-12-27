@@ -252,9 +252,14 @@ impl Battle {
     }
 
     #[inline]
+    pub(super) fn is_hovercraft(&self, i: usize) -> bool {
+        self.agents[i].motion.kind == LocomotorKind::Hover as u8
+    }
+
+    #[inline]
     pub(super) fn has_hover_travel(&self, i: usize) -> bool {
         let a = &self.agents[i];
-        a.motion.kind == LocomotorKind::Hover as u8
+        self.is_hovercraft(i)
             && a.motion.scale != 0
             && self.hover_fleet.thrust.is_some()
             && a.spec.is_some_and(|s| s.speed != 0)

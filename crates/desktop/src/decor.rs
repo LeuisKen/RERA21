@@ -708,6 +708,11 @@ impl Decor {
                 if fields.len() < 5 {
                     continue;
                 }
+                // A destroyed map building has no model or static emitters, even
+                // when a mobile already occupies the gap at scenario start.
+                if fields[2].parse::<i32>().is_ok_and(|hp| hp <= 0) {
+                    continue;
+                }
                 let owner = fields[0];
                 let type_name = fields[1];
                 if type_name.is_empty() {

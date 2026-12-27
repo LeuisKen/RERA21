@@ -344,6 +344,19 @@ impl Battle {
         (height, deck)
     }
 
+    /// A crossing hovercraft cannot park beneath the span. Its reservation
+    /// leads the hull, so use the current contact, including the exit stride.
+    pub(super) fn hover_in_underpass(&self, i: usize) -> bool {
+        if !self.is_hovercraft(i) || !matches!(self.agents[i].order, Order::Move { .. }) {
+            return false;
+        }
+        let (x, y, on_deck) = self.contact_cell(i, self.surface_sample(i).contact);
+        !on_deck
+            && self
+                .cell_index(x, y)
+                .is_some_and(|cell| self.high_deck_at(cell))
+    }
+
     pub(super) fn track_entered_destination(&self, i: usize) -> bool {
         let (dx, dy) = self.surface_sample(i).contact;
         (-128..128).contains(&dx) && (-128..128).contains(&dy)

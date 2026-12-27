@@ -701,3 +701,29 @@ fn hover_retarget_does_not_spend_the_current_stride_twice() {
     }
     panic!("diverted hovercraft did not arrive");
 }
+
+#[test]
+fn hover_stop_checks_the_hull_even_after_reserving_the_exit() {
+    use crate::map::terrain::{BridgeDeck, SpeedClass};
+    let mut b = hover_transport(0);
+    assert!(b.set_mobility(1, crate::battle::MOBILITY_AMPHIBIOUS));
+    assert!(b.configure_speed_class(1, Some(SpeedClass::Hover)));
+    for x in 5..=7 {
+        assert!(b.set_terrain_bridge(x, 2, BridgeDeck::High, 6, Some(LandKind::Road)));
+    }
+    assert_eq!(b.order_move(&[1], 10, 2, false), 1);
+    let mut leaving = false;
+    for _ in 0..240 {
+        b.tick();
+        let ([x, _, _], deck) = b.surface_position(1).unwrap();
+        assert!(!deck);
+        if b.units[0].x == 8 && x < 8 * 256 - 128 {
+            assert_eq!(b.order_stop(&[1]), 0);
+            leaving = true;
+        } else if leaving {
+            assert_eq!(b.order_stop(&[1]), 1);
+            return;
+        }
+    }
+    panic!("missing exit stride");
+}

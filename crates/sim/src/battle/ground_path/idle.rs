@@ -225,6 +225,7 @@ impl Battle {
                 || a.hunting
                 || a.worker
                 || a.mobility == MOBILITY_FLY
+                || self.is_hovercraft(ui)
                 || a.motion.kind == LocomotorKind::Chrono as u8
                 || !self.unit_mobile(ui)
                 || self.unit_on_bridge(u.id)

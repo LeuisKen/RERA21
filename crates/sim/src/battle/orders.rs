@@ -221,7 +221,13 @@ impl Battle {
                 .copied()
                 .filter(|&id| self.player_recipient(id, during_descent) && !self.is_berserk(id)),
         );
-        if spec.kind == OrderKind::ForceAttack
+        if spec.kind == OrderKind::Stop {
+            // Reject before cancellation so queued waypoints survive the crossing.
+            selected.retain(|&id| {
+                self.index_of(id)
+                    .is_some_and(|i| !self.hover_in_underpass(i))
+            });
+        } else if spec.kind == OrderKind::ForceAttack
             && let OrderFocus::Cell { x, y } = spec.focus
         {
             selected.retain(|&id| self.ground_attack_reach(&[id], x, y).is_some());
