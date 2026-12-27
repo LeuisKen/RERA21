@@ -962,6 +962,13 @@ pub enum CampaignEvent {
     Touchdown { id: u32, x: i32, y: i32 },
     /// Unit entered a building / object (`target` = building, `actor` = entrant).
     Enter { target: u32, actor: u32 },
+    /// Successful control attack. Capture the firer's house at discharge,
+    /// before later changes of ownership or a passenger's carrier loss.
+    Controlled {
+        target: u32,
+        controller: u32,
+        controller_house: Option<u32>,
+    },
     /// Unit consumed (engineer capture, etc.) — not ordinary combat death.
     Consumed { id: u32 },
     /// Permanent house / side ownership changed.
@@ -1548,6 +1555,11 @@ impl Battle {
         // Morph ends scripted body overlay (move / appear share the same clear).
         self.clear_scripted_body(i);
         true
+    }
+
+    /// Type capacity, independent of free seats, current orders and vehicle class.
+    pub fn passenger_capacity(&self, id: u32) -> u8 {
+        self.index_of(id).map_or(0, |i| self.agents[i].lift[0])
     }
 
     /// Bind transport lift stats on a living unit: capacity, size_limit, own size.

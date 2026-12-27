@@ -392,6 +392,7 @@ struct TriggerAction {
     params: [String; 7],
 }
 
+#[derive(Clone)]
 struct TriggerInst {
     disabled: bool,
     finished: bool,
@@ -675,7 +676,8 @@ impl Mission {
             }
         }
 
-        let world = world::WorldEvents::new(sections, &by_id);
+        let mut world = world::WorldEvents::new(sections, &by_id);
+        world.index_team_tags(&triggers);
 
         let mut recruits = recruit::Recruiter::new(sections);
         recruits.set_ai_difficulty(recruit::AiDifficulty::from_mask_label(difficulty));
@@ -1084,6 +1086,7 @@ impl Mission {
         if !self.bases_captured {
             self.capture_initial_bases(battle, &resolve);
         }
+        self.bind_team_tags(battle);
         self.recruits.observe(battle, &resolve);
         self.world.observe(battle, resolve, &self.owner_by_unit);
         // Host path: bridge collapse pulses before conditions / immediate enters.
@@ -1241,6 +1244,7 @@ impl Mission {
             &self.house_pop_index,
             &self.recruit_under_scratch,
         );
+        self.bind_team_tags(battle);
         let tick = battle.tick_count();
         let Mission {
             scripted,
