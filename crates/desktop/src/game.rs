@@ -2692,6 +2692,7 @@ impl Game {
                 cam,
                 poses: &poses,
                 drawn: self.views.drawn_feet(),
+                shrouded: &[],
             },
             self.range_clock
                 .frame(self.hud.ui_now(), self.show_action_lines),

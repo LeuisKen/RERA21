@@ -710,7 +710,7 @@ fn flight_is_above_ground_bodies_even_when_only_its_shadow_intersects_the_view()
         pick_pose(2, 20, 92),
         pick_pose(3, 20, -UNIT_VIEW_PAD - 20),
     ];
-    let (order, _) = visible_order(&poses, &units, &art, |_| false);
+    let (order, _) = visible_order(&poses, &units, &[], &art, |_| false);
     assert_eq!(
         order.iter().map(|(_, u)| u.id).collect::<Vec<_>>(),
         [2, 3, 1]
@@ -731,7 +731,7 @@ fn a_landed_sortie_sits_behind_the_hull_only_at_the_shared_pivot() {
         pick_pose(3, 20, 31),
         pick_pose(4, 20, 30),
     ];
-    let (order, first_above) = visible_order(&poses, &units, &art, |_| false);
+    let (order, first_above) = visible_order(&poses, &units, &[], &art, |_| false);
     assert_eq!(first_above, 3);
     assert_eq!(
         order.iter().map(|(_, u)| u.id).collect::<Vec<_>>(),
@@ -750,7 +750,7 @@ fn crossing_orders_the_ground_deck_and_air_before_drawing_pips() {
         pick_pose(3, 40, 20),
         pick_pose(4, 30, 110),
     ];
-    let (order, first_above) = visible_order(&poses, &units, &art, |u| u.id == 2);
+    let (order, first_above) = visible_order(&poses, &units, &[], &art, |u| u.id == 2);
     assert_eq!(first_above, 2);
     assert_eq!(
         order.iter().map(|(_, u)| u.id).collect::<Vec<_>>(),
@@ -769,7 +769,7 @@ fn a_lifted_vehicle_stays_below_the_air_layer_for_two_levels() {
         pick_pose(2, 20, 90),
         pick_pose(3, 20, 60),
     ];
-    let (order, first_above) = visible_order(&poses, &units, &art, |_| false);
+    let (order, first_above) = visible_order(&poses, &units, &[], &art, |_| false);
     assert_eq!(first_above, 1);
     assert_eq!(
         order.iter().map(|(_, u)| u.id).collect::<Vec<_>>(),
@@ -790,9 +790,22 @@ fn visible_order_matches_ids_with_missing_and_dead_poses() {
         pick_pose(2, 20, 20),
         pick_pose(5, -1, 19),
     ];
-    let (order, _) = visible_order(&poses, &units, &art, |_| false);
+    let (order, _) = visible_order(&poses, &units, &[], &art, |_| false);
     let pairs: Vec<_> = order.iter().map(|(p, u)| (p.id, u.id)).collect();
     assert_eq!(pairs, [(5, 5), (1, 1), (7, 7)]);
+}
+
+#[test]
+fn shrouded_structures_are_drawn_in_depth_order_with_the_visible_units() {
+    let art = Art::bare_beams_host();
+    let units = [1, 2].map(|id| unit(id, SIDE_PLAYER, KIND_VEHICLE, 0, 0, "X"));
+    let poses = [pick_pose(1, 20, 20), pick_pose(2, 20, 60)];
+    let hidden = unit(9, 1, KIND_BASE, 0, 0, "X");
+    let shrouded = [(Pose::of_structure(9, (20, 40)), hidden)];
+    let (order, first_above) = visible_order(&poses, &units, &shrouded, &art, |_| false);
+    assert_eq!(first_above, 3);
+    let ids: Vec<_> = order.iter().map(|(p, u)| (p.id, u.id)).collect();
+    assert_eq!(ids, [(1, 1), (9, 9), (2, 2)]);
 }
 
 #[test]
@@ -833,7 +846,7 @@ fn camouflage_keeps_the_owners_rank_without_revealing_the_opponent() {
         let snap = Snapshot::from(&state).expect("battle");
         assert_eq!(session.camouflage(1).unwrap().terrain, appearance);
         assert_eq!(session.terrain_images().count(), 1);
-        let (order, _) = visible_order(&poses, snap.units, &art, |_| false);
+        let (order, _) = visible_order(&poses, snap.units, &[], &art, |_| false);
         assert_eq!(order.len(), 1);
         let (pose, unit) = order[0];
         let (mark, age) = UnitMark::from_visible(&session, unit, pose).unwrap();
@@ -867,7 +880,7 @@ fn hover_strip_survives_shroud_above_a_visible_body_but_not_a_stale_pose() {
     // The raised marker projects onto an unexplored row three cells up.
     let y = ORIGIN_Y - 66;
     let poses = [pick_pose(2, ORIGIN_X, y), pick_pose(3, ORIGIN_X + 120, y)];
-    let (order, _) = visible_order(&poses, snap.units, &art, |_| false);
+    let (order, _) = visible_order(&poses, snap.units, &[], &art, |_| false);
     let mut markers = UnitMarkers {
         status: Vec::new(),
         order,
