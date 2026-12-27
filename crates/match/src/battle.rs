@@ -3517,12 +3517,13 @@ impl BattleSession {
         }
         session_bindings.rebind_roster(&mut prepared, rules.as_ref(), &unit_meta);
 
-        if let Some(rules) = rules.as_ref() {
-            if !req.campaign && rules.general.veteran.initial_veteran {
-                for unit in &req.units {
-                    if unit.kind != KIND_BASE && unit.side != SIDE_NEUTRAL {
-                        prepared.seed_veterancy(unit.id, 100);
-                    }
+        if let Some(rules) = rules.as_ref()
+            && !req.campaign
+            && rules.general.veteran.initial_veteran
+        {
+            for unit in &req.units {
+                if unit.kind != KIND_BASE && unit.side != SIDE_NEUTRAL {
+                    prepared.seed_veterancy(unit.id, 100);
                 }
             }
         }
