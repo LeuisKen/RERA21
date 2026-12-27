@@ -289,8 +289,8 @@ pub struct Mission {
     pub(crate) houses: crate::battle::houses::Houses,
     /// In-flight TaskForce fills (same-house factory); deducted from production needs.
     pub(crate) recruit_jobs: Vec<UnitProdJob>,
-    /// Scratch `(type_idx, count)` while folding [`Self::recruit_jobs`] into recruit.run.
-    recruit_under_scratch: Vec<(u32, u16)>,
+    /// Scratch `(house_slot, type_idx, count)` while folding [`Self::recruit_jobs`] into recruit.run.
+    recruit_under_scratch: Vec<(u32, u32, u16)>,
     /// Soft recruit budget by `plans` index (capacity reused; no per-tick String map).
     pub(crate) recruit_budget_scratch: Vec<u32>,
     /// Producer ids already holding an in-flight recruit job (capacity reused).
@@ -983,17 +983,19 @@ impl Mission {
         }
     }
 
-    /// Aggregate in-flight recruit factory jobs as `(type_idx, count)` for need deduct.
+    /// Aggregate in-flight recruit factory jobs by house and product.
     fn fold_recruit_under_construction(&mut self) {
         self.recruit_under_scratch.clear();
         for job in &self.recruit_jobs {
             match self
                 .recruit_under_scratch
                 .iter_mut()
-                .find(|(t, _)| *t == job.type_idx)
+                .find(|(s, t, _)| *s == job.house_slot && *t == job.type_idx)
             {
-                Some((_, n)) => *n = n.saturating_add(1),
-                None => self.recruit_under_scratch.push((job.type_idx, 1)),
+                Some((_, _, n)) => *n = n.saturating_add(1),
+                None => self
+                    .recruit_under_scratch
+                    .push((job.house_slot, job.type_idx, 1)),
             }
         }
     }

@@ -39,6 +39,7 @@ pub(crate) struct BasePlan {
 pub(crate) struct UnitProdJob {
     pub owner: String,
     pub type_id: String,
+    pub house_slot: u32,
     pub type_idx: u32,
     pub producer_id: u32,
     pub done_tick: u32,

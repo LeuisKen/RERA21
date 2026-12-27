@@ -290,18 +290,8 @@ fn enqueue_recruit_needs(
             continue;
         }
         let cost = techno.cost;
-        let queued = {
-            let Some(owner) = mission.recruit_house_for_slot(house_slot) else {
-                continue;
-            };
-            mission
-                .recruit_jobs
-                .iter()
-                .filter(|j| j.type_idx == type_idx && j.owner.eq_ignore_ascii_case(owner))
-                .count()
-        };
-        let missing = usize::from(count).saturating_sub(queued);
-        for _ in 0..missing {
+        // The recruiter has already deducted this house's in-flight units.
+        for _ in 0..count {
             let Some(plan_i) = ({
                 let Some(owner) = mission.recruit_house_for_slot(house_slot) else {
                     break;
@@ -352,6 +342,7 @@ fn enqueue_recruit_needs(
             mission.recruit_jobs.push(UnitProdJob {
                 owner,
                 type_id,
+                house_slot,
                 type_idx,
                 producer_id,
                 done_tick: done,

@@ -793,7 +793,19 @@ fn under_construction_deducts_from_production_rows() {
         &mut scripted,
         &owners,
         &houses,
-        &[(idx, count)],
+        &[(1, idx, count)],
+    );
+    assert_eq!(
+        needs(&rec)[0],
+        (idx, count),
+        "another house has its own queue"
+    );
+    rec.run(
+        &mut battle,
+        &mut scripted,
+        &owners,
+        &houses,
+        &[(0, idx, count)],
     );
     assert!(
         needs(&rec).is_empty(),
