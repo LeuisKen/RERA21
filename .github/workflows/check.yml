@@ -33,14 +33,24 @@ jobs:
           - name: Tests and native/Wasm output
             stages: test test-release bench compare-probe compare-match
             timeout: 20
+            cache: tests
           - name: Lint
             stages: lint lint-wasm lint-preview
             timeout: 10
+            cache: lint
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
           persist-credentials: false
+      # Caches the downloaded and compiled external crates, but no crate of this workspace.
+      # The key contains the runner image, the Rust version, Cargo.lock and the manifests.
+      # Only main writes the cache. Pull requests can read it, also from forks.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.cache }}
+          env-vars: ImageOS
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # The desktop client links ALSA through cpal. One of its text layout tests
       # measures Chinese text and fails if DejaVu Sans is the only font it finds.
       - name: Install Linux build and test dependencies
@@ -80,6 +90,13 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          env-vars: ImageOS
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # aws-lc-sys records the short 8.3 name of its source folder. The name depends on the
+          # other unpacked crates, so they must be in the cache, or Cargo compiles it again.
+          cache-all-crates: true
       - run: cargo test --locked --release --no-fail-fast -p rera21-match -p rera21-desktop
       # The integration tests of rera21-match need this program, so cargo test has built it.
       - run: ./target/release/rera21-match.exe --launch examples/platform.json
