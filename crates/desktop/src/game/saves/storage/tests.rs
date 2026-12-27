@@ -131,7 +131,7 @@ fn prior_journals_remain_on_disk_but_are_not_offered_for_replay() {
     let id = store.write(&header, &body, None).unwrap();
     let path = store.path(&id).unwrap();
     let mut bytes = fs::read(&path).unwrap();
-    for version in [1u32, 2] {
+    for version in 1..VERSION {
         bytes[8..12].copy_from_slice(&version.to_le_bytes());
         fs::write(&path, &bytes).unwrap();
         assert!(matches!(store.read(&id), Err(err) if err == VERSION_MISMATCH));

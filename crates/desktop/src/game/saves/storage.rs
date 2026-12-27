@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAGIC: &[u8; 8] = b"R21SAVE\0";
 // Journal replay depends on both the simulation rules and the saved view.
-// Version 3 retains the active camera path and its simulation clock.
-const VERSION: u32 = 3;
+// Earlier journals replay different mission, production and casualty decisions.
+const VERSION: u32 = 4;
 const PREFIX: u64 = 32;
 const MAX_HEADER: u32 = 32 * 1024;
 // Cap deserialization of corrupt files independently of the map / actor count.
