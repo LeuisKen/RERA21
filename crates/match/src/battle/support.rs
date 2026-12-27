@@ -352,8 +352,11 @@ impl Support {
 
     pub(super) fn bind_house_factions(&mut self, mission: &super::Mission, rules: &Rules) {
         for (name, country) in mission.houses.countries() {
-            if let Some(slot) = mission.house_slot(name)
-                && let Some(country) = rules.country(country)
+            let Some(slot) = mission.house_slot(name) else {
+                continue;
+            };
+            self.flights.bind_house_edge(slot, name);
+            if let Some(country) = rules.country(country)
                 && let Some(faction) =
                     (0..=2).find(|&i| crate::rules::faction_side(i) == Some(country.side))
             {
@@ -1139,8 +1142,7 @@ impl Support {
             };
             para.squad_for_faction(faction)
         };
-        self.flights
-            .launch_for(owner.side, host, (x, y), infantry, live)
+        self.flights.launch_for(owner, host, (x, y), infantry, live)
     }
 
     fn launch_effect(

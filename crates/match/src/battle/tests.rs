@@ -6930,6 +6930,75 @@ fn support_rejects_no_session_lock_end_bounds_fog_grant_and_cooldown() {
 }
 
 #[test]
+fn campaign_paradrop_uses_the_airfields_house_for_both_plane_and_passenger() {
+    let mut body = para_support_start("0.1");
+    body["campaign"] = json!(true);
+    body["width"] = json!(32);
+    body["height"] = json!(32);
+    body["scenario"] = json!({
+        "Basic":[["Player","Blue"]],
+        "Houses":[["0","Blue"],["1","Amber"],["2","Gold"]],
+        "Blue":[["Country","North"]],
+        "Amber":[["Country","North"],["IQ","3"],["Edge","East"]],
+        "Gold":[["Country","South"],["IQ","5"],["Edge","West"]]
+    });
+    body["rules"]["Countries"] = json!([["0", "North"], ["1", "South"]]);
+    body["rules"]["North"] = json!([["Side", "GDI"]]);
+    body["rules"]["South"] = json!([["Side", "Nod"]]);
+    body["rules"]["IQ"] = json!([["SuperWeapons", "4"], ["MaxIQLevels", "5"]]);
+    body["rules"]["InfantryTypes"] = json!([["0", "E1"], ["1", "E2"]]);
+    body["rules"]["E2"] = body["rules"]["E1"].clone();
+    body["rules"]["General"][2][1] = json!("E2");
+    body["types"] = json!({"1":"GACNST","2":"GAPAD","3":"GAPAD"});
+    body["owners"] = json!({"1":"Blue","2":"Amber","3":"Gold"});
+    body["units"] = json!([
+        {"id":1,"side":0,"kind":2,"x":9,"y":14,"hp":800},
+        {"id":2,"side":1,"kind":2,"x":22,"y":25,"hp":800},
+        {"id":3,"side":1,"kind":2,"x":24,"y":21,"hp":800}
+    ]);
+    let mut session = BattleSession::new();
+    assert!(matches!(
+        handle(&mut session, &body),
+        BattleResponse::State { .. }
+    ));
+    let gold = session.campaign_house_slot("Gold").unwrap();
+    let mut launched = false;
+    for _ in 0..400 {
+        handle(&mut session, &json!({"op":"step","ticks":1}));
+        let b = session.battle.as_ref().unwrap();
+        for u in b.units().iter().filter(|u| u.id > 3 && u.hp > 0) {
+            assert_eq!(b.mission_house(u.id), Some(gold));
+            if b.sortie_home(u.id).is_some() {
+                if !launched {
+                    assert_eq!(u.x, 0);
+                    assert_eq!(b.sortie_home(u.id), Some(3));
+                    launched = true;
+                }
+            } else {
+                assert!(launched);
+                assert_eq!(session.unit_meta[&u.id].type_id.as_deref(), Some("E2"));
+                assert!(
+                    !session
+                        .mission
+                        .as_ref()
+                        .unwrap()
+                        .known_owner_differs(u.id, "Gold")
+                );
+                assert!(
+                    session
+                        .mission
+                        .as_ref()
+                        .unwrap()
+                        .known_owner_differs(u.id, "Amber")
+                );
+                return;
+            }
+        }
+    }
+    panic!("No passenger released");
+}
+
+#[test]
 fn campaign_support_fires_on_house_strategy_visits_with_independent_clocks() {
     let mut body = para_support_start("0.1");
     body["campaign"] = json!(true);

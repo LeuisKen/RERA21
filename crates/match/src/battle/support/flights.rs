@@ -107,6 +107,9 @@ pub(super) struct Flights {
     edges: HashMap<u8, Edge>,
     teams: BTreeMap<u32, campaign::DropTeam>,
     house_edges: HashMap<String, Edge>,
+    slot_edges: HashMap<u32, Edge>,
+    /// Support aircraft and passengers have owners but no scripted team.
+    pending_owners: Vec<(u32, u32)>,
 }
 
 use crate::mission::Edge;
@@ -295,9 +298,15 @@ impl Flights {
         self.launch_for(side, Some(host), target, infantry, live)
     }
 
+    pub(super) fn bind_house_edge(&mut self, slot: u32, name: &str) {
+        if let Some(&edge) = self.house_edges.get(name) {
+            self.slot_edges.insert(slot, edge);
+        }
+    }
+
     pub(super) fn launch_for(
         &mut self,
-        side: u8,
+        owner: impl Into<super::PowerOwner>,
         host: Option<u32>,
         target: (i32, i32),
         infantry: &[CargoGroup],
@@ -322,20 +331,29 @@ impl Flights {
         if profile.speed == 0 {
             return false;
         }
+        let owner = owner.into();
+        let house = owner
+            .house
+            .or_else(|| host.and_then(|id| live.battle.mission_house(id)));
         let first = self.active.len();
         for cargo in filter_cargo(rules, infantry) {
             let run = DropRun {
-                side,
+                side: owner.side,
                 host,
                 origin: None,
-                house_edge: None,
+                house_edge: house.and_then(|h| self.slot_edges.get(&h).copied()),
                 target,
                 aircraft,
                 profile,
                 total: cargo.count,
                 cargo,
             };
-            let _ = self.start_run(live, run);
+            if let Some(plane) = self.start_run(live, run)
+                && let Some(slot) = house
+            {
+                live.battle.assign_mission_house(plane, slot);
+                self.pending_owners.push((plane, slot));
+            }
         }
         self.active.len() != first
     }
@@ -450,6 +468,9 @@ impl Flights {
                             f.cargo.count -= 1;
                             if let Some(team) = self.teams.get_mut(&id) {
                                 team.released(live.battle, drop.id, &mut f.cargo);
+                            } else if let Some(slot) = live.battle.mission_house(id) {
+                                live.battle.assign_mission_house(drop.id, slot);
+                                self.pending_owners.push((drop.id, slot));
                             }
                             self.descents.push(drop);
                             f.right = !f.right;
