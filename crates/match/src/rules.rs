@@ -2813,6 +2813,11 @@ fn default_base_units() -> Vec<String> {
 
 const SHIP_CLSID: &str = "{2BEA74E1-7CCA-11d3-BE14-00104B62A16C}";
 
+/// Map placement may need the movement controller before the full type is bound.
+pub fn hover_locomotor(value: &str) -> bool {
+    parse_locomotor(value).1 == Some(LocomotorKind::Hover)
+}
+
 /// Resolve the movement class and its scale together at rules import.
 fn parse_locomotor(raw: &str) -> (u8, Option<LocomotorKind>) {
     use LocomotorKind::*;
