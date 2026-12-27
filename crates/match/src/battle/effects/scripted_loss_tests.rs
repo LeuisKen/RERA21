@@ -92,7 +92,7 @@ fn trigger_losses_reach_the_battle_and_the_presentation_batch() {
     }
 }
 
-fn trigger_session(actions: &str, check: &str, at_start: bool) -> BattleSession {
+fn trigger_session(actions: &str, check: &str, at_start: bool, repeat: bool) -> BattleSession {
     let request = json!({
         "op": "start", "profileId": "ra2", "campaign": true,
         "width": 16, "height": 8, "blocked": [],
@@ -116,7 +116,7 @@ fn trigger_session(actions: &str, check: &str, at_start: bool) -> BattleSession 
             "TeamTypes": [["0", "Team"]],
             "Team": [["House", "Red"], ["TaskForce", "Force"], ["Waypoint", "A"]],
             "TaskForces": [["0", "Force"]], "Force": [["0", "1,Scout"]],
-            "Tags": [["marked", "0,Marked,root"], ["watch", "0,Watch,check"]],
+            "Tags": [["marked", if repeat { "2,Marked,root" } else { "0,Marked,root" }], ["watch", "0,Watch,check"]],
             "Triggers": [["root", "Red,loss,Root,0,1,1,1,0"], ["loss", "Red,gone,Loss,0,1,1,1,0"],
                 ["gone", "Red,<none>,Gone,0,1,1,1,0"], ["check", "Blue,<none>,Check,1,1,1,1,0"]],
             "Events": [["root", if at_start { "1,8,0,0" } else { "1,13,0,1" }], ["loss", "1,29,0,0"],
@@ -153,7 +153,7 @@ fn enabled_conditions_see_committed_arrivals_and_transfers() {
             ("14,0,1,0,0,0,0,A", "1,57,0,0", 1),
         ] {
             let actions = format!("2,{action},53,0,check,0,0,0,0,A");
-            let mut session = trigger_session(&actions, check, at_start);
+            let mut session = trigger_session(&actions, check, at_start, false);
             assert_eq!(
                 session.mission.as_ref().unwrap().globals(),
                 expected,
@@ -171,14 +171,19 @@ fn enabled_conditions_see_committed_arrivals_and_transfers() {
 
 #[test]
 fn scripted_loss_notifications_do_not_reenter_the_executing_tag() {
-    for (action, expected) in [
-        ("14,0,0", 0),
-        ("36,0,0", 0),
-        ("32,0,0", 0),
-        ("60,0,0", 6),
-        ("119,0,1", 6),
+    // A delayed loss can still notify a repeating chain. The first action
+    // exhausts a one-shot chain before the later loss notification arrives.
+    for (action, repeat, expected) in [
+        ("14,0,0", false, 0),
+        ("36,0,0", false, 0),
+        ("32,0,0", false, 0),
+        ("60,0,0", false, 0),
+        ("119,0,1", false, 0),
+        ("60,0,0", true, 6),
+        ("119,0,1", true, 6),
     ] {
-        let mut session = trigger_session(&format!("1,{action},0,0,0,0,A"), "1,8,0,0", false);
+        let mut session =
+            trigger_session(&format!("1,{action},0,0,0,0,A"), "1,8,0,0", false, repeat);
         let events = session.battle.as_ref().unwrap().campaign_events();
         assert!(!events.is_empty(), "{action}");
         if action.starts_with("32,") {
