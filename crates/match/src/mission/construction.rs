@@ -1,5 +1,5 @@
 //! Map house BaseNode plans: `[Houses]` order → NodeCount + `000=TYPE,x,y` rows.
-//! Action 3 / ProductionBegins enables a plan; battle `effects/construction` rebuilds.
+//! House IQ and ProductionBegins enable plans; battle `effects/construction` rebuilds.
 //! Autocreate / AITriggers are independent switches hosted on House AI / recruiter.
 //! Preferred / base-center cells from actions 135..=138 pack as `y * 1000 + x`.
 
@@ -24,6 +24,7 @@ pub(crate) struct BaseNode {
 pub(crate) struct BasePlan {
     pub owner: String,
     pub side: u8,
+    pub iq: u8,
     pub enabled: bool,
     pub nodes: Vec<BaseNode>,
     pub job: Option<(usize, u32, u32)>,
@@ -77,6 +78,10 @@ pub(super) fn read_plans(index: &SectionIndex<'_>) -> Vec<BasePlan> {
         out.push(BasePlan {
             owner: key,
             side,
+            iq: entry(entries, "IQ")
+                .and_then(parse_i64)
+                .unwrap_or(0)
+                .clamp(0, i64::from(u8::MAX)) as u8,
             enabled: false,
             nodes,
             job: None,

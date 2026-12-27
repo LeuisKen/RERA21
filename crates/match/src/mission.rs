@@ -283,7 +283,7 @@ pub struct Mission {
     world: world::WorldEvents,
     /// Queued world mutations from trigger actions (drained by the battle loop).
     effects: Vec<WorldEffect>,
-    /// AI base plans from map house nodes; action 3 enables a non-player house plan.
+    /// AI base plans and ledgers in map house order.
     pub(crate) plans: Vec<BasePlan>,
     /// Ordered campaign houses, including those without base nodes or a factory.
     pub(crate) houses: crate::battle::houses::Houses,
@@ -865,6 +865,28 @@ impl Mission {
                     || bits.battle_bunker)
             {
                 self.type_facility.insert(key, bits);
+            }
+        }
+    }
+
+    /// Map IQ belongs to the individual house, even when several use one country.
+    /// Bind both production switches before triggers or team requests can run.
+    pub(crate) fn bind_house_iq(&mut self, rules: &crate::rules::Rules) {
+        let ai = &rules.general.skirmish_ai;
+        for plan in &mut self.plans {
+            if ai.iq_max.is_some_and(|max| plan.iq > max) {
+                // Out-of-range map values fall back to the lowest computer IQ.
+                plan.iq = 1;
+            }
+            if plan.side != SIDE_PLAYER
+                && ai
+                    .iq_production
+                    .is_some_and(|threshold| plan.iq >= threshold)
+                && self.houses.automated(&plan.owner)
+            {
+                plan.enabled = true;
+                self.acts.production.insert(plan.owner.clone());
+                self.recruits.set_production(&plan.owner, true);
             }
         }
     }
@@ -2398,6 +2420,7 @@ fn enable_plan_for_production(
     plans.push(BasePlan {
         owner: key,
         side,
+        iq: 0,
         enabled: side != 0,
         nodes: Vec::new(),
         job: None,
