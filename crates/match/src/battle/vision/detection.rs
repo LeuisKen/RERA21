@@ -20,6 +20,19 @@ const SIDE_NEUTRAL: u8 = 3;
 /// Match-local gap refresh row: `(owner, id, x, y, radius, powered, spy_sat)`.
 type GapPulseRow = (u8, u32, i32, i32, u16, bool, bool);
 
+/// A sensor cue contains no actor identity. The display owns suppression
+/// and expiry, even when several detectors cover the same cell.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SensorCue {
+    pub x: i32,
+    pub y: i32,
+    pub tick: u32,
+}
+
+impl SensorCue {
+    pub const EVENT_TYPE: u8 = RadarEventKind::EnemyObjectSensed as u8;
+}
+
 /// The hut is a world sound source. Only the engineer's house gets the
 /// notification cell; no actor identity crosses the visibility boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

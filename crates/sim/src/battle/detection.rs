@@ -196,6 +196,8 @@ pub(super) struct Detection {
     sensor_fields: Vec<SensorField>,
     /// Ability-granted probes without a stamped detector row, in unit order.
     ability_probes: Vec<u32>,
+    /// Ordered candidates for the viewer's sensor display. Rebuilt with probes.
+    cloaked_ids: Vec<u32>,
     /// Scratch id / side list reused across refresh passes.
     scratch: Vec<u32>,
     /// Scratch side list for allied radar pulses.
@@ -218,6 +220,7 @@ impl Default for Detection {
             gap_pulses: Vec::new(),
             sensor_fields: Vec::new(),
             ability_probes: Vec::new(),
+            cloaked_ids: Vec::new(),
             scratch: Vec::new(),
             scratch_sides: Vec::new(),
             cell_scratch: Vec::new(),
@@ -837,6 +840,30 @@ impl Battle {
         self.sensor_covers(viewer, target_ui)
     }
 
+    /// Live enemy contacts for this viewer. Check ownership and coverage again
+    /// after mission actions. Seeing a hull must not surface it for everyone.
+    pub fn sensed_enemies(&self, viewer: u8) -> impl Iterator<Item = usize> + '_ {
+        let observer = Detection::house(&self.detection.houses, viewer).observer;
+        self.detection.cloaked_ids.iter().filter_map(move |&id| {
+            let i = self.index_of(id)?;
+            let u = &self.units[i];
+            if observer
+                || u.hp <= 0
+                || !self.abilities.rows[i].cloak.active
+                || self.considers_friendly(
+                    viewer,
+                    self.viewer_house(viewer),
+                    u.side,
+                    self.controlling_house(i),
+                )
+                || !self.cloak_detected_by(viewer, i)
+            {
+                return None;
+            }
+            Some(i)
+        })
+    }
+
     /// Gap generator covering `(x,y)` for hostile shroud unreveal (powered only).
     pub fn gap_covers_hostile(&self, owner: u8, x: i32, y: i32) -> Option<(u32, u16)> {
         let mut best: Option<(u32, u16)> = None;
@@ -950,10 +977,15 @@ impl Battle {
         }
         // Ability-only detectors not already listed as explicit rows.
         self.detection.ability_probes.clear();
+        self.detection.cloaked_ids.clear();
         let unit_n = self.units.len().min(self.abilities.rows.len());
         for ui in 0..unit_n {
             let u = self.units[ui];
-            let d = self.abilities.rows[ui].detect;
+            let row = &self.abilities.rows[ui];
+            if row.cloak.active && u.hp > 0 {
+                self.detection.cloaked_ids.push(u.id);
+            }
+            let d = row.detect;
             if u.hp <= 0
                 || !((d.sensors && d.sensor_range > 0)
                     || (u.kind == KIND_BASE && d.detect_disguise && d.detect_disguise_range > 0))

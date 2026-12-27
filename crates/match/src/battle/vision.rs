@@ -22,7 +22,7 @@ mod detection;
 pub(super) use detection::visible_at;
 
 pub use detection::{
-    BridgeRepairCue, ally_reveal_applies, collect_bridge_repairs, drain_and_apply_gaps,
+    BridgeRepairCue, SensorCue, ally_reveal_applies, collect_bridge_repairs, drain_and_apply_gaps,
 };
 
 use base64::Engine;

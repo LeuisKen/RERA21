@@ -2142,6 +2142,14 @@ impl Game {
                     for event in session.drain_deck_events() {
                         self.audio.deck(event, &resp, land, self.cam);
                     }
+                    for cue in session.drain_sensor_cues() {
+                        self.hud.battle_alert(
+                            crate::hud::BattleAlert::Sensed,
+                            cue.x,
+                            cue.y,
+                            cue.tick,
+                        );
+                    }
                     for cue in session.drain_bridge_repairs() {
                         let announce = self.hud.bridge_repair_alert(cue);
                         self.audio

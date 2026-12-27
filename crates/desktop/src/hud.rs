@@ -149,6 +149,7 @@ impl SidebarReadout {
 pub(crate) enum BattleAlert {
     Base = 3,
     Harvester = 4,
+    Sensed = rera21_match::battle::SensorCue::EVENT_TYPE,
     UnitLost = 7,
     UnitRepaired = 8,
     Infiltration = 9,

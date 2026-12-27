@@ -73,6 +73,34 @@ fn check_sub_view(b: &Battle, viewer: u8, visible: bool) {
 }
 
 #[test]
+fn sensor_contacts_follow_the_viewer_without_exposing_the_cloaked_body() {
+    let mut b = submerged_veteran();
+    let sensor = SensorBind {
+        sensors: true,
+        sensor_range: 4,
+        ..Default::default()
+    };
+    for id in [1, 4] {
+        assert!(b.configure_sensors(id, sensor));
+    }
+    b.tick_detection();
+    let contact = b.index_of(2).unwrap();
+    assert!(b.sensed_enemies(SIDE_PLAYER).eq([contact]));
+    assert!(b.sensed_enemies(5).eq([contact]));
+    assert!(b.sensed_enemies(SIDE_ENEMY).next().is_none());
+    assert!(b.sensed_enemies(4).next().is_none());
+    assert!(b.set_detection_observer(5, true));
+    assert!(b.sensed_enemies(5).next().is_none());
+    for (x, present) in [(12, false), (3, true)] {
+        assert!(b.power_relocate(1, x, 1));
+        b.tick_detection();
+        assert_eq!(b.sensed_enemies(SIDE_PLAYER).next().is_some(), present);
+        check_sub_view(&b, SIDE_PLAYER, present);
+    }
+    assert!(b.ability_pulses().is_empty());
+}
+
+#[test]
 fn sonar_reveals_only_to_its_viewer_until_the_detector_leaves() {
     let mut b = submerged_veteran();
     check_sub_view(&b, SIDE_ENEMY, true);

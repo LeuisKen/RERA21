@@ -55,7 +55,7 @@ mod settlement;
 pub use score::SkirmishResult;
 pub mod support;
 mod vision;
-pub use vision::BridgeRepairCue;
+pub use vision::{BridgeRepairCue, SensorCue};
 mod wings;
 pub use wings::DeckEvent;
 
@@ -1018,6 +1018,7 @@ pub struct BattleSession {
     ally_vision_pairs: Vec<(u8, u8)>,
     /// Bridge repairs that the client has not presented yet.
     bridge_repairs: Vec<BridgeRepairCue>,
+    sensor_cues: Vec<SensorCue>,
     /// True when the map grants radar or indexed buildings declare radar policy.
     radar_configured: bool,
 }
@@ -1087,6 +1088,7 @@ impl Default for BattleSession {
             sight_scratch: Vec::new(),
             ally_vision_pairs: Vec::new(),
             bridge_repairs: Vec::new(),
+            sensor_cues: Vec::new(),
             radar_configured: false,
         }
     }
@@ -1748,6 +1750,11 @@ impl BattleSession {
     /// Consume the current presentation batch once, in simulation tick order.
     pub fn drain_bridge_repairs(&mut self) -> impl Iterator<Item = BridgeRepairCue> + '_ {
         self.bridge_repairs.drain(..)
+    }
+
+    /// Contacts from the last presented batch, in tick and unit order.
+    pub fn drain_sensor_cues(&mut self) -> impl Iterator<Item = SensorCue> + '_ {
+        self.sensor_cues.drain(..)
     }
 
     /// Current infantry spot used by the rendered feet and the pick target.
@@ -3761,6 +3768,7 @@ impl BattleSession {
         self.sight_scratch.clear();
         self.ally_vision_pairs.clear();
         self.bridge_repairs.clear();
+        self.sensor_cues.clear();
         self.radar_configured = radar_configured;
         // Bind AI rule kits once at open; tick_with_share refreshes when Rules mutate.
         if let Some(rules) = self.rules.as_ref() {
@@ -3889,6 +3897,7 @@ impl BattleSession {
     ) -> (u32, Vec<ShotDto>, Vec<ShotDto>) {
         // Bound presentation events even when the host does not consume them.
         drop(self.drain_doorway_births());
+        self.sensor_cues.clear();
         drop(self.drain_bridge_repairs());
         drop(self.drain_sale_cues());
         self.visuals.clear();
@@ -4573,7 +4582,20 @@ impl BattleSession {
         self.collect_deployment_cues();
         self.collect_facility_cues();
         self.collect_damage_cues();
+        let listening = !self.local_is_observer() && !self.observing_skirmish_defeat();
         let battle = self.battle.as_mut().expect("session present");
+        if listening {
+            for i in battle.sensed_enemies(SIDE_PLAYER) {
+                let u = &battle.units()[i];
+                if unit_visible_at(u, i, self.vision.as_ref(), battle) {
+                    self.sensor_cues.push(SensorCue {
+                        x: u.x,
+                        y: u.y,
+                        tick: battle.tick_count(),
+                    });
+                }
+            }
+        }
         for (event, source, burst) in battle.drain_impact_debris() {
             if self
                 .vision
