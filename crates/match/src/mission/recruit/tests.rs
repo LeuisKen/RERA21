@@ -1011,3 +1011,63 @@ fn detach_returns_slot_for_reselect() {
     assert!(scripted.busy(1));
     assert!(scripted.busy(2));
 }
+
+fn factory_recruitment() -> (Battle, Recruiter, Teams) {
+    use rera21_sim::battle::MOBILITY_LAND;
+    let mut secs = catalog_two_houses(true, 2);
+    secs.insert("tf".into(), vec![("0".into(), "1,Tank".into())]);
+    let mut rec = Recruiter::new(&secs);
+    rec.set_production("Russians", true);
+    rec.queue(ACT_CREATE_TEAM, "enemyTeam");
+    let mut b = campaign_battle(vec![unit(10, SIDE_ENEMY, KIND_BASE, 12, 8)]);
+    assert!(b.reserve_structure(10, 5, 3));
+    assert!(b.set_factory_apron(10));
+    assert!(b.spawn_factory_vehicle(
+        unit(11, SIDE_ENEMY, KIND_TANK, 14, 9),
+        MOBILITY_LAND,
+        10,
+        16,
+        4,
+        None,
+    ));
+    rec.observe(&b, |id| (id == 11).then_some(("Tank", false)));
+    (b, rec, Teams::new(&secs))
+}
+
+#[test]
+fn factory_recruit_only_joins_after_release_without_duplicate_production() {
+    let (mut b, mut rec, mut teams) = factory_recruitment();
+    let (owners, houses) = owners_two_houses();
+    assert!(b.awaiting_factory_exit(11));
+    for _ in 0..200 {
+        let waiting = b.awaiting_factory_exit(11);
+        rec.run(&mut b, &mut teams, &owners, &houses, &[]);
+        assert!(rec.production_rows().is_empty());
+        assert_eq!(teams.busy(11), !waiting);
+        if !waiting {
+            assert_eq!(teams.active_count("enemyTeam"), 1);
+            return;
+        }
+        b.tick();
+    }
+    panic!("factory failed to release product");
+}
+
+#[test]
+fn factory_recruit_loss_reopens_exactly_one_slot_in_its_house() {
+    let (mut b, mut rec, mut teams) = factory_recruitment();
+    let (owners, houses) = owners_two_houses();
+    rec.queue(ACT_CREATE_TEAM, "enemyTeam");
+    rec.queue(ACT_CREATE_TEAM, "allyTeam");
+    rec.set_production("Greece", true);
+    let tank = rec.type_index["TANK"];
+    rec.run(&mut b, &mut teams, &owners, &houses, &[(1, tank, 1)]);
+    assert_eq!(rec.production_rows(), &[(0, tank, 1)]);
+    assert!(!teams.busy(11));
+    b.scenario_destroy(&[11]);
+    rec.run(&mut b, &mut teams, &owners, &houses, &[(1, tank, 1)]);
+    assert_eq!(rec.production_rows(), &[(0, tank, 1), (1, tank, 1)]);
+    rec.queue(ACT_DESTROY_TEAM, "enemyTeam");
+    rec.run(&mut b, &mut teams, &owners, &houses, &[]);
+    assert_eq!(rec.production_rows(), &[(0, tank, 1)]);
+}

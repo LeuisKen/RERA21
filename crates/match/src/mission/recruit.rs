@@ -159,7 +159,7 @@ pub(super) struct Recruiter {
     scratch_queue: Vec<String>,
     /// Ordered fill rows `(house_slot, type_idx, count)` — house_order × request order.
     production_rows: Vec<(u32, u32, u16)>,
-    /// Scratch under-construction counts keyed by house and type (deducted from needs).
+    /// Products still in production or under factory control, by house and type.
     under_scratch: HashMap<(u32, u32), u16>,
     /// AI picks of the current pass (capacity reused).
     last_picks: Vec<TeamPick>,
@@ -604,6 +604,7 @@ impl Recruiter {
                 born_seq: group,
             });
         }
+        self.under_scratch.clear();
         if !self.requests.is_empty() || !self.waiting.is_empty() {
             self.index_candidates(battle, owner_by_unit);
             // Give earlier incomplete instances first claim on newly available units.
@@ -1057,7 +1058,6 @@ impl Recruiter {
             }
         }
         // Deduct under-construction in row order (FIFO for each house and type).
-        self.under_scratch.clear();
         for &(house_slot, type_idx, c) in under_construction {
             if c == 0 {
                 continue;
@@ -1416,7 +1416,7 @@ impl Recruiter {
         for ids in self.candidates.values_mut() {
             ids.clear();
         }
-        for unit in battle.units() {
+        for (index, unit) in battle.units().iter().enumerate() {
             if unit.hp <= 0 || unit.kind == KIND_BASE {
                 continue;
             }
@@ -1426,6 +1426,14 @@ impl Recruiter {
             let Some(&owner) = owners.get(&unit.id) else {
                 continue;
             };
+            // The job has left the queue, but the factory still owns the
+            // exit manoeuvre. Count it once against demand without offering
+            // it to a team that could consume its orders inside the door.
+            if battle.factory_delivering(index) {
+                let count = self.under_scratch.entry((owner as u32, kind)).or_default();
+                *count = count.saturating_add(1);
+                continue;
+            }
             if !battle.is_carried(unit.id) && !self.air_claims.contains_key(&unit.id) {
                 self.candidates
                     .entry((owner, kind))

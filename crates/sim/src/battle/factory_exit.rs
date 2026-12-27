@@ -435,9 +435,9 @@ impl Battle {
             .is_some_and(|exit| exit.mode == super::MOBILITY_FLY)
     }
 
-    /// Whether unit index is mid factory-lane delivery (blocks ordinary move / fire).
+    /// Whether the factory still directs this unit. The index is into `units()`.
     #[inline]
-    pub(super) fn factory_delivering(&self, ui: usize) -> bool {
+    pub fn factory_delivering(&self, ui: usize) -> bool {
         self.agents
             .get(ui)
             .is_some_and(|a| a.factory_producer.is_some())
