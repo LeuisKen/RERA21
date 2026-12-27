@@ -195,6 +195,55 @@ fn reinforce_stops_a_depleted_team_and_requests_only_its_missing_type() {
 }
 
 #[test]
+fn depleted_campaign_force_regroups_until_full_even_after_crossing_the_threshold() {
+    let mut secs = catalog_two_houses(true, 1);
+    secs.get_mut("enemyTeam")
+        .unwrap()
+        .push(("Reinforce".into(), "yes".into()));
+    secs.insert("tf".into(), vec![("0".into(), "4,Tank".into())]);
+    let mut rec = Recruiter::new(&secs);
+    let mut teams = Teams::new(&secs);
+    let (mut owners, houses) = owners_two_houses();
+    let mut b = campaign_battle(
+        (10..=16)
+            .map(|id| unit(id, SIDE_ENEMY, KIND_TANK, 20, id as i32))
+            .collect(),
+    );
+    let group = teams.start("enemyTeam", SIDE_ENEMY);
+    for id in 10..=13 {
+        teams.attach(group, id);
+        owners.insert(id, 1);
+    }
+    rec.set_production("Russians", true);
+    rec.observe(&b, |_| Some(("Tank", false)));
+    teams.tick(&mut b, &mut HashMap::new());
+
+    b.scenario_destroy(&[12, 13]);
+    rec.run(&mut b, &mut teams, &owners, &houses, &[]);
+    teams.tick(&mut b, &mut HashMap::new());
+    assert!(!b.order_idle(10));
+    b.scenario_destroy(&[11]);
+    rec.run(&mut b, &mut teams, &owners, &houses, &[]);
+    teams.tick(&mut b, &mut HashMap::new());
+    assert!(b.order_idle(10));
+    for id in 14..=16 {
+        owners.insert(id, 1);
+        rec.run(&mut b, &mut teams, &owners, &houses, &[]);
+        teams.tick(&mut b, &mut HashMap::new());
+        assert!(teams.busy(id));
+        assert_eq!(b.order_idle(10), id != 16);
+        if id == 16 {
+            assert!(rec.production_rows().is_empty());
+        } else {
+            assert_eq!(
+                needs(&rec),
+                vec![(rec.type_index["TANK"], (16 - id) as u16)]
+            );
+        }
+    }
+}
+
+#[test]
 fn automatic_teams_keep_fifo_order_and_reject_duplicate_polls() {
     let mut secs = catalog_two_houses(false, 1);
     for i in 0..129 {

@@ -187,7 +187,11 @@ impl TriggerEngine {
         let group = &mut self.deployed[index];
         let route = group.route.as_mut().unwrap();
         let joined = &group.ids[before..];
-        let waiting = under_strength(group.ids.len(), open.desired);
+        // The casualty threshold starts regrouping. Once stopped, the team
+        // needs its entire roster back on the field to resume the script.
+        let incomplete = !open.exiting.is_empty() || open.rows.iter().any(|row| row.count > 0);
+        let waiting =
+            incomplete && (open.stopped.is_some() || under_strength(group.ids.len(), open.desired));
         let resuming = !waiting && open.stopped.is_some();
         if waiting && open.stopped.is_none() {
             c.b.ai_team_stop(c.side, &group.ids[..before]);
@@ -217,7 +221,7 @@ impl TriggerEngine {
                 true,
             );
         }
-        if !open.exiting.is_empty() || open.rows.iter().any(|row| row.count > 0) {
+        if incomplete {
             route.vacancies = Some(open);
         }
         changed || !joined.is_empty()
