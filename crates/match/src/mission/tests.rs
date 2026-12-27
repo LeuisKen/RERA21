@@ -4050,3 +4050,31 @@ fn script_local_set_and_clear_rearm_only_on_changes() {
     m.advance(18);
     assert_eq!(m.triggers[0].execution_count, 1);
 }
+
+#[test]
+fn crate_once_all_needs_distinct_tagged_collectors_and_global_pulses_do_not_stick() {
+    let mut m = Mission::new(&sections(&[
+        ("Tags", &[("group", "1,Group,tag"), ("any", "2,Any,global")]),
+        (
+            "Triggers",
+            &[
+                ("tag", "A,<none>,Tag,0,1,1,1,0"),
+                ("global", "A,<none>,Any,0,1,1,1,0"),
+            ],
+        ),
+        ("Events", &[("tag", "1,49,0,77"), ("global", "1,50,0,88")]),
+    ]));
+    m.configure_world(
+        None,
+        &BTreeMap::from([("1".into(), "group".into()), ("2".into(), "group".into())]),
+    );
+    for (tick, picker) in [(1, 1), (2, 1), (3, 3), (4, 2)] {
+        m.observe_crate_pickup(picker);
+        m.advance(tick);
+        assert_eq!(m.triggers[0].execution_count, u32::from(tick == 4));
+        assert_eq!(m.triggers[1].execution_count, tick - 1);
+    }
+    m.advance(5);
+    m.advance(6);
+    assert_eq!(m.triggers[1].execution_count, 4);
+}

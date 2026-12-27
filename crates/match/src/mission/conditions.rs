@@ -1,20 +1,17 @@
 //! Campaign trigger condition dispatch.
 //!
-//! Nothing reports the discovery of a house (5) or the pickup of a crate (49, 50)
-//! yet, so these conditions never hold. The conditions for spies (2, 53, 54) are
-//! missing.
+//! Spy conditions (2, 53, 54) remain unsupported.
 
 use super::{Mission, PopCheck, TICKS_PER_SECOND, TriggerEvent};
 
 /// What the battle has reported for the conditions.
 #[derive(Default)]
 pub(super) struct State {
-    /// Units that picked up a crate since the last check (event 49).
-    crate_pickers: Vec<u32>,
-    /// Whether any unit picked up a crate since the last check (event 50).
-    crate_any: bool,
-    /// Houses that the player has seen, by population slot (event 5).
-    house_discovered: Vec<bool>,
+    /// Global crate notification is polled one step after the object event.
+    crate_any_at: Option<u32>,
+    /// Only houses requested by event 5 are tracked. None is an unwatched slot.
+    house_discovered: Vec<Option<bool>>,
+    pending_houses: usize,
     /// Field ambient light in centi-units (0..=10000 for 0.00..=100.00).
     /// `None` until the first observation.
     ambient: Option<i32>,
@@ -26,34 +23,68 @@ impl Mission {
     /// Drop what holds for one check of the triggers only: picked up crates and
     /// the edge of the ambient light.
     pub(super) fn clear_condition_pulses(&mut self) {
-        self.conds.crate_pickers.clear();
-        self.conds.crate_any = false;
+        if !self.world.crate_pickers.is_empty() {
+            self.conds.crate_any_at = self.last_tick.and_then(|tick| tick.checked_add(1));
+            self.world.crate_pickers.clear();
+        }
         if let Some(cur) = self.conds.ambient {
             self.conds.ambient_prev = Some(cur);
         }
     }
 
-    /// A unit picked up a crate. Event 49 holds for the triggers of its own tag.
-    #[expect(
-        dead_code,
-        reason = "Not connected yet: nothing reports a crate pickup to the mission"
-    )]
     pub(crate) fn observe_crate_pickup(&mut self, unit: u32) {
-        self.conds.crate_any = true;
-        self.conds.crate_pickers.push(unit);
+        self.world.crate_pickers.push(unit);
     }
 
-    /// The player has seen an object of the house. This holds for the rest of the mission.
-    #[expect(
-        dead_code,
-        reason = "Not connected yet: nothing reports that the player has seen a house"
-    )]
-    pub(crate) fn observe_house_discovered(&mut self, house_slot: usize) {
-        let seen = &mut self.conds.house_discovered;
-        if seen.len() <= house_slot {
-            seen.resize(house_slot + 1, false);
+    /// Resolve country ordinals once, after the scenario has appended its countries.
+    pub(super) fn watch_house_discovery(&mut self) {
+        for ev in self.triggers.iter().flat_map(|t| &t.events) {
+            if ev.kind != 5 {
+                continue;
+            }
+            let Some(&slot) = self
+                .house_by_id
+                .get(&ev.param)
+                .and_then(|key| self.house_pop_index.get(key))
+            else {
+                continue;
+            };
+            let seen = &mut self.conds.house_discovered;
+            if seen.len() <= slot {
+                seen.resize(slot + 1, None);
+            }
+            if seen[slot].is_none() {
+                seen[slot] = Some(false);
+                self.conds.pending_houses += 1;
+            }
         }
-        seen[house_slot] = true;
+    }
+
+    /// Unlike event 4, the visible object needs no tag. Keep a discovered
+    /// house known across reshrouding and the loss of its last visible object.
+    pub(crate) fn observe_house_sight(
+        &mut self,
+        units: &[super::Unit],
+        visible: impl Fn(usize, &super::Unit) -> bool,
+    ) {
+        if self.conds.pending_houses == 0 {
+            return;
+        }
+        for (i, unit) in units.iter().enumerate() {
+            if unit.hp <= 0 {
+                continue;
+            }
+            let Some(&slot) = self.owner_by_unit.get(&unit.id) else {
+                continue;
+            };
+            if self.conds.house_discovered.get(slot) == Some(&Some(false)) && visible(i, unit) {
+                self.conds.house_discovered[slot] = Some(true);
+                self.conds.pending_houses -= 1;
+                if self.conds.pending_houses == 0 {
+                    break;
+                }
+            }
+        }
     }
 
     /// Absolute ambient intensity percent ×100 from live field lighting.
@@ -147,6 +178,7 @@ impl Mission {
             | 34
             | 38..=44
             | 48
+            | 49
             | 57
             | 59 => self.world_event_matches(idx, ev),
             60 => self.tech_type_exists(ev),
@@ -156,8 +188,7 @@ impl Mission {
             31 => self.bridge_event_matches(idx),
             45 => self.ambient_edge(ev.param, AmbientEdge::Below),
             46 => self.ambient_edge(ev.param, AmbientEdge::Above),
-            49 => self.crate_picker_matches(idx),
-            50 => self.conds.crate_any,
+            50 => self.conds.crate_any_at == Some(tick),
             // Factory-unhandled / unsupported: block (never skip into a false win).
             _ => false,
         }
@@ -167,18 +198,8 @@ impl Mission {
         self.house_by_id
             .get(&house_id)
             .and_then(|key| self.house_pop_index.get(key))
-            .and_then(|&slot| self.conds.house_discovered.get(slot).copied())
-            .unwrap_or(false)
-    }
-
-    fn crate_picker_matches(&self, idx: usize) -> bool {
-        let pickers = &self.conds.crate_pickers;
-        !pickers.is_empty()
-            && self
-                .world
-                .tagged_ids(idx)
-                .iter()
-                .any(|id| pickers.contains(id))
+            .and_then(|&slot| self.conds.house_discovered.get(slot))
+            == Some(&Some(true))
     }
 
     fn ambient_edge(&self, param: i64, edge: AmbientEdge) -> bool {

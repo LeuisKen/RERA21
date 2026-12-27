@@ -3778,6 +3778,9 @@ impl BattleSession {
         if let (Some(screen), Some(mission), Some(battle)) =
             (&self.screen_sight, &mut self.mission, &self.battle)
         {
+            mission.observe_house_sight(battle.units(), |i, u| {
+                unit_visible_at(u, i, self.vision.as_ref(), battle)
+            });
             mission.seed_discovery(|x, y| screen.discovers(battle, x, y));
             let sight = mission.drain_sight();
             self.apply_mission_sight(sight);
@@ -4887,6 +4890,8 @@ impl BattleSession {
                 focus_buf = ally_selected_on_field(battle, selected);
                 focus_buf.as_ref()
             };
+            mission
+                .observe_house_sight(battle.units(), |i, u| unit_visible_at(u, i, vision, battle));
             mission.observe_focus(
                 focus,
                 |x, y| {
@@ -4959,6 +4964,11 @@ impl BattleSession {
             };
             let reveals = !matches!(effect, SightEffect::Hide { .. } | SightEffect::Reset);
             apply_sight_effects(vision, Some(screen), battle, [effect]);
+            if reveals {
+                mission.observe_house_sight(battle.units(), |i, u| {
+                    unit_visible_at(u, i, Some(vision), battle)
+                });
+            }
             if reveals && mission.discover_revealed(|x, y| screen.discovers(battle, x, y)) {
                 let (mut pass, mission) = self.mission_pass();
                 if pass.discover(mission, &mut changes) {
@@ -6579,6 +6589,9 @@ impl BattleSession {
         }
         for i in 0..self.bindings.grant_scratch.len() {
             let grant = self.bindings.grant_scratch[i];
+            if let Some(mission) = self.mission.as_mut() {
+                mission.observe_crate_pickup(grant.picker);
+            }
             if let Some(seat) = self.settlement.players_mut().seat_mut(grant.side) {
                 seat.crates_picked = seat.crates_picked.saturating_add(1);
             }

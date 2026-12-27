@@ -1070,6 +1070,7 @@ impl Mission {
     ) {
         self.world.configure(rule_sections, object_tags);
         self.losses.configure(rule_sections);
+        self.watch_house_discovery();
     }
 
     /// Refresh cell/object pulses from the live battle before `advance`.

@@ -143,6 +143,8 @@ pub(super) struct WorldEvents {
     /// This-frame non-air moves by destination x (event 26); no tag strings.
     move_by_x: HashMap<i32, Vec<MovePulse>>,
     attacks: HashMap<String, Vec<AttackPulse>>,
+    /// Event 49 uses the collector id even if the reward kills that unit.
+    pub(super) crate_pickers: Vec<u32>,
     /// Event 7: sourced combat `Destroyed` only.
     destroy_sourced: HashMap<String, Vec<u32>>,
     /// Events 29 / 48: destruction, capture and sale.
@@ -297,6 +299,7 @@ impl WorldEvents {
             move_by_y: HashMap::new(),
             move_by_x: HashMap::new(),
             attacks: HashMap::new(),
+            crate_pickers: Vec::new(),
             destroy_sourced: HashMap::new(),
             silent_losses: Vec::new(),
             removed: HashMap::new(),
@@ -859,6 +862,10 @@ impl WorldEvents {
                 .get(&bind.tag)
                 .is_some_and(|v| !v.is_empty()),
             33 => self.selected.get(&bind.tag).is_some_and(|v| !v.is_empty()),
+            49 => self
+                .crate_pickers
+                .iter()
+                .any(|id| self.object_tags.get(id) == Some(&bind.tag)),
             6 => self.attack_match(&bind.tag, None),
             44 => self.attack_match(&bind.tag, house),
             7 => self
@@ -981,6 +988,13 @@ impl WorldEvents {
                 4 => {
                     if let Some(targets) = self.discovered.get(&tag) {
                         debit.extend(targets.iter().copied());
+                    }
+                }
+                49 => {
+                    for &id in &self.crate_pickers {
+                        if self.object_tags.get(&id) == Some(&tag) {
+                            debit.push(TargetId::Unit(id));
+                        }
                     }
                 }
                 33 => {
