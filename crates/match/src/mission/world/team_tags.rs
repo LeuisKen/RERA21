@@ -101,7 +101,7 @@ impl WorldEvents {
                 slots.push(slot);
                 let mut t = triggers[source].clone();
                 t.timer_origin = tick;
-                t.finished = false;
+                t.finished = t.destroyed;
                 t.fired_edge = false;
                 t.last_executed_tick = None;
                 t.execution_count = 0;
@@ -159,6 +159,28 @@ impl WorldEvents {
 }
 
 impl Mission {
+    /// The static slot heads the contiguous group of its live team instances.
+    /// Search by authored order rather than physical slot (which can be reused).
+    pub(in crate::mission) fn trigger_family(&self, source: usize) -> std::ops::Range<usize> {
+        let key = (!self.triggers[source].event_driven, source);
+        let start = self.run_order.partition_point(|&slot| {
+            let prototype = self
+                .world
+                .bind(slot)
+                .and_then(|bind| bind.prototype)
+                .unwrap_or(slot);
+            (!self.triggers[slot].event_driven, prototype) < key
+        });
+        let mut end = start + 1;
+        while let Some(&slot) = self.run_order.get(end) {
+            if self.world.bind(slot).and_then(|bind| bind.prototype) != Some(source) {
+                break;
+            }
+            end += 1;
+        }
+        start..end
+    }
+
     // Defer destruction until the complete event window has been observed.
     // A flight may have no passengers on the ground between consecutive drops.
     pub(in crate::mission) fn recycle_team_tags(&mut self) {

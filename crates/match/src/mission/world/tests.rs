@@ -2301,3 +2301,73 @@ fn team_tag_reuses_dead_wave_slots_after_delivery_without_keeping_old_latches() 
     assert_eq!(m.run_order, vec![0]);
     assert!(m.world.object_tags.is_empty());
 }
+
+#[test]
+fn team_tag_named_actions_include_current_and_future_instances_only_of_the_named_trigger() {
+    let data = sections(&[
+        ("TeamTypes", &[("0", "wave")]),
+        ("wave", &[("Tag", "visitors")]),
+        ("Tags", &[("visitors", "1,Visitors,watch")]),
+        (
+            "Triggers",
+            &[
+                ("timer", "Blue,<none>,Clock,0,1,1,1,0"),
+                ("watch", "Red,peer,Watch,1,1,1,1,0"),
+                ("peer", "Red,<none>,Peer,0,1,1,1,0"),
+            ],
+        ),
+        (
+            "Events",
+            &[
+                ("timer", "1,13,0,10"),
+                ("watch", "1,48,0,0"),
+                ("peer", "1,6,0,0"),
+            ],
+        ),
+    ]);
+    let mut m = Mission::new(&data);
+    let b = battle(vec![]);
+    let add = |m: &mut Mission, id| {
+        let group = m.scripted.start_arrival("wave", SIDE_ENEMY);
+        m.bind_arrival(group, id);
+        m.bind_team_tags(&b);
+    };
+    let act = |m: &mut Mission, kind, tick| {
+        let mut params = std::array::from_fn(|_| String::new());
+        params[1] = "Watch".into();
+        m.run_action(
+            0,
+            &crate::mission::TriggerAction { kind, params },
+            tick,
+            &mut Vec::new(),
+        );
+    };
+    add(&mut m, 1);
+    assert!(m.triggers[3].disabled);
+    act(&mut m, 53, 4);
+    assert_eq!(m.triggers[3].timer_origin, 4);
+    add(&mut m, 2);
+    assert!([1, 3, 5].iter().all(|&i| !m.triggers[i].disabled));
+    act(&mut m, 54, 5);
+    add(&mut m, 3);
+    assert!([1, 3, 5, 7].iter().all(|&i| m.triggers[i].disabled));
+    act(&mut m, 53, 6);
+    assert!(
+        [1, 3, 5, 7]
+            .iter()
+            .all(|&i| !m.triggers[i].disabled && m.triggers[i].timer_origin == 6)
+    );
+    act(&mut m, 12, 7);
+    add(&mut m, 4);
+    act(&mut m, 53, 8);
+    assert!(
+        [1, 3, 5, 7, 9]
+            .iter()
+            .all(|&i| m.triggers[i].destroyed && m.triggers[i].disabled)
+    );
+    assert!(
+        [0, 2, 4, 6, 8, 10]
+            .iter()
+            .all(|&i| !m.triggers[i].disabled && !m.triggers[i].destroyed)
+    );
+}
