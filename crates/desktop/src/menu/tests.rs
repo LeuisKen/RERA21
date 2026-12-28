@@ -745,7 +745,7 @@ fn mission_replay_draws_the_neutral_popup_with_the_profile_palette() {
         let mut canvas = Canvas::new();
         replay.draw(&mut canvas, (-1, -1), std::time::Instant::now());
         assert!(
-            canvas.pixels.chunks_exact(4).any(|px| px == expected),
+            canvas.pixels.as_chunks::<4>().0.contains(&expected),
             "missing or incorrectly colored {profile} dialog"
         );
     }
@@ -908,15 +908,11 @@ fn build_label_is_confined_to_the_main_menu_cap() {
     let mut menu = Menu::new(&lib, &cfg);
     let mut canvas = Canvas::new();
     let has_ink = |menu: &Menu| {
-        menu.logic
-            .pixels
-            .chunks_exact(LOGIC_W as usize * 4)
+        let (pixels, _) = menu.logic.pixels.as_chunks::<4>();
+        let (rows, _) = pixels.as_chunks::<{ LOGIC_W as usize }>();
+        rows.iter()
             .skip((LOGIC_H - skin::SDBTM_REMAIN_H) as usize)
-            .any(|row| {
-                row[632 * 4..]
-                    .chunks_exact(4)
-                    .any(|px| px[0] > 0 && px[1] > 0)
-            })
+            .any(|row| row[632..].iter().any(|px| px[0] > 0 && px[1] > 0))
     };
     menu.draw(&mut canvas, &cfg, (0, 0));
     assert!(has_ink(&menu));
