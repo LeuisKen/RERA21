@@ -469,8 +469,8 @@ fn building_transfers_refresh_both_house_grids_without_touching_other_seats() {
         b.begin_grid_visits();
         let rated = b.units[0].hp;
         // Damage after a visit stays pending unless this house changes owners.
-        for i in 1..5 {
-            b.units[i].hp -= 1;
+        for unit in &mut b.units[1..5] {
+            unit.hp -= 1;
         }
         b.assign_mission_house(1, 6);
         assert_eq!(b.grid_health(1), rated);

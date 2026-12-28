@@ -11,6 +11,13 @@ use alloc::vec::Vec;
 
 mod aircraft;
 
+/// Socket position, hull orientation and local ground height at release.
+pub(super) struct LaunchPose {
+    pub origin: [i32; 3],
+    pub yaw: u16,
+    pub floor: i32,
+}
+
 /// Pitch and turn rate are 8192ths of a revolution. Height and length are leptons.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RocketRules {
@@ -500,11 +507,9 @@ impl Battle {
         &mut self,
         report: u16,
         kind: RocketRules,
-        gun: super::Ballistics,
-        origin: [i32; 3],
+        gun: &super::Ballistics,
+        LaunchPose { origin, yaw, floor }: LaunchPose,
         target: [i32; 3],
-        yaw: u16,
-        floor: i32,
     ) -> u32 {
         self.projectiles.rockets.launch(Rocket {
             aircraft: 0,

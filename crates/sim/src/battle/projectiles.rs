@@ -1605,7 +1605,12 @@ impl Battle {
             }
             self.shot_buf[index].effect.projectile_position = Some(origin);
             let report = self.fire_rail(from_id, usize::from(rail - 1), kind);
-            self.launch_rocket(report, kind, ballistics, origin, target, hull_yaw32, floor)
+            let pose = rocket::LaunchPose {
+                origin,
+                yaw: hull_yaw32,
+                floor,
+            };
+            self.launch_rocket(report, kind, &ballistics, pose, target)
         } else {
             0
         };
