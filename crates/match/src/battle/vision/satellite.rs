@@ -92,7 +92,7 @@ impl BattleSession {
             return;
         }
         let mut balance = [0i64; 256];
-        let mut fold = |battle: &mut Battle, unit: crate::battle::Unit| {
+        let mut fold = |battle: &mut Battle, ui: usize, unit: crate::battle::Unit| {
             // A new building counts from its placement, before it is finished.
             let side = usize::from(unit.side);
             if !owners[side] || unit.hp <= 0 {
@@ -113,7 +113,7 @@ impl BattleSession {
                 facilities::facility_scaled_power(
                     t.power,
                     0,
-                    unit.hp,
+                    battle.grid_health(ui),
                     meta.max_hp.unwrap_or(unit.hp),
                 )
             } else {
@@ -127,7 +127,7 @@ impl BattleSession {
         for i in 0..battle.units().len() {
             let unit = battle.units()[i];
             if unit.kind == KIND_BASE {
-                fold(battle, unit);
+                fold(battle, i, unit);
             }
         }
         for (side, own) in owners.into_iter().enumerate() {

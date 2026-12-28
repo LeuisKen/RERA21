@@ -1124,7 +1124,73 @@ fn merge_type_list_entries(target: &mut Vec<(String, String)>, overlay: &[(Strin
 const AI_GATE_LISTS: [&str; 2] = ["NSGates", "EWGates"];
 const GATE_POINTERS: [&str; 4] = ["GDIGateOne", "GDIGateTwo", "NodGateOne", "NodGateTwo"];
 
+const TECHNO_TYPE_LISTS: [&str; 4] = [
+    "buildingtypes",
+    "vehicletypes",
+    "infantrytypes",
+    "aircrafttypes",
+];
+const THREAT_COEFFICIENTS: [&str; 5] = [
+    "MyEffectivenessCoefficient",
+    "TargetEffectivenessCoefficient",
+    "TargetSpecialThreatCoefficient",
+    "TargetStrengthCoefficient",
+    "TargetDistanceCoefficient",
+];
+
+/// A type takes its defaults when its section is first read. Preserve just
+/// the inherited values a later General section would otherwise replace.
+fn preserve_threat_defaults(base: &mut Sections, map: &Sections, index: &HashMap<String, String>) {
+    let Some(general) = find_section_key(map, "General").and_then(|key| map.get(key)) else {
+        return;
+    };
+    let changed: Vec<_> = THREAT_COEFFICIENTS
+        .into_iter()
+        .filter_map(|field| {
+            let key = format!("{field}Default");
+            let (_, new) = general
+                .iter()
+                .rev()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&key))?;
+            let old = section_field(Some(base), "General", &key)
+                .unwrap_or("0")
+                .trim();
+            (old != new.trim()).then(|| (field, old.to_owned()))
+        })
+        .collect();
+    if changed.is_empty() {
+        return;
+    }
+    for list in TECHNO_TYPE_LISTS {
+        let Some((name, entries)) = index.get(list).and_then(|key| base.remove_entry(key)) else {
+            continue;
+        };
+        for (_, id) in &entries {
+            let Some(fields) = index
+                .get(&id.trim().to_ascii_lowercase())
+                .and_then(|key| base.get_mut(key))
+            else {
+                continue;
+            };
+            for (field, old) in &changed {
+                if !fields.iter().any(|(k, _)| k.eq_ignore_ascii_case(field)) {
+                    fields.push(((*field).to_owned(), old.clone()));
+                }
+            }
+        }
+        base.insert(name, entries);
+    }
+}
+
 fn merge_section_entries(target: &mut Vec<(String, String)>, overlay: &[(String, String)]) {
+    // Reloading a type resolves prior zero weights against the active defaults.
+    // A zero written by the current section still wins, so do this before merging.
+    target.retain(|(key, value)| {
+        !THREAT_COEFFICIENTS
+            .iter()
+            .any(|field| key.eq_ignore_ascii_case(field))
+            || value.trim().trim_end_matches('%').trim().parse::<f64>() != Ok(0.0)
+    });
     let mut index: HashMap<String, usize> = HashMap::new();
     for (i, (key, _)) in target.iter().enumerate() {
         index.insert(key.to_ascii_lowercase(), i);
@@ -1232,6 +1298,7 @@ fn apply_map_rules_overlay(base: Sections, map: &Sections) -> Sections {
         base_index.insert(key.to_ascii_lowercase(), key.clone());
     }
 
+    preserve_threat_defaults(&mut out, map, &base_index);
     let particle_systems = base_index
         .get("particlesystems")
         .and_then(|id| out.get(id))
@@ -1313,12 +1380,7 @@ fn apply_map_rules_overlay(base: Sections, map: &Sections) -> Sections {
 
     // Complete game INIs default missing TechLevel to -1. Apply this after
     // map overrides so scenery stays placeable on the map but off the sidebar.
-    for list in [
-        "buildingtypes",
-        "vehicletypes",
-        "infantrytypes",
-        "aircrafttypes",
-    ] {
+    for list in TECHNO_TYPE_LISTS {
         let Some(list_key) = base_index.get(list) else {
             continue;
         };

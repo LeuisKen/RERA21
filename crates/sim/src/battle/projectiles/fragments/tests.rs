@@ -139,7 +139,7 @@ fn nonlethal_detonations_throw_independent_parts_without_vehicle_loss() {
     assert!(b.combat_loss(2).is_none());
 }
 
-fn lethal_hit() -> Battle {
+fn pending_lethal_hit() -> Battle {
     let tank = |id, side, x| Unit {
         id,
         side,
@@ -212,6 +212,35 @@ fn lethal_hit() -> Battle {
         b.scenario_rng.next_u32();
     }
     assert_eq!(b.scenario_rng.clone().next_u32(), 1_016_953_153);
+    b
+}
+
+#[test]
+fn a_rocket_starts_its_blast_before_wreckage_but_a_shell_follows_it() {
+    for powered in [false, true] {
+        let mut b = pending_lethal_hit();
+        let mut contact = b.projectiles.flights.pop().unwrap();
+        contact.rocket = u32::from(powered);
+        // The trajectory has already completed when the warhead starts.
+        b.resolve_clusters(contact);
+        let loss = b.vehicle_loss(2).unwrap();
+        let blast = b.impacts()[0].effect.animation_id;
+        assert_ne!(blast, 0);
+        assert_eq!(blast < loss.first_piece_id, powered);
+        assert_eq!(blast < loss.explosion_id, powered);
+        assert_eq!(
+            b.projectiles
+                .animations
+                .iter()
+                .filter(|row| row.id == blast)
+                .count(),
+            1
+        );
+    }
+}
+
+fn lethal_hit() -> Battle {
+    let mut b = pending_lethal_hit();
     b.visit_projectiles(0);
     b
 }
@@ -563,4 +592,62 @@ fn stationary_debris_uses_an_animation_slot_without_a_ballistic_draw() {
     assert_eq!(sample.position, [512, 512, 228]);
     visit(&mut b, 2);
     assert_eq!(b.fragment_sample(id), None);
+}
+
+#[test]
+fn fragment_contact_uses_a_live_foundation_and_not_the_displayed_roof() {
+    use crate::battle::{KIND_BASE, Quarters};
+
+    let foundation = |kind, width, mobile| {
+        let mut b = flat(
+            4,
+            2,
+            vec![Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                kind,
+                x: 1,
+                y: 0,
+                hp: 400,
+            }],
+        );
+        if kind == KIND_BASE {
+            assert!(b.reserve_structure(1, width, 1));
+            b.set_structure_roof(1, 9);
+            assert!(b.configure_quarters(
+                1,
+                Quarters {
+                    undeploys_to_vehicle: mobile,
+                    ..Quarters::default()
+                }
+            ));
+        }
+        b
+    };
+    let effect = Material {
+        expire: effect(b"Hit", 1),
+        ..Material::default()
+    };
+    for (kind, width, mobile, x, removed, catches) in [
+        (KIND_BASE, 2, false, 512, false, true),
+        (KIND_BASE, 2, true, 512, false, true),
+        (KIND_BASE, 2, false, 512, true, false),
+        (KIND_BASE, 2, false, 768, false, false),
+        (KIND_BASE, 1, false, 256, false, true),
+        (KIND_BASE, 1, true, 256, false, false),
+        (KIND_TANK, 1, false, 256, false, false),
+    ] {
+        let mut b = foundation(kind, width, mobile);
+        let id = launch(&mut b, x, 152, 0, 0, effect);
+        visit(&mut b, 1);
+        assert!(b.fragment_sample(id).is_some());
+        if removed {
+            assert!(b.remove_structure(1));
+        }
+        visit(&mut b, 2);
+        assert_eq!(b.fragment_sample(id).is_none(), catches);
+        if catches {
+            assert_eq!(b.fragment_effects()[0].position, [x, 0, 208]);
+        }
+    }
 }

@@ -1618,11 +1618,11 @@ fn quarry_search_respects_jumpjet_layer_without_disarming_local_defense() {
         assert!(b.configure(1, range_spec(6)));
         assert!(b.set_mobility(2, MOBILITY_FLY));
         b.agents[1].motion.jet = 1;
-        let find = |b: &Battle| b.script_quarry_target(SIDE_ENEMY, &[1], &[], |_, _| true);
+        let find = |b: &mut Battle| b.script_quarry_target(SIDE_ENEMY, &[1], &[], |_, _, _| true);
         b.agents[1].motion.air_height = AIR_TARGET_HEIGHT - 1;
-        assert_eq!(find(&b), Some(2));
+        assert_eq!(find(&mut b), Some(2));
         b.agents[1].motion.air_height = AIR_TARGET_HEIGHT;
-        assert_eq!(find(&b), None);
+        assert_eq!(find(&mut b), None);
         assert!(b.script_can_attack(SIDE_ENEMY, &[1], 2));
         b.prepare_targeting_index();
         assert_eq!(
@@ -1634,12 +1634,12 @@ fn quarry_search_respects_jumpjet_layer_without_disarming_local_defense() {
             Some(Some(2))
         );
         b.agents[1].motion.air_height = AIR_TARGET_HEIGHT - 1;
-        assert_eq!(find(&b), Some(2));
+        assert_eq!(find(&mut b), Some(2));
         // A conventional aircraft does not use a jumpjet's layer transitions.
         if kind == KIND_TANK {
             b.agents[1].motion.jet = 0;
             b.agents[1].motion.air_height = AIR_TARGET_HEIGHT;
-            assert_eq!(find(&b), Some(2));
+            assert_eq!(find(&mut b), Some(2));
         }
     }
 }

@@ -1084,6 +1084,7 @@ impl Art {
             | CombatVisualKind::Promoted { .. }
             | CombatVisualKind::BunkerWalls { .. } => return,
             CombatVisualKind::ChronoSparkle(_) => self.chrono_clip(lib, "ChronoSparkle1"),
+            CombatVisualKind::InfantryRemains { .. } => tid.and_then(|name| self.clip(lib, name)),
             CombatVisualKind::WreckSmoke(_) => self.clip(lib, "SGRYSMK1"),
             CombatVisualKind::ChronoBlast { destination } => self.chrono_clip(
                 lib,
@@ -1146,6 +1147,7 @@ impl Art {
                     CombatVisualKind::WarpOut(position)
                     | CombatVisualKind::ChronoSparkle(position)
                     | CombatVisualKind::WreckSmoke(position)
+                    | CombatVisualKind::InfantryRemains { position, .. }
                     | CombatVisualKind::InfantryDeath { position, .. }
                     | CombatVisualKind::InfantryDeathClip { position, .. }
                     | CombatVisualKind::InfantryMutation { position, .. }
@@ -1154,6 +1156,7 @@ impl Art {
                 },
                 animation_id: match event.kind {
                     CombatVisualKind::InfantryDeathClip { animation, .. }
+                    | CombatVisualKind::InfantryRemains { animation, .. }
                     | CombatVisualKind::InfantryMutation { animation, .. }
                     | CombatVisualKind::Power(rera21_match::battle::PowerPhase::StormCloud {
                         animation,
@@ -1202,6 +1205,7 @@ impl Art {
                 }
                 CombatVisualKind::WarpOut(_)
                 | CombatVisualKind::WarpArrival { .. }
+                | CombatVisualKind::InfantryRemains { .. }
                 | CombatVisualKind::WarpAway => self.effects.ground.push(playing),
                 CombatVisualKind::InfantryDeath { code: 1 | 2, .. } => {
                     self.effects.infantry_bodies.push(playing)
@@ -1390,6 +1394,19 @@ impl Art {
                 fire_offsets(art, &name)
             },
         );
+        session.configure_structure_loops(|tid| {
+            let name = resolve_art_section(art, &resolve_rules_image(rules, tid), tid);
+            super::building::LOOP_KEYS
+                .iter()
+                .filter(|key| {
+                    art.get(&name, key).is_some_and(|v| {
+                        !v.trim().is_empty()
+                            && !v.eq_ignore_ascii_case("none")
+                            && !v.eq_ignore_ascii_case("<none>")
+                    })
+                })
+                .count()
+        });
     }
 
     pub(crate) fn paint_damage_fires(

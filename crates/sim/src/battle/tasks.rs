@@ -31,14 +31,15 @@ impl Battle {
             self.facility_cues.drain(..self.settled_facilities);
             self.settled_facilities = 0;
         }
+        self.begin_grid_visits();
         self.begin_wound_tick();
         self.tick = self.tick.saturating_add(1);
-        self.advance_infantry_ends();
         self.order_bank.vacated_ground.clear();
         self.target_watch_ready = false;
         self.shot_buf.clear();
         self.projectiles.disclosures.clear();
         self.combat_visuals.clear();
+        self.advance_infantry_ends();
         self.losses.clear();
         self.launches.clear();
         self.demolitions.clear();
@@ -53,7 +54,6 @@ impl Battle {
         // Detonate expired C4 before units act; hp=0 corpses skip fire and cull later.
         self.tick_charges();
         self.tick_cooldowns();
-        self.ignite_buildings();
         self.tick_control();
         self.tick_abilities();
 
@@ -89,6 +89,7 @@ impl Battle {
         self.target_watch_ready = false;
 
         // --- combat / projectiles / field -----------------------------------
+        self.replenish_rails();
         self.tick_bursts();
         self.tick_spin();
         self.advance_projectiles();
@@ -100,6 +101,7 @@ impl Battle {
         self.resolve_combat();
         // Aircraft finish their approach before the depot's Guard visit.
         self.visit_building_guards();
+        self.visit_departures();
         self.finish_drive_aim();
         self.target_watch_ready = false;
         self.visit_live_gas();

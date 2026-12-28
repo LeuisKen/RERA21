@@ -1558,7 +1558,7 @@ impl Factory {
         let mut primary = PrimaryState::default();
         let mut live_factories = Vec::new();
         let mut proc_alt = false;
-        for unit in b.units() {
+        for (ui, unit) in b.units().iter().enumerate() {
             if unit.side != SIDE_PLAYER || unit.hp <= 0 {
                 continue;
             }
@@ -1610,8 +1610,12 @@ impl Factory {
             self.owned_idx_scratch.push(techno.index);
             if techno.power > 0 {
                 let max_hp = info.max_hp.filter(|&h| h > 0).unwrap_or(unit.hp);
-                let output =
-                    super::facilities::facility_scaled_power(techno.power, 0, unit.hp, max_hp);
+                let output = super::facilities::facility_scaled_power(
+                    techno.power,
+                    0,
+                    b.grid_health(ui),
+                    max_hp,
+                );
                 power.output = power.output.saturating_add(output);
             } else if techno.power < 0 {
                 power.drain = power.drain.saturating_add(techno.power.saturating_neg());

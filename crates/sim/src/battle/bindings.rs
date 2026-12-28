@@ -286,6 +286,7 @@ impl Battle {
 
     /// Drop every per-id subsystem row before the unit leaves the living table.
     pub(super) fn forget_unit_systems(&mut self, id: u32) {
+        self.column_drives.remove(&id);
         self.control.permanent.remove(&id);
         self.ground_path.discard_route(id);
         // Clear deck flag while the unit is still indexed (path tables + Motion).
@@ -339,6 +340,7 @@ impl Battle {
         }
         self.activate_object(ui);
         if kind == KIND_BASE {
+            self.dirty_grid(ui);
             self.note_base_refresh(side, Some(id));
         }
         self.agents[ui].scan = super::targeting::PassiveScan::new(self.tick);

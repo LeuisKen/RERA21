@@ -59,7 +59,9 @@ impl Battle {
             }
             let index = self.projectiles.impacts.len();
             self.detonate_at(flight, flight.inviso.then_some(point));
-            self.admit_impact(index);
+            if flight.rocket == 0 {
+                self.admit_impact(index);
+            }
             if flight.cluster.is_some() {
                 // The loop rolls the next coordinate after every detonation,
                 // including the final one. The direction uses a raw low byte.

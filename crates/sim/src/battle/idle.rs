@@ -86,25 +86,48 @@ impl Battle {
         }
         let Some(i) = self.index_of(id) else { return };
         if self.units[i].kind == KIND_INFANTRY {
-            self.agents[i].sentry_idle = Some(Clock {
-                period_q16,
-                fraidycat,
-                cow,
-                // The opening visit establishes Guard. The first repeat can
-                // perform an idle action, even with a one-tick mission rate.
-                due: 2,
-                start: 0,
-                action: Action::Ready,
-            });
+            self.bind_idle_clock(i, period_q16, fraidycat, cow);
         }
     }
 
+    /// A survivor starts Guard only after its escape order has finished.
+    /// Its idle clock ages during the escape, independently of presentation.
+    pub fn configure_survivor_idle(
+        &mut self,
+        id: u32,
+        period_q16: u32,
+        fraidycat: bool,
+        cow: bool,
+    ) {
+        if !self.campaign {
+            return;
+        }
+        let Some(i) = self.index_of(id) else { return };
+        if self.agents[i].sentry_idle.is_none() && self.ground_sentry(i) {
+            self.bind_idle_clock(i, period_q16, fraidycat, cow);
+        }
+    }
+
+    fn bind_idle_clock(&mut self, i: usize, period_q16: u32, fraidycat: bool, cow: bool) {
+        self.agents[i].sentry_idle = Some(Clock {
+            period_q16,
+            fraidycat,
+            cow,
+            // The opening visit establishes Guard. The first repeat can
+            // perform an idle action, even with a one-tick mission rate.
+            due: self.tick.saturating_add(2),
+            start: 0,
+            action: Action::Ready,
+        });
+    }
+
     pub(super) fn foot_sentry(&self, i: usize) -> bool {
+        self.agents[i].sentry_idle.is_some() && self.ground_sentry(i)
+    }
+
+    fn ground_sentry(&self, i: usize) -> bool {
         let a = &self.agents[i];
-        a.sentry_idle.is_some()
-            && a.ground_guard.is_some()
-            && a.motion.jet == 0
-            && self.uses_infantry_spots(i)
+        a.ground_guard.is_some() && a.motion.jet == 0 && self.uses_infantry_spots(i)
     }
 
     fn can_fidget(&self, i: usize) -> bool {

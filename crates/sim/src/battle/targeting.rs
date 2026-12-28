@@ -487,19 +487,38 @@ impl Battle {
         Some(&self.units[i])
     }
 
+    /// Select the ground searcher's cached movement plane once per search.
+    /// Aircraft search freely. A ground contact uses the cell at its center.
+    pub(super) fn search_region(&mut self, i: usize) -> Option<u16> {
+        let u = self.units[i];
+        if self.agents[i].motion.jet != 0 || self.agents[i].mobility == super::MOBILITY_FLY {
+            return None;
+        }
+        self.island_id(u.x, u.y, self.unit_on_bridge(u.id), u.id)
+    }
+
+    pub(super) fn in_search_region(&self, i: usize, region: Option<u16>) -> bool {
+        region.is_none()
+            || (self.agents[i].mobility == super::MOBILITY_FLY
+                && self.agents[i].motion.jet == 0
+                && self.agents[i].motion.descent.is_none())
+            || self.selected_island(i) == region
+    }
+
     /// A team searches the whole map only when acquiring a quarry. The
     /// representative scores contacts with the same rules as a hunting unit.
     pub fn script_quarry_target(
-        &self,
+        &mut self,
         side: u8,
         members: &[u32],
         ratings: &[i32],
-        accepts: impl Fn(&Unit, Option<u16>) -> bool,
+        accepts: impl Fn(&Self, &Unit, Option<u16>) -> bool,
     ) -> Option<u32> {
         if !self.campaign || self.winner.is_some() || !self.script_team_ready(members) {
             return None;
         }
         let leader = self.script_leader(side, members.iter().copied(), ratings)?;
+        let region = self.search_region(leader);
         let origin = self.object_center_256(leader);
         let mut best = None;
         for (ti, u) in self.units.iter().enumerate() {
@@ -508,8 +527,9 @@ impl Battle {
                 // joining the aircraft roster. A fresh team search skips
                 // them, but existing orders and local AA keep tracking.
                 || (self.agents[ti].motion.jet != 0 && self.air_target(ti))
-                || !accepts(u, self.agents[ti].catalog_index)
+                || !accepts(self, u, self.agents[ti].catalog_index)
                 || !self.hostile_contact(leader, ti)
+                || !self.in_search_region(ti, region)
                 || !self.acquisition_candidate(leader, ti)
                 || !self.auto_target_visible(leader, ti)
             {

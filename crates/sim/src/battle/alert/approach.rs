@@ -30,6 +30,25 @@ fn perimeter((x, y): Cell, r: i32) -> impl Iterator<Item = Cell> {
 }
 
 impl Battle {
+    /// Entering weapon range is not an arrival. A drive mission can keep its
+    /// existing firing position, but may not start a new approach in range.
+    pub(in crate::battle) fn pending_hunt_drive(
+        &mut self,
+        ai: usize,
+        ti: usize,
+        previous: Option<(u16, u16)>,
+    ) -> Option<(u16, u16)> {
+        let (x, y) = previous?;
+        let point = (i32::from(x), i32::from(y));
+        let unit = self.units[ai];
+        (point != (unit.x, unit.y)
+            && self.is_ground_drive(ai)
+            && self.timed_ground_hunter(ai)
+            && self.hunt_cell_open(ai, point)
+            && self.fires_from_cell(ai, ti, point))
+        .then_some((x, y))
+    }
+
     pub(super) fn hunt_approach(
         &mut self,
         ai: usize,
@@ -39,7 +58,10 @@ impl Battle {
     ) -> Option<(u16, u16)> {
         let (a, t) = (self.units[ai], self.units[ti]);
         let d = chebyshev(a.x, a.y, t.x, t.y);
-        if self.in_attack_range(ai, ti, d) || self.below_weapon_minimum(ai, ti, d) {
+        if self.in_attack_range(ai, ti, d) {
+            return self.pending_hunt_drive(ai, ti, previous);
+        }
+        if self.below_weapon_minimum(ai, ti, d) {
             return None;
         }
         self.firing_approach(ai, ti, previous, reset)

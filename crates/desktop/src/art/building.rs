@@ -14,7 +14,7 @@ pub(super) mod depth;
 pub(super) mod mount;
 mod rubble;
 
-pub(super) use attachments::Attachments;
+pub(super) use attachments::{Attachments, SLOTS as LOOP_KEYS};
 pub(crate) use attachments::{Playback, SavedAttachments};
 use attachments::{Steps, Supply, standby_of};
 

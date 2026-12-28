@@ -65,6 +65,7 @@ pub(super) struct Control {
     powered: bool,
     /// Distinct campaign houses can share a tactical side but never share energy.
     house_balance: Vec<(u32, i64)>,
+    changed_grids: Vec<(u8, Option<u32>)>,
     /// Optional C4-warhead verses for overload damage (millipercent).
     overload_verses: Option<[i32; 11]>,
     /// Special warhead bindings + combat-damage knobs.
@@ -167,6 +168,46 @@ impl Battle {
     /// Replace the battle-wide overload table (infinite controllers).
     pub fn set_overload(&mut self, o: Overload) {
         self.control.table = o;
+    }
+
+    pub(super) fn begin_grid_visits(&mut self) {
+        self.control.changed_grids.clear();
+    }
+
+    fn grid_key(&self, ui: usize) -> (u8, Option<u32>) {
+        (self.units[ui].side, self.controlling_house(ui))
+    }
+
+    pub(super) fn dirty_grid(&mut self, ui: usize) {
+        let key = self.grid_key(ui);
+        if !self.control.changed_grids.contains(&key) {
+            self.control.changed_grids.push(key);
+        }
+    }
+
+    pub(super) fn visit_grid_site(&mut self, ui: usize) {
+        let hp = self.units[ui].hp;
+        if self.agents[ui].grid_visit_hp != hp {
+            self.dirty_grid(ui);
+            self.agents[ui].grid_visit_hp = hp;
+        }
+    }
+
+    /// Health used for house settlement. A late hit becomes observable on the
+    /// building's next visit. If any site has already invalidated the grid,
+    /// settlement instead recalculates the entire house at current health.
+    pub fn grid_health(&self, ui: usize) -> i32 {
+        let hp = self.units[ui].hp;
+        let last = self.agents[ui].grid_visit_hp;
+        if last > 0
+            && hp > 0
+            && hp != last
+            && !self.control.changed_grids.contains(&self.grid_key(ui))
+        {
+            last
+        } else {
+            hp
+        }
     }
 
     /// Update player power. Powered controllers drop links when unpowered.
@@ -692,9 +733,8 @@ impl Battle {
         if self.units[ti].kind == super::KIND_BASE {
             self.set_auto_repair(id, false);
         }
-        self.assign_side(ti, side);
+        self.transfer_owner(ti, side, house);
         let agent = &mut self.agents[ti];
-        agent.house = house;
         agent.order = Order::Idle;
         agent.retaliate = false;
         agent.sleeping = false;

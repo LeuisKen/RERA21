@@ -219,6 +219,8 @@ pub struct Rules {
     aircraft_ids: BTreeSet<u16>,
     /// Once-parsed `[General]` / `[CombatDamage]` globals.
     pub general: General,
+    /// Per-type evaluation weights. Unmodified types use the session defaults.
+    pub(crate) threat_overrides: Vec<(u16, ThreatGlobals)>,
     pub(crate) land_speeds: rera21_sim::map::terrain::LandSpeeds,
     /// Pre-indexed warhead / weapon-flag tables.
     pub weapons: WeaponIndex,
@@ -294,6 +296,7 @@ impl Default for Rules {
             soylents: BTreeMap::new(),
             aircraft_ids: BTreeSet::new(),
             general: General::default(),
+            threat_overrides: Vec::new(),
             land_speeds: Default::default(),
             weapons: WeaponIndex::default(),
             death_payloads: BTreeMap::new(),
@@ -410,9 +413,13 @@ impl Rules {
 
         let mut index_keys = Vec::with_capacity(by_id.len());
         let mut rubble_types = Vec::new();
+        let mut threat_overrides = Vec::new();
         for (i, (key, techno)) in by_id.iter_mut().enumerate() {
             let idx = i.min(usize::from(u16::MAX)) as u16;
             techno.index = idx;
+            if let Some(weights) = general::type_threat(&lookup, key, general.threat) {
+                threat_overrides.push((idx, weights));
+            }
             if techno.kind == 2 && is_explicit_yes(lookup.value(key, "LeaveRubble")) {
                 rubble_types.push((idx, techno.foundation.unwrap_or((1, 1))));
             }
@@ -568,6 +575,7 @@ impl Rules {
             charge_payload,
             weapons,
             death_payloads,
+            threat_overrides,
             abilities: ability_tables.by_index,
             countries: ability_tables.countries,
             country_order: ability_tables.country_order,
@@ -796,6 +804,14 @@ impl Rules {
     /// Ability / facility overlay for `Techno.index`, when any sim-facing field is set.
     pub fn abilities(&self, index: u16) -> Option<&AbilityProfile> {
         self.abilities.get(&index)
+    }
+
+    /// The unit list takes priority, even for a non-human actor.
+    pub(crate) fn dead_bodies(&self, index: u16) -> &[String] {
+        match self.abilities(index) {
+            Some(a) if a.not_human || !a.dead_bodies.is_empty() => &a.dead_bodies,
+            _ => &self.general.dead_bodies,
+        }
     }
 
     /// Case-insensitive country lookup by id.
@@ -3061,6 +3077,13 @@ pub(super) fn parse_verses(raw: &str) -> Vec<i32> {
     out
 }
 
+fn body_animations(raw: Option<&str>) -> Vec<String> {
+    general_animations("DeadBodies", raw.unwrap_or(""))
+        .map(clamp_name)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 pub(super) fn parse_list(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     for part in split_list(raw) {
@@ -3112,6 +3135,7 @@ pub fn general_animations<'a>(field: &str, raw: &'a str) -> impl Iterator<Item =
         && [
             "MetallicDebris",
             "BridgeExplosions",
+            "DeadBodies",
             "WeatherConClouds",
             "WeatherConBolts",
             "DamageFireTypes",

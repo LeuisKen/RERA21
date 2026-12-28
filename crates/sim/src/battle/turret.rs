@@ -374,11 +374,11 @@ impl Battle {
         self.place_turret(id, heading);
     }
 
-    /// Start a throttle-controlled ground drive at the reinforcement heading.
+    /// Start a ship or throttle-controlled ground drive at its reinforcement heading.
     /// The rolling track and its mounted weapon share the initial bearing.
     pub fn orient_rolling_arrival(&mut self, id: u32, heading: u8) {
         let Some(i) = self.index_of(id) else { return };
-        if !self.is_ground_drive(i) || !self.is_ship_drive(i) || self.units[i].hp <= 0 {
+        if !self.is_ship_drive(i) || self.units[i].hp <= 0 {
             return;
         }
         self.set_rolling_heading(i, yaw32_from_raw_facing(heading));
@@ -1024,7 +1024,7 @@ impl Battle {
             }
             let arrival = self.arrival_fire_target(ui);
             let guns = &self.agents[ui].ballistics;
-            let (x, y, target_index, rail) =
+            let (x, y, target_index, launcher) =
                 if let Order::AttackGround { x, y, .. } = self.agents[ui].order {
                     if !self.in_ground_range(ui, x, y) {
                         continue;
@@ -1035,7 +1035,7 @@ impl Battle {
                     if gun.is_some_and(|gun| gun.omni_fire) {
                         continue;
                     }
-                    (x, y, None, gun.is_some_and(|gun| gun.rocket.is_some()))
+                    (x, y, None, gun.filter(|gun| gun.rocket.is_some()))
                 } else {
                     let target = match self.agents[ui].order {
                         Order::Attack { target }
@@ -1092,13 +1092,26 @@ impl Battle {
                         self.units[ti].x,
                         self.units[ti].y,
                         Some(ti),
-                        gun.is_some_and(|gun| gun.rocket.is_some()),
+                        gun.filter(|gun| gun.rocket.is_some()),
                     )
                 };
-            if vessel || rail {
-                let Some(heading) = self.hull_bearing(ui, target_index, x, y, rail) else {
+            if vessel || launcher.is_some() {
+                if launcher.is_some() && !vessel && self.rail_reloading(self.units[ui].id) {
+                    continue;
+                }
+                let Some(heading) = self.hull_bearing(ui, target_index, x, y, launcher.is_some())
+                else {
                     continue;
                 };
+                // The rail uses the actual hull bearing for its launch offset.
+                // A target already inside the firing arc needs no new turn.
+                if body.drive.remaining == 0
+                    && launcher.is_some_and(|gun| {
+                        within_fire_arc(DriveTurn::heading(body.yaw32), heading, gun.turn != 0)
+                    })
+                {
+                    continue;
+                }
                 let desired = DriveTurn::yaw_from_raw(heading);
                 if (body.drive.remaining == 0 && body.yaw32 != desired)
                     || (body.drive.remaining != 0 && body.desired_yaw32 != desired)

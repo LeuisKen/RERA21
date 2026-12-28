@@ -53,9 +53,6 @@ impl BattleSession {
                 .map(clip)
                 .collect(),
         );
-        if self.damage_fire_types.is_empty() {
-            return;
-        }
         let yellow = threshold(get("AudioVisual", "ConditionYellow"), 500);
         let red = threshold(get("AudioVisual", "ConditionRed"), 250);
         for building in rules.iter().filter(|unit| unit.kind == KIND_BASE) {
@@ -66,6 +63,16 @@ impl BattleSession {
                 yellow
             };
             battle.bind_damage_fires(key, band, offsets(&building.id));
+        }
+    }
+
+    pub fn configure_structure_loops(&mut self, mut loops: impl FnMut(&str) -> usize) {
+        let (Some(battle), Some(rules)) = (&mut self.battle, &self.rules) else {
+            return;
+        };
+        for building in rules.iter().filter(|u| u.kind == KIND_BASE) {
+            let key = self.bindings.abilities.type_key_of(&building.id);
+            battle.bind_structure_loops(key, loops(&building.id));
         }
     }
 

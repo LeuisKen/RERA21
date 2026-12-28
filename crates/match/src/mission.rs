@@ -63,36 +63,7 @@ use rera21_sim::battle::{KIND_BASE, SIDE_PLAYER, Unit};
 /// Pre-parsed INI sections: name → ordered `(key, value)` pairs.
 pub type Sections = BTreeMap<String, Vec<(String, String)>>;
 
-#[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
-pub(crate) enum Edge {
-    #[default]
-    North,
-    East,
-    South,
-    West,
-}
-
-impl Edge {
-    pub(crate) fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "east" => Some(Self::East),
-            "south" => Some(Self::South),
-            "west" => Some(Self::West),
-            "north" => Some(Self::North),
-            _ => None,
-        }
-    }
-
-    // Map edge order follows the clockwise movement circle.
-    fn heading(self) -> u8 {
-        match self {
-            Self::North => 0,
-            Self::East => 64,
-            Self::South => 128,
-            Self::West => 192,
-        }
-    }
-}
+pub(crate) use rera21_sim::battle::AirEdge as Edge;
 
 /// One TaskForce line ready to spawn at a map cell.
 #[derive(Debug, Clone, PartialEq, Eq)]

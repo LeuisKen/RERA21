@@ -694,6 +694,7 @@ pub struct General {
     /// Default infantry identities for the three country groups.
     pub infantry_disguises: [String; 3],
     pub bridge_explosions: Vec<String>,
+    pub dead_bodies: Vec<String>,
     pub infantry_blink_ticks: u16,
     pub attack_cursor_on_disguise: bool,
     pub harvesters_per_refinery: [u32; 3],
@@ -705,6 +706,7 @@ pub struct General {
     /// RefundPercent in thousandths. An omitted rate defaults to half cost.
     pub refund_percent_1000: u16,
     pub flight_level: u16,
+    pub missile_safety_altitude: i32,
     /// Height per ten percent increase to normal sight. Zero disables the bonus.
     pub leptons_per_sight_increase: u32,
     /// Simulation ticks, converted once from fractional rule minutes.
@@ -745,6 +747,9 @@ pub struct General {
     pub harvester_dump_ticks: u32,
     /// Mission rate before the random delay applied on each Hunt visit.
     pub hunt_ticks: u32,
+    /// Path retry interval and the time allowed before routing around moving traffic.
+    pub path_delay: u32,
+    pub blockage_path_delay: u32,
     /// Multiplier on the approach distance before a moving target forces a new goal.
     pub approach_reset_multiplier: u32,
     /// Mission interval for an infantry attack before the visit jitter.
@@ -794,6 +799,7 @@ impl Default for General {
             mirage_disguises: Vec::new(),
             infantry_disguises: Default::default(),
             bridge_explosions: Vec::new(),
+            dead_bodies: Vec::new(),
             infantry_blink_ticks: 0,
             attack_cursor_on_disguise: false,
             harvesters_per_refinery: DEFAULT_HARVESTERS_PER_REFINERY,
@@ -804,6 +810,7 @@ impl Default for General {
             units_unsellable: false,
             refund_percent_1000: 500,
             flight_level: 0,
+            missile_safety_altitude: rera21_sim::battle::Battle::DEFAULT_MISSILE_SAFETY_ALTITUDE,
             leptons_per_sight_increase: 0,
             cloak_delay: 0,
             cloaking_stages: 9,
@@ -832,6 +839,8 @@ impl Default for General {
             harvester_load_rate: 2,
             harvester_dump_ticks: 15,
             hunt_ticks: 14,
+            path_delay: 14,
+            blockage_path_delay: 60,
             approach_reset_multiplier: 1,
             attack_ticks: 14,
             sabotage_ticks: 14,
@@ -934,6 +943,15 @@ impl General {
             .and_then(parse_number)
             .map(|minutes| (minutes * 900.0).ceil() as u32)
             .unwrap_or(g.harvester_dump_ticks);
+        if let Some(steps) = lookup.value("AI", "PathDelay").and_then(minute_steps) {
+            g.path_delay = steps as u32;
+        }
+        if let Some(ticks) = lookup
+            .value("AI", "BlockagePathDelay")
+            .and_then(super::parse_u32_clamped)
+        {
+            g.blockage_path_delay = ticks;
+        }
         g.hunt_ticks = lookup
             .value("Hunt", "Rate")
             .and_then(super::mission_rate_ticks)
@@ -993,6 +1011,7 @@ impl General {
             .and_then(parse_u16_clamped)
             .unwrap_or(g.chrono.min_delay);
         g.base_units = parse_base_units(lookup);
+        g.dead_bodies = super::body_animations(lookup.value("General", "DeadBodies"));
         g.bridge_explosions = super::general_animations(
             "BridgeExplosions",
             lookup.value("General", "BridgeExplosions").unwrap_or(""),
@@ -1055,6 +1074,10 @@ impl General {
             .unwrap_or(0);
         g.flight_level =
             parse_u16_clamped(lookup.value("General", "FlightLevel").unwrap_or("")).unwrap_or(0);
+        g.missile_safety_altitude = lookup
+            .value("General", "MissileSafetyAltitude")
+            .and_then(parse_i32_floor)
+            .unwrap_or(g.missile_safety_altitude);
         g.cloak_delay = super::cloak_delay_ticks(lookup);
         g.cloaking_stages =
             parse_u16_clamped(lookup.value("General", "CloakingStages").unwrap_or("9"))
@@ -1665,24 +1688,25 @@ fn parse_prism(lookup: &SectionIndex<'_>) -> PrismGlobals {
 }
 
 /// Read the scalar in single precision before scaling minutes to ticks.
-/// The integral part sets the wrap point, but the full duration sets the phase.
-fn hover_duration_ticks(raw: &str) -> u64 {
+fn minute_steps(raw: &str) -> Option<f64> {
     let raw = raw.trim();
     if raw.len() > super::MAX_VALUE {
-        return 0;
+        return None;
     }
     let (number, scale) = raw
         .strip_suffix('%')
         .map_or((raw, 1.0), |n| (n.trim(), 0.01));
-    let Some(minutes) = number
+    let minutes = number
         .parse::<f32>()
         .ok()
-        .filter(|n| n.is_finite() && *n > 0.0)
-    else {
-        return 0;
-    };
+        .filter(|n| n.is_finite() && *n >= 0.0)?;
     let per_minute = f64::from(rera21_sim::time::BASE_TICKS_PER_SECOND * 60);
-    (f64::from(minutes) * scale * per_minute * (1_u64 << 32) as f64) as u64
+    Some(f64::from(minutes) * scale * per_minute)
+}
+
+/// The integral part sets the wrap point, but the full duration sets the phase.
+fn hover_duration_ticks(raw: &str) -> u64 {
+    (minute_steps(raw).unwrap_or_default() * (1_u64 << 32) as f64) as u64
 }
 
 fn parse_hover(lookup: &SectionIndex<'_>) -> HoverGlobals {
@@ -1737,6 +1761,32 @@ fn parse_crew(lookup: &SectionIndex<'_>) -> CrewGlobals {
             1000,
         ),
     }
+}
+
+/// Read only the attacker's five weights. The enemy-house bonus is global.
+pub(super) fn type_threat(
+    lookup: &SectionIndex<'_>,
+    section: &str,
+    defaults: ThreatGlobals,
+) -> Option<ThreatGlobals> {
+    let mut weights = defaults;
+    for (key, raw) in lookup.get(section)? {
+        let field = if key.eq_ignore_ascii_case("MyEffectivenessCoefficient") {
+            &mut weights.my_effectiveness_q16
+        } else if key.eq_ignore_ascii_case("TargetEffectivenessCoefficient") {
+            &mut weights.target_effectiveness_q16
+        } else if key.eq_ignore_ascii_case("TargetSpecialThreatCoefficient") {
+            &mut weights.target_special_threat_q16
+        } else if key.eq_ignore_ascii_case("TargetStrengthCoefficient") {
+            &mut weights.target_strength_q16
+        } else if key.eq_ignore_ascii_case("TargetDistanceCoefficient") {
+            &mut weights.target_distance_q16
+        } else {
+            continue;
+        };
+        *field = parse_q16(raw, *field);
+    }
+    (weights != defaults).then_some(weights)
 }
 
 fn parse_threat(lookup: &SectionIndex<'_>) -> ThreatGlobals {

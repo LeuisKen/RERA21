@@ -96,6 +96,20 @@ impl Battle {
         self.wrecks.iter().map(|row| &row.pose)
     }
 
+    pub(in crate::battle) fn crash_spin(&mut self) -> (i32, i32) {
+        // Three scenario draws, in order. Store angular velocities as
+        // microradians so camera visibility never advances the stream.
+        let rate = |r: u32, span: u64| (u64::from(r) * span / u64::from(DRAW_LIMIT)) as i32;
+        let roll = 100_000 + rate(self.scenario_rng.range(0..=DRAW_LIMIT), 150_000);
+        let roll = if self.scenario_rng.range(0..=1) == 0 {
+            -roll
+        } else {
+            roll
+        };
+        let pitch = rate(self.scenario_rng.range(0..=DRAW_LIMIT), 100_000);
+        (roll, pitch)
+    }
+
     pub(in crate::battle) fn release_wreck(&mut self, ui: usize, hit: bool) {
         let unit = self.units[ui];
         let agent = &self.agents[ui];
@@ -136,16 +150,7 @@ impl Battle {
             self.admit_loss_at(type_key, unit, position);
         }
         self.emit_surface_loss(ui, CombatVisualKind::AirLoss { type_key }, position, false);
-        // Three scenario draws, in order. Store angular velocities as
-        // microradians so camera visibility never advances the stream.
-        let rate = |r: u32, span: u64| (u64::from(r) * span / u64::from(DRAW_LIMIT)) as i32;
-        let roll = 100_000 + rate(self.scenario_rng.range(0..=DRAW_LIMIT), 150_000);
-        let roll = if self.scenario_rng.range(0..=1) == 0 {
-            -roll
-        } else {
-            roll
-        };
-        let pitch = rate(self.scenario_rng.range(0..=DRAW_LIMIT), 100_000);
+        let (roll, pitch) = self.crash_spin();
         self.wrecks.push(Wreck {
             pose: WreckPose {
                 id: unit.id,

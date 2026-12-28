@@ -828,7 +828,10 @@ fn quarry_ranks_eligible_targets_by_the_configured_threat() {
         unit(2, SIDE_PLAYER, KIND_BASE, 3, 0),
         unit(3, SIDE_PLAYER, KIND_BASE, 15, 0),
     ]);
-    assert_eq!(teams.pick_quarry_target(&b, SIDE_ENEMY, &[1], 2), Some(2));
+    assert_eq!(
+        teams.pick_quarry_target(&mut b, SIDE_ENEMY, &[1], 2),
+        Some(2)
+    );
     let mut globals = *b.ability_globals();
     globals.threat.target_special_threat_q16 = 200 * 65536;
     b.set_ability_globals(globals);
@@ -839,7 +842,10 @@ fn quarry_ranks_eligible_targets_by_the_configured_threat() {
             ..Default::default()
         }
     ));
-    assert_eq!(teams.pick_quarry_target(&b, SIDE_ENEMY, &[1], 2), Some(3));
+    assert_eq!(
+        teams.pick_quarry_target(&mut b, SIDE_ENEMY, &[1], 2),
+        Some(3)
+    );
 }
 
 #[test]
@@ -854,11 +860,17 @@ fn quarry_checks_directed_house_ties_even_for_shared_display_sides() {
     for id in 1..=3 {
         b.assign_mission_house(id, id);
     }
-    assert_eq!(teams.pick_quarry_target(&b, SIDE_ENEMY, &[1], 4), Some(2));
+    assert_eq!(
+        teams.pick_quarry_target(&mut b, SIDE_ENEMY, &[1], 4),
+        Some(2)
+    );
     b.set_house_alliance(1, 2, true);
-    assert_eq!(teams.pick_quarry_target(&b, SIDE_ENEMY, &[1], 4), None);
+    assert_eq!(teams.pick_quarry_target(&mut b, SIDE_ENEMY, &[1], 4), None);
     b.set_house_alliance(1, 3, false);
-    assert_eq!(teams.pick_quarry_target(&b, SIDE_ENEMY, &[1], 4), Some(3));
+    assert_eq!(
+        teams.pick_quarry_target(&mut b, SIDE_ENEMY, &[1], 4),
+        Some(3)
+    );
 }
 
 #[test]
@@ -882,7 +894,7 @@ fn attack_quarry_prefers_matching_kind_and_waypoint_picks_cell() {
     teams.attach(g_inf, 1);
     let mut locals = HashMap::new();
     assert_eq!(
-        teams.pick_quarry_target(&battle, SIDE_ENEMY, &[1], 4),
+        teams.pick_quarry_target(&mut battle, SIDE_ENEMY, &[1], 4),
         Some(2)
     );
     teams.tick(&mut battle, &mut locals);

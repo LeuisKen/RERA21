@@ -289,3 +289,29 @@ fn guard_move_keeps_searching_without_cancelling_navigation_on_a_miss() {
         );
     }
 }
+
+#[test]
+fn arrival_heading_changes_whether_a_script_turn_blocks_dive_scatter() {
+    const EAST: u8 = 64;
+    let mut b = guard(SIDE_ENEMY, (4, 9));
+    let mut aligned = guard(SIDE_ENEMY, (4, 9));
+    for battle in [&mut b, &mut aligned] {
+        assert!(battle.configure_motion(1, 65));
+        assert!(battle.configure_body_turn(1, 2 * 45));
+        battle.orient_rolling_arrival(1, EAST);
+    }
+    b.script_force_facing(SIDE_ENEMY, &[1], 0);
+    aligned.script_force_facing(SIDE_ENEMY, &[1], 2);
+    assert!(!b.body_turn_idle(1));
+    assert!(aligned.body_turn_idle(1));
+
+    for battle in [&mut b, &mut aligned] {
+        for _ in 0..6 {
+            advance_cloak(battle, 1);
+            battle.turn_turrets();
+        }
+        assert!(battle.is_submerged(1));
+    }
+    assert_eq!(b.agents[0].order, Order::Idle);
+    assert_eq!(aligned.agents[0].maneuver, Maneuver::GuardMove);
+}

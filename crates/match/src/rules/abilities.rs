@@ -168,6 +168,7 @@ pub struct AbilityProfile {
     /// Ground infantry can assume the crouched movement and firing actions.
     pub crawls: bool,
     pub not_human: bool,
+    pub dead_bodies: Vec<String>,
     pub crewed: bool,
     pub explodes: bool,
     pub eligible_for_delay_kill: bool,
@@ -386,6 +387,7 @@ impl Default for AbilityProfile {
             fraidycat: false,
             crawls: true,
             not_human: false,
+            dead_bodies: Vec::new(),
             crewed: false,
             explodes: false,
             eligible_for_delay_kill: false,
@@ -723,6 +725,7 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
         fraidycat: parse_bool(lookup.value(section, "Fraidycat").unwrap_or(""), false),
         crawls: parse_bool(lookup.value(section, "Crawls").unwrap_or(""), true),
         not_human: parse_bool(lookup.value(section, "NotHuman").unwrap_or(""), false),
+        dead_bodies: super::body_animations(lookup.value(section, "DeadBodies")),
         crewed: parse_bool(lookup.value(section, "Crewed").unwrap_or(""), false),
         explodes: parse_bool(lookup.value(section, "Explodes").unwrap_or(""), false),
         eligible_for_delay_kill: parse_bool(

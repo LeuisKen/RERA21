@@ -383,9 +383,12 @@ fn lost_building_interleaves_quarters_and_marks_before_releasing_the_survivor() 
         crate::battle::maneuvers::Maneuver::WalkMove
     );
     assert_eq!(b.scenario_rng, rng);
-    b.visit_walk_move(1);
+    b.visit_crew_escapes(2);
+    assert_eq!(b.scenario_rng, rng);
+    b.visit_crew_escapes(1);
     let due = b.tick + 14 + rng.range(0..=2);
     assert_eq!(b.agents[1].scan.visit, due);
+    assert_eq!(b.scenario_rng, rng);
     b.visit_walk_move(1);
     assert_eq!(b.scenario_rng, rng);
 }

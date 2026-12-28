@@ -13,6 +13,7 @@ use rera21_sim::battle::{BarracksDoor, BarracksExit, KIND_INFANTRY, KIND_TANK, T
 #[derive(Clone, Copy)]
 pub(super) enum GroundEntry {
     Waypoint,
+    Vehicles,
     Infantry,
     Refused,
     Building(u32, BarracksDoor),
@@ -24,6 +25,18 @@ impl GroundEntry {
         let Some(first) = team.first() else {
             return Self::Waypoint;
         };
+        // Only ordinary ground vehicles share a drive entrance. Carriers
+        // can instead enter with passengers, and mixed teams place separately.
+        if team.iter().all(|line| {
+            live.rules.get(&line.type_id).is_some_and(|t| {
+                t.kind == KIND_TANK
+                    && t.passengers == 0
+                    && t.jumpjet.is_none()
+                    && techno_spawn_mobility(t) == rera21_sim::battle::MOBILITY_LAND
+            })
+        }) {
+            return Self::Vehicles;
+        }
         if !team.iter().all(|line| {
             live.rules
                 .get(&line.type_id)

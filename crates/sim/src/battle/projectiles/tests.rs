@@ -1199,6 +1199,39 @@ fn check_launcher_regeneration(spread_256: u16, fringe_damage: i32) {
 }
 
 #[test]
+fn rocket_lock_snapshots_the_ground_spot_and_keeps_redirected_aims() {
+    let mut b = Battle::new(
+        8,
+        8,
+        vec![u(1, SIDE_ENEMY, KIND_INFANTRY, 5, 4)],
+        open_map(8, 8),
+    );
+    assert!(b.configure_locomotor(1, crate::battle::LocomotorKind::Chrono));
+    let cell = (5, 4);
+    let floor = b.ground_aim_point(5, 4);
+    let aim = |b: &Battle| b.rocket_aim_point(Some(0), cell, ImpactCollision::None, false);
+    assert!(b.set_unit_sub_cell(1, 2));
+    let first = aim(&b);
+    assert!(b.set_unit_sub_cell(1, 3));
+    assert_eq!(first, [5 * 256 + 64, 4 * 256 - 64, floor[2]]);
+    assert_eq!(aim(&b), [5 * 256 - 64, 4 * 256 + 64, floor[2]]);
+    assert_eq!(
+        b.rocket_aim_point(None, cell, ImpactCollision::None, false),
+        floor
+    );
+    assert_eq!(
+        b.rocket_aim_point(Some(0), (3, 4), ImpactCollision::Wall, false),
+        b.ground_aim_point(3, 4)
+    );
+    assert_eq!(
+        b.rocket_aim_point(Some(0), (6, 4), ImpactCollision::None, true),
+        b.ground_aim_point(6, 4)
+    );
+    b.units[0].hp = 0;
+    assert_eq!(aim(&b), floor);
+}
+
+#[test]
 fn rocket_interception_uses_aircraft_armor_and_stops_the_original_payload() {
     let run = |verse: i32| {
         let mut b = Battle::new(
@@ -4421,6 +4454,9 @@ fn bridge_projectile_uses_field_half_collapse_not_fixed_wipe() {
     ));
     // Aim at empty bridge cell via inaccurate? Direct flight aim at bridge.
     let flight = Flight {
+        after_unit: 0,
+        displaced: false,
+        effect_prefix: 0,
         boarding: false,
         launch_row: None,
         elite: false,
@@ -5166,4 +5202,37 @@ fn disk_laser_tracks_live_positions_and_retains_the_launched_weapon() {
     let line = b.disk_segments()[0].1;
     assert_eq!(line[0][0], 4 * 256 + 240);
     assert_eq!(line[1][0], 7 * 256);
+}
+
+#[test]
+fn retiring_object_displaces_only_its_immediate_successor() {
+    let mut b = Battle::new(4, 4, vec![], vec![false; 16]);
+    b.order_bank.next_activation = 2;
+    b.admit_animation(12);
+    b.order_bank.next_activation = 4;
+    b.admit_animation(12);
+    b.projectiles.flights.push(Flight {
+        after_unit: 3,
+        ..Default::default()
+    });
+    b.admit_animation(12);
+    assert!(!b.projectiles.displace_after(2, 3));
+    assert!(b.projectiles.displace_after(2, 4));
+    assert!(!b.projectiles.flights[0].displaced);
+    b.projectiles.flights.clear();
+    b.projectiles.animations.pop();
+    b.visit_projectiles(0);
+    b.visit_projectiles(0);
+    assert_eq!(b.impact_logic_age(1), Some(1));
+    assert_eq!(b.impact_logic_age(2), Some(0));
+    b.projectiles.flights.clear();
+    b.projectiles.animations.clear();
+    b.projectiles.flights.push(Flight {
+        after_unit: 3,
+        ..Default::default()
+    });
+    b.admit_animation(12);
+    assert!(b.projectiles.displace_after(3, 4));
+    assert!(b.projectiles.flights[0].displaced);
+    assert!(!b.projectiles.animations[0].displaced);
 }

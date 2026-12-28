@@ -1130,3 +1130,182 @@ fn computer_team_search_uses_the_weapon_clock_and_expires_after_one_visit() {
     b.script_move_search(SIDE_PLAYER, &[1]);
     assert!(!b.agents[0].scan.team_search);
 }
+
+#[test]
+fn interceptor_exits_on_the_next_attack_visit_before_rolling_guard() {
+    use crate::battle::{MOBILITY_FLY, TARGETS_ALL, UnitSpec};
+    for (impact, returning) in [(26, 28), (27, 28), (28, 30)] {
+        let mut b = scene(Some(14));
+        assert!(b.configure(
+            1,
+            UnitSpec {
+                max_hp: 300,
+                targets: TARGETS_ALL,
+                range_256: 5 * 256,
+                damage: 1,
+                rof: 30,
+                speed: 0,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            }
+        ));
+        b.agents[1].mobility = MOBILITY_FLY;
+        b.agents[1].motion.air_height = 700;
+        b.agents[0].scan.pending = 2;
+        b.tick = 16;
+        assert_eq!(b.passive_target(0), Some(2));
+        assert!(b.agents[0].scan.intercepting);
+        b.agents[0].order = Order::Guard { target: 2 };
+        b.agents[0].scan.note_interceptor_release(21);
+        b.agents[0].scan.next = 24;
+        b.tick = impact;
+        b.units[1].hp = 0;
+        b.expire_combat_target(2);
+        assert_eq!(b.agents[0].scan.visit, returning);
+        let mut expected = b.scenario_rng.clone();
+        b.tick = returning - 1;
+        assert_eq!(b.passive_target(0), None);
+        assert_eq!(b.scenario_rng, expected);
+        b.tick = returning;
+        assert_eq!(b.passive_target(0), None);
+        assert_eq!(b.agents[0].scan.visit, returning + 1);
+        assert_eq!(
+            b.agents[0].scan.next,
+            returning + 27 + expected.range(0..=2)
+        );
+        assert_eq!(b.scenario_rng, expected);
+        b.tick += 1;
+        assert_eq!(b.passive_target(0), None);
+        assert_eq!(b.agents[0].scan.visit, b.tick + 14 + expected.range(0..=2));
+        assert_eq!(b.scenario_rng, expected);
+    }
+}
+
+#[test]
+fn interceptor_clock_is_synced_and_does_not_survive_an_order_or_ground_attack() {
+    let mut b = scene(Some(14));
+    b.agents[0].scan.pending = 2;
+    b.tick = 16;
+    assert_eq!(b.passive_target(0), Some(2));
+    assert!(!b.agents[0].scan.intercepting);
+    b.agents[0].scan.note_interceptor_release(21);
+    assert_eq!(b.agents[0].scan.visit, 17);
+    let before = b.sync_stamp();
+    b.agents[0].scan.intercepting = true;
+    assert_ne!(before, b.sync_stamp());
+    b.agents[0].scan.ordered();
+    assert_eq!(before, b.sync_stamp());
+}
+
+#[test]
+fn free_crew_follow_earlier_guards_but_do_not_defer_orders_or_contacts() {
+    let mut b = foot_attack(false);
+    b.set_campaign(true);
+    b.agents[0].scan = PassiveScan::new(b.tick);
+    b.agents[0].order = Order::Idle;
+    b.activate_survivor(1, 26);
+    b.configure_survivor_idle(1, 0, false, false);
+    assert!(b.foot_sentry(0));
+    b.agents[0].activation = 2;
+    b.agents[1].activation = 1;
+    b.agents[0].scan.next = b.tick;
+    assert!(b.schedule_crew_guard(0));
+    assert_eq!(b.agents[0].order, Order::Guard { target: 2 });
+    assert!(b.building_visits.is_empty());
+    b.agents[0].scan.visit = b.tick;
+    b.agents[0].scan.next = b.tick + 1;
+    b.agents[0].order = Order::Move { x: 2, y: 1 };
+    assert!(!b.schedule_crew_guard(0));
+    b.agents[0].order = Order::Idle;
+    let before = b.scenario_rng.clone();
+    assert!(b.schedule_crew_guard(0));
+    b.units[1].kind = KIND_BASE;
+    b.building_visits.push(2);
+    b.order_building_fires();
+    assert_eq!(b.building_visits, [2, 1]);
+    assert_eq!(b.scenario_rng, before);
+    b.visit_building_guards();
+    assert!(b.agents[0].scan.visit > b.tick);
+    assert!(b.building_visits.is_empty());
+    b.agents[0].scan.crew = false;
+    b.agents[0].scan.visit = b.tick;
+    assert!(!b.schedule_crew_guard(0));
+}
+
+#[test]
+fn ordered_crew_timer_does_not_repeat_the_search_after_movement() {
+    let mut b = foot_attack(false);
+    b.set_campaign(true);
+    b.agents[0].scan = PassiveScan::new(b.tick);
+    b.agents[0].order = Order::Idle;
+    b.activate_survivor(1, 26);
+    b.configure_survivor_idle(1, 0, false, false);
+    b.agents[0].scan.next = b.tick;
+    b.units[1].x = 7;
+    assert!(b.schedule_crew_guard(0));
+    assert_eq!(b.building_visits, [1]);
+    b.units[1].x = 3;
+    b.visit_building_guards();
+    assert_eq!(b.agents[0].order, Order::Idle);
+    assert!(b.agents[0].scan.next > b.tick);
+}
+
+#[test]
+fn crew_search_starts_on_activation_and_waits_for_a_free_order() {
+    let mut b = foot_attack(false);
+    b.tick = 120;
+    b.agents[0].scan = PassiveScan::new(b.tick);
+    b.agents[0].order = Order::Idle;
+    let deadline = b.tick + INITIAL_DELAY;
+    // Normal insertions still enter on the next object pass.
+    assert_eq!(b.agents[0].scan.next, deadline + 1);
+    b.activate_survivor(1, 26);
+    assert_eq!(b.agents[0].scan.visit, b.tick);
+    assert_eq!(b.agents[0].scan.next, deadline);
+    let before = b.scenario_rng.clone();
+    b.tick = deadline - 1;
+    b.visit_mobile_search(0);
+    assert_eq!(b.scenario_rng, before);
+    b.tick = deadline;
+    b.agents[0].order = Order::Move { x: 2, y: 1 };
+    b.visit_mobile_search(0);
+    assert_eq!(b.scenario_rng, before);
+    b.agents[0].order = Order::Idle;
+    b.visit_mobile_search(0);
+    assert_ne!(b.scenario_rng, before);
+    assert!(b.agents[0].scan.next > b.tick);
+    let after = b.scenario_rng.clone();
+    b.visit_mobile_search(0);
+    assert_eq!(b.scenario_rng, after);
+}
+
+#[test]
+fn interceptor_checks_supply_on_attack_visits_and_keeps_its_search_deadline() {
+    for (needs_supply, online) in [(true, false), (false, false), (true, true)] {
+        let mut b = scene(Some(14));
+        b.agents[0].special.powered = needs_supply;
+        b.set_control_power(online);
+        let order = Order::Guard { target: 2 };
+        b.agents[0].order = order;
+        b.agents[0].scan.intercepting = true;
+        b.agents[0].scan.visit = 26;
+        b.agents[0].scan.next = 59;
+        let expected = b.scenario_rng.clone();
+        b.tick = 39;
+        b.check_interceptor_supply(0);
+        assert_eq!(b.agents[0].order, order);
+        b.tick = 40;
+        b.check_interceptor_supply(0);
+        if needs_supply && !online {
+            assert_eq!(b.agents[0].order, Order::Idle);
+            assert_eq!(b.agents[0].scan.visit, 41);
+            b.expire_combat_target(2);
+            assert!(!b.agents[0].scan.intercepting);
+        } else {
+            assert_eq!(b.agents[0].order, order);
+        }
+        assert_eq!(b.agents[0].scan.next, 59);
+        assert_eq!(b.scenario_rng, expected);
+    }
+}

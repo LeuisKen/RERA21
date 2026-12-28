@@ -504,3 +504,23 @@ fn crew_escape_accepts_percent_or_fraction_and_clamps_to_probability() {
         assert_eq!(rules.general.crew.crew_escape, expected, "{value}");
     }
 }
+
+#[test]
+fn vehicle_column_delays_keep_independent_time_units() {
+    let rules = Rules::new(&Sections::new());
+    assert_eq!(
+        (rules.general.path_delay, rules.general.blockage_path_delay),
+        (14, 60)
+    );
+    for (minutes, steps, delay) in [(".01", 8, 0), ("1%", 9, 0), (".1", 90, 120), ("0", 0, 17)] {
+        let delay_text = delay.to_string();
+        let rules = Rules::new(&sections(&[(
+            "AI",
+            &[("PathDelay", minutes), ("BlockagePathDelay", &delay_text)],
+        )]));
+        assert_eq!(
+            (rules.general.path_delay, rules.general.blockage_path_delay),
+            (steps, delay)
+        );
+    }
+}

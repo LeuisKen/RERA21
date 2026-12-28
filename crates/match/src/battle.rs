@@ -2882,7 +2882,7 @@ impl BattleSession {
             }));
         }
         battle.reopen_playable(open);
-        self.support.reopen_edges(*view);
+        self.support.reopen_edges(*view, battle);
     }
 
     /// Retained footprint `(w, h)` for a living, visible kind-2 structure.
@@ -3167,7 +3167,13 @@ impl BattleSession {
         if opening.is_some() {
             prepared.start_object_visits(&req.placement_order);
         }
-        prepared.initialize_map_reports(&req.placement_order, &req.unplaced_reports);
+        prepared.initialize_map_loadouts(&req.placement_order, &req.unplaced_reports, |id| {
+            let tid = unit_meta.get(&id)?.type_id.as_deref()?;
+            let (primary, secondary) = weapon_pair(rules.as_ref()?.get(tid)?);
+            primary
+                .and_then(|w| w.ballistics.rocket)
+                .or_else(|| secondary.and_then(|w| w.ballistics.rocket))
+        });
         prepared.reserve_hidden_cells(&req.hidden_cells);
         if let Err(code) = apply_skirmish_teams(&mut prepared, &req.skirmish_seats) {
             return BattleResponse::error(code);
@@ -3193,6 +3199,7 @@ impl BattleSession {
                 hover.boost_q16,
             );
             prepared.set_drive_stop_radius(rules.general.close_enough_256);
+            prepared.set_missile_safety_altitude(rules.general.missile_safety_altitude);
             prepared.set_ground_move_ticks(rules.general.move_ticks);
             prepared.set_chrono_rules(rules.general.chrono);
             prepared.set_cheer_cooldown(rules.general.cheer_cooldown);
@@ -3515,6 +3522,7 @@ impl BattleSession {
                 );
             }
         }
+        support.bind_air_routes(&mut prepared);
         support.sync(&prepared, &unit_meta, factory.control_powered());
         if !req.campaign {
             // Every skirmish seat starts allied with this one of the passive
@@ -3655,6 +3663,7 @@ impl BattleSession {
                     })
                 })
                 .collect();
+            prepared.set_path_delays(rules.general.path_delay, rules.general.blockage_path_delay);
             prepared.configure_ground_hunt(
                 rules.general.hunt_ticks,
                 rules.general.approach_reset_multiplier,
@@ -3698,10 +3707,13 @@ impl BattleSession {
             let object_tags = registerable_object_tags(&req.object_tags);
             mission.configure_world(req.rules.as_ref(), &object_tags);
             for (id, timing) in &req.infantry_deploy_timing {
-                prepared.set_infantry_end_frames(
-                    session_bindings.abilities.type_key_of(id),
-                    timing.death,
-                );
+                let key = session_bindings.abilities.type_key_of(id);
+                prepared.set_infantry_end_frames(key, timing.death);
+                if let Some(rules) = rules.as_ref()
+                    && let Some(unit) = rules.get(id)
+                {
+                    prepared.set_infantry_body_variants(key, rules.dead_bodies(unit.index).len());
+                }
             }
             mission.observe_population_iter(prepared.units().iter(), prepared.credits(), |id| {
                 unit_meta.get(&id)?.type_id.as_deref()
@@ -4508,6 +4520,17 @@ impl BattleSession {
                 clock(MissileSample::TAKEOFF),
                 clock(MissileSample::MOTOR_TRAIL),
             );
+            if battle.is_campaign() {
+                let mut cache = BTreeMap::new();
+                for unit in rules.iter().filter(|unit| unit.kind == 0) {
+                    let key = self.bindings.abilities.type_key_of(&unit.id);
+                    let clocks = rules
+                        .dead_bodies(unit.index)
+                        .iter()
+                        .map(|name| *cache.entry(name).or_insert_with(|| clock(name)));
+                    battle.set_infantry_body_clocks(key, clocks);
+                }
+            }
             battle.set_impact_clocks(rules.weapons.impact_timing(clock));
         }
     }
@@ -4839,6 +4862,18 @@ impl BattleSession {
                     .as_ref()
                     .and_then(|rules| self.bindings.abilities.techno_for_type_key(rules, type_key))
                     .map(|unit| unit.id.clone()),
+                CombatVisualKind::InfantryRemains {
+                    type_key, variant, ..
+                } => self.rules.as_ref().and_then(|rules| {
+                    let unit = self
+                        .bindings
+                        .abilities
+                        .techno_for_type_key(rules, type_key)?;
+                    rules
+                        .dead_bodies(unit.index)
+                        .get(usize::from(variant))
+                        .cloned()
+                }),
                 CombatVisualKind::BridgeBlast => self.rules.as_ref().and_then(|rules| {
                     // Cosmetic variants must not advance the scenario stream.
                     let clips = &rules.general.bridge_explosions;
@@ -6886,6 +6921,14 @@ impl BattleSession {
             let _ = bindings.bind_unit(live.battle, Some(rules), live.meta, id);
             live.battle
                 .activate_survivor(id, rules.general.guard_ground_ticks);
+            live.battle.configure_survivor_idle(
+                id,
+                rules.general.audio_visual.idle_period_q16,
+                rules
+                    .abilities(t.index)
+                    .is_some_and(|profile| profile.fraidycat),
+                abilities::grazing_idle(&t.id),
+            );
         }
     }
 
@@ -6903,6 +6946,7 @@ impl BattleSession {
         let survivors: Vec<_> = {
             let battle = self.battle.as_mut().unwrap();
             if let Some(rules) = &self.rules {
+                let first = battle.units().len();
                 Self::bind_crew_arrivals(
                     &mut LiveBattle::new(battle, rules, &mut self.unit_meta, &mut self.next_id),
                     &mut self.bindings,
@@ -6912,6 +6956,7 @@ impl BattleSession {
                         registered: &mut self.registered_owners,
                     }),
                 );
+                battle.visit_crew_escapes(first);
             }
             self.bindings
                 .abilities_mut()
@@ -8979,7 +9024,9 @@ fn spawn_bound_arrivals(
             if through.is_none()
                 && !matches!(
                     entry,
-                    reinforcement::GroundEntry::Waypoint | reinforcement::GroundEntry::Infantry
+                    reinforcement::GroundEntry::Waypoint
+                        | reinforcement::GroundEntry::Infantry
+                        | reinforcement::GroundEntry::Vehicles
                 )
             {
                 // The task force is created before delivery. Refused members
@@ -9029,6 +9076,11 @@ fn spawn_bound_arrivals(
             {
                 live.battle
                     .reinforce_infantry_member(unit, mobility, first_member)
+            } else if matches!(entry, reinforcement::GroundEntry::Vehicles)
+                && let Some(first_member) = first_member
+            {
+                live.battle
+                    .reinforce_vehicle_member(unit, mobility, first_member)
             } else if let Some(first_member) = first_member {
                 live.battle.reinforce_team_member(
                     unit,
@@ -9055,7 +9107,12 @@ fn spawn_bound_arrivals(
             if matches!(entry, reinforcement::GroundEntry::Infantry) {
                 live.battle.begin_column_walk(id);
             }
-            if group != 0 || matches!(entry, reinforcement::GroundEntry::Infantry) {
+            if group != 0
+                || matches!(
+                    entry,
+                    reinforcement::GroundEntry::Infantry | reinforcement::GroundEntry::Vehicles
+                )
+            {
                 first_member.get_or_insert(id);
             }
             if let Some((producer, way)) = through {

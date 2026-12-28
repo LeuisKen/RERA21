@@ -20,6 +20,7 @@ mod diplomacy;
 mod grapple_tests;
 pub use diplomacy::TeamDestination;
 mod drive;
+mod vehicle_column;
 pub use drive::WakeSample;
 mod drive_stop;
 mod effects;
@@ -103,7 +104,8 @@ pub use abilities::{
     VeteranState, ability_bits,
 };
 pub use airfield::{
-    AirfieldSlot, AirliftStage, FixedWingProfile, FlightAttitude, Landing, Passing,
+    AirEdge, AirfieldSlot, AirliftStage, Airspace, FixedWingProfile, FlightAttitude, Landing,
+    Passing,
 };
 pub use bindings::{LocoBind, SensorBind, StatusBind, UnitAssembly};
 pub use control::status::GrapplePose;
@@ -214,6 +216,13 @@ pub enum CombatVisualKind {
     },
     InfantryDeath {
         code: u8,
+        position: [i32; 3],
+    },
+    /// A stationary ground animation chosen as the body sequence ends.
+    InfantryRemains {
+        animation: u64,
+        type_key: u16,
+        variant: u16,
         position: [i32; 3],
     },
     InfantryDeathClip {
@@ -733,6 +742,7 @@ struct Agent {
     common_ally: bool,
     /// Map ownership alone does not commission a facility requiring an engineer.
     commissioned: bool,
+    grid_visit_hp: i32,
     computer_repair_disabled: bool,
     computer_repairing: bool,
     scan: targeting::PassiveScan,
@@ -883,6 +893,7 @@ fn idle_agent() -> Agent {
         house: None,
         common_ally: false,
         commissioned: false,
+        grid_visit_hp: 0,
         computer_repair_disabled: false,
         computer_repairing: false,
         scan: targeting::PassiveScan::new(0),
@@ -1092,6 +1103,7 @@ pub struct Battle {
     jumpjet_profiles: Vec<JumpjetProfile>,
     scenario_rng: crate::time::scenario::ScenarioRng,
     guard_aa_ticks: Option<u32>,
+    missile_safety_altitude: i32,
     rotor_hunt_ticks: Option<u32>,
     ground_hunt: Option<alert::GroundHunt>,
     approach_reset: u32,
@@ -1116,6 +1128,14 @@ pub struct Battle {
     /// Ground marks overwritten during occupancy paint (same-cell stacks). Sparse;
     /// consumed when the covering unit lifts to air so the prior mark can return.
     occ_covered: BTreeMap<usize, u32>,
+    /// Ground arrivals sharing a cell, ordered by roster mark. The last
+    /// two marks are also visible to ordinary occupancy and cover queries.
+    vehicle_columns: BTreeMap<usize, Vec<u32>>,
+    column_drives: BTreeMap<u32, vehicle_column::EntryDrive>,
+    path_delay: u32,
+    blockage_path_delay: u32,
+    column_probe: Option<usize>,
+    column_visits: Vec<(u32, u32)>,
     /// When set, path/reinforce helpers rebuild occupancy before reading it.
     occ_dirty: bool,
     /// Infantry sub-cell slots for spatial queries (crates / gas / rad / detect).
@@ -1262,6 +1282,7 @@ impl Battle {
             jumpjet_profiles: Vec::new(),
             scenario_rng: crate::time::scenario::ScenarioRng::new(0),
             guard_aa_ticks: None,
+            missile_safety_altitude: Self::DEFAULT_MISSILE_SAFETY_ALTITUDE,
             rotor_hunt_ticks: None,
             ground_hunt: None,
             approach_reset: 1,
@@ -1282,6 +1303,12 @@ impl Battle {
             target_watch_ready: false,
             airfield: airfield::AirTraffic::default(),
             occ_covered: BTreeMap::new(),
+            vehicle_columns: BTreeMap::new(),
+            column_drives: BTreeMap::new(),
+            path_delay: 14,
+            blockage_path_delay: 60,
+            column_probe: None,
+            column_visits: Vec::new(),
             occ_dirty: false,
             occ_subs: TileMap::default(),
             bfs_seen: vec![0; cells],
@@ -1748,6 +1775,17 @@ impl Battle {
     /// Creation precedes placement. Even when only a light or a terrain
     /// feature survives placement, it has already drawn its report variant.
     pub fn initialize_map_reports(&mut self, order: &[(u32, u8)], unplaced: &[usize]) {
+        self.initialize_map_loadouts(order, unplaced, |_| None);
+    }
+
+    /// Loaded aircraft are created with their carrier, before the next
+    /// placed unit. They do not occupy a cell until their launch.
+    pub fn initialize_map_loadouts(
+        &mut self,
+        order: &[(u32, u8)],
+        unplaced: &[usize],
+        mut payload: impl FnMut(u32) -> Option<RocketRules>,
+    ) {
         if self.tick != 0 {
             return;
         }
@@ -1760,6 +1798,9 @@ impl Battle {
                 && let Some(ui) = self.index_of(id)
             {
                 self.agents[ui].report_variant = self.scenario_rng.next_u32() as u16;
+                if let Some(kind) = payload(id) {
+                    self.bind_rails(id, Some(kind));
+                }
             }
         }
     }
@@ -1948,6 +1989,7 @@ impl Battle {
                                 position,
                                 false,
                             );
+                            self.begin_rocket_crash(ui);
                         }
                         return;
                     }
@@ -2104,6 +2146,14 @@ impl Battle {
         };
         mix(self.tick);
         mix(self.credits());
+        if !self.column_drives.is_empty() {
+            mix(self.path_delay);
+            mix(self.blockage_path_delay);
+            for (&id, entry) in &self.column_drives {
+                mix(id);
+                entry.mix(&mut mix);
+            }
+        }
         // Keep the baseline stamp unchanged when all extensions are off.
         if self.miner_lane_assist || self.ai_exit_assist {
             mix(u32::from(self.miner_lane_assist) | (u32::from(self.ai_exit_assist) << 1));
@@ -2406,6 +2456,7 @@ impl Battle {
                 self.agents[i].motion.guard_station = None;
                 self.agents[i].motion.mining_approach = 0;
                 self.agents[i].scan.ordered();
+                self.reset_column_wait(id);
                 if stopping {
                     self.agents[i].wing_command = sorties::WingCommand::Ready;
                     self.stop_ground_track(i);
@@ -2763,6 +2814,7 @@ impl Battle {
             self.agents[ui].search_entered = self.reached_search_area(ui);
         }
         if self.units[ui].kind == KIND_BASE {
+            self.visit_grid_site(ui);
             self.observe_building_fire(ui);
         }
         if let Some(turret) = &mut self.agents[ui].turret
@@ -2771,7 +2823,8 @@ impl Battle {
         {
             self.emit_visual(ui, CombatVisualKind::TurretMotion { turning });
         }
-        self.agents[ui].walk_visited = false;
+        let deferred = self.deferred_crew_stride(ui);
+        self.agents[ui].walk_visited = deferred;
         if self.agents[ui].wing_slots != 0 {
             self.agents[ui].wing_command.admit();
         }
@@ -2788,6 +2841,13 @@ impl Battle {
         if a.cooldown > 0 {
             a.cooldown -= 1;
         }
+        if !deferred {
+            self.advance_move_clock(ui);
+        }
+    }
+
+    fn advance_move_clock(&mut self, ui: usize) {
+        let a = &mut self.agents[ui];
         if a.move_cooldown > 0 {
             a.move_cooldown -= 1;
             if let Some(walk) = &mut a.motion.walk {
@@ -2833,6 +2893,14 @@ impl Battle {
             }
             if self.agents[ui].sleeping || self.timed_hunter(ui) {
                 continue;
+            }
+            if self.units[ui].kind == KIND_BASE
+                && matches!(
+                    self.agents[ui].order,
+                    Order::Guard { .. } | Order::Attack { .. }
+                )
+            {
+                self.check_interceptor_supply(ui);
             }
             if !matches!(self.agents[ui].order, Order::Idle) {
                 continue;
@@ -3018,7 +3086,27 @@ impl Battle {
         // Occupancy is maintained across moves; rebuild only when marked dirty.
         self.ensure_occupancy();
         self.release_serviced_vehicles();
-        self.resolve_movers(0..self.units.len(), false);
+        if self.vehicle_columns.is_empty() {
+            self.resolve_movers(0..self.units.len(), false);
+            return;
+        }
+        // Snapshot the visit permutation before the first reservation
+        // mutates the column. Members compete head first for their first
+        // stride, retaining every unrelated unit's visit and every clock.
+        let mut visits = core::mem::take(&mut self.column_visits);
+        for members in self.vehicle_columns.values() {
+            visits.extend(members.iter().copied().zip(members.iter().rev().copied()));
+        }
+        visits.sort_unstable();
+        let mut next = 0;
+        for &(slot, mark) in &visits {
+            self.resolve_movers(next..slot as usize - 1, false);
+            self.resolve_movers(mark as usize - 1..mark as usize, false);
+            next = slot as usize;
+        }
+        self.resolve_movers(next..self.units.len(), false);
+        visits.clear();
+        self.column_visits = visits;
     }
 
     // An immediate locomotor visit reserves a sub-cell during the mission,
@@ -3158,7 +3246,13 @@ impl Battle {
                             self.units[ti].x,
                             self.units[ti].y,
                         );
-                        if self.in_attack_range(ui, ti, dist) {
+                        if self.in_attack_range(ui, ti, dist)
+                            && (guard
+                                || braced
+                                || self
+                                    .pending_hunt_drive(ui, ti, self.agents[ui].firing_goal)
+                                    .is_none())
+                        {
                             if !self.timed_ground_hunter(ui) {
                                 self.agents[ui].firing_goal = None;
                             }
@@ -3281,6 +3375,9 @@ impl Battle {
                 Some(transport::BoardingStep::Enter { deck }) => Some(deck),
                 _ => None,
             };
+            if !self.column_drives.is_empty() && self.column_waiting(uid, (gx, gy)) {
+                continue;
+            }
             self.ground_path.obstacle = None;
             let (stepped, entering) = self.with_path_playable_gate(restrict, |b| {
                 if let Some(transport::BoardingStep::Approach(x, y)) = board {
@@ -3300,7 +3397,17 @@ impl Battle {
                 }
                 match b.building_ingress_step(ui) {
                     Some(n) => (Some(n), true),
-                    None => (b.next_step_ungated(ux, uy, gx, gy, uid), false),
+                    None => {
+                        let probing = !b.column_drives.is_empty()
+                            && b.column_may_follow(uid)
+                            && b.is_ground_drive(ui);
+                        if probing {
+                            b.column_probe = Some(ui);
+                        }
+                        let step = b.next_step_ungated(ux, uy, gx, gy, uid);
+                        b.column_probe = None;
+                        (step, false)
+                    }
                 }
             });
             if let Some((nx, ny)) = stepped {
@@ -3312,6 +3419,12 @@ impl Battle {
                 }
                 let from = self.cell_index(ux, uy);
                 let to = self.cell_index(nx, ny);
+                if !self.column_drives.is_empty()
+                    && let Some(cell) = to
+                    && self.wait_for_column_traffic(ui, cell, (gx, gy))
+                {
+                    continue;
+                }
                 let infantry = self.units[ui].kind == KIND_INFANTRY
                     && self.agents[ui].mobility != MOBILITY_FLY;
                 // Only a ground path produces an arrival layer. Direct doorway
@@ -3369,7 +3482,9 @@ impl Battle {
                         && matches!(mode, MOBILITY_LAND | MOBILITY_AMPHIBIOUS)
                     {
                         self.agents[ui].ground_handoff = true;
-                        if self.layer_mark(f, mode) == mark {
+                        if self.layer_mark(f, mode) == mark
+                            && !self.vehicle_columns.contains_key(&f)
+                        {
                             self.order_bank.vacated_ground.push((f, uid));
                         }
                     }
@@ -3898,6 +4013,7 @@ impl Battle {
                 continue;
             }
             if self.enqueue_shot(s, w, ai, ti) {
+                self.agents[ai].scan.note_interceptor_release(self.tick);
                 self.note_turret_fire(ai);
                 if self.agents[ai].mobility == MOBILITY_FLY {
                     self.fixed_wing_fired(ai, Some(ti));
@@ -3951,6 +4067,7 @@ impl Battle {
             if self.units[i].hp <= 0 {
                 let id = self.units[i].id;
                 if self.units[i].kind == KIND_BASE {
+                    self.dirty_grid(i);
                     self.note_base_refresh(self.units[i].side, None);
                 }
                 self.detach_deployment(i);
@@ -5036,6 +5153,28 @@ impl Battle {
         if !self.deck_traffic.is_empty() && self.vacate_upper(cell, leaving_mark) {
             return;
         }
+        if !self.column_drives.is_empty()
+            && let Some(u) = leaving_mark
+                .checked_sub(1)
+                .and_then(|m| self.units.get(m as usize))
+        {
+            self.column_drives.remove(&u.id);
+        }
+        if !self.vehicle_columns.is_empty()
+            && let Some(members) = self.vehicle_columns.get_mut(&cell)
+            && let Ok(pos) = members.binary_search(&leaving_mark)
+        {
+            members.remove(pos);
+            let count = members.len();
+            self.occ[cell] = members[count - 1];
+            if count == 1 {
+                self.vehicle_columns.remove(&cell);
+                self.occ_covered.remove(&cell);
+            } else {
+                self.occ_covered.insert(cell, members[count - 2]);
+            }
+            return;
+        }
         if self.layer_mark(cell, mode) != leaving_mark {
             if self.occ_covered.get(&cell).copied() == Some(leaving_mark) {
                 self.occ_covered.remove(&cell);
@@ -5241,8 +5380,15 @@ impl Battle {
                 {
                     stack[pos] = new_mark;
                 }
-            } else if self.layer_mark(c, mode) == old_mark {
-                self.set_layer_mark(c, mode, new_mark);
+            } else {
+                if let Some(members) = self.vehicle_columns.get_mut(&c)
+                    && let Ok(pos) = members.binary_search(&old_mark)
+                {
+                    members[pos] = new_mark;
+                }
+                if self.layer_mark(c, mode) == old_mark {
+                    self.set_layer_mark(c, mode, new_mark);
+                }
             }
         }
         // Covered-prior marks are index+1 values; keep them aligned on compact/insert.

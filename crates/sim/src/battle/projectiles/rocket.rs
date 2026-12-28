@@ -67,6 +67,8 @@ pub(super) struct Rack {
     refill: u32,
     designate: u32,
     pending: Option<(u32, Aim)>,
+    child_type: u16,
+    reports: Vec<u16>,
     count: u8,
     launched: u8,
     alternate: bool,
@@ -81,6 +83,8 @@ impl Rack {
             refill,
             designate: refill,
             pending: None,
+            child_type: kind.type_key,
+            reports: Vec::new(),
             count: kind.count,
             launched: kind.count,
             alternate: kind.alternate,
@@ -141,6 +145,8 @@ pub(super) struct Rockets {
     live: Vec<Rocket>,
     free: Vec<u32>,
     next_id: u32,
+    refills: alloc::collections::BTreeSet<(u32, u32)>,
+    departures: Vec<aircraft::Departure>,
 }
 
 impl Rockets {
@@ -159,6 +165,11 @@ impl Rockets {
 struct Rocket {
     /// Stable roster id from tilt until detonation. Independent of rack reuse.
     aircraft: u32,
+    report: u16,
+    exit: Option<(i32, i32)>,
+    /// On an airborne kill the airframe starts rolling, but its warhead
+    /// still belongs to the motor until the next movement visit.
+    crash_spin: Option<(i32, i32)>,
     last_lift: Option<u32>,
     last_trail: Option<u32>,
     kind: RocketRules,
@@ -393,23 +404,43 @@ impl Rocket {
 
 impl Battle {
     pub(in crate::battle) fn retire_launcher(&mut self, id: u32) {
-        self.projectiles.racks.remove(&id);
+        if let Some(rack) = self.projectiles.racks.remove(&id) {
+            self.projectiles.rockets.refills.remove(&(rack.refill, id));
+        }
     }
 
-    pub(super) fn bind_rails(&mut self, id: u32, kind: Option<RocketRules>) {
+    pub(in crate::battle) fn bind_rails(&mut self, id: u32, kind: Option<RocketRules>) {
         if let Some(kind) = kind {
             let rack = self
                 .projectiles
                 .racks
                 .entry(id)
                 .or_insert_with(|| Rack::new(kind, self.tick));
-            if rack.count != kind.count {
+            if rack.count != kind.count
+                || rack.child_type != kind.type_key
+                || (!rack.reports.is_empty() && kind.strength <= 0)
+            {
+                self.projectiles.rockets.refills.remove(&(rack.refill, id));
                 *rack = Rack::new(kind, self.tick);
+            }
+            if rack.reports.is_empty() && kind.strength > 0 {
+                rack.reports = (0..kind.count)
+                    .map(|_| self.scenario_rng.next_u32() as u16)
+                    .collect();
             }
             rack.alternate = kind.alternate;
         } else if !self.projectiles.racks.is_empty() {
-            self.projectiles.racks.remove(&id);
+            self.retire_launcher(id);
         }
+    }
+
+    // Initial placement can turn before the first child is assigned. After
+    // releasing a volley, a fixed mount must wait for a replacement.
+    pub(in crate::battle) fn rail_reloading(&self, id: u32) -> bool {
+        self.projectiles
+            .racks
+            .get(&id)
+            .is_some_and(|rack| rack.designate > rack.refill && rack.used(self.tick) >= rack.count)
     }
 
     pub fn rocket_rack(&self, id: u32) -> Option<(usize, usize, bool)> {
@@ -436,16 +467,38 @@ impl Battle {
     }
 
     /// Empty one rail of the launcher `id` and start its reload.
-    pub(super) fn fire_rail(&mut self, id: u32, rail: usize, kind: RocketRules) {
-        self.projectiles
-            .racks
-            .get_mut(&id)
-            .expect("reserved rail")
-            .fire(rail, self.tick, kind);
+    pub(super) fn fire_rail(&mut self, id: u32, rail: usize, kind: RocketRules) -> u16 {
+        let rack = self.projectiles.racks.get_mut(&id).expect("reserved rail");
+        let refills = &mut self.projectiles.rockets.refills;
+        refills.remove(&(rack.refill, id));
+        rack.fire(rail, self.tick, kind);
+        let Some(report) = rack.reports.get_mut(rail) else {
+            return 0;
+        };
+        refills.insert((rack.refill, id));
+        core::mem::take(report)
+    }
+
+    /// Replacement happens on the manager visit, including when the
+    /// launcher has no target or the previous child is still in flight.
+    pub(in crate::battle) fn replenish_rails(&mut self) {
+        let refills = &mut self.projectiles.rockets.refills;
+        while let Some(&(at, id)) = refills.first() {
+            if at > self.tick {
+                break;
+            }
+            refills.pop_first();
+            if let Some(rack) = self.projectiles.racks.get_mut(&id) {
+                for report in rack.reports.iter_mut().take(usize::from(rack.launched)) {
+                    *report = self.scenario_rng.next_u32() as u16;
+                }
+            }
+        }
     }
 
     pub(super) fn launch_rocket(
         &mut self,
+        report: u16,
         kind: RocketRules,
         gun: super::Ballistics,
         origin: [i32; 3],
@@ -455,6 +508,9 @@ impl Battle {
     ) -> u32 {
         self.projectiles.rockets.launch(Rocket {
             aircraft: 0,
+            report,
+            exit: None,
+            crash_spin: None,
             last_lift: None,
             last_trail: None,
             kind,
@@ -520,8 +576,11 @@ impl Battle {
         let aircraft = rocket.aircraft;
         let has_aircraft = rocket.kind.strength > 0;
         let index = (aircraft != 0).then(|| self.index_of(aircraft)).flatten();
-        let intercepted = aircraft != 0 && index.is_none_or(|i| self.units[i].hp <= 0);
-        if !hit && !outside && !intercepted {
+        let intercepted = self.projectiles.rockets.live[slot].crash_spin.is_some()
+            || (aircraft != 0 && index.is_none_or(|i| self.units[i].hp <= 0));
+        // Interception ends the airframe after its motor visit. An exhaust
+        // pulse due on this visit precedes the warhead and its debris.
+        if !hit && !outside {
             // Timed images share the visit order with subsequent rounds,
             // including when no camera can see the launcher.
             let rocket = &mut self.projectiles.rockets.live[slot];
@@ -536,6 +595,8 @@ impl Battle {
                 let (duration, step) = self.projectiles.rockets.trail_clock;
                 self.admit_timed_animation(duration, step);
             }
+        }
+        if !hit && !outside && !intercepted {
             if has_aircraft {
                 self.track_rocket(flight, index, x, y);
             }
@@ -589,6 +650,9 @@ mod tests {
     fn descending_round() -> Rocket {
         Rocket {
             aircraft: 0,
+            report: 0,
+            exit: None,
+            crash_spin: None,
             last_lift: None,
             last_trail: None,
             kind: RocketRules {
@@ -609,6 +673,108 @@ mod tests {
             cruise_distance: 2048,
             diving: true,
         }
+    }
+
+    fn launchers() -> Battle {
+        let mut b = Battle::new(
+            5,
+            5,
+            (1..=2)
+                .map(|id| Unit {
+                    id,
+                    x: id as i32,
+                    y: 2,
+                    side: 1,
+                    hp: 20,
+                    kind: KIND_TANK,
+                })
+                .collect(),
+            alloc::vec![false; 25],
+        );
+        b.seed_scenario(12);
+        b
+    }
+
+    #[test]
+    fn fixed_mount_can_face_during_placement_but_not_while_all_sockets_reload() {
+        let mut b = launchers();
+        let kind = RocketRules {
+            count: 2,
+            strength: 10,
+            release: 27,
+            regen: 38,
+            ..Default::default()
+        };
+        b.bind_rails(1, Some(kind));
+        assert!(!b.rail_reloading(1));
+        b.tick = 31;
+        b.fire_rail(1, 0, kind);
+        assert!(!b.rail_reloading(1));
+        b.fire_rail(1, 1, kind);
+        assert!(b.rail_reloading(1));
+        b.tick = 100;
+        assert!(b.rail_reloading(1));
+        b.tick += 1;
+        assert!(!b.rail_reloading(1));
+    }
+
+    #[test]
+    fn child_identity_is_allocated_on_fill_and_replaced_only_on_refill() {
+        let mut b = launchers();
+        let mut expected = b.scenario_rng.clone();
+        let kind = RocketRules {
+            count: 2,
+            type_key: 5,
+            strength: 10,
+            release: 27,
+            regen: 38,
+            ..Default::default()
+        };
+        let ids = [1, 2].map(|id| {
+            b.bind_rails(id, Some(kind));
+            b.bind_rails(id, Some(kind));
+            [expected.next_u32() as u16, expected.next_u32() as u16]
+        });
+        assert_eq!(b.scenario_rng, expected);
+        b.tick = 31;
+        assert_eq!(b.fire_rail(2, 0, kind), ids[1][0]);
+        assert_eq!(b.fire_rail(1, 0, kind), ids[0][0]);
+        b.retire_launcher(2);
+        b.tick = 100;
+        b.replenish_rails();
+        assert_eq!(b.scenario_rng, expected);
+        b.tick += 1;
+        b.replenish_rails();
+        b.replenish_rails();
+        let fresh = expected.next_u32() as u16;
+        assert_eq!(b.scenario_rng, expected);
+        assert!(b.projectiles.rockets.refills.is_empty());
+        assert_eq!(b.projectiles.racks[&1].reports, [fresh, ids[0][1]]);
+    }
+
+    #[test]
+    fn only_an_airborne_loss_can_start_a_single_crash_on_the_same_round() {
+        let mut b = launchers();
+        let mut r = descending_round();
+        r.aircraft = 1;
+        let key = b.projectiles.rockets.launch(r);
+        b.agents[0].naval.rocket_key = key;
+        b.agents[1].naval.rocket_key = key;
+        b.agents[1].motion.air_height = 320;
+        let before = b.scenario_rng.clone();
+        b.begin_rocket_crash(1);
+        b.begin_rocket_crash(0);
+        assert_eq!(b.scenario_rng, before);
+        b.agents[0].motion.air_height = 320;
+        b.begin_rocket_crash(0);
+        let after = b.scenario_rng.clone();
+        assert_ne!(before, after);
+        b.begin_rocket_crash(0);
+        assert_eq!(after, b.scenario_rng);
+        let (roll, pitch) = b.projectiles.rockets.live[0].crash_spin.unwrap();
+        assert!((100_000..=250_000).contains(&roll.abs()));
+        assert!((0..=100_000).contains(&pitch));
+        assert_eq!(b.wreck_poses().count(), 0);
     }
 
     #[test]
@@ -641,6 +807,27 @@ mod tests {
             assert_eq!(r.position, origin);
             assert_eq!(r.takeoff_puffs(t), u8::from(matches!(t, 0 | 12)));
             assert_eq!(r.last_trail, (t == 12).then_some(t));
+        }
+    }
+
+    #[test]
+    fn an_interception_visits_the_motor_before_the_warhead() {
+        for (last_pulse, emits) in [(None, true), (Some(1), false)] {
+            let mut b = Battle::new(7, 7, alloc::vec![], alloc::vec![false; 49]);
+            b.set_rocket_exhaust_clocks((0, 0), (40, 2));
+            let mut r = descending_round();
+            r.kind.tilt = 2;
+            r.position[2] = 768;
+            r.crash_spin = Some((1, 0));
+            r.last_trail = last_pulse;
+            let key = b.projectiles.rockets.launch(r);
+            b.tick = 2;
+            let mut shot = Flight {
+                rocket: key,
+                ..Default::default()
+            };
+            assert!(matches!(b.fly_rocket(&mut shot), Course::Impact));
+            assert_eq!(b.projectiles.animations.len(), usize::from(emits));
         }
     }
 
@@ -822,6 +1009,9 @@ mod tests {
         ] {
             let mut r = Rocket {
                 aircraft: 0,
+                report: 0,
+                exit: None,
+                crash_spin: None,
                 last_lift: None,
                 last_trail: None,
                 kind: RocketRules {

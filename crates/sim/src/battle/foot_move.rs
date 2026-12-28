@@ -97,6 +97,112 @@ mod tests {
     }
 
     #[test]
+    fn escape_stride_consumes_each_displaced_visit_and_releases_the_next_effect() {
+        let mut b = walkers(1);
+        let _ = b.admit_animation(3);
+        let tail = b.admit_animation(2);
+        let next = b.admit_animation(15);
+        assert_eq!(b.order_move(&[1], 2, 1, false), 1);
+        b.activate_survivor(1, 26);
+        let plain = b.sync_stamp();
+        b.queue_crew_stride(1, tail);
+        assert_ne!(plain, b.sync_stamp());
+        b.visit_crew_escapes(0);
+        let ends = b.agents[0].motion.walk_arrival;
+        let left = b.agents[0].move_cooldown;
+        assert!(left > 4);
+        assert_eq!(b.agents[0].motion.stride, left + 1);
+        b.tick();
+        b.tick();
+        let pause = b.surface_position(1);
+        assert_eq!(b.agents[0].move_cooldown, left - 2);
+        for step in 1..=2 {
+            b.tick();
+            assert_eq!(b.surface_position(1), pause);
+            assert_eq!(b.agents[0].motion.walk_arrival, ends + step);
+        }
+        assert_eq!(b.impact_logic_age(next), Some(3));
+        b.tick();
+        assert_ne!(b.surface_position(1), pause);
+        while b.tick < ends + 2 {
+            b.tick();
+        }
+        assert_eq!(b.agents[0].order, Order::Idle);
+    }
+
+    #[test]
+    fn simultaneous_contact_and_effect_displace_the_stride_only_once() {
+        let mut b = walkers(1);
+        b.start_object_visits(&[]);
+        b.set_local_move_flash_ticks(2);
+        b.note_player_move_flash();
+        b.link_arrival_visit(1);
+        let tail = b.admit_animation(1);
+        let next = b.admit_animation(15);
+        assert_eq!(b.order_move(&[1], 2, 1, false), 1);
+        b.activate_survivor(1, 26);
+        b.queue_crew_stride(1, tail);
+        b.visit_crew_escapes(0);
+        b.tick();
+        let left = b.agents[0].move_cooldown;
+        let due = b.agents[0].motion.walk_arrival;
+        b.tick();
+        assert!(b.missed_contact_visit(1));
+        assert_eq!(b.impact_logic_age(tail), None);
+        assert_eq!(b.impact_logic_age(next), Some(1));
+        assert_eq!(b.agents[0].move_cooldown, left);
+        assert_eq!(b.agents[0].motion.walk_arrival, due + 1);
+        b.tick();
+        assert_eq!(b.agents[0].move_cooldown, left - 1);
+    }
+
+    #[test]
+    fn removed_crew_does_not_extend_the_stamped_effect_prefix() {
+        let setup = |include_tail| {
+            let mut b = walkers(2);
+            for id in 1..=2 {
+                let after = b.admit_animation(15);
+                assert_eq!(b.order_move(&[id], 2, id as i32, false), 1);
+                b.activate_survivor(id, 26);
+                if id == 1 || include_tail {
+                    b.queue_crew_stride(id, after);
+                }
+            }
+            b.visit_crew_escapes(0);
+            b
+        };
+        let mut a = setup(true);
+        let mut b = setup(false);
+        assert_ne!(a.sync_stamp(), b.sync_stamp());
+        for id in [2, 1] {
+            a.scenario_destroy(&[id]);
+            b.scenario_destroy(&[id]);
+            assert_eq!(a.sync_stamp(), b.sync_stamp());
+        }
+    }
+
+    #[test]
+    fn redirect_releases_crew_visit_without_affecting_a_regular_walker() {
+        let mut b = walkers(2);
+        let tail = b.admit_animation(1);
+        let next = b.admit_animation(15);
+        assert_eq!(b.order_move(&[1], 2, 1, false), 1);
+        b.activate_survivor(1, 26);
+        b.queue_crew_stride(1, tail);
+        b.visit_crew_escapes(0);
+        assert_eq!(b.order_move(&[2], 2, 2, false), 1);
+        b.tick();
+        let a = b.agents[0].move_cooldown;
+        let peer = b.agents[1].move_cooldown;
+        assert!(a > 1 && peer > 1);
+        assert_eq!(b.order_move(&[1], 5, 1, false), 1);
+        b.tick();
+        assert_eq!(b.agents[0].move_cooldown, a - 1);
+        assert_eq!(b.agents[1].move_cooldown, peer - 1);
+        assert_eq!(b.impact_logic_age(next), Some(0));
+    }
+
+    #[test]
     fn each_move_visit_precedes_its_own_spot_choice() {
         let mut b = walkers(3);
         let mut rng = b.scenario_rng.clone();

@@ -47,6 +47,91 @@ fn armed(damage: i32, range_cells: i32, rof: u16) -> UnitSpec {
 }
 
 #[test]
+fn hunters_bind_type_weights_without_overwriting_general_or_other_types() {
+    use rera21_sim::battle::OrderTarget;
+    let rules = Rules::new(&sections(&[
+        (
+            "General",
+            &[
+                ("TargetEffectivenessCoefficientDefault", "-300"),
+                ("TargetDistanceCoefficientDefault", "-1"),
+                ("EnemyHouseThreatBonus", "3"),
+            ],
+        ),
+        (
+            "VehicleTypes",
+            &[("0", "SCOUT"), ("1", "PATROL"), ("2", "RATED")],
+        ),
+        (
+            "SCOUT",
+            &[
+                ("TargetEffectivenessCoefficient", "-350"),
+                ("targeteffectivenesscoefficient", "0"),
+                ("EnemyHouseThreatBonus", "0"),
+            ],
+        ),
+        (
+            "RATED",
+            &[
+                ("MyEffectivenessCoefficient", "2.5"),
+                ("TargetSpecialThreatCoefficient", "-3"),
+                ("TargetStrengthCoefficient", "4"),
+                ("TargetDistanceCoefficient", "-0.5"),
+            ],
+        ),
+    ]));
+    assert_eq!(rules.threat_overrides.len(), 2);
+    let weights = |id| {
+        let index = rules.get(id).unwrap().index;
+        rules
+            .threat_overrides
+            .iter()
+            .find(|row| row.0 == index)
+            .unwrap()
+            .1
+    };
+    let rated = weights("RATED");
+    assert_eq!(rated.my_effectiveness_q16, 5 << 15);
+    assert_eq!(rated.target_effectiveness_q16, -300 << 16);
+    assert_eq!(rated.target_special_threat_q16, -3 << 16);
+    assert_eq!(rated.target_strength_q16, 4 << 16);
+    assert_eq!(rated.target_distance_q16, -1 << 15);
+    assert_eq!(weights("SCOUT").enemy_house_bonus_q16, 3 << 16);
+
+    // The nearer contact is armed. Only one type ignores its return fire.
+    let unit = |id, side, x| Unit {
+        id,
+        side,
+        kind: KIND_TANK,
+        x,
+        y: 0,
+        hp: 100,
+    };
+    let mut battle = Battle::new(
+        8,
+        1,
+        vec![
+            unit(1, SIDE_PLAYER, 0),
+            unit(2, SIDE_ENEMY, 5),
+            unit(3, SIDE_ENEMY, 6),
+        ],
+        open_map(8, 1),
+    );
+    battle.set_campaign(true);
+    assert!(battle.configure(1, armed(1, 4, 1)));
+    assert!(battle.configure(2, armed(1, 4, 1)));
+    for (kind, target) in [("PATROL", 3), ("SCOUT", 2), ("PATROL", 3)] {
+        let meta = HashMap::from([meta(1, kind)]);
+        SessionAbilities::new(Some(&rules), &mut battle, &meta);
+        battle.scenario_hunt(&[1]);
+        assert_eq!(
+            battle.player_order_target(1),
+            Some(OrderTarget::Attack { target })
+        );
+    }
+}
+
+#[test]
 fn experience_uses_victim_prices_and_truncates_each_type_before_dividing() {
     use crate::battle::factory::PriceBook;
     use crate::rules::CostBonus;

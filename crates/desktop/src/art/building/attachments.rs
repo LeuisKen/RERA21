@@ -17,7 +17,7 @@ use super::{
 use superweapon::{Housing, Readiness, Setting};
 
 /// Idle and the four Active layers. Other keys belong to one-shot sequences.
-const SLOTS: [&str; 5] = [
+pub(in crate::art) const SLOTS: [&str; 5] = [
     "IdleAnim",
     "ActiveAnim",
     "ActiveAnimTwo",

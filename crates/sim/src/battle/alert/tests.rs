@@ -65,6 +65,40 @@ fn a_hunter_rearms_after_its_search_and_before_the_next_object() {
 }
 
 #[test]
+fn hunt_compares_world_distance_and_opposing_armour_effect_even_for_air_defence() {
+    use crate::battle::{KIND_TANK, ThreatGlobals};
+    let mut b = Battle::new(
+        18,
+        8,
+        vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 1, 2),
+            u(2, SIDE_ENEMY, KIND_TANK, 11, 2),
+            u(3, SIDE_ENEMY, KIND_TANK, 11, 3),
+        ],
+        open_map(18, 8),
+    );
+    assert!(b.configure(1, gun(6, 5)));
+    let mut anti_air = gun(5, 20);
+    anti_air.targets = 2;
+    assert!(b.configure(2, anti_air));
+    assert!(!b.can_engage_target(1, 0));
+    assert_eq!(b.hunt_nearest_foe(0), Some(2));
+    // The second target is twelve world units farther. Equal scores
+    // retain the first eligible contact, irrespective of the cell ring.
+    for (weight, expected) in [(-120, 2), (-130, 3)] {
+        b.abilities.globals.threat = ThreatGlobals {
+            target_effectiveness_q16: weight * 65536,
+            target_distance_q16: -10 * 65536,
+            ..Default::default()
+        };
+        assert_eq!(b.hunt_nearest_foe(0), Some(expected));
+    }
+    anti_air.verses[0] = 0;
+    assert!(b.configure(2, anti_air));
+    assert_eq!(b.hunt_nearest_foe(0), Some(2));
+}
+
+#[test]
 fn berserk_hunt_scores_both_weapons_and_keeps_only_an_eligible_contact() {
     use crate::battle::{KIND_TANK, ThreatGlobals};
     let mut b = Battle::new(

@@ -138,6 +138,9 @@ impl Battle {
         let child = Flight {
             boarding: false,
             launch_row: None,
+            after_unit: self.order_bank.next_activation.saturating_sub(1),
+            displaced: false,
+            effect_prefix: self.projectiles.animation_id,
             elite: parent.elite,
             gunner_mode: parent.gunner_mode,
             inviso: split.inviso,

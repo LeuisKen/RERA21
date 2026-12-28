@@ -486,10 +486,7 @@ impl Battle {
             if self.agents[i].house != owner && self.infiltrate_spy_ok(i) {
                 self.cancel_capture(&[id]);
             }
-            self.agents[i].house = owner;
-            if self.units[i].kind == KIND_BASE {
-                self.flow.invalidate();
-            }
+            self.transfer_owner(i, self.units[i].side, owner);
         } else {
             self.assign_cargo_house(id, slot);
         }

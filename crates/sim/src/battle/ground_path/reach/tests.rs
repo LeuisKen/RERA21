@@ -1349,3 +1349,78 @@ fn units_attack_only_structures_that_close_their_best_way_and_none_is_stuck() {
     }
     assert!(attacks > 5);
 }
+
+#[test]
+fn ground_hunt_reacquires_in_its_region_but_an_order_can_cross_the_shore() {
+    for kind in [KIND_INFANTRY, KIND_TANK] {
+        let mut b = sea(
+            vec![
+                unit(1, SIDE_PLAYER, kind, 6, 10),
+                unit(2, SIDE_ENEMY, KIND_BASE, 8, 10),
+                unit(3, SIDE_ENEMY, KIND_BASE, 2, 3),
+            ],
+            |x, _| x >= 8,
+        );
+        arm(&mut b, 1);
+        assert_eq!(b.hunt_nearest_foe(0), Some(3));
+        b.units[2].hp = 0;
+        assert_eq!(b.hunt_nearest_foe(0), None);
+        assert_eq!(b.order_attack(&[1], 2, false), 1);
+        run(&mut b, 15);
+        assert!(b.units.iter().any(|u| u.id == 2 && u.hp < 100));
+    }
+}
+
+#[test]
+fn hunt_uses_connectivity_instead_of_classifying_the_target_by_type() {
+    let mut b = sea(
+        vec![
+            unit(1, SIDE_ENEMY, KIND_INFANTRY, 6, 10),
+            unit(2, SIDE_PLAYER, KIND_INFANTRY, 9, 10),
+            unit(3, SIDE_PLAYER, KIND_INFANTRY, 2, 3),
+        ],
+        |x, _| x == 8,
+    );
+    arm(&mut b, 1);
+    assert_eq!(b.hunt_nearest_foe(0), Some(3));
+    b.units[1].x = 7;
+    assert_eq!(b.hunt_nearest_foe(0), Some(2));
+}
+
+#[test]
+fn a_failed_hunt_search_keeps_its_mission_until_reassigned() {
+    let mut b = sea(
+        vec![
+            unit(1, SIDE_ENEMY, KIND_INFANTRY, 6, 10),
+            unit(2, SIDE_PLAYER, KIND_BASE, 8, 10),
+        ],
+        |x, _| x >= 8,
+    );
+    arm(&mut b, 1);
+    b.scenario_hunt(&[1]);
+    run(&mut b, 60);
+    assert!(b.agents[0].hunting);
+    assert_eq!(b.units[1].hp, 100);
+    b.agents[0].hunting = false;
+    assert_eq!(b.passive_target(0), Some(2));
+}
+
+#[test]
+fn quarry_skips_an_unreachable_foundation_but_a_named_order_may_fire() {
+    let mut b = sea(
+        vec![
+            unit(1, SIDE_ENEMY, KIND_TANK, 6, 10),
+            unit(2, SIDE_PLAYER, KIND_BASE, 8, 10),
+            unit(3, SIDE_PLAYER, KIND_BASE, 2, 3),
+        ],
+        |x, _| x >= 8,
+    );
+    arm(&mut b, 1);
+    let search = |b: &mut Battle| b.script_quarry_target(SIDE_ENEMY, &[1], &[], |_, _, _| true);
+    assert_eq!(search(&mut b), Some(3));
+    b.units[2].hp = 0;
+    assert_eq!(search(&mut b), None);
+    assert!(b.script_can_attack(SIDE_ENEMY, &[1], 2));
+    b.units[1].x = 7;
+    assert_eq!(search(&mut b), Some(2));
+}

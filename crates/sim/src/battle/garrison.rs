@@ -646,8 +646,7 @@ impl Battle {
                         q.claim_house = prior_house;
                     }
                     if transfers {
-                        self.assign_side(bi, occ_side);
-                        self.agents[bi].house = guest_house.map(|slot| (slot, occ_side));
+                        self.transfer_owner(bi, occ_side, guest_house.map(|slot| (slot, occ_side)));
                         self.lapse_errands(target);
                     }
                     self.facility_cues.push(FacilityCue::Garrison(GarrisonCue {
@@ -691,8 +690,7 @@ impl Battle {
                 // Full preloads have no prior claim.
                 && !self.passengers().any(|(carrier, _)| carrier == id)
             {
-                self.assign_side(i, SIDE_NEUTRAL);
-                self.agents[i].house = Some((slot, SIDE_NEUTRAL));
+                self.transfer_owner(i, SIDE_NEUTRAL, Some((slot, SIDE_NEUTRAL)));
                 self.set_auto_repair(id, false);
                 self.record_campaign_event(super::CampaignEvent::OwnerChanged { id });
             } else if self.at_or_below_red(i) && self.shelter_cargo_count(id) > 0 {
@@ -1544,12 +1542,14 @@ impl Battle {
             }));
         }
         let prior_owner = self.controlling_house(ti);
-        self.assign_side(ti, new_side);
-        if map_garrison && let Some(slot) = self.diplomacy.civilian_house {
-            self.agents[ti].house = Some((slot, new_side));
+        let owner = if map_garrison && let Some(slot) = self.diplomacy.civilian_house {
+            Some((slot, new_side))
         } else if claim != CLAIM_UNSET {
-            self.agents[ti].house = house;
-        }
+            house
+        } else {
+            self.agents[ti].house
+        };
+        self.transfer_owner(ti, new_side, owner);
         // Last occupant left and house restored — permanent OwnerChanged only.
         if prior_side != new_side || prior_owner != self.controlling_house(ti) {
             self.set_auto_repair(id, false);
