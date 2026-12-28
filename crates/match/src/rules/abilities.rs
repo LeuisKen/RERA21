@@ -267,6 +267,7 @@ pub struct AbilityProfile {
     pub aircraft_slowdown_distance: u32,
     pub flight_attitude: rera21_sim::battle::FlightAttitude,
     pub weapons_factory: bool,
+    pub weeder: bool,
     pub infantry_absorb: bool,
     pub unit_absorb: bool,
     pub extra_power: i32,
@@ -470,6 +471,7 @@ impl Default for AbilityProfile {
             aircraft_slowdown_distance: 500,
             flight_attitude: Default::default(),
             weapons_factory: false,
+            weeder: false,
             infantry_absorb: false,
             unit_absorb: false,
             extra_power: 0,
@@ -917,6 +919,7 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
         )
         .unwrap_or(0),
         weapons_factory: parse_bool(lookup.value(section, "WeaponsFactory").unwrap_or(""), false),
+        weeder: parse_bool(lookup.value(section, "Weeder").unwrap_or(""), false),
         infantry_absorb: parse_bool(lookup.value(section, "InfantryAbsorb").unwrap_or(""), false),
         unit_absorb: parse_bool(lookup.value(section, "UnitAbsorb").unwrap_or(""), false),
         extra_power: parse_i32_floor(lookup.value(section, "ExtraPower").unwrap_or(""))

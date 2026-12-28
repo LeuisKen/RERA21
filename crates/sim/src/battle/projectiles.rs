@@ -41,7 +41,7 @@ pub use tilt::slope_change;
 
 use super::{
     Battle, MOBILITY_FLY, MOBILITY_LAND, Order, SIDE_PLAYER, Shot, ShotContact, ShotEffect,
-    TARGETS_ALL, WeaponRef, kind_stats, mul_millipercent, targets_match,
+    TARGETS_ALL, VeteranRate, WeaponRef, kind_stats, mul_millipercent, targets_match,
 };
 
 /// Prepared once per type, mount and rank, independent of artwork.
@@ -337,6 +337,7 @@ pub(super) struct Projectiles {
     drive_targets: Vec<lead::DriveTarget>,
     bridge_strength: Option<u16>,
     jitter_rearm: bool,
+    campaign_reload: Option<(VeteranRate, VeteranRate)>,
     burst_tails: BTreeMap<u32, BurstTail>,
     flights: Vec<Flight>,
     disks: Vec<disk::Charge>,
@@ -707,7 +708,7 @@ impl Battle {
             if self.burst_still_valid(ui) {
                 continue;
             }
-            let rof = self.agents[ui].burst.rof;
+            let rof = self.house_reload(self.units[ui].id, None, self.agents[ui].burst.rof);
             self.agents[ui].burst = BurstState::default();
             self.agents[ui].cooldown = self.effective_rof_delay(self.units[ui].id, rof);
         }
@@ -1800,9 +1801,34 @@ impl Battle {
         }
     }
 
-    /// A full reload varies the base delay before applying veteran and
-    /// status multipliers. Inter-shot gaps have their own timing.
+    /// Set the player and computer house factors once at campaign start.
+    /// Normal rules incur no extra ownership lookup on the firing path.
+    pub fn set_campaign_reload_rates(&mut self, player: VeteranRate, computer: VeteranRate) {
+        self.projectiles.campaign_reload = (self.campaign
+            && (player != VeteranRate::ONE || computer != VeteranRate::ONE))
+            .then_some((player, computer));
+    }
+
+    fn house_reload(&self, id: u32, rider: Option<usize>, rof: u16) -> u16 {
+        if !self.campaign {
+            return rof;
+        }
+        let Some((player, computer)) = self.projectiles.campaign_reload else {
+            return rof;
+        };
+        let controlled = if let Some(i) = rider {
+            let (_, agent) = self.transport.rider_combat(i);
+            self.player_controls_owner(self.transport.rider_side(i), agent.house)
+        } else {
+            self.player_controls(id)
+        };
+        (if controlled { player } else { computer }).apply_u16(rof)
+    }
+
+    /// A full reload scales the weapon delay before jitter, then applies
+    /// rank and status multipliers. Inter-shot gaps have their own timing.
     pub(super) fn full_rearm(&mut self, id: u32, rider: Option<usize>, rof: u16) -> u16 {
+        let rof = self.house_reload(id, rider, rof);
         let base = if self.projectiles.jitter_rearm {
             rof.saturating_add(self.scenario_rng.range(0..=2) as u16)
         } else {

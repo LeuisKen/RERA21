@@ -171,6 +171,7 @@ struct TeamScriptRef {
     on_trans_only: bool,
     capture_decision: u8,
     aggressive: bool,
+    suicide: bool,
     group: i32,
     priority: i32,
     members_recruitable: bool,
@@ -1155,6 +1156,28 @@ impl Teams {
     ) {
         self.local_changes.clear();
         self.tick_facility_seeks(battle);
+        // Hits are in simulation order. Route them once through the existing
+        // membership index, including when many teams share a script.
+        for j in 0..battle.settled_wounds().len() {
+            let (id, _, _, source, owner, damage) = battle.settled_wounds()[j];
+            let Some(g) = self
+                .unit_group
+                .get(&id)
+                .and_then(|key| self.groups.get(key))
+            else {
+                continue;
+            };
+            if damage > 0
+                && matches!(g.phase, Phase::Moving { issued: true, .. })
+                && self.scripts[g.script]
+                    .actions
+                    .get(g.index)
+                    .is_some_and(|a| a.kind == ACT_MOVE_WAYPOINT)
+                && self.teams.get(&g.team).is_some_and(|t| !t.suicide)
+            {
+                battle.script_answer_fire(g.side, id, source, owner);
+            }
+        }
         self.scratch_ids.clear();
         self.scratch_ids
             .extend(self.groups.iter().filter_map(|(&id, group)| {
@@ -1532,6 +1555,20 @@ impl Teams {
                 }
                 if issued && (waiting || !g.suspended_movers.is_empty()) {
                     return false;
+                }
+                if waypoint && self.teams.get(&g.team).is_some_and(|team| team.aggressive) {
+                    // A contact counts as present for this line. Do not clear
+                    // the route until a successor actually gives an order.
+                    self.scratch_members
+                        .retain(|&id| !battle.script_waypoint_contact(side, id, !issued));
+                    if self.scratch_members.is_empty()
+                        && !in_transit
+                        && g.suspended_movers.is_empty()
+                    {
+                        g.index = index + 1;
+                        g.phase = Phase::Ready;
+                        return false;
+                    }
                 }
                 let members = &self.scratch_members;
                 if !issued {
@@ -3560,6 +3597,7 @@ fn read_team_scripts(
                 on_trans_only: field("OnTransOnly").is_some_and(parse_bool_flag),
                 capture_decision,
                 aggressive: field("Aggressive").is_some_and(parse_bool_flag),
+                suicide: field("Suicide").is_some_and(parse_bool_flag),
                 group,
                 priority,
                 members_recruitable,

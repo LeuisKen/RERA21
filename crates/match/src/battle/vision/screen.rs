@@ -201,6 +201,45 @@ impl ScreenSight {
         }
     }
 
+    /// Each ground cell contributes a small sight footprint independent
+    /// of the configurable radius used by a single waypoint. Publish once
+    /// so an object spanning several cells is discovered only once.
+    pub(in crate::battle) fn reveal_zone(
+        world: &mut VisionState,
+        mut screen: Option<&mut Self>,
+        battle: &mut Battle,
+        x: i32,
+        y: i32,
+    ) {
+        const ZONE_SIGHT: i32 = 2;
+        let mut ground_changed = false;
+        let mut screen_changed = false;
+        battle.visit_ground_zone(x, y, |battle, x, y| {
+            ground_changed |= world.paint_observer(SightSource::observer(x, y, ZONE_SIGHT), None);
+            if let Some(layer) = screen.as_deref_mut() {
+                let level = battle
+                    .terrain_grid()
+                    .and_then(|g| g.get(x, y))
+                    .map_or(0, |c| i32::from(c.z) / 2);
+                let half = level / 2;
+                screen_changed |= Self::paint::<false>(
+                    &mut layer.plane,
+                    layer.by_height,
+                    battle,
+                    SightSource::observer(x - half, y - half, ZONE_SIGHT),
+                    level * LEVEL,
+                    None,
+                );
+            }
+        });
+        if ground_changed {
+            world.bump();
+        }
+        if screen_changed && let Some(layer) = screen {
+            layer.plane.bump();
+        }
+    }
+
     pub(in crate::battle) fn fire(
         battle: &Battle,
         world: &mut VisionState,
@@ -467,11 +506,41 @@ mod tests {
             y: 16,
             radius: 2,
         }];
-        crate::battle::apply_sight_effects(&mut world, Some(&mut layer), &battle, effects);
+        crate::battle::apply_sight_effects(&mut world, Some(&mut layer), &mut battle, effects);
         assert!(world.is_explored(16, 16));
         assert!(layer.plane.is_explored(12, 12));
         assert!(!layer.plane.is_explored(16, 16));
         assert!(!world.is_explored(12, 12));
+    }
+
+    #[test]
+    fn zone_follows_land_and_does_not_jump_a_channel_or_reveal_from_invalid_cells() {
+        use rera21_sim::map::terrain::LandKind;
+        let mut battle = Battle::new(40, 24, vec![], vec![false; 960]);
+        let mut grid = Grid::default();
+        grid.resize(40, 24);
+        for y in 0..24 {
+            for x in 20..26 {
+                grid.get_mut(x, y).unwrap().land = LandKind::Water;
+            }
+        }
+        assert!(battle.bind_terrain(grid));
+        let mut layer = ScreenSight::new(40, 24, true);
+        let mut world = VisionState::new(40, 24);
+        for x in [-1, 40, 21] {
+            ScreenSight::reveal_zone(&mut world, Some(&mut layer), &mut battle, x, 10);
+            assert!(!world.is_explored(4, 10) && !layer.plane.is_explored(21, 10));
+        }
+        ScreenSight::reveal_zone(&mut world, Some(&mut layer), &mut battle, 3, 10);
+        for sight in [&world, &layer.plane] {
+            assert!(sight.is_explored(18, 18));
+            assert!(sight.is_explored(21, 10));
+            assert!(!sight.is_explored(22, 10));
+            assert!(!sight.is_explored(26, 10));
+        }
+        let revision = world.revision();
+        ScreenSight::reveal_zone(&mut world, Some(&mut layer), &mut battle, 17, 11);
+        assert_eq!(world.revision(), revision);
     }
 
     #[test]

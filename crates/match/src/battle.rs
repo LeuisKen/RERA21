@@ -3234,12 +3234,6 @@ impl BattleSession {
             prepared.enable_control_orders();
         }
 
-        let campaign_credits = if req.campaign {
-            campaign_starting_credits(req.scenario.as_ref())
-        } else {
-            None
-        };
-
         let mut factory = if rules.is_some() {
             Factory::new(req.faction)
         } else {
@@ -3293,10 +3287,35 @@ impl BattleSession {
         };
         let country = country.map(str::to_owned);
         factory.set_country(country.as_deref());
+        let environment = environment::Environment::read(req.scenario.as_ref(), req.rules.as_ref());
+        let map_view = req.scenario.as_ref().and_then(MapView::from_scenario);
+        let mut mission = if req.campaign {
+            req.scenario.map(|sections| {
+                let mut mission = Mission::with_rules(
+                    &filter_pack_sections(sections),
+                    req.rules.as_ref(),
+                    difficulty,
+                );
+                prepared.set_campaign_reload_rates(
+                    mission.opening.player_rof,
+                    mission.opening.computer_rof,
+                );
+                mission.bind_campaign_profile(&profile.module);
+                mission.seed_recruitment(&req.map_recruitment);
+                mission.carry_globals(req.mission_globals);
+                mission
+            })
+        } else {
+            None
+        };
+
         let mut start_credits = prepared.credits();
         if let Some(rules_ref) = rules.as_ref() {
             let credits = if req.campaign {
-                campaign_credits.unwrap_or_else(|| prepared.credits())
+                mission
+                    .as_ref()
+                    .and_then(|m| m.opening.credits)
+                    .unwrap_or_else(|| prepared.credits())
             } else {
                 req.starting_credits.unwrap_or(SKIRMISH_ECONOMY_CREDITS)
             };
@@ -3340,24 +3359,6 @@ impl BattleSession {
         };
 
         let mut registered_owners = HashSet::new();
-
-        let environment = environment::Environment::read(req.scenario.as_ref(), req.rules.as_ref());
-        let map_view = req.scenario.as_ref().and_then(MapView::from_scenario);
-        let mut mission = if req.campaign {
-            req.scenario.map(|sections| {
-                let mut mission = Mission::with_rules(
-                    &filter_pack_sections(sections),
-                    req.rules.as_ref(),
-                    difficulty,
-                );
-                mission.bind_campaign_profile(&profile.module);
-                mission.seed_recruitment(&req.map_recruitment);
-                mission.carry_globals(req.mission_globals);
-                mission
-            })
-        } else {
-            None
-        };
 
         let mut next_id = prepared
             .units()
@@ -3504,6 +3505,7 @@ impl BattleSession {
                 mission.houses.passive_slots(mission),
             );
             if let Some(rules) = rules.as_ref() {
+                prepared.set_mission_civilian(mission.houses.civilian_slot(mission, rules));
                 support.bind_house_factions(mission, rules);
                 abilities.bind_campaign_crew(
                     &mut prepared,
@@ -5115,7 +5117,7 @@ impl BattleSession {
             let (Some(vision), Some(screen), Some(battle), Some(mission)) = (
                 &mut self.vision,
                 &mut self.screen_sight,
-                &self.battle,
+                &mut self.battle,
                 &mut self.mission,
             ) else {
                 return;
@@ -7741,10 +7743,14 @@ fn apply_scan(
 fn apply_sight_effects(
     vision: &mut VisionState,
     mut screen: Option<&mut ScreenSight>,
-    battle: &Battle,
+    battle: &mut Battle,
     effects: impl IntoIterator<Item = SightEffect>,
 ) {
     for effect in effects {
+        if let SightEffect::Zone { x, y } = effect {
+            ScreenSight::reveal_zone(vision, screen.as_deref_mut(), battle, x, y);
+            continue;
+        }
         if let Some(layer) = screen.as_deref_mut() {
             match effect {
                 SightEffect::Waypoint { x, y, radius } => {
@@ -8338,8 +8344,8 @@ fn prepare_battle(
             return Err("invalid_layout");
         }
         if unit.side == SIDE_NEUTRAL && unit.kind == 2 {
-            // Neutral buildings must expose a map interaction in their rules.
-            // A bridge repair hut admits an engineer even at full health.
+            // Validate the authored building independently of its current
+            // owner and interaction flags. Mission triggers can transfer it.
             let Some(rules) = rules else {
                 return Err("invalid_units");
             };
@@ -8360,7 +8366,7 @@ fn prepare_battle(
                 && !req
                     .rules
                     .as_ref()
-                    .is_some_and(|sections| crate::rules::civilian_structure(sections, tid))
+                    .is_some_and(|sections| crate::rules::map_structure(sections, tid))
             {
                 return Err("invalid_units");
             }
@@ -8898,6 +8904,8 @@ fn spawn_bound_arrivals(
     let mut remaining = arrivals.into_iter();
     let mut previous_group = 0;
     let mut first_member = None;
+    let mut entry = reinforcement::GroundEntry::Waypoint;
+    let mut lines_left = 0;
     while let Some(first) = remaining.as_slice().first() {
         let group = first.group;
         if group != 0
@@ -8917,10 +8925,20 @@ fn spawn_bound_arrivals(
                 continue;
             }
         }
-        if previous_group != group {
+        // Unscripted deliveries all have group zero. Never carry a leader
+        // from a completed column into the following independent action.
+        if previous_group != group
+            || first.ground_team_lines != 0
+            || (group == 0 && lines_left == 0)
+        {
             first_member = None;
         }
         previous_group = group;
+        if lines_left == 0 {
+            lines_left = first.ground_team_lines;
+            entry = reinforcement::GroundEntry::resolve(live, &remaining.as_slice()[..lines_left]);
+        }
+        lines_left = lines_left.saturating_sub(1);
         let mut arrival = remaining.next().expect("arrival at the front of the slice");
         if let Some(lift) = arrival.airlift.take() {
             if let Some(houses) = houses.as_mut()
@@ -8930,13 +8948,37 @@ fn spawn_bound_arrivals(
             }
             continue;
         }
+        let techno = rules.get(&arrival.type_id);
+        let mobility = techno.map(techno_spawn_mobility).unwrap_or(0);
+        let trainee = rera21_sim::battle::Trainee {
+            mobility,
+            speed: techno.and_then(|t| t.speed_class),
+        };
+        let door = entry.foot_exit(live.battle, trainee, (arrival.x, arrival.y));
         for _ in 0..arrival.count {
             if !advance_next_id(live.battle, live.meta, live.next_id) {
                 return;
             }
             let id = *live.next_id;
-            let techno = rules.get(&arrival.type_id);
-            let mobility = techno.map(techno_spawn_mobility).unwrap_or(0);
+            let through = match entry {
+                reinforcement::GroundEntry::Workshop(id, offset) => live
+                    .battle
+                    .reinforcement_lane(id, offset)
+                    .map(|way| (id, way)),
+                _ => door,
+            };
+            if through.is_none()
+                && !matches!(
+                    entry,
+                    reinforcement::GroundEntry::Waypoint | reinforcement::GroundEntry::Infantry
+                )
+            {
+                // The task force is created before delivery. Refused members
+                // consume their report choices but never join the live team.
+                live.battle.allocate_unit_report();
+                *live.next_id += 1;
+                continue;
+            }
             let (kind, hp, meta, bind) = match techno {
                 Some(techno) if techno.strength > 0 => {
                     let meta = UnitMeta {
@@ -8965,7 +9007,20 @@ fn spawn_bound_arrivals(
                 hp,
                 kind,
             };
-            let placed = if let Some(first_member) = first_member {
+            let placed = if let Some((producer, way)) = through {
+                let layer = if bind.is_some_and(|t| t.jumpjet.is_some()) {
+                    rera21_sim::battle::MOBILITY_LAND
+                } else {
+                    mobility
+                };
+                live.battle
+                    .spawn_reinforcement_infantry(unit, layer, producer, way)
+            } else if matches!(entry, reinforcement::GroundEntry::Infantry)
+                && let Some(first_member) = first_member
+            {
+                live.battle
+                    .reinforce_infantry_member(unit, mobility, first_member)
+            } else if let Some(first_member) = first_member {
                 live.battle.reinforce_team_member(
                     unit,
                     mobility,
@@ -8979,9 +9034,6 @@ fn spawn_bound_arrivals(
                 // No free cell for this arrival; try later arrivals.
                 break;
             }
-            if group != 0 {
-                first_member.get_or_insert(id);
-            }
             if let Some(percent) = arrival.veteran_percent {
                 live.battle.place_veterancy(id, percent);
             }
@@ -8990,6 +9042,18 @@ fn spawn_bound_arrivals(
             if let Some(techno) = bind {
                 let _ = configure_techno(live.battle, id, techno);
                 live.battle.orient_rolling_arrival(id, arrival.heading);
+            }
+            if matches!(entry, reinforcement::GroundEntry::Infantry) {
+                live.battle.begin_column_walk(id);
+            }
+            if group != 0 || matches!(entry, reinforcement::GroundEntry::Infantry) {
+                first_member.get_or_insert(id);
+            }
+            if let Some((producer, way)) = through {
+                live.battle.face_recruit(id, producer, way);
+                if !matches!(entry, reinforcement::GroundEntry::Workshop(..)) {
+                    live.battle.send_recruit(id, producer, Some(way.outside));
+                }
             }
             if let Some(houses) = houses.as_mut() {
                 houses.assign(live.battle, id, &arrival.owner);
@@ -9340,15 +9404,6 @@ fn filter_pack_sections(sections: MissionSections) -> MissionSections {
         .collect()
 }
 
-/// Campaign start credits: `Basic.Player` house section `Credits` × 100.
-fn campaign_starting_credits(scenario: Option<&MissionSections>) -> Option<u32> {
-    let sections = scenario?;
-    let player = section_entry(sections, "Basic", "Player")?;
-    let credits = section_entry(sections, player.trim(), "Credits")?;
-    let value = credits.trim().parse::<u32>().ok()?;
-    Some(value.saturating_mul(100))
-}
-
 /// `Basic.Player` house name from campaign map sections.
 fn campaign_player_house(scenario: Option<&MissionSections>) -> Option<String> {
     let sections = scenario?;
@@ -9395,6 +9450,7 @@ fn observe_mission_world(
     });
     if let Some(rules) = rules {
         mission.observe_rallies(battle, |id| techno_for(unit_meta, rules, id));
+        mission.houses.supply.observe(battle, rules, unit_meta);
         mission.observe_grid(battle, |id| techno_for(unit_meta, rules, id));
     }
     mission.observe_losses(battle, |id| unit_meta.get(&id)?.type_id.as_deref());

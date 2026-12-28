@@ -93,9 +93,9 @@ pub(crate) struct SkirmishMember {
     pub(crate) index: Option<u16>,
 }
 
-/// Map structures may have no ownership or entry interaction. Their
-/// selection flag controls the UI, independently of receiving damage.
-pub fn civilian_structure(rules: &crate::mission::Sections, name: &str) -> bool {
+/// Authored buildings exist even if they cannot be selected, damaged,
+/// occupied or captured. Walls and invisible markers use separate layers.
+pub fn map_structure(rules: &crate::mission::Sections, name: &str) -> bool {
     let Some(entries) = rules.get(name).or_else(|| {
         rules
             .iter()
@@ -112,13 +112,8 @@ pub fn civilian_structure(rules: &crate::mission::Sections, name: &str) -> bool 
             .map_or("", |(_, v)| v.trim())
     };
     let yes = |key| parse_bool(field(key), false);
-    (yes("Insignificant")
-        || yes("Nominal")
-        || parse_bool(field("WaterBound"), yes("Naval"))
-        || parse_i32_floor(field("TechLevel")).is_some_and(|n| n < 0))
-        && parse_i32_floor(field("Strength")).is_some_and(|hp| hp > 0)
+    parse_i32_floor(field("Strength")).is_some_and(|hp| hp > 0)
         && !yes("Wall")
-        && !yes("Immune")
         && !yes("InvisibleInGame")
 }
 

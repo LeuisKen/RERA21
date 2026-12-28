@@ -55,6 +55,7 @@ pub(super) struct Diplomacy {
     player_house: Option<u32>,
     ally_reveal: bool,
     passive_houses: Vec<bool>,
+    pub(super) civilian_house: Option<u32>,
     /// Additional campaign controllers are named house slots, never sides.
     controlled_houses: Vec<u32>,
     /// Per-side anger / preferred enemy (`NO_ANGER` = none). MakeEnemy sets; MakeAlly clears.
@@ -85,6 +86,7 @@ impl Default for Diplomacy {
             player_house: None,
             ally_reveal: false,
             passive_houses: Vec::new(),
+            civilian_house: None,
             controlled_houses: Vec::new(),
             anger: [NO_ANGER; SKIRMISH_SIDE_SLOTS],
             preferred_target: [0; SKIRMISH_SIDE_SLOTS],
@@ -290,7 +292,13 @@ impl Battle {
     ) {
         self.diplomacy.player_house = player;
         self.diplomacy.passive_houses.clear();
+        self.diplomacy.civilian_house = None;
         self.diplomacy.house_links = links.into_iter().collect();
+    }
+
+    /// House responsible for empty civilian shelters, in scenario order.
+    pub fn set_mission_civilian(&mut self, slot: Option<u32>) {
+        self.diplomacy.civilian_house = slot;
     }
 
     /// The map owner granting sight need not be a house the viewer controls.
@@ -372,18 +380,21 @@ impl Battle {
         if unit.hp <= 0 {
             return false;
         }
-        if unit.side == SIDE_PLAYER {
-            return true;
-        }
-        self.campaign
-            && self.controlling_house(index).is_some_and(|slot| {
-                self.diplomacy.player_house == Some(slot)
-                    || self
-                        .diplomacy
-                        .controlled_houses
-                        .binary_search(&slot)
-                        .is_ok()
-            })
+        self.player_controls_owner(unit.side, self.agents[index].house)
+    }
+
+    /// Cargo keeps its owner's command rights while outside the live roster.
+    pub(super) fn player_controls_owner(&self, side: u8, owner: Option<(u32, u8)>) -> bool {
+        side == SIDE_PLAYER
+            || self.campaign
+                && self.owner_slot(side, owner).is_some_and(|slot| {
+                    self.diplomacy.player_house == Some(slot)
+                        || self
+                            .diplomacy
+                            .controlled_houses
+                            .binary_search(&slot)
+                            .is_ok()
+                })
     }
 
     /// Named houses may share a tactical side. Resolve ownership at target

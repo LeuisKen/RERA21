@@ -27,11 +27,23 @@ pub(crate) struct BasePlan {
     pub side: u8,
     pub iq: u8,
     pub enabled: bool,
+    /// Explicit activation can request the first site before the next house visit.
+    pub start_requested: bool,
     pub nodes: Vec<BaseNode>,
     pub job: Option<(usize, u32, CampaignCharge)>,
     pub retry: u32,
-    /// Independent starting ledger: house `Credits` × 100 (default 0).
+    /// Starting ledger including any player-controlled campaign money adjustment.
     pub credits: u32,
+}
+
+impl BasePlan {
+    pub(super) fn request_start(&mut self, side: u8) {
+        if !self.enabled {
+            self.start_requested = true;
+            self.enabled = true;
+        }
+        self.side = side;
+    }
 }
 
 /// In-flight TaskForce fill for a production-latched house.
@@ -52,7 +64,7 @@ pub(crate) struct UnitProdJob {
 /// Houses with valid NodeCount rows get BaseNode rebuild lists. Houses without
 /// NodeCount (or with zero/unusable nodes) still receive a ledger-only plan so
 /// ProductionBegins / recruit fills can pay and exit from house `Credits`.
-pub(super) fn read_plans(index: &SectionIndex<'_>) -> Vec<BasePlan> {
+pub(super) fn read_plans(index: &SectionIndex<'_>, credit_delta: i32) -> Vec<BasePlan> {
     let Some(list) = index.get("Houses") else {
         return Vec::new();
     };
@@ -75,7 +87,7 @@ pub(super) fn read_plans(index: &SectionIndex<'_>) -> Vec<BasePlan> {
         };
         // Missing / zero NodeCount → empty nodes (ledger only); never skip the house.
         let nodes = read_nodes(entries).unwrap_or_default();
-        let credits = read_credits(entries);
+        let credits = read_credits(entries, credit_delta);
         let side = plan_side(&key, &player_keys, &ally_keys);
         out.push(BasePlan {
             owner: key,
@@ -85,6 +97,7 @@ pub(super) fn read_plans(index: &SectionIndex<'_>) -> Vec<BasePlan> {
                 .unwrap_or(0)
                 .clamp(0, i64::from(u8::MAX)) as u8,
             enabled: false,
+            start_requested: false,
             nodes,
             job: None,
             retry: 0,
@@ -177,11 +190,17 @@ fn read_nodes(entries: &[(String, String)]) -> Option<Vec<BaseNode>> {
     }
 }
 
-fn read_credits(entries: &[(String, String)]) -> u32 {
+/// The map expresses Credits in hundreds, but the difficulty delta is in cash.
+pub(super) fn read_credits(entries: &[(String, String)], credit_delta: i32) -> u32 {
     let raw = entry(entries, "Credits")
         .and_then(parse_credits)
         .unwrap_or(0);
-    raw.saturating_mul(100)
+    let balance = raw.saturating_mul(100);
+    if credit_delta != 0 && entry(entries, "PlayerControl").is_some_and(super::parse_bool_flag) {
+        balance.saturating_add_signed(credit_delta)
+    } else {
+        balance
+    }
 }
 
 fn parse_node_count(raw: &str) -> Option<usize> {

@@ -460,3 +460,180 @@ fn a_copy_draws_a_post_but_only_steps_outside() {
     b.post_recruit(20, 1, None, false);
     assert_eq!(b.scenario_rng, untouched);
 }
+
+#[test]
+fn reinforcement_source_checks_the_whole_foundation_and_the_last_neighbour() {
+    let mut b = yard(vec![u(3, SIDE_ENEMY, KIND_BASE, 9, 5)], &[]);
+    assert!(b.reserve_structure(3, 1, 1));
+    assert_eq!(b.reinforcement_source((7, 6)), Some(1));
+    assert_eq!(b.reinforcement_source((8, 7)), Some(1));
+    assert_eq!(b.reinforcement_source((8, 5)), Some(1));
+    assert_eq!(b.reinforcement_source((10, 6)), Some(3));
+    assert_eq!(b.reinforcement_source((3, 5)), None);
+    assert_eq!(b.reinforcement_source((0, 0)), None);
+}
+
+#[test]
+fn reinforcement_source_and_member_use_different_exit_tests() {
+    let ring: Vec<_> = exit_ring(3, 2).map(|(dx, dy)| (5 + dx, 5 + dy)).collect();
+    let wp = (4, 5);
+    assert_eq!(yard(vec![], &ring).reinforcement_source(wp), None);
+    let mut b = yard(vec![], &[]);
+    assert!(b.set_playable(vec![false; 14 * 14]));
+    assert_eq!(b.reinforcement_source(wp), Some(1));
+    assert_eq!(b.reinforcement_exit(1, FRONT, FOOT, wp), None);
+    let mut playable = vec![false; 14 * 14];
+    playable[5 * 14 + 4] = true;
+    assert!(b.reopen_playable(playable));
+    let way = b.reinforcement_exit(1, FRONT, FOOT, wp).unwrap();
+    assert_eq!((way.doorway, way.outside), ((5, 5), wp));
+    assert!(b.reopen_playable(vec![true; 14 * 14]));
+    assert_eq!(
+        b.reinforcement_exit(1, FRONT, FOOT, wp).unwrap().outside,
+        (6, 7)
+    );
+}
+
+#[test]
+fn reinforcement_squad_shares_a_doorway_without_erasing_the_building() {
+    let mut b = yard(vec![], &[]);
+    let way = b.reinforcement_exit(1, FRONT, FOOT, (4, 5)).unwrap();
+    for id in 3..11 {
+        let member = u(id, SIDE_PLAYER, KIND_INFANTRY, 4, 5);
+        assert!(b.spawn_reinforcement_infantry(member, MOBILITY_LAND, 1, way));
+        assert_eq!(cell(&b, id), way.doorway);
+        assert!(b.configure(id, RIFLE));
+        assert!(b.configure_locomotor(id, LocomotorKind::Foot));
+        assert!(b.configure_motion(id, 100));
+        b.send_recruit(id, 1, Some(way.outside));
+    }
+    assert_eq!(b.reinforcement_source(way.doorway), Some(1));
+    for _ in 0..120 {
+        b.tick();
+    }
+    assert!(b.structure_on_cell(way.doorway.0, way.doorway.1));
+    assert_eq!(b.reinforcement_source(way.doorway), Some(1));
+    assert!((3..11).all(|id| !b.recruit_inside(id)));
+}
+
+#[test]
+fn reinforcement_source_includes_the_passable_apron_and_an_occupied_dock() {
+    let mut b = yard(vec![], &[]);
+    assert!(b.set_refinery_access(1, true));
+    assert!(b.spawn_cell_open(7, 6, MOBILITY_LAND));
+    assert_eq!(b.reinforcement_source((8, 7)), Some(1));
+    assert!(b.reinforce_exact(u(3, SIDE_PLAYER, KIND_TANK, 7, 6), MOBILITY_LAND));
+    assert_eq!(b.reinforcement_source((8, 7)), Some(1));
+    assert_eq!(b.reinforcement_source((9, 7)), None);
+}
+
+#[test]
+fn reinforcement_foot_column_follows_the_first_valid_waypoint() {
+    let mut b = yard(vec![], &[(11, 9)]);
+    let member = |id| u(id, SIDE_PLAYER, KIND_INFANTRY, 11, 9);
+    assert!(b.reinforce_as(member(3), MOBILITY_LAND));
+    let start = cell(&b, 3);
+    assert_ne!(start, (11, 9));
+    for id in 4..13 {
+        assert!(b.reinforce_infantry_member(member(id), MOBILITY_LAND, 3));
+        assert_eq!(cell(&b, id), start);
+    }
+    assert!(!b.spawn_cell_open(start.0, start.1, MOBILITY_LAND));
+    assert!(b.reinforce_as(member(13), MOBILITY_LAND));
+    assert_ne!(cell(&b, 13), start);
+}
+
+#[test]
+fn reinforcement_lane_uses_the_workshop_start_and_honours_an_active_delivery() {
+    let mut b = yard(vec![], &[]);
+    let way = b.reinforcement_lane(1, Some((0, 1))).unwrap();
+    assert_eq!(way.doorway, (5, 6));
+    assert_eq!(b.reinforcement_lane(1, None).unwrap().doorway, (6, 6));
+    assert_eq!(b.reinforcement_lane(1, Some((3, 1))), None);
+    assert!(b.spawn_factory_vehicle(
+        u(3, SIDE_PLAYER, KIND_TANK, 6, 6),
+        MOBILITY_LAND,
+        1,
+        8,
+        0,
+        None,
+    ));
+    assert_eq!(b.reinforcement_lane(1, Some((0, 1))), None);
+}
+
+#[test]
+fn reinforcement_perimeter_retains_the_foundation_order_without_duplicate_corners() {
+    for (w, h) in [(1, 3), (2, 5), (3, 5), (5, 3), (4, 4), (4, 3), (3, 4)] {
+        let mut ring: Vec<_> = exit_ring(w, h).collect();
+        if (w, h) == (4, 4) {
+            assert_eq!(&ring[..3], &[(-1, -1), (0, -1), (1, -1)]);
+            assert_eq!(ring[6], (-1, 4));
+        } else if w == 4 || h == 4 {
+            assert_eq!(ring[0], (0, h));
+        } else {
+            assert_eq!(ring[0], (-1, -1));
+            assert_eq!(ring[w as usize + 2], (-1, 0));
+        }
+        ring.sort_unstable();
+        ring.dedup();
+        assert_eq!(ring.len(), (2 * (w + h) + 4) as usize);
+    }
+}
+
+#[test]
+fn reinforcement_workshop_contact_observes_the_producers_current_mission() {
+    for (side, started, admits_next) in [
+        (SIDE_PLAYER, false, true),
+        (SIDE_ENEMY, false, false),
+        (SIDE_ENEMY, true, true),
+    ] {
+        let mut b = yard(vec![], &[]);
+        b.units[0].side = side;
+        b.units[1].side = if side == SIDE_PLAYER {
+            SIDE_ENEMY
+        } else {
+            SIDE_PLAYER
+        };
+        if started {
+            b.tick();
+        }
+        let way = b.reinforcement_lane(1, None).unwrap();
+        assert!(b.spawn_reinforcement_infantry(
+            u(3, side, KIND_INFANTRY, 4, 5),
+            MOBILITY_LAND,
+            1,
+            way,
+        ));
+        assert_eq!(b.reinforcement_lane(1, None).is_some(), admits_next);
+    }
+}
+
+#[test]
+fn column_spots_are_reserved_before_the_first_displacement() {
+    let mut b = yard(vec![], &[]);
+    let member = |id| u(id, SIDE_PLAYER, KIND_INFANTRY, 11, 9);
+    assert!(b.reinforce_as(member(3), MOBILITY_LAND));
+    assert!(b.reinforce_infantry_member(member(4), MOBILITY_LAND, 3));
+    assert!(b.configure(4, RIFLE));
+    assert!(b.configure_locomotor(4, LocomotorKind::Foot));
+    assert!(b.configure_motion(4, 100));
+    let i = b.index_of(4).unwrap();
+    let prior = b.unit_sub_cell(4).unwrap();
+    assert_ne!(b.unit_sub_cell(3), Some(prior));
+    assert_ne!(b.walk_samples(i)[0], (0, 0));
+    b.begin_column_walk(4);
+    assert_eq!(b.unit_sub_cell(4), Some(prior));
+    assert_eq!(b.walk_samples(i), [(0, 0); 2]);
+    let leg = b.walking_leg(i, (12, 9), false, false).unwrap();
+    b.infantry_release_at(4, 11, 9);
+    b.units[i].x = 12;
+    assert_eq!(
+        b.infantry_claim_at(4, 12, 9, Some(leg.spot)),
+        Some(leg.spot)
+    );
+    b.agents[i].move_cooldown = b.commit_walk(i, leg, false, true);
+    // Offsets are relative to the newly reserved cell.
+    let [start, next] = b.walk_samples(i);
+    assert_eq!(start, (-256, 0));
+    assert!(next.0 > start.0);
+}

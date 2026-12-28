@@ -496,6 +496,71 @@ fn delayed_contact_keeps_original_profile_and_pre_armor_payload() {
 }
 
 #[test]
+fn campaign_reload_scales_full_delay_before_jitter_and_tracks_ownership() {
+    let mut b = Battle::new(
+        4,
+        1,
+        vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+            u(2, SIDE_ENEMY, KIND_TANK, 2, 0),
+            u(3, SIDE_ALLY, KIND_TANK, 3, 0),
+        ],
+        open_map(4, 1),
+    );
+    b.set_campaign(true);
+    b.seed_scenario(7);
+    b.configure_mission_houses(Some(0), [(0, 2)]);
+    b.set_mission_controlled_houses([3]);
+    b.assign_mission_house(3, 2);
+    b.set_campaign_reload_rates(
+        VeteranRate::from_parts(VeteranRate::SCALE * 4 / 5),
+        VeteranRate::from_parts(VeteranRate::SCALE * 6 / 5),
+    );
+    let mut expected = b.scenario_rng.clone();
+    let burst = instant_burst(2, [5, 0, 0, 0, 0, 0, 0], [0; 16]);
+    b.apply_burst_after_fire(0, 2, &burst, 61);
+    assert_eq!(b.agents[0].cooldown, 5);
+    assert_eq!(b.scenario_rng, expected);
+    b.apply_burst_after_fire(0, 2, &burst, 61);
+    assert_eq!(b.agents[0].cooldown, 48 + expected.range(0..=2) as u16);
+    for id in [2, 3] {
+        assert_eq!(
+            b.full_rearm(id, None, 61),
+            73 + expected.range(0..=2) as u16
+        );
+    }
+    b.assign_mission_house(3, 3);
+    assert_eq!(b.full_rearm(3, None, 61), 48 + expected.range(0..=2) as u16);
+    b.set_campaign(false);
+    assert_eq!(b.full_rearm(1, None, 61), 61 + expected.range(0..=2) as u16);
+    assert_eq!(b.scenario_rng, expected);
+}
+
+#[test]
+fn campaign_reload_uses_the_passenger_house_not_its_carrier() {
+    let mut b = Battle::new(
+        4,
+        1,
+        vec![
+            u(1, SIDE_ENEMY, KIND_TANK, 0, 0),
+            u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 0),
+            u(3, SIDE_PLAYER, KIND_TANK, 3, 0),
+        ],
+        open_map(4, 1),
+    );
+    b.set_campaign(true);
+    b.set_mission_controlled_houses([4]);
+    b.assign_mission_house(2, 4);
+    b.set_campaign_reload_rates(
+        VeteranRate::from_parts(VeteranRate::SCALE / 2),
+        VeteranRate::ONE,
+    );
+    assert!(b.scenario_board_one(SIDE_ENEMY, 2, 1, 1, 1, 1));
+    assert_eq!(b.full_rearm(1, Some(0), 60), 30);
+    assert_eq!(b.full_rearm(1, None, 60), 60);
+}
+
+#[test]
 fn berserk_halves_burst_gaps_and_the_full_reload_including_jitter() {
     let mut b = Battle::new(
         4,

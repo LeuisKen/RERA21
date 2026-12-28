@@ -99,7 +99,7 @@ fn campaign_resources(
             || u.kind != KIND_BASE
             || u.hp <= 0
             || slot.is_some_and(|i| battle.mission_house(u.id) != Some(i))
-            || battle.buildup(u.id).is_some()
+            || !battle.is_building_turned_on(u.id)
         {
             continue;
         }

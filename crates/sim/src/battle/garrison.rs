@@ -483,14 +483,13 @@ impl Battle {
 
     /// Script-issued approaches can belong to a non-player house. Infantry of
     /// the computer walks up to a full building and turns away at the door.
-    /// TODO(compat): exact house identity is checked only at script issue.
     pub(super) fn pending_shelter(&self, ui: usize, target: u32) -> Option<usize> {
         let ti = self.index_of(target)?;
         let side = self.units[ui].side;
         let capacity = u32::from(self.agents[ti].quarters.as_ref()?.capacity);
         (self.script_occupant_ok(ui)
             && self.shelter_structure_ok(ti)
-            && self.shelter_side_permits(ti, side)
+            && self.shelter_owner_permits(ti, ui)
             && self.shelter_accepts_side(target, side)
             && (self.computer_controlled(ui) || self.shelter_cargo_count(target) < capacity))
             .then_some(ti)
@@ -631,7 +630,7 @@ impl Battle {
             let prior_side = self.units[ti].side;
             // Houses can place units and buildings on different sides. Moving
             // into a building of one's own house transfers nothing.
-            let transfers = prior_side != occ_side && !self.same_owner(ui, ti);
+            let transfers = !self.same_owner(ui, ti);
             // Real garrison embark (not Full preload) — Enter once per occupant.
             let arriving = self.units[ui];
             let guest_house = self.controlling_house(ui);
@@ -678,18 +677,25 @@ impl Battle {
             if !self.is_shelter_unit(i) {
                 continue;
             }
-            if !self.agents[i]
-                .quarters
-                .as_ref()
-                .is_some_and(|q| q.map_garrison)
-            {
+            let Some(q) = self.agents[i].quarters.as_ref().filter(|q| q.map_garrison) else {
                 continue;
-            }
-            if self.units[i].hp <= 0 || !self.at_or_below_red(i) {
-                continue;
-            }
+            };
             let id = self.units[i].id;
-            if self.shelter_cargo_count(id) > 0 {
+            // An empty city site can start under a military house or be
+            // reassigned by a trigger. Reconcile it before the next team
+            // search, without replacing the identity of an occupied site.
+            if let Some(slot) = self.diplomacy.civilian_house
+                && q.claim_side == CLAIM_UNSET
+                && self.controlling_house(i) != Some(slot)
+                && !self.is_controlled(id)
+                // Full preloads have no prior claim.
+                && !self.passengers().any(|(carrier, _)| carrier == id)
+            {
+                self.assign_side(i, SIDE_NEUTRAL);
+                self.agents[i].house = Some((slot, SIDE_NEUTRAL));
+                self.set_auto_repair(id, false);
+                self.record_campaign_event(super::CampaignEvent::OwnerChanged { id });
+            } else if self.at_or_below_red(i) && self.shelter_cargo_count(id) > 0 {
                 self.order_ids.push(id);
             }
         }
@@ -981,7 +987,7 @@ impl Battle {
     pub(super) fn shelter_open(&self, ti: usize) -> bool {
         let target = self.units[ti].id;
         self.shelter_structure_ok(ti)
-            && self.shelter_side_permits(ti, SIDE_PLAYER)
+            && self.player_shelter_owner(ti)
             && self.shelter_accepts_side(target, SIDE_PLAYER)
             && self.agents[ti]
                 .quarters
@@ -1004,7 +1010,7 @@ impl Battle {
             return None;
         }
         // Player path: only neutral / player shelters (same as prior side gate).
-        if !self.shelter_side_permits(ti, SIDE_PLAYER) {
+        if !self.player_shelter_owner(ti) {
             return None;
         }
         let capacity = match self.agents[ti].quarters.as_ref() {
@@ -1032,7 +1038,7 @@ impl Battle {
         for &id in &batch {
             let ui = self.index_of(id)?;
             // Player authorization — not relaxed for script paths.
-            if !self.garrison_occupant_ok(ui) {
+            if !self.garrison_occupant_ok(ui) || !self.shelter_owner_permits(ti, ui) {
                 return None;
             }
             let occ_side = self.units[ui].side;
@@ -1043,7 +1049,7 @@ impl Battle {
         Some(batch)
     }
 
-    /// Single-unit script admission (any combatant side). No House map here.
+    /// Single-unit script admission for any combatant house.
     pub(super) fn script_garrison_admission(&self, id: u32, target: u32) -> Option<u32> {
         let free = self.script_seats_free(id, target)?;
         (self.shelter_reserved_excluding(target, &[id]) < free).then_some(id)
@@ -1053,11 +1059,7 @@ impl Battle {
     /// or one of its own house, while a seat is free. Who comes too late finds
     /// out at the door.
     pub fn script_shelter_open(&self, id: u32, target: u32) -> bool {
-        let (Some(ui), Some(ti)) = (self.index_of(id), self.index_of(target)) else {
-            return false;
-        };
-        (self.same_owner(ui, ti) || self.passive_owner(ti))
-            && self.script_seats_free(id, target).is_some()
+        self.script_seats_free(id, target).is_some()
     }
 
     /// Send a member of a team inside. One that is already on its way walks on.
@@ -1086,7 +1088,7 @@ impl Battle {
             return None;
         }
         let occ_side = self.units[ui].side;
-        if !self.shelter_side_permits(ti, occ_side) {
+        if !self.shelter_owner_permits(ti, ui) {
             return None;
         }
         if !self.shelter_accepts_side(target, occ_side) {
@@ -1211,10 +1213,14 @@ impl Battle {
         }
     }
 
-    /// Neutral / multiplay-passive or same side as the occupant (House refined by scripts).
-    fn shelter_side_permits(&self, ti: usize, occ_side: u8) -> bool {
-        let side = self.units[ti].side;
-        side == SIDE_NEUTRAL || side == occ_side
+    /// The owner can change while a team approaches. Check the live house
+    /// on each admission, including the final stride into the building.
+    fn shelter_owner_permits(&self, ti: usize, ui: usize) -> bool {
+        self.same_owner(ui, ti) || self.passive_owner(ti)
+    }
+
+    fn player_shelter_owner(&self, ti: usize) -> bool {
+        self.units[ti].side == SIDE_PLAYER || self.passive_owner(ti)
     }
 
     /// First living passenger side for `carrier`, if any.
@@ -1537,12 +1543,15 @@ impl Battle {
                 y: self.units[ti].y,
             }));
         }
+        let prior_owner = self.controlling_house(ti);
         self.assign_side(ti, new_side);
-        if claim != CLAIM_UNSET {
+        if map_garrison && let Some(slot) = self.diplomacy.civilian_house {
+            self.agents[ti].house = Some((slot, new_side));
+        } else if claim != CLAIM_UNSET {
             self.agents[ti].house = house;
         }
         // Last occupant left and house restored — permanent OwnerChanged only.
-        if prior_side != new_side {
+        if prior_side != new_side || prior_owner != self.controlling_house(ti) {
             self.set_auto_repair(id, false);
             self.record_campaign_event(super::CampaignEvent::OwnerChanged { id });
         }

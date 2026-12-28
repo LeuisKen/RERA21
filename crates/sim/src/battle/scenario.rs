@@ -260,6 +260,75 @@ impl Battle {
         }
     }
 
+    /// A team reads the contact already acquired by the weapon. Checking a
+    /// waypoint must not run a second search or consume another random draw.
+    /// A new destination cancels the old route, even when this member is
+    /// exempt from the new move because it has a target.
+    pub fn script_waypoint_contact(&mut self, side: u8, id: u32, dispatch: bool) -> bool {
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        if !self.campaign
+            || self.winner.is_some()
+            || self.units[i].side != side
+            || self.units[i].hp <= 0
+            || self.grip_blocks_action(i)
+            || self.is_carried(id)
+            || self.agents[i].sleeping
+        {
+            return false;
+        }
+        let (Order::Guard { target } | Order::Attack { target }) = self.weapon_order(i) else {
+            return false;
+        };
+        let Some(ti) = self.index_of(target) else {
+            return false;
+        };
+        if self.units[ti].hp <= 0
+            || !self.hostile_contact(i, ti)
+            || !self.tracked_target_visible(i, ti)
+            || !self.can_engage_target(i, ti)
+        {
+            return false;
+        }
+        if dispatch && matches!(self.agents[i].order, Order::Move { .. }) {
+            self.script_stop(side, &[id]);
+            self.agents[i].order = Order::Guard { target };
+        }
+        true
+    }
+
+    /// Only the wounded mover interrupts its own scripted route. Use the
+    /// normal response checks, including concealment and NoRetaliation.
+    pub fn script_answer_fire(&mut self, side: u8, id: u32, source: u32, owner: u8) -> bool {
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        let a = &self.agents[i];
+        let Order::Move { x, y } = a.order else {
+            return false;
+        };
+        if !self.campaign
+            || self.winner.is_some()
+            || self.units[i].side != side
+            || a.worker
+            || a.outside_source != super::MoveSource::Script
+            || a.maneuver != Maneuver::None
+            || self.air_target(i)
+            || self.grip_blocks_action(i)
+            || !self.has_weapon(i)
+            || self
+                .retaliation_source(i, source, owner)
+                .is_none_or(|si| !self.can_engage_target(i, si))
+        {
+            return false;
+        }
+        self.stop_ground_track(i);
+        self.begin_counterattack(i, source);
+        self.agents[i].maneuver = Maneuver::WaypointReply { x, y };
+        true
+    }
+
     /// A temporary loss of control can clear a move without reaching its goal.
     pub fn script_move_suspended(&self, id: u32) -> bool {
         self.index_of(id)
@@ -623,25 +692,11 @@ impl Battle {
                 b.side == u.side
             }
             FACILITY_TANK_BUNKER => {
-                if !bunker {
-                    return false;
-                }
-                if u.kind != KIND_TANK {
-                    return false;
-                }
-                if b.side != u.side {
-                    return false;
-                }
-                let cap = self.agents[bi].lift[0];
-                let limit = self.agents[bi].lift[1];
-                let size = self.agents[ui].lift[2].max(1);
-                if cap == 0 {
-                    return false;
-                }
-                if size > limit && limit > 0 {
-                    return false;
-                }
-                self.script_transport_vacancies(building) > 0
+                let berth = super::BuildingUse::TankBunker;
+                bunker
+                    && b.side == u.side
+                    && self.facility_structure_ok(bi, berth)
+                    && self.team_facility_accepts(ui, bi, berth)
             }
             FACILITY_BIO_REACTOR => {
                 if b.side != u.side {
@@ -649,8 +704,13 @@ impl Battle {
                 }
                 let absorb_ok = (u.kind == KIND_INFANTRY && infantry_absorb)
                     || (u.kind == KIND_TANK && unit_absorb);
-                if !absorb_ok {
+                if !absorb_ok || !self.same_owner(ui, bi) {
                     return false;
+                }
+                if self.is_walking_infantry(ui) {
+                    let use_kind = super::BuildingUse::BioReactor;
+                    return self.facility_structure_ok(bi, use_kind)
+                        && self.team_facility_accepts(ui, bi, use_kind);
                 }
                 let cap = self.agents[bi].lift[0];
                 if cap == 0 {
@@ -687,7 +747,8 @@ impl Battle {
     ///
     /// - Grinder: approach footprint edge; caller polls [`Self::script_facility_adjacent`]
     ///   then [`Self::script_grind_consume`].
-    /// - TankBunker / BioReactor: board into a KIND_BASE lift carrier.
+    /// - TankBunker: reserve the pad, drive in and raise the walls.
+    /// - BioReactor: walkers reserve a seat until they reach the foundation.
     /// - BattleBunker: [`Self::script_garrison`].
     pub fn script_facility_enter(
         &mut self,
@@ -717,9 +778,21 @@ impl Battle {
                 self.script_enter(side, unit, building, super::BuildingUse::Grinder)
             }
             FACILITY_GRINDER => self.script_facility_approach(side, unit, building),
-            FACILITY_TANK_BUNKER | FACILITY_BIO_REACTOR => {
-                self.script_facility_board(side, unit, building)
-            }
+            FACILITY_TANK_BUNKER => self.commit_enter_batch(
+                &[unit],
+                building,
+                super::BuildingUse::TankBunker,
+                side,
+                false,
+            ),
+            FACILITY_BIO_REACTOR if self.is_walking_infantry(ui) => self.commit_enter_batch(
+                &[unit],
+                building,
+                super::BuildingUse::BioReactor,
+                side,
+                false,
+            ),
+            FACILITY_BIO_REACTOR => self.script_facility_board(side, unit, building),
             FACILITY_BATTLE_BUNKER => self.script_garrison(unit, building),
             _ => false,
         }

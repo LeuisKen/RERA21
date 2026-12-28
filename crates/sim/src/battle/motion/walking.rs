@@ -20,6 +20,7 @@ pub(in crate::battle) struct Walk {
     pace: u16,
     facing: u8,
     continues: bool,
+    centered: bool,
     /// Start of the current action, independent of the active cell reservation.
     since: u32,
 }
@@ -86,8 +87,29 @@ impl Battle {
         self.is_walking_infantry(ui) || self.is_chrono_infantry(ui)
     }
 
+    /// A group delivered to an open waypoint starts in the center. Its
+    /// reserved spots still block unrelated arrivals, but do not dictate
+    /// the origin or the first destination of a footstep.
+    pub fn begin_column_walk(&mut self, id: u32) {
+        if let Some(i) = self.index_of(id)
+            && self.is_walking_infantry(i)
+            && let Some(walk) = self.agents[i].motion.walk.as_mut()
+            && walk.pace == 0
+        {
+            walk.centered = true;
+        }
+    }
+
+    fn walk_origin(&self, ui: usize) -> u8 {
+        if self.agents[ui].motion.walk.is_some_and(|w| w.centered) {
+            0
+        } else {
+            self.unit_sub_cell(self.units[ui].id).unwrap_or(0)
+        }
+    }
+
     pub(in crate::battle) fn walk_spot_offset(&self, ui: usize) -> (i32, i32) {
-        offset(self.unit_sub_cell(self.units[ui].id).unwrap_or(0))
+        offset(self.walk_origin(ui))
     }
 
     /// Elapsed simulation ticks and map octant of a continuous foot action.
@@ -135,7 +157,7 @@ impl Battle {
         boarding: bool,
     ) -> Option<WalkLeg> {
         let unit = self.units[ui];
-        let previous = self.unit_sub_cell(unit.id).unwrap_or(0);
+        let previous = self.walk_origin(ui);
         let spot = self.choose_infantry_spot(ui, (x, y), on_bridge, previous, boarding)?;
         let (sx, sy) = offset(previous);
         let (tx, ty) = offset(spot);
@@ -220,13 +242,7 @@ impl Battle {
         self.commit_walk(ui, leg, false, false)
     }
 
-    pub(in crate::battle) fn commit_walk(
-        &mut self,
-        ui: usize,
-        leg: WalkLeg,
-        immediate: bool,
-        continues: bool,
-    ) -> u16 {
+    fn walk_pace(&self, ui: usize) -> i32 {
         let agent = &self.agents[ui];
         let speed = agent.spec.map_or(0, |spec| spec.speed);
         // Apply the combined rate in leptons. Rounding a speed of 4 boosted
@@ -239,11 +255,44 @@ impl Battle {
         // when the unit uses amphibious terrain costs for path selection.
         let pace = (distance / scale).clamp(1, i32::from(u16::MAX));
         // Reduce the integer lepton step, after converting the type speed.
-        let pace = if agent.motion.posture.prone {
+        if agent.motion.posture.prone {
             pace - pace / 3
         } else {
             pace
+        }
+    }
+
+    // A change of posture changes the next displacement, even in mid-step.
+    // Keep the reserved spot and the part of this leg already travelled.
+    pub(in crate::battle) fn refresh_walk_pace(&mut self, ui: usize) {
+        if self.agents[ui].move_cooldown == 0 || !self.is_walking_infantry(ui) {
+            return;
+        }
+        let pace = self.walk_pace(ui);
+        let a = &mut self.agents[ui];
+        let Some(walk) = a.motion.walk.as_mut() else {
+            return;
         };
+        if walk.pace == 0 || walk.pace == pace as u16 {
+            return;
+        }
+        let left = walk_ticks(i32::from(walk.dx), i32::from(walk.dy), pace);
+        walk.pace = pace as u16;
+        let elapsed = a.motion.stride.saturating_sub(a.move_cooldown);
+        a.motion.stride = elapsed.saturating_add(left);
+        a.move_cooldown = left;
+        a.motion.walk_arrival = self.tick.saturating_add(u32::from(left));
+    }
+
+    pub(in crate::battle) fn commit_walk(
+        &mut self,
+        ui: usize,
+        leg: WalkLeg,
+        immediate: bool,
+        continues: bool,
+    ) -> u16 {
+        let pace = self.walk_pace(ui);
+        let agent = &self.agents[ui];
         let ticks = walk_ticks(leg.dx, leg.dy, pace);
         let start = self.tick.saturating_sub(u32::from(immediate));
         let since = agent
@@ -258,6 +307,7 @@ impl Battle {
             pace: pace as u16,
             facing: ((heading + 2) / 4 % 8) as u8,
             continues,
+            centered: false,
             since,
         };
         // An immediate process reserved this spot before the regular walk

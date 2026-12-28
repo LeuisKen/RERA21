@@ -446,11 +446,7 @@ impl Mission {
             }
             18 => {
                 if let Some((x, y)) = self.waypoint_xy_from_action_param(&action.params[1]) {
-                    self.sight.push(SightEffect::Reveal {
-                        x,
-                        y,
-                        radius: self.trigger_radius,
-                    });
+                    self.sight.push(SightEffect::Zone { x, y });
                 }
             }
             51 => {

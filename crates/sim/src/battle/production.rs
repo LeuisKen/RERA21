@@ -25,6 +25,7 @@ pub(super) enum ArrivalSite {
 #[derive(Clone, Copy)]
 enum Interior {
     Barracks(u32),
+    Reinforcement(u32),
     Selling(u32),
     Depot(u32),
 }
@@ -228,6 +229,41 @@ impl Battle {
     /// Like [`Battle::reinforce`] but places with the given mobility mode (0–3).
     pub fn reinforce_as(&mut self, unit: Unit, mode: u8) -> bool {
         self.place_arrival(unit, mode, None, None)
+    }
+
+    /// A foot squad enters as one column. Resolve the entrance once, even
+    /// when a blocked waypoint pushed its leader onto an adjacent cell.
+    /// Each stride out of the column still needs a free infantry spot.
+    pub fn reinforce_infantry_member(&mut self, mut unit: Unit, mode: u8, leader: u32) -> bool {
+        let Some(first) = self.index_of(leader).map(|i| self.units[i]) else {
+            return false;
+        };
+        if unit.kind != KIND_INFANTRY
+            || first.kind != KIND_INFANTRY
+            || first.hp <= 0
+            || first.side != unit.side
+            || mode == super::MOBILITY_FLY
+        {
+            return self.reinforce_as(unit, mode);
+        }
+        self.ensure_occupancy();
+        if let Some(cell) = self.cell_index(first.x, first.y)
+            && self.terrain_passable_at(cell, mode)
+            && !self.high_deck_at(cell)
+        {
+            let mark = self.layer_mark(cell, mode);
+            if self.mark_is_living_infantry(mark) && self.units[(mark - 1) as usize].id >= leader {
+                unit.x = first.x;
+                unit.y = first.y;
+                return self.place_arrival(
+                    unit,
+                    mode,
+                    None,
+                    Some(ArrivalSite::Shared { cell, mark }),
+                );
+            }
+        }
+        self.reinforce_as(unit, mode)
     }
 
     /// An unloaded transport and its infantry can enter at the same waypoint
@@ -577,6 +613,32 @@ impl Battle {
         self.infantry_claim_at(id, x, y, Some(spot)).is_some()
     }
 
+    /// A scripted squad shares its initial position inside a building.
+    /// Each walker claims a normal ground spot on the first stride outside.
+    pub fn spawn_reinforcement_infantry(
+        &mut self,
+        unit: Unit,
+        mode: u8,
+        producer: u32,
+        way: super::BarracksExit,
+    ) -> bool {
+        let (x, y) = way.doorway;
+        let unit = Unit { x, y, ..unit };
+        if !self.reinforce_at(unit, mode, Some(Interior::Reinforcement(producer)), None) {
+            return false;
+        }
+        self.infantry_release_at(unit.id, x, y);
+        if way.spot != 0
+            && self
+                .occ_subs
+                .sub_slots(x, y)
+                .is_some_and(|s| s.get(way.spot).is_none())
+        {
+            self.infantry_claim_at(unit.id, x, y, Some(way.spot));
+        }
+        true
+    }
+
     /// A recruit counts toward its task force as soon as it is produced.
     /// The team can take command only after the factory releases it.
     pub fn awaiting_factory_exit(&self, id: u32) -> bool {
@@ -711,7 +773,10 @@ impl Battle {
         let mut stack_over_building = false;
         if let Some(origin) = producer {
             let factory = match origin {
-                Interior::Barracks(id) | Interior::Selling(id) | Interior::Depot(id) => id,
+                Interior::Barracks(id)
+                | Interior::Reinforcement(id)
+                | Interior::Selling(id)
+                | Interior::Depot(id) => id,
             };
             let Some(pi) = self.index_of(factory) else {
                 return false;
@@ -720,9 +785,10 @@ impl Battle {
                 return false;
             };
             let base = self.units[pi];
+            let team = matches!(origin, Interior::Reinforcement(_));
             if unit.kind != KIND_INFANTRY
                 || mode == super::MOBILITY_FLY
-                || base.side != unit.side
+                || (!team && base.side != unit.side)
                 || base.hp <= 0
                 || base.kind != KIND_BASE
                 || self.building_up(pi) != matches!(origin, Interior::Selling(_))
@@ -748,8 +814,9 @@ impl Battle {
             } else if matches!(origin, Interior::Barracks(_))
                 || self.occ_covered.get(&c).copied() != Some(foundation)
                 || !self.mark_is_living_infantry(top)
-                || self.units[(top - 1) as usize].side != unit.side
-                || !self.infantry_sub_free_at(unit.x, unit.y)
+                || (!team
+                    && (self.units[(top - 1) as usize].side != unit.side
+                        || !self.infantry_sub_free_at(unit.x, unit.y)))
             {
                 return false;
             }

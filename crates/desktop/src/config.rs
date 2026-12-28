@@ -405,6 +405,7 @@ fn parse_with_profile(
     let mut profile = None;
     let mut map = None;
     let mut campaign = false;
+    let mut difficulty = Difficulty::default();
     let mut requested_faction = None;
     let mut speed = DEFAULT_SPEED;
     let mut direct = false;
@@ -430,6 +431,14 @@ fn parse_with_profile(
                 process::exit(0);
             }
             "--campaign" => campaign = true,
+            "--difficulty" => {
+                i += 1;
+                let value = args.get(i).ok_or("missing --difficulty value")?;
+                difficulty = parse_difficulty(value)?;
+            }
+            flag if flag.starts_with("--difficulty=") => {
+                difficulty = parse_difficulty(&flag["--difficulty=".len()..])?;
+            }
             "--direct" => direct = true,
             "--manage-assets" => manage = true,
             "--manage-mods" => manage_mods = true,
@@ -612,7 +621,7 @@ fn parse_with_profile(
         profile,
         map,
         campaign,
-        difficulty: Difficulty::Normal,
+        difficulty,
         mission_globals: 0,
         faction,
         faction_pinned: requested_faction.is_some(),
@@ -721,6 +730,13 @@ fn parse_map(value: &str) -> Result<String, String> {
     Ok(value.to_string())
 }
 
+fn parse_difficulty(value: &str) -> Result<Difficulty, String> {
+    [Difficulty::Easy, Difficulty::Normal, Difficulty::Hard]
+        .into_iter()
+        .find(|d| d.key().eq_ignore_ascii_case(value))
+        .ok_or_else(|| format!("expected easy, normal or hard for --difficulty, got {value}"))
+}
+
 fn parse_speed(value: &str) -> Result<u32, String> {
     let speed = parse_u32(value, "--speed")?;
     if speed > MAX_SPEED {
@@ -766,6 +782,7 @@ Options:
   --profile yuri|ra2    Rules pack (overrides RERA21_PROFILE, default yuri)
   --map NAME            Map file (default: {yuri_map} for yuri, {ra2_map} for ra2)
   --campaign            Treat map as a campaign mission
+  --difficulty LEVEL    Campaign difficulty (easy, normal or hard, default normal)
   --direct              Skip the menu and start immediately
   --speed N             Playback gear 0..{MAX_SPEED} (default {DEFAULT_SPEED} at {SPEED_SIX_HZ} Hz, {MAX_SPEED} unlimited)
   --faction N           Player side 0..1 (ra2) or 0..2 (yuri). Defaults to the campaign side or {DEFAULT_FACTION}

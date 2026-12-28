@@ -18,7 +18,7 @@ fn sections(rows: &[(&str, &[(&str, &str)])]) -> Sections {
 fn plans(rows: &[(&str, &[(&str, &str)])]) -> Vec<BasePlan> {
     let secs = sections(rows);
     let index = SectionIndex::new(&secs);
-    read_plans(&index)
+    read_plans(&index, 0)
 }
 
 #[test]
@@ -203,7 +203,7 @@ fn sorts_sparse_keys_without_allocating_the_claimed_node_count() {
         secs.insert(name, entries);
     }
     let index = SectionIndex::new(&secs);
-    let got = read_plans(&index);
+    let got = read_plans(&index, 0);
     assert_eq!(got.len(), 2);
     assert!(got[0].nodes.is_empty()); // house A: no NodeCount → ledger only
     assert_eq!(

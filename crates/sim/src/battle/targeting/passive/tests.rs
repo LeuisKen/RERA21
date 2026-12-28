@@ -1055,3 +1055,48 @@ fn casualty_batch_reuses_watchers_and_an_order_rebuilds_them() {
     b.stop(&[1]);
     assert!(!b.target_watch_ready);
 }
+
+#[test]
+fn map_tower_needs_a_house_and_obeys_its_own_treaties() {
+    use crate::battle::{SIDE_NEUTRAL, TARGETS_ALL, UnitSpec};
+    for (bound, allied, fires) in [
+        (true, false, true),
+        (true, true, false),
+        (false, false, false),
+    ] {
+        let mut b = scene(Some(14));
+        b.units[0].side = SIDE_NEUTRAL;
+        b.set_campaign(true);
+        b.configure_mission_houses(Some(1), []);
+        b.assign_mission_house(2, 2);
+        if bound {
+            b.assign_mission_house(1, 3);
+        }
+        if allied {
+            b.set_house_alliance(2, 3, true);
+        }
+        assert!(b.configure(
+            1,
+            UnitSpec {
+                max_hp: 300,
+                targets: TARGETS_ALL,
+                range_256: 5 * 256,
+                damage: 12,
+                rof: 30,
+                speed: 0,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            }
+        ));
+        let start = b.units[1].hp;
+        for _ in 0..120 {
+            b.tick();
+        }
+        assert_eq!(
+            b.units[1].hp < start,
+            fires,
+            "bound={bound} allied={allied}"
+        );
+    }
+}

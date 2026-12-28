@@ -204,8 +204,7 @@ impl Mission {
                 }
                 for plan in &mut self.plans {
                     if plan.owner.eq_ignore_ascii_case(&owner) {
-                        plan.enabled = true;
-                        plan.side = side;
+                        plan.request_start(side);
                     }
                 }
             }

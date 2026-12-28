@@ -125,7 +125,9 @@ fn update_base_plans(live: &mut LiveBattle<'_>, houses: &mut MissionHouses<'_>, 
             }
             continue;
         }
-        if !houses.mission.houses.production_turn(tick) {
+        // IQ enables production at map load, but starts no job until the first
+        // house visit. An explicit start also reviews the plan on activation.
+        if !mem::take(&mut plan.start_requested) && !houses.mission.houses.production_turn(tick) {
             continue;
         }
         for (idx, node) in plan.nodes.iter().enumerate() {
@@ -544,18 +546,16 @@ fn visit_product_producers(
         ..Default::default()
     };
     let mut consider = |unit: &rera21_sim::battle::Unit| {
-        if unit.hp <= 0
-            || unit.kind != KIND_BUILDING
-            || !mission.owns(unit.id, owner)
-            || battle.buildup(unit.id).is_some()
-            || !battle.is_building_turned_on(unit.id)
-        {
+        if unit.hp <= 0 || unit.kind != KIND_BUILDING || !mission.owns(unit.id, owner) {
             return;
         }
         let Some(producer) = super::super::techno_for(meta, rules, unit.id) else {
             return;
         };
-        if site.capacity.include(producer) == Some(lane)
+        if site
+            .capacity
+            .include(&mission.houses.supply, battle, unit, producer)
+            == Some(lane)
             && (lane != factory::catalog::P_AIR
                 || factory::available_pad(battle, rules, product, unit.side, Some(unit.id))
                     .is_some())
