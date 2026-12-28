@@ -286,7 +286,11 @@ impl Radar {
         // A cell is drawn 60 pixels wide and 30 high.
         let tile = (60.0 / self.scale, 30.0 / self.scale);
         let (w, h) = (f64::from(2 * field.0), f64::from(2 * field.1));
-        let size = ((w / tile.0 + 1.0) as i32, (h / tile.1) as i32);
+        // A wide or zoomed-out camera can cover the entire map on either axis.
+        let size = (
+            ((w / tile.0 + 1.0) as i32).min(self.across.len() as i32),
+            ((h / tile.1) as i32).min(self.down.len() as i32),
+        );
         let half = ((w * 0.5 / tile.0) as i32, (h * 0.5 / tile.1) as i32);
         let (diff, sum) = (f64::from(cell.0 - cell.1), f64::from(cell.0 + cell.1));
         let centre = (
@@ -297,7 +301,7 @@ impl Radar {
         // border and none of the near one.
         let axis = |start: i32, len: i32, origin: i32, plate: usize| {
             let plate = plate as i32;
-            if start < origin {
+            if start < origin || len >= plate {
                 origin
             } else if start + len >= origin + plate {
                 origin + plate - len - 1
@@ -482,6 +486,13 @@ mod tests {
         assert_eq!(radar.camera_frame((120, 0), field)[0], 24 + 92 - w - 1);
         assert_eq!(radar.camera_frame((0, 120), field)[0], 24);
         assert!(x > 24 && y > 0);
+        for cell in [(0, 0), (80, 80), (200, 200)] {
+            assert_eq!(radar.camera_frame(cell, (4200, 2200)), [24, 0, 92, 108]);
+        }
+        assert_eq!(
+            radar.camera_frame((200, 200), (4200, 928)),
+            [24, 108 - h - 1, 92, h]
+        );
     }
 
     #[test]

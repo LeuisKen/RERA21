@@ -4,6 +4,7 @@ use super::*;
 fn preparing_and_invalidating_a_turn_does_not_move_the_shown_hit() {
     let view = |tick, x| BattleView {
         tick,
+        pointer: (10, 20),
         camera: (x, 25),
         hovered: Some(tick),
         poses: vec![Pose {
@@ -26,12 +27,14 @@ fn preparing_and_invalidating_a_turn_does_not_move_the_shown_hit() {
     };
     assert!(views.publish());
     views.ready = Some(view(20, 560));
-    assert!(views.take_current(20, (590, 25)).is_none());
+    assert!(views.take_current(20, (590, 25), (10, 20)).is_none());
     assert!(!views.publish());
     assert_eq!(views.drawn_feet().poses[0].id, 20);
     assert_eq!(views.displayed.as_ref().unwrap().tick, 19);
     views.ready = Some(view(21, 630));
-    assert!(views.take_current(22, (630, 25)).is_none());
+    assert!(views.take_current(22, (630, 25), (10, 20)).is_none());
+    views.ready = Some(view(22, 700));
+    assert!(views.take_current(22, (700, 25), (11, 20)).is_none());
     views.ready = Some(view(22, 700));
     let shown = views.displayed.as_ref().unwrap();
     assert_eq!(

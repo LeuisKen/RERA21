@@ -24,10 +24,48 @@ type Reports = Arc<[Option<Id>]>;
 /// Positional sounds below this level are not started.
 const FAINTEST: f32 = 0.05;
 
-/// Distance past the edge of the 1112 by 928 battlefield view, in cell widths.
-/// The ground is foreshortened by half, and the farther of the two axes decides.
-fn outside_view(dx: i32, dy: i32) -> f32 {
-    (dx.abs() - 556).max(2 * (dy.abs() - 464)).max(0) as f32 / 60.
+/// Visible world pixels, excluding the command strip and sidebar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Listener {
+    width: i32,
+    height: i32,
+}
+
+impl Default for Listener {
+    fn default() -> Self {
+        Self {
+            width: crate::game::BATTLE_W,
+            height: crate::game::BAR_Y0,
+        }
+    }
+}
+
+impl Listener {
+    /// The stored camera uses the fixed projection origin. Animation positions,
+    /// on the other hand, are already in the zoomed world buffer.
+    fn world_offset((x, y): (i32, i32), cam: (i32, i32)) -> (i32, i32) {
+        let (cx, cy) =
+            crate::game::screen_to_world(cam, crate::game::BATTLE_W / 2, crate::game::BAR_Y0 / 2);
+        (x - cx, y - cy)
+    }
+
+    fn raster_offset(self, (x, y): (i32, i32)) -> (i32, i32) {
+        (x - self.width / 2, y - self.height / 2)
+    }
+
+    /// Range is in cells outside the rectangle. Vertical projection is halved.
+    fn outside_view(self, dx: i32, dy: i32) -> f32 {
+        (dx.abs() - self.width / 2)
+            .max(2 * (dy.abs() - self.height / 2))
+            .max(0) as f32
+            / 60.
+    }
+
+    fn pan(self, dx: i32) -> i32 {
+        dx.saturating_mul(100)
+            .div_euclid(self.width)
+            .clamp(-100, 100)
+    }
 }
 
 #[derive(Default)]
@@ -253,7 +291,8 @@ pub(super) struct Cues {
     last_motor_tick: Option<u32>,
     satellite: Option<bool>,
     catalog_revision: Option<u64>,
-    last_pan: Option<(u32, (i32, i32))>,
+    listener: Listener,
+    last_pan: Option<(u32, (i32, i32), Listener)>,
 }
 fn pickup_sound(
     kind: rera21_match::battle::PowerupKind,
@@ -746,6 +785,7 @@ impl Audio {
         c.satellite = None;
         c.catalog_revision = None;
         c.last_pan = None;
+        c.listener = Listener::default();
         c.side = usize::from(side.min(2));
         c.general.clear();
         let base = ini(lib, lib.rules_ini_names());
@@ -972,6 +1012,13 @@ impl Audio {
             }));
         }
     }
+    pub(crate) fn set_listener(&mut self, (width, height): (i32, i32)) {
+        self.cues.listener = Listener {
+            width: width.max(1),
+            height: height.max(1),
+        };
+    }
+
     fn spatial(
         &self,
         id: Id,
@@ -980,8 +1027,11 @@ impl Audio {
         land: &Terrain,
         cam: (i32, i32),
     ) -> Option<Play> {
-        let (x, y) = land.world(cell.0, cell.1);
-        self.projected(id, origin, (x - cam.0, y - cam.1))
+        self.projected(
+            id,
+            origin,
+            Listener::world_offset(land.world(cell.0, cell.1), cam),
+        )
     }
 
     fn projected(&self, id: Id, origin: Origin, (dx, dy): (i32, i32)) -> Option<Play> {
@@ -989,7 +1039,11 @@ impl Audio {
         let gain = if s.local {
             1.
         } else {
-            (1. - outside_view(dx, dy) / s.range).max(if s.global { s.min } else { 0. })
+            (1. - self.cues.listener.outside_view(dx, dy) / s.range).max(if s.global {
+                s.min
+            } else {
+                0.
+            })
         };
         if gain < FAINTEST {
             return None;
@@ -999,7 +1053,7 @@ impl Audio {
         } else {
             // Pan uses the entire tactical viewport, with signed floor for
             // left-of-centre positions.
-            viewport_pan(dx)
+            self.cues.listener.pan(dx)
         };
         Some(Play {
             id,
@@ -1727,7 +1781,11 @@ impl Audio {
             let z = h + i32::from(land.z_at((x + 128).div_euclid(256), (y + 128).div_euclid(256)))
                 * 104;
             let (wx, wy) = crate::motion::project_leptons(x.into(), y.into(), z.into());
-            if let Some(p) = self.projected(id, Origin::Actor(plane), (wx - cam.0, wy - cam.1)) {
+            if let Some(p) = self.projected(
+                id,
+                Origin::Actor(plane),
+                Listener::world_offset((wx, wy), cam),
+            ) {
                 self.send(Command::Play(p));
             }
         }
@@ -1736,7 +1794,11 @@ impl Audio {
                 break;
             };
             let (wx, wy) = crate::motion::project_leptons(x.into(), y.into(), z.into());
-            if let Some(p) = self.projected(id, Origin::Actor(source), (wx - cam.0, wy - cam.1)) {
+            if let Some(p) = self.projected(
+                id,
+                Origin::Actor(source),
+                Listener::world_offset((wx, wy), cam),
+            ) {
                 self.send(Command::Play(p));
             }
         }
@@ -2280,7 +2342,7 @@ impl Audio {
             if !new && !looping {
                 continue;
             }
-            let play = self.projected(id, origin, (x - 556, y - 480));
+            let play = self.projected(id, origin, self.cues.listener.raster_offset((x, y)));
             match (voice.playing, play) {
                 (None, Some(p)) => self.send(Command::Play(p)),
                 (Some(_), None) => self.send(Command::StopAt(origin)),
@@ -2360,7 +2422,7 @@ impl Audio {
         let BattleResponse::State { units, tick, .. } = state else {
             return;
         };
-        if self.cues.last_pan.is_some_and(|(last, _)| last == *tick) {
+        if self.cues.last_pan.is_some_and(|(last, ..)| last == *tick) {
             return;
         }
         for id in session.visible_super_structures() {
@@ -2391,10 +2453,11 @@ impl Audio {
         let BattleResponse::State { tick, units, .. } = state else {
             return;
         };
-        if self.cues.last_pan == Some((*tick, cam)) {
+        let placement = (*tick, cam, self.cues.listener);
+        if self.cues.last_pan == Some(placement) {
             return;
         }
-        self.cues.last_pan = Some((*tick, cam));
+        self.cues.last_pan = Some(placement);
         let mut activities = std::mem::take(&mut self.cues.activities);
         activities.retain(|&id, (cue, previous)| {
             let Some(u) = unit(units, id).filter(|u| u.hp > 0) else {
@@ -2473,14 +2536,13 @@ impl Audio {
     }
 }
 
-fn viewport_pan(dx: i32) -> i32 {
-    (dx.saturating_mul(100))
-        .div_euclid(crate::scene::VIEW_W)
-        .clamp(-100, 100)
-}
 #[test]
 fn pan_uses_source_cell_and_full_field_width() {
-    assert_eq!([-60, -30, 0, 30, 60].map(viewport_pan), [-6, -3, 0, 2, 5]);
+    let view = Listener::default();
+    assert_eq!(
+        [-60, -30, 0, 30, 60].map(|dx| view.pan(dx)),
+        [-6, -3, 0, 2, 5]
+    );
 }
 
 #[cfg(test)]

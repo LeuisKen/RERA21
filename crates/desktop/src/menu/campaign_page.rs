@@ -51,6 +51,7 @@ impl Hover {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Pick {
+    Unavailable(usize),
     Map(usize),
     Slider,
     Previous,
@@ -61,6 +62,8 @@ pub(super) struct Page {
     backdrop: Option<Image>,
     emblems: [Emblem; 3],
     yr: bool,
+    missing_hint: String,
+    show_folder_hint: bool,
     hover: Hover,
     press: Option<Pick>,
     pub levels: bool,
@@ -104,8 +107,25 @@ impl Page {
         });
         Self {
             backdrop: load("fsbkgdlg").pop(),
-            emblems,
             yr,
+            show_folder_hint: !lib.mod_active(),
+            missing_hint: if !maps.campaigns.is_empty()
+                && !maps.incomplete_campaign
+                && !emblems
+                    .iter()
+                    .enumerate()
+                    .any(|(i, e)| starts[i].is_some() && e.entry.is_none())
+            {
+                String::new()
+            } else if lib.mod_active() {
+                "戰役地圖未安裝。請在「MOD 管理」檢查此 MOD 的戰役設定。".into()
+            } else {
+                format!(
+                    "戰役不全。請在主選單「遊戲資源」選擇含 {} 的目錄。",
+                    lib.profile().campaign_archives().join("、")
+                )
+            },
+            emblems,
             hover: Hover::default(),
             press: None,
             levels: false,
@@ -150,6 +170,9 @@ impl Page {
             28,
         )
     }
+    fn emblem_at(&self, p: (i32, i32)) -> Option<usize> {
+        self.emblems.iter().position(|e| contains(p, e.bounds))
+    }
     fn hit(&self, p: (i32, i32)) -> Option<Pick> {
         if contains(p, self.bar()) {
             return Some(Pick::Slider);
@@ -165,10 +188,12 @@ impl Page {
                 .find(|&i| contains(p, self.cell(i)))
                 .map(|i| Pick::Map(i + self.offset));
         }
-        self.emblems
-            .iter()
-            .find(|e| contains(p, e.bounds))
-            .and_then(|e| e.entry.map(Pick::Map))
+        let slot = self.emblem_at(p)?;
+        Some(
+            self.emblems[slot]
+                .entry
+                .map_or(Pick::Unavailable(slot), Pick::Map),
+        )
     }
     pub fn pointer(
         &mut self,
@@ -194,6 +219,7 @@ impl Page {
         if action == "up" && self.press.take() == pick {
             match pick? {
                 Pick::Map(i) => return Some(i),
+                Pick::Unavailable(_) => self.switch(true),
                 Pick::Previous => self.offset = self.offset.saturating_sub(PAGE),
                 Pick::Next => self.offset += PAGE,
                 Pick::Slider => {}
@@ -233,6 +259,32 @@ impl Page {
         if self.levels {
             c.rect(14, 14, 604, 540, [0, 0, 0, 196]);
             font::label(c, "選擇任務", 20, 21, 592, 18, true, INK);
+            if self.count == 0 {
+                font::label(c, "目前沒有可用的戰役", 20, 195, 592, 23, true, INK);
+                font::label(c, &self.missing_hint, 20, 242, 592, 15, true, INK);
+                if self.show_folder_hint {
+                    font::label(
+                        c,
+                        "若 game 與 maps 分開存放，請選擇包含這兩個資料夾的上層目錄。",
+                        20,
+                        274,
+                        592,
+                        15,
+                        true,
+                        INK,
+                    );
+                }
+                font::label(
+                    c,
+                    "已有基礎資源，仍可進行遭遇戰。",
+                    20,
+                    if self.show_folder_hint { 318 } else { 286 },
+                    592,
+                    16,
+                    true,
+                    INK,
+                );
+            }
             for (i, m) in maps
                 .campaigns
                 .iter()
@@ -254,10 +306,9 @@ impl Page {
                 font::label(c, "下一頁", 516, 484, 90, 16, true, INK)
             }
         } else {
-            let active = self
-                .emblems
-                .iter()
-                .position(|e| e.entry.is_some() && contains(p, e.bounds));
+            // The artwork and its hover animation are independent of whether
+            // this installation contains the corresponding opening mission.
+            let active = self.emblem_at(p);
             let frame = self.hover.advance(
                 active,
                 now,
@@ -267,13 +318,13 @@ impl Page {
             for (i, e) in self.emblems.iter().enumerate() {
                 if let Some(img) = e.frames.get(if Some(i) == active { frame } else { 0 }) {
                     c.blit(img, e.bounds.0, e.bounds.1);
-                    if e.entry.is_none() {
+                    if e.entry.is_none() && active != Some(i) {
                         c.rect(
                             e.bounds.0,
                             e.bounds.1,
                             e.bounds.2,
                             e.bounds.3,
-                            [0, 0, 0, 170],
+                            [0, 0, 0, 100],
                         )
                     }
                 }
@@ -286,6 +337,9 @@ impl Page {
                     font::label(c, maps.caption(key, ""), 10, y, 610, 16, true, INK);
                 }
             }
+        }
+        if (!self.levels || self.count != 0) && !self.missing_hint.is_empty() {
+            font::label(c, &self.missing_hint, 12, 545, 608, 15, true, INK);
         }
         let (x, y, w, h) = self.bar();
         c.rect(x, y, w, h, [0, 0, 0, 160]);
@@ -358,4 +412,35 @@ fn classic_hover_loops_the_asset_and_restarts_when_crossing_emblems() {
     }
     assert_eq!(h.advance(Some(2), 501, 3, true), 0);
     assert_eq!(h.advance(None, 700, 0, true), 0);
+}
+
+#[test]
+fn missing_opening_keeps_emblem_hover_but_never_starts_another_campaign() {
+    let mut page = Page {
+        backdrop: None,
+        emblems: std::array::from_fn(|slot| Emblem {
+            frames: Vec::new(),
+            bounds: (10, 10 + slot as i32 * 30, 50, 20),
+            entry: (slot == 2).then_some(0),
+        }),
+        yr: false,
+        missing_hint: String::new(),
+        show_folder_hint: true,
+        hover: Hover::default(),
+        press: None,
+        levels: false,
+        offset: 0,
+        count: 1,
+    };
+    let mut difficulty = Difficulty::Normal;
+    assert_eq!(page.emblem_at((11, 11)), Some(0));
+    page.pointer("down", (11, 11), &mut difficulty);
+    assert_eq!(page.pointer("up", (11, 71), &mut difficulty), None);
+    assert!(!page.levels);
+    page.pointer("down", (11, 11), &mut difficulty);
+    assert_eq!(page.pointer("up", (11, 11), &mut difficulty), None);
+    assert!(page.levels);
+    page.switch(false);
+    page.pointer("down", (11, 71), &mut difficulty);
+    assert_eq!(page.pointer("up", (11, 71), &mut difficulty), Some(0));
 }

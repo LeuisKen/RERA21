@@ -81,6 +81,7 @@ pub(super) fn delivery_product_present<'a>(
 
 /// Product may sit between door layers only when present, living, vehicle, in view.
 pub(super) fn delivery_product_paintable(
+    size: (i32, i32),
     units: &[UnitDto],
     poses: &[Pose],
     vehicle_id: u32,
@@ -89,11 +90,12 @@ pub(super) fn delivery_product_paintable(
     let Some((unit, x, y)) = delivery_product_present(units, poses, vehicle_id) else {
         return false;
     };
-    unit_in_view(unit, x, y, art)
+    unit_in_view(unit, x, y, art, size)
 }
 
 /// Borrowed inputs for one Bib-pass factory door probe.
 pub(super) struct DoorPlanCtx<'a> {
+    pub size: (i32, i32),
     pub units: &'a [UnitDto],
     pub poses: &'a [Pose],
     pub unit: &'a UnitDto,
@@ -151,7 +153,7 @@ pub(super) fn plan_factory_door(
         return;
     }
 
-    let paint_vehicle = delivery_product_paintable(ctx.units, ctx.poses, vehicle_id, art);
+    let paint_vehicle = delivery_product_paintable(ctx.size, ctx.units, ctx.poses, vehicle_id, art);
     record_door_plan(
         ctx.unit.id,
         vehicle_id,

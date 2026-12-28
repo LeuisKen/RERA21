@@ -142,6 +142,7 @@ fn resize_script_uses_physical_pixels() {
         "1 resize -1 2",
         "2 resize 4",
         "3 resize 4 5 6",
+        "4 resize 4294967295 4294967295",
     ] {
         assert!(parse_script_line(bad).is_err());
     }
@@ -358,21 +359,50 @@ fn wheel_moves_the_sidebar_and_allows_both_right_button_edges() {
     let script =
         parse_script("0 rightdown 300 400\n1 move 350 400\n2 rightup 350 400\n3 wheel down")
             .unwrap();
-    assert!(matches!(script[3].kind, ScriptKind::Wheel(false)));
+    assert_eq!(script[3].kind, ScriptKind::Wheel(-1.0));
     assert!(parse_script("4 wheel down up").is_err());
     assert!(parse_script("4 wheel left").is_err());
+    assert_eq!(wheel_lines(MouseScrollDelta::LineDelta(0.0, 1.0)), Some(1.));
     assert_eq!(
-        wheel_direction(MouseScrollDelta::LineDelta(0.0, 1.0)),
-        Some(true)
+        wheel_lines(MouseScrollDelta::LineDelta(0.0, -1.0)),
+        Some(-1.)
     );
-    assert_eq!(
-        wheel_direction(MouseScrollDelta::LineDelta(0.0, -1.0)),
-        Some(false)
-    );
-    assert_eq!(wheel_direction(MouseScrollDelta::LineDelta(3.0, 0.0)), None);
+    assert_eq!(wheel_lines(MouseScrollDelta::LineDelta(3.0, 0.0)), None);
     let pixels = |y| MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(0.0, y));
-    assert_eq!(wheel_direction(pixels(12.0)), Some(true));
-    assert_eq!(wheel_direction(pixels(-4.0)), Some(false));
+    assert_eq!(wheel_lines(pixels(15.0)), Some(0.5));
+    assert_eq!(wheel_lines(pixels(-7.5)), Some(-0.25));
+    assert_eq!(wheel_lines(pixels(f64::NAN)), None);
+}
+
+#[test]
+fn fractional_scroll_and_zoom_have_separate_script_routes() {
+    let script = parse_script("0 wheel 0.25\n1 wheel down ctrl\n2 wheel -0.5 ctrl").unwrap();
+    assert_eq!(script[0].kind, ScriptKind::Wheel(0.25));
+    assert_eq!(script[1].kind, ScriptKind::Zoom(-1.));
+    assert_eq!(script[2].kind, ScriptKind::Zoom(-0.5));
+    for bad in [
+        "0 wheel NaN",
+        "0 wheel 0 ctrl",
+        "0 wheel inf ctrl",
+        "0 wheel up ctrl shift",
+    ] {
+        assert!(parse_script(bad).is_err());
+    }
+}
+
+#[test]
+fn window_shortcuts_leave_plain_enter_to_the_active_dialog() {
+    let enter = PhysicalKey::Code(KeyCode::Enter);
+    assert!(!fullscreen_key(enter, ModifiersState::empty()));
+    assert!(fullscreen_key(enter, ModifiersState::ALT));
+    assert!(fullscreen_key(
+        PhysicalKey::Code(KeyCode::NumpadEnter),
+        ModifiersState::ALT
+    ));
+    assert!(fullscreen_key(
+        PhysicalKey::Code(KeyCode::F11),
+        ModifiersState::empty()
+    ));
 }
 
 #[test]
@@ -391,4 +421,15 @@ fn live_window_prefers_canvas_logical_and_floors_at_800x600() {
     assert!(tiny.width <= 640.0 + 0.01);
     assert!(tiny.height <= 480.0 + 0.01);
     assert!((tiny.width / tiny.height - 1280.0 / 960.0).abs() < 0.001);
+}
+
+#[test]
+fn stationary_pointer_changes_logical_position_when_a_pause_panel_opens() {
+    let point = |x, canvas| crate::present::logical_for(1920, 1080, x, 540., canvas);
+    let battle = (1707, 960);
+    let panel = (1280, 960);
+    assert_eq!(point(960., battle), Some((853, 480)));
+    assert_eq!(point(960., panel), Some((640, 480)));
+    assert!(point(1850., battle).is_some());
+    assert_eq!(point(1850., panel), None);
 }

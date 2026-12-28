@@ -197,3 +197,26 @@ fn exhausting_desktop_does_not_hide_other_personal_locations() {
     assert_eq!(search.finish().len(), 3);
     assert!(progress.partial.load(Relaxed));
 }
+
+#[test]
+fn split_package_preserves_the_authorized_boundary_on_scan_and_reopen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let parent = tmp.path().canonicalize().unwrap().join("bundle");
+    let game = parent.join("GAME");
+    source(&game, ProfileId::Ra2);
+    fs::create_dir(parent.join("MAPS")).unwrap();
+    let cancel = AtomicBool::new(false);
+    let hits = search([parent.clone()], &cancel);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].path, parent);
+    assert_eq!(search([game.clone()], &cancel)[0].path, game);
+    let base = tmp.path().join("saved");
+    record(&base, store::Request::Link(parent.clone()));
+    let progress = Progress::default();
+    let mut scan = Search::new(&progress);
+    scan.history(Some(&base));
+    scan.walk([game], Origin::Common, MAX_DEPTH);
+    let hits = scan.finish();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].path, parent);
+}

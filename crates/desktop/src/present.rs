@@ -1,4 +1,4 @@
-//! Native GPU present path: upload fixed 1280x960 RGBA8 sRGB frames to a
+//! Native GPU present path: upload the logical RGBA8 sRGB frames to a
 //! letterboxed fullscreen triangle with pixel coverage at fractional scales.
 
 mod sampling;
@@ -13,8 +13,6 @@ use winit::window::Window;
 pub const CONTENT_WIDTH: u32 = 1280;
 /// Fixed content height in logical canvas pixels.
 pub const CONTENT_HEIGHT: u32 = 960;
-
-const CONTENT_BYTES: usize = (CONTENT_WIDTH as usize) * (CONTENT_HEIGHT as usize) * 4;
 
 const SHADER: &str = r#"
 struct VOut {
@@ -73,11 +71,15 @@ fn fs(in: VOut) -> @location(0) vec4f {
 /// by the canvas extent can put the viewport just outside a resized surface.
 /// The viewport, scissor and pointer all share these physical pixel edges.
 pub(crate) fn fit(width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
-    if width == 0 || height == 0 {
+    fit_for(width, height, (CONTENT_WIDTH, CONTENT_HEIGHT))
+}
+
+pub(crate) fn fit_for(width: u32, height: u32, canvas: (u32, u32)) -> Option<(u32, u32, u32, u32)> {
+    if width == 0 || height == 0 || canvas.0 == 0 || canvas.1 == 0 {
         return None;
     }
-    let cw = u64::from(CONTENT_WIDTH);
-    let ch = u64::from(CONTENT_HEIGHT);
+    let cw = u64::from(canvas.0);
+    let ch = u64::from(canvas.1);
     let by_width = u64::from(width) * ch;
     let by_height = u64::from(height) * cw;
     let (w, h) = if by_width <= by_height {
@@ -94,16 +96,25 @@ pub(crate) fn fit(width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
 /// coordinates in the same space. Returns `None` when the point lies on a
 /// black bar or the surface has no drawable content area.
 pub fn logical(width: u32, height: u32, x: f64, y: f64) -> Option<(i32, i32)> {
-    let (ox, oy, dw, dh) = fit(width, height)?;
+    logical_for(width, height, x, y, (CONTENT_WIDTH, CONTENT_HEIGHT))
+}
+pub(crate) fn logical_for(
+    width: u32,
+    height: u32,
+    x: f64,
+    y: f64,
+    canvas: (u32, u32),
+) -> Option<(i32, i32)> {
+    let (ox, oy, dw, dh) = fit_for(width, height, canvas)?;
     let [ox, oy, dw, dh] = [ox, oy, dw, dh].map(f64::from);
     if !(ox..ox + dw).contains(&x) || !(oy..oy + dh).contains(&y) {
         return None;
     }
-    let lx = ((x - ox) / dw) * f64::from(CONTENT_WIDTH);
-    let ly = ((y - oy) / dh) * f64::from(CONTENT_HEIGHT);
+    let lx = ((x - ox) / dw) * f64::from(canvas.0);
+    let ly = ((y - oy) / dh) * f64::from(canvas.1);
     let ix = lx.floor() as i32;
     let iy = ly.floor() as i32;
-    if ix < 0 || iy < 0 || ix >= CONTENT_WIDTH as i32 || iy >= CONTENT_HEIGHT as i32 {
+    if ix < 0 || iy < 0 || ix >= canvas.0 as i32 || iy >= canvas.1 as i32 {
         None
     } else {
         Some((ix, iy))
@@ -248,20 +259,7 @@ impl Presenter {
             cache: None,
         });
 
-        let content = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("content"),
-            size: wgpu::Extent3d {
-                width: CONTENT_WIDTH,
-                height: CONTENT_HEIGHT,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
+        let content = Self::content_texture(&device, (CONTENT_WIDTH, CONTENT_HEIGHT));
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("content-pixel-coverage"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -291,6 +289,23 @@ impl Presenter {
         })
     }
 
+    fn content_texture(device: &wgpu::Device, size: (u32, u32)) -> wgpu::Texture {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("content"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        })
+    }
+
     fn layers(
         device: &wgpu::Device,
         bind_layout: &wgpu::BindGroupLayout,
@@ -299,7 +314,8 @@ impl Presenter {
         width: u32,
         height: u32,
     ) -> (Overlay, wgpu::Texture, wgpu::BindGroup) {
-        let (_, _, dw, dh) = fit(width, height).unwrap_or((0, 0, 1, 1));
+        let (_, _, dw, dh) =
+            fit_for(width, height, (content.width(), content.height())).unwrap_or((0, 0, 1, 1));
         let (dw, dh) = (dw.max(1), dh.max(1));
         let text_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("native labels"),
@@ -354,14 +370,16 @@ impl Presenter {
         self.surface.configure(&self.device, &self.config);
     }
 
-    /// Upload a full 1280x960 RGBA8 frame and present it letterboxed.
+    /// Upload an RGBA8 frame and present it letterboxed.
     pub fn present(&mut self, canvas: &Canvas) -> Result<(), String> {
         let rgba = &canvas.pixels;
-        if rgba.len() != CONTENT_BYTES {
+        let size = (canvas.w as u32, canvas.h as u32);
+        let expected = canvas.w * canvas.h * 4;
+        if rgba.len() != expected {
             return Err(format!(
                 "rgba length {} != expected {}",
                 rgba.len(),
-                CONTENT_BYTES
+                expected
             ));
         }
         if self.width == 0 || self.height == 0 {
@@ -369,8 +387,12 @@ impl Presenter {
         }
 
         // Allocate at most once per presented frame, even during a live resize.
-        if let Some((_, _, w, h)) = fit(self.width, self.height)
-            && (w, h) != (self.text_texture.width(), self.text_texture.height())
+        let changed = (self.content.width(), self.content.height()) != size;
+        if changed {
+            self.content = Self::content_texture(&self.device, size);
+        }
+        if let Some((_, _, w, h)) = fit_for(self.width, self.height, size)
+            && (changed || (w, h) != (self.text_texture.width(), self.text_texture.height()))
         {
             (self.overlay, self.text_texture, self.bind_group) = Self::layers(
                 &self.device,
@@ -389,12 +411,12 @@ impl Presenter {
             rgba,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(CONTENT_WIDTH * 4),
-                rows_per_image: Some(CONTENT_HEIGHT),
+                bytes_per_row: Some(size.0 * 4),
+                rows_per_image: Some(size.1),
             },
             wgpu::Extent3d {
-                width: CONTENT_WIDTH,
-                height: CONTENT_HEIGHT,
+                width: size.0,
+                height: size.1,
                 depth_or_array_layers: 1,
             },
         );
@@ -423,7 +445,9 @@ impl Presenter {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            if let Some((ox, oy, dw, dh)) = fit(frame.texture.width(), frame.texture.height()) {
+            if let Some((ox, oy, dw, dh)) =
+                fit_for(frame.texture.width(), frame.texture.height(), size)
+            {
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.set_viewport(ox as f32, oy as f32, dw as f32, dh as f32, 0.0, 1.0);

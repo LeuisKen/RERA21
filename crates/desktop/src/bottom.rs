@@ -25,8 +25,9 @@ const BUTTONS: &[(&str, Command)] = &[
     ("button09.shp", Command::PlanningMode),
 ];
 
-/// Bottom action bar drawn across the battle strip (`0..1112`, `928..960`).
+/// Bottom action bar drawn along the lower edge of the battle strip.
 pub struct Bar {
+    width: i32,
     caps: Vec<Image>,
     state: StripState,
     spacer: Option<Image>,
@@ -69,6 +70,7 @@ impl Bar {
             }
         }
         Self {
+            width: BATTLE_W,
             caps,
             state: StripState::Expanded,
             spacer,
@@ -88,18 +90,22 @@ impl Bar {
         self.state = StripState::Disabled;
     }
 
+    pub(crate) fn set_width(&mut self, width: i32) {
+        self.width = width.max(BATTLE_W);
+    }
+
     fn left_width(&self) -> i32 {
         self.caps.first().map_or(CAP_W, |img| img.w as i32)
     }
 
-    fn right_edge(&self) -> i32 {
-        BATTLE_W - self.rendcap.as_ref().map_or(0, |img| img.w as i32)
+    fn right_edge(&self, width: i32) -> i32 {
+        width - self.rendcap.as_ref().map_or(0, |img| img.w as i32)
     }
 
     // The button background consists of whole tiles anchored to the
     // sidebar. Any unused width exposes the spacer at the left.
-    fn thumb_x(&self, expanded: bool) -> i32 {
-        let span = (self.right_edge() - self.left_width() - BAR_X0).max(0);
+    fn thumb_x(&self, expanded: bool, edge: i32) -> i32 {
+        let span = (edge - self.left_width() - BAR_X0).max(0);
         if !expanded {
             return BAR_X0 + span;
         }
@@ -108,6 +114,9 @@ impl Bar {
     }
 
     fn draw_chrome(&self, c: &mut Canvas, state: StripState, pressed: bool) {
+        // Pause panels keep the classic canvas even when the live battlefield
+        // is wider. Do not replace the active hit-test width when drawing one.
+        let edge = self.right_edge(c.field_width());
         let expanded = state == StripState::Expanded;
         let frame = if state == StripState::Disabled {
             2
@@ -116,29 +125,29 @@ impl Bar {
         };
         // The fixed-size spacer can leave some of the track exposed on wide screens.
         if state == StripState::Collapsed {
-            self.draw_track(c);
+            self.draw_track(c, edge);
         }
         if let Some(img) = &self.spacer {
             c.blit(img, BAR_X0, BAR_Y0);
         }
-        let x = self.thumb_x(expanded);
+        let x = self.thumb_x(expanded, edge);
         if let Some(img) = self.caps.get(frame).or_else(|| self.caps.first()) {
             c.blit(img, x, BAR_Y0);
         }
         if expanded {
-            self.draw_track(c);
+            self.draw_track(c, edge);
         }
         if let Some(img) = &self.rendcap {
-            c.blit(img, self.right_edge(), BAR_Y0);
+            c.blit(img, edge, BAR_Y0);
         }
     }
 
-    fn draw_track(&self, c: &mut Canvas) {
+    fn draw_track(&self, c: &mut Canvas, edge: i32) {
         if let Some(tile) = &self.bttnbkgd
             && tile.w > 0
         {
-            let first = self.thumb_x(true) + self.left_width();
-            for at in (first..self.right_edge()).step_by(tile.w) {
+            let first = self.thumb_x(true, edge) + self.left_width();
+            for at in (first..edge).step_by(tile.w) {
                 c.blit(tile, at, BAR_Y0);
             }
         }
@@ -179,7 +188,10 @@ impl Bar {
         if self.state == StripState::Disabled {
             return false;
         }
-        let x = self.thumb_x(self.state == StripState::Expanded);
+        let x = self.thumb_x(
+            self.state == StripState::Expanded,
+            self.right_edge(self.width),
+        );
         point_in(point, (x, BAR_Y0, cap.w as i32, cap.h as i32))
     }
 
@@ -211,7 +223,7 @@ impl Bar {
     pub fn hit(&self, x: i32, y: i32) -> Option<Command> {
         if self.state != StripState::Expanded
             || !(BAR_Y0..BAR_Y0 + BAR_H).contains(&y)
-            || !(BAR_X0..BATTLE_W).contains(&x)
+            || !(BAR_X0..self.width).contains(&x)
         {
             return None;
         }
@@ -224,7 +236,7 @@ impl Bar {
     }
 
     fn button_layout(&self) -> impl Iterator<Item = ButtonLayoutItem<'_>> {
-        let mut x = self.thumb_x(true) + self.left_width();
+        let mut x = self.thumb_x(true, self.right_edge(self.width)) + self.left_width();
         self.buttons.iter().flatten().map(move |art| {
             let img = art.frames.first();
             let w = img.map(|i| i.w as i32).unwrap_or(BTN_W);

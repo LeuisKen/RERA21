@@ -22,7 +22,32 @@ const ORIGIN_Y: i32 = 480;
 const HALF_W: i32 = 30;
 // One bit per block inside the visible bounds, per row.
 const BLOCK: usize = 32;
-const _: () = assert!((VIEW_W as usize).div_ceil(BLOCK) <= u64::BITS as usize);
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Raster {
+    width: i32,
+    height: i32,
+}
+
+impl Default for Raster {
+    fn default() -> Self {
+        Self {
+            width: VIEW_W,
+            height: VIEW_H,
+        }
+    }
+}
+
+impl Raster {
+    fn len(self) -> usize {
+        self.width as usize * self.height as usize
+    }
+    // Keep a single mask word for each row even on wide and zoomed-out maps.
+    fn block(self) -> usize {
+        (self.width as usize)
+            .div_ceil(u64::BITS as usize)
+            .max(BLOCK)
+    }
+}
 const HALF_H: i32 = 15;
 const VIEW_PAD: i32 = 160;
 /// Soft rim past the iso diamond edge (manhattan units) — fallback path only.
@@ -57,7 +82,8 @@ struct ShroudFrame {
 /// Cached battlefield shroud overlay.
 #[derive(Debug, Default)]
 pub struct Fog {
-    /// Viewport alpha mask (`VIEW_W * VIEW_H`); empty when idle.
+    raster: Raster,
+    /// Viewport alpha mask, empty when idle.
     mask: Vec<u8>,
     /// Conservative horizontal bounds of pixels that survive the final mask.
     rows: Vec<(u16, u16)>,
@@ -94,6 +120,17 @@ struct DiamondPatch {
 }
 
 impl Fog {
+    pub(crate) fn set_raster(&mut self, c: &Canvas) {
+        let size = Raster {
+            width: c.field_width(),
+            height: c.h as i32,
+        };
+        if self.raster != size {
+            self.release();
+            self.raster = size;
+        }
+    }
+
     /// Load `shroud.shp` once per battle into greyscale fog masks.
     /// Missing or invalid art falls back to the soft-diamond path.
     pub fn new(lib: &Library) -> Self {
@@ -103,8 +140,7 @@ impl Fog {
         }
     }
 
-    /// Paint shroud into the battle viewport (`0..1112 × 0..960`). Skips when
-    /// `state` has no vision. Never writes the HUD strip (`x >= 1112`).
+    /// Paint the default test viewport, excluding the sidebar.
     #[cfg(test)]
     pub fn draw(
         &mut self,
@@ -149,12 +185,12 @@ impl Fog {
 
         let same_grid = self.width == key.width && self.height == key.height;
         let bytes = cells.div_ceil(8);
-        let moved = self.cam != Some(cam) || self.mask.len() != mask_len();
+        let moved = self.cam != Some(cam) || self.mask.len() != self.raster.len();
         let reload = !same_grid || self.revision != key.revision || self.bits.len() != bytes;
         if !moved && !reload {
             return;
         }
-        let mut band = 0..VIEW_H as usize;
+        let mut band = 0..self.raster.height as usize;
         let extent = self.stamp_extent();
         if moved && !reload && self.shift_mask(land, cam, extent) {
             self.cam = Some(cam);
@@ -176,8 +212,14 @@ impl Fog {
             self.revision = key.revision;
         }
         if !band.is_empty() {
-            self.mask.resize(mask_len(), 0);
-            self.rebuild_mask(land, cam, band.clone(), 0..VIEW_W as usize, extent);
+            self.mask.resize(self.raster.len(), 0);
+            self.rebuild_mask(
+                land,
+                cam,
+                band.clone(),
+                0..self.raster.width as usize,
+                extent,
+            );
             self.index_rows(band, None);
             self.cam = Some(cam);
             self.rebuilds = self.rebuilds.saturating_add(1);
@@ -202,9 +244,9 @@ impl Fog {
         let Some((x, y)) = self.cam else { return false };
         let dx = cam.0.saturating_sub(x);
         let dy = cam.1.saturating_sub(y);
-        if dx.unsigned_abs() >= VIEW_W as u32 / 2
-            || dy.unsigned_abs() >= VIEW_H as u32 / 2
-            || self.mask.len() != mask_len()
+        if dx.unsigned_abs() >= self.raster.width as u32 / 2
+            || dy.unsigned_abs() >= self.raster.height as u32 / 2
+            || self.mask.len() != self.raster.len()
             || extent.0 > VIEW_PAD
             || extent.1 > VIEW_PAD
         {
@@ -212,11 +254,11 @@ impl Fog {
         }
         // One overlapping copy also moves partial rows. The wrapped fragments
         // are precisely the columns replaced below, including on diagonals.
-        let delta = dy * VIEW_W + dx;
+        let delta = dy * self.raster.width + dx;
         let src = delta.max(0) as usize;
         let dst = (-delta).max(0) as usize;
-        self.mask.copy_within(src..mask_len() - dst, dst);
-        let (w, h) = (VIEW_W as usize, VIEW_H as usize);
+        self.mask.copy_within(src..self.raster.len() - dst, dst);
+        let (w, h) = (self.raster.width as usize, self.raster.height as usize);
         let top = (-dy).max(0) as usize;
         let bottom = h - dy.max(0) as usize;
         let exposed = if dy < 0 { 0..top } else { bottom..h };
@@ -246,7 +288,7 @@ impl Fog {
     /// correctly when sight is gained, lost or reset.
     fn changed_rows(&self, raw: &[u8], cam: (i32, i32), radius: i32) -> std::ops::Range<usize> {
         let reach = radius + 2 * HALF_H;
-        let mut top = VIEW_H;
+        let mut top = self.raster.height;
         let mut bottom = 0;
         for (byte, (&before, &after)) in self.bits.iter().zip(raw).enumerate() {
             let mut diff = before ^ after;
@@ -261,12 +303,12 @@ impl Fog {
                 let center = ((x + y) * HALF_H + ORIGIN_Y).saturating_sub(cam.1);
                 top = top.min(center.saturating_sub(reach));
                 bottom = bottom.max(center.saturating_add(reach));
-                if top <= 0 && bottom >= VIEW_H {
-                    return 0..VIEW_H as usize;
+                if top <= 0 && bottom >= self.raster.height {
+                    return 0..self.raster.height as usize;
                 }
             }
         }
-        top.max(0) as usize..bottom.min(VIEW_H) as usize
+        top.max(0) as usize..bottom.min(self.raster.height) as usize
     }
 
     /// Empty slice means no shroud. Each `[left, right)` includes feathered
@@ -277,8 +319,8 @@ impl Fog {
 
     /// Prevent a displaced sample from carrying unseen terrain across the shroud.
     pub(crate) fn opaque_at(&self, x: i32, y: i32) -> bool {
-        debug_assert!((0..VIEW_W).contains(&x) && (0..VIEW_H).contains(&y));
-        self.mask.get((y * VIEW_W + x) as usize) == Some(&255)
+        debug_assert!((0..self.raster.width).contains(&x) && (0..self.raster.height).contains(&y));
+        self.mask.get((y * self.raster.width + x) as usize) == Some(&255)
     }
 
     /// Shaded blocks are relative to the first visible pixel. Keep their bits
@@ -294,13 +336,13 @@ impl Fog {
         // width. Retained opaque pixels stay opaque under max blending.
         let (strip, intact) = if dx > 0 {
             (
-                &row[(VIEW_W - dx) as usize..],
-                left >= dx && right <= VIEW_W - 2 * radius,
+                &row[(row.len() as i32 - dx) as usize..],
+                left >= dx && right <= row.len() as i32 - 2 * radius,
             )
         } else {
             (
                 &row[..(-dx) as usize],
-                right <= VIEW_W + dx && left >= 2 * radius,
+                right <= row.len() as i32 + dx && left >= 2 * radius,
             )
         };
         if (left != right && !intact) || strip.iter().any(|&a| a != 255) {
@@ -313,12 +355,11 @@ impl Fog {
     }
 
     fn index_rows(&mut self, band: std::ops::Range<usize>, horizontal: Option<(i32, i32)>) {
-        const CLEAR: [u8; BLOCK] = [0; BLOCK];
-        self.rows.resize(VIEW_H as usize, (0, 0));
-        self.shaded.resize(VIEW_H as usize, 0);
+        self.rows.resize(self.raster.height as usize, (0, 0));
+        self.shaded.resize(self.raster.height as usize, 0);
         for y in band {
-            let offset = y * VIEW_W as usize;
-            let row = &self.mask[offset..offset + VIEW_W as usize];
+            let offset = y * self.raster.width as usize;
+            let row = &self.mask[offset..offset + self.raster.width as usize];
             if let Some((dx, radius)) = horizontal
                 && let Some(bounds) = Self::shifted_bounds(self.rows[y], row, dx, radius)
             {
@@ -348,8 +389,8 @@ impl Fog {
                 + 1;
             self.rows[y] = (left as u16, right as u16);
             let mut blocks = 0;
-            for (i, block) in row[left..right].chunks(BLOCK).enumerate() {
-                if block != &CLEAR[..block.len()] {
+            for (i, block) in row[left..right].chunks(self.raster.block()).enumerate() {
+                if block.iter().any(|&v| v != 0) {
                     blocks |= 1u64 << i;
                 }
             }
@@ -360,32 +401,31 @@ impl Fog {
     /// The opaque margins can be copied as RGBA rows. Inside the bounds a
     /// second explored area can leave opaque pixels between the two areas.
     pub(crate) fn apply(&self, c: &mut Canvas) {
-        static BLACK: [[u8; 4]; VIEW_W as usize] = [[0, 0, 0, 255]; VIEW_W as usize];
-        let width = c.w.min(VIEW_W as usize);
+        let width = c.w.min(self.raster.width as usize);
         if width == 0 {
             return;
         }
-        let black = BLACK.as_flattened();
+        let block_size = self.raster.block();
         for (y, &(start, end)) in self.rows.iter().take(c.h).enumerate() {
             let left = usize::from(start).min(width);
             let right = usize::from(end).min(width);
             let offset = y * c.w * 4;
             let dst = &mut c.pixels[offset..offset + width * 4];
             if left == right {
-                dst.copy_from_slice(&black[..width * 4]);
+                as_pixels_mut(dst).fill([0, 0, 0, 255]);
                 continue;
             }
-            dst[..left * 4].copy_from_slice(&black[..left * 4]);
-            dst[right * 4..].copy_from_slice(&black[..(width - right) * 4]);
-            let base = y * VIEW_W as usize;
+            as_pixels_mut(&mut dst[..left * 4]).fill([0, 0, 0, 255]);
+            as_pixels_mut(&mut dst[right * 4..]).fill([0, 0, 0, 255]);
+            let base = y * self.raster.width as usize;
             let mut blocks = self.shaded[y];
             while blocks != 0 {
-                let x0 = left + blocks.trailing_zeros() as usize * BLOCK;
+                let x0 = left + blocks.trailing_zeros() as usize * block_size;
                 if x0 >= right {
                     break;
                 }
                 blocks &= blocks - 1;
-                let x1 = (x0 + BLOCK).min(right);
+                let x1 = (x0 + block_size).min(right);
                 let alphas = &self.mask[base + x0..base + x1];
                 for (pixel, &a) in as_pixels_mut(&mut dst[x0 * 4..x1 * 4])
                     .iter_mut()
@@ -424,16 +464,16 @@ impl Fog {
     ) {
         let band_top = band.start as i32;
         let band_bottom = band.end as i32;
-        let pixels = band.start * VIEW_W as usize..band.end * VIEW_W as usize;
-        if cols.len() == VIEW_W as usize {
+        let pixels = band.start * self.raster.width as usize..band.end * self.raster.width as usize;
+        if cols.len() == self.raster.width as usize {
             self.mask[pixels.clone()].fill(0);
         } else {
-            let (rows, _) = self.mask[pixels.clone()].as_chunks_mut::<{ VIEW_W as usize }>();
+            let rows = self.mask[pixels.clone()].chunks_exact_mut(self.raster.width as usize);
             for row in rows {
                 row[cols.clone()].fill(0);
             }
         }
-        let (min_rx, max_rx, min_ry, max_ry) = cell_range_for_view(cam, 0);
+        let (min_rx, max_rx, min_ry, max_ry) = cell_range_for_view(cam, 0, self.raster);
         // Split so mask mutates without overlapping the frames borrow.
         let frames = self.frames.take();
         let use_shp = frames.is_some();
@@ -447,9 +487,9 @@ impl Fog {
                     || sx - rx_pad >= cols.end as i32
                     // Preserve the original viewport cutoff for oversized mod art.
                     || sx + HALF_W < -VIEW_PAD
-                    || sx - HALF_W > VIEW_W + VIEW_PAD
+                    || sx - HALF_W > self.raster.width + VIEW_PAD
                     || sy + HALF_H < -VIEW_PAD
-                    || sy - HALF_H > VIEW_H + VIEW_PAD
+                    || sy - HALF_H > self.raster.height + VIEW_PAD
                 {
                     continue;
                 }
@@ -457,9 +497,19 @@ impl Fog {
                 // into the retained region, repeating it is idempotent.
                 if self.unexplored(rx, ry) {
                     if use_shp {
-                        stamp_solid_diamond(&mut self.mask[pixels.clone()], sx, sy - band_top);
+                        stamp_solid_diamond(
+                            self.raster.width,
+                            &mut self.mask[pixels.clone()],
+                            sx,
+                            sy - band_top,
+                        );
                     } else {
-                        stamp_diamond(&mut self.mask[pixels.clone()], sx, sy - band_top);
+                        stamp_diamond(
+                            self.raster.width,
+                            &mut self.mask[pixels.clone()],
+                            sx,
+                            sy - band_top,
+                        );
                     }
                     continue;
                 }
@@ -485,7 +535,13 @@ impl Fog {
                     continue;
                 }
                 if let Some(art) = frames.as_ref().and_then(|f| f.get(usize::from(frame))) {
-                    stamp_frame(&mut self.mask[pixels.clone()], art, sx, sy - band_top);
+                    stamp_frame(
+                        self.raster.width,
+                        &mut self.mask[pixels.clone()],
+                        art,
+                        sx,
+                        sy - band_top,
+                    );
                 }
             }
         }
@@ -534,6 +590,7 @@ fn cells_len(width: i32, height: i32) -> usize {
     w.saturating_mul(h)
 }
 
+#[cfg(test)]
 fn mask_len() -> usize {
     (VIEW_W as usize).saturating_mul(VIEW_H as usize)
 }
@@ -545,8 +602,13 @@ fn cell_screen(_land: &Terrain, rx: i32, ry: i32, cam: (i32, i32)) -> (i32, i32)
     (wx - cam.0 + ORIGIN_X, wy - cam.1 + ORIGIN_Y)
 }
 
-fn cell_range_for_view(cam: (i32, i32), max_z: i32) -> (i32, i32, i32, i32) {
-    let corners = [(0, 0), (VIEW_W, 0), (0, VIEW_H), (VIEW_W, VIEW_H)];
+fn cell_range_for_view(cam: (i32, i32), max_z: i32, raster: Raster) -> (i32, i32, i32, i32) {
+    let corners = [
+        (0, 0),
+        (raster.width, 0),
+        (0, raster.height),
+        (raster.width, raster.height),
+    ];
     let mut min_rx = f64::INFINITY;
     let mut max_rx = f64::NEG_INFINITY;
     let mut min_ry = f64::INFINITY;
@@ -615,9 +677,10 @@ fn diamond_patch() -> &'static DiamondPatch {
 }
 
 /// Stamp an unexplored iso diamond from the pre-rasterized soft patch.
-fn stamp_diamond(mask: &mut [u8], cx: i32, cy: i32) {
+fn stamp_diamond(stride: i32, mask: &mut [u8], cx: i32, cy: i32) {
     let patch = diamond_patch();
     stamp_alpha(
+        stride,
         mask,
         &patch.alphas,
         patch.w,
@@ -629,7 +692,7 @@ fn stamp_diamond(mask: &mut [u8], cx: i32, cy: i32) {
 
 /// The diamond is identical at every integer center. Precompute the same
 /// half-pixel inclusion test as the rasterizer, then fill the covered runs.
-fn stamp_solid_diamond(mask: &mut [u8], cx: i32, cy: i32) {
+fn stamp_solid_diamond(stride: i32, mask: &mut [u8], cx: i32, cy: i32) {
     const HALF: usize = HALF_H as usize + 1;
     static SPANS: OnceLock<[i32; HALF]> = OnceLock::new();
     let spans = SPANS.get_or_init(|| {
@@ -640,21 +703,22 @@ fn stamp_solid_diamond(mask: &mut [u8], cx: i32, cy: i32) {
                 .count() as i32
         })
     });
-    let height = (mask.len() / VIEW_W as usize) as i32;
+    let height = (mask.len() / stride as usize) as i32;
     for py in (cy - HALF as i32).max(0)..(cy + HALF as i32).min(height) {
         let dy = if py < cy { cy - py - 1 } else { py - cy };
         let reach = spans[dy as usize];
         let left = (cx - reach).max(0);
-        let right = (cx + reach).min(VIEW_W);
+        let right = (cx + reach).min(stride);
         if left < right {
-            let offset = py as usize * VIEW_W as usize;
+            let offset = py as usize * stride as usize;
             mask[offset + left as usize..offset + right as usize].fill(255);
         }
     }
 }
 
-fn stamp_frame(mask: &mut [u8], frame: &ShroudFrame, cx: i32, cy: i32) {
+fn stamp_frame(stride: i32, mask: &mut [u8], frame: &ShroudFrame, cx: i32, cy: i32) {
     stamp_alpha(
+        stride,
         mask,
         &frame.alphas,
         frame.w,
@@ -664,17 +728,17 @@ fn stamp_frame(mask: &mut [u8], frame: &ShroudFrame, cx: i32, cy: i32) {
     );
 }
 
-fn stamp_alpha(mask: &mut [u8], src: &[u8], w: i32, h: i32, left: i32, top: i32) {
-    let height = (mask.len() / VIEW_W as usize) as i32;
+fn stamp_alpha(stride: i32, mask: &mut [u8], src: &[u8], w: i32, h: i32, left: i32, top: i32) {
+    let height = (mask.len() / stride as usize) as i32;
     let x0 = left.max(0);
-    let x1 = (left + w).min(VIEW_W);
+    let x1 = (left + w).min(stride);
     if x0 >= x1 {
         return;
     }
     let len = (x1 - x0) as usize;
     for py in top.max(0)..(top + h).min(height) {
         let a = (py - top) as usize * w as usize + (x0 - left) as usize;
-        let b = py as usize * VIEW_W as usize + x0 as usize;
+        let b = py as usize * stride as usize + x0 as usize;
         for (dst, &alpha) in mask[b..b + len].iter_mut().zip(&src[a..a + len]) {
             *dst = (*dst).max(alpha);
         }

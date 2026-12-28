@@ -633,9 +633,11 @@ impl Page {
             text(
                 c,
                 &format!(
-                    "{}    {}",
+                    "{}  {}      {}  {}",
                     self.t("所需文件", "Required"),
-                    self.profile.required().join("    /    ")
+                    self.profile.required().join(" / "),
+                    self.t("战役可选", "Campaign"),
+                    self.profile.campaign_archives().join(" / ")
                 ),
                 148,
                 457,
@@ -662,13 +664,13 @@ impl Page {
                 )
             } else if self.copy || self.is_zip() {
                 self.t(
-                    "只复制上方列出的文件，原始文件保持不变。导入上限为 1 GiB。",
-                    "Only the listed files are copied. Originals are left untouched. Imports are limited to 1 GiB.",
+                    "复制基础资源和可用的战役包、已登记的关卡。若 game 与 maps 同级，请选择它们的上级目录。导入上限 1 GiB。",
+                    "Copies game data and available campaigns. For separate game and maps folders, select their parent. Limit 1 GiB.",
                 )
             } else {
                 self.t(
-                    "直接读取原文件，不占用额外空间。也可以将文件夹或 ZIP 拖到窗口中。",
-                    "Read files without copying. You can also drop a folder or ZIP onto this window.",
+                    "直接使用原文件。若 game 与 maps 同级，请选择包含这两个文件夹的目录。没有战役包仍可玩遭遇战。",
+                    "Reads in place. Select the folder containing both game and maps. Skirmish works without campaign files.",
                 )
             };
             label_wrap(c, note, 148, 678, 986, 52, 21, TEXT);

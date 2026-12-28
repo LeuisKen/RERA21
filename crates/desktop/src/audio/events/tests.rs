@@ -245,12 +245,36 @@ fn damage_crossings_respect_the_type_and_the_rules_threshold() {
 
 #[test]
 fn sounds_fade_along_the_farther_axis_past_the_view() {
-    assert_eq!(outside_view(556, -464), 0.);
-    assert_eq!(outside_view(-856, 0), 5.);
-    assert_eq!(outside_view(0, 614), 5.);
+    let view = Listener::default();
+    assert_eq!(view.outside_view(556, -464), 0.);
+    assert_eq!(view.outside_view(-856, 0), 5.);
+    assert_eq!(view.outside_view(0, 614), 5.);
     // The nearer axis adds nothing.
-    assert_eq!(outside_view(856, 614), 5.);
-    assert_eq!(outside_view(856, -764), 10.);
+    assert_eq!(view.outside_view(856, 614), 5.);
+    assert_eq!(view.outside_view(856, -764), 10.);
+}
+
+#[test]
+fn unit_and_animation_share_pan_and_falloff_at_each_zoom() {
+    let cam = (900, 750);
+    for (width, height) in [(1112, 928), (2400, 1856), (278, 232)] {
+        let view = Listener { width, height };
+        let world = (cam.0 + width / 2, cam.1 - 16 + height / 2);
+        let (dx, dy) = Listener::world_offset(world, cam);
+        assert_eq!(view.raster_offset((width, height)), (dx, dy));
+        assert_eq!(view.pan(dx), 50);
+        assert_eq!(view.outside_view(dx, dy), 0.);
+        assert_eq!(view.outside_view(dx + 60, dy), 1.);
+        assert_eq!(view.outside_view(dx, dy + 30), 1.);
+    }
+    assert_eq!(
+        Listener {
+            width: 2400,
+            height: 1856
+        }
+        .pan(60),
+        2
+    );
 }
 
 #[test]

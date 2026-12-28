@@ -12,7 +12,7 @@ use crate::art::{
 use crate::canvas::Canvas;
 use crate::terrain::Terrain;
 
-use super::{Snapshot, VIEW_H, VIEW_W, draw_line, in_battlefield, world_to_screen};
+use super::{Snapshot, draw_line, in_battlefield, world_to_screen};
 
 /// Max screen pad for wave lift (lepton amp → iso wy).
 const WAVE_VIEW_PAD: i32 = 48;
@@ -177,7 +177,7 @@ fn draw_one(c: &mut Canvas, land: &Terrain, cam: (i32, i32), beam: &BeamEntry, n
         let [start, end] = points.map(|[x, y, z]| {
             world_to_screen(cam, beam_world3_to_iso(x.into(), z.into(), y.into()))
         });
-        if segment_may_show(start, end) {
+        if segment_may_show(c.field_size(), start, end) {
             draw_laser(
                 c,
                 start,
@@ -208,7 +208,7 @@ fn draw_one(c: &mut Canvas, land: &Terrain, cam: (i32, i32), beam: &BeamEntry, n
     let dst_iso = beam_world3_to_iso(target.0, target.1, target.2);
     let src_scr = world_to_screen(cam, src_iso);
     let dst_scr = world_to_screen(cam, dst_iso);
-    if !segment_may_show(src_scr, dst_scr) {
+    if !segment_may_show(c.field_size(), src_scr, dst_scr) {
         return;
     }
 
@@ -234,9 +234,9 @@ fn draw_one(c: &mut Canvas, land: &Terrain, cam: (i32, i32), beam: &BeamEntry, n
     beam_for_each_wave_point(source, target, amplitude, |x, y, z| {
         let screen = world_to_screen(cam, beam_world3_to_iso(x, y, z));
         if let Some((px, py)) = prev
-            && (in_battlefield(px, py)
-                || in_battlefield(screen.0, screen.1)
-                || segment_may_show((px, py), screen))
+            && (in_battlefield(px, py, c.field_size())
+                || in_battlefield(screen.0, screen.1, c.field_size())
+                || segment_may_show(c.field_size(), (px, py), screen))
         {
             draw_line(c, px, py, screen.0, screen.1, color);
         }
@@ -253,7 +253,9 @@ pub(super) fn draw_control(c: &mut Canvas, a: (i32, i32), b: (i32, i32), rgb: [u
     let dx = b.0 - a.0;
     let dy = b.1 - a.1;
     let lift = ((i64::from(dx).pow(2) + i64::from(dy).pow(2)).isqrt() / 2) as i32;
-    if !segment_may_show((a.0, a.1 - lift), b) && !segment_may_show(a, (b.0, b.1 - lift)) {
+    if !segment_may_show(c.field_size(), (a.0, a.1 - lift), b)
+        && !segment_may_show(c.field_size(), a, (b.0, b.1 - lift))
+    {
         return;
     }
     let mut last = a;
@@ -290,7 +292,7 @@ fn draw_laser(
     if end.0 < start.0 {
         core::mem::swap(&mut start, &mut end);
     }
-    let (width, height) = axes((VIEW_W.min(c.w as i32), VIEW_H.min(c.h as i32)));
+    let (width, height) = axes((c.field_width(), c.h as i32));
     let dx = i64::from(end.0 - start.0);
     let dy = i64::from(end.1 - start.1);
     let radius = i32::from(laser.width.max(1));
@@ -323,12 +325,12 @@ fn draw_laser(
     }
 }
 
-fn segment_may_show(a: (i32, i32), b: (i32, i32)) -> bool {
+fn segment_may_show((w, h): (i32, i32), a: (i32, i32), b: (i32, i32)) -> bool {
     let min_x = a.0.min(b.0) - WAVE_VIEW_PAD;
     let max_x = a.0.max(b.0) + WAVE_VIEW_PAD;
     let min_y = a.1.min(b.1) - WAVE_VIEW_PAD;
     let max_y = a.1.max(b.1) + WAVE_VIEW_PAD;
-    max_x >= 0 && min_x < VIEW_W && max_y >= 0 && min_y < VIEW_H
+    max_x >= 0 && min_x < w && max_y >= 0 && min_y < h
 }
 
 #[cfg(test)]

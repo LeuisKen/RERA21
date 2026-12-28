@@ -525,3 +525,168 @@ fn capture_asset_pages_without_assets() {
     capture(&mut p, "download");
     assert!(dir.path().read_dir().unwrap().next().is_none());
 }
+
+/// Single logical record sufficient for the asset manager and the library.
+fn campaign_pack(name: &str, payload: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![1, 0];
+    let len = payload.len() as u32;
+    for n in [len, rera21_assets::mix::hash_filename(name), 0, len] {
+        bytes.extend(n.to_le_bytes());
+    }
+    bytes.extend(payload);
+    bytes
+}
+
+#[test]
+fn campaign_import_preserves_registered_content_and_verifies_the_receipt() {
+    for zipped in [false, true] {
+        let tmp = tempdir().unwrap();
+        let base = tmp.path().join("saved");
+        let bundle = tmp.path().join("bundle");
+        let game = bundle.join("Game");
+        let maps = bundle.join("Maps");
+        source(&game, ProfileId::Ra2);
+        fs::create_dir(&maps).unwrap();
+        fs::write(
+            game.join("RA2.MIX"),
+            campaign_pack(
+                "battle.ini",
+                b"[Battles]\n1=ALL1\n2=SOV1\n[ALL1]\nScenario=ALLY.map\n[SOV1]\nScenario=RED.map\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            maps.join("MaPs01.MIX"),
+            campaign_pack("ALLY.map", b"allied"),
+        )
+        .unwrap();
+        fs::write(game.join("maps01.mix"), b"").unwrap();
+        fs::write(maps.join("Red.MAP"), b"soviet").unwrap();
+        fs::write(maps.join("unlisted.map"), b"no").unwrap();
+        fs::write(maps.join("mapsmd03.mix"), b"no").unwrap();
+        fs::write(maps.join("rules.ini"), b"no").unwrap();
+        fs::create_dir(bundle.join("mod")).unwrap();
+        fs::write(bundle.join("mod/rules.ini"), b"no").unwrap();
+        let input = if zipped {
+            use std::io::Write;
+            let path = tmp.path().join("game.zip");
+            let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+            for folder in ["Maps", "Game", "mod"] {
+                for item in fs::read_dir(bundle.join(folder)).unwrap() {
+                    let item = item.unwrap();
+                    zip.start_file(
+                        format!("bundle/{folder}/{}", item.file_name().to_string_lossy()),
+                        zip::write::SimpleFileOptions::default(),
+                    )
+                    .unwrap();
+                    zip.write_all(&fs::read(item.path()).unwrap()).unwrap();
+                }
+            }
+            zip.finish().unwrap();
+            path
+        } else {
+            let linked = store::prepare(
+                &base,
+                ProfileId::Ra2,
+                Request::Link(bundle.clone()),
+                &Progress::default(),
+            )
+            .unwrap();
+            assert_eq!(linked.library.read("ally.map").unwrap(), b"allied");
+            assert!(!linked.library.has("rules.ini"));
+            let only = store::prepare(
+                &base,
+                ProfileId::Ra2,
+                Request::Link(game.clone()),
+                &Progress::default(),
+            )
+            .unwrap();
+            assert!(!only.library.has("ally.map"));
+            bundle.clone()
+        };
+        let prepared = store::prepare(
+            &base,
+            ProfileId::Ra2,
+            Request::Import(input),
+            &Progress::default(),
+        )
+        .unwrap();
+        let entry = prepared.entry.clone();
+        let (_, path, lib) = prepared.commit(&base).unwrap();
+        assert_eq!(lib.read("ally.map").unwrap(), b"allied");
+        assert_eq!(lib.read("red.map").unwrap(), b"soviet");
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 5);
+        assert!(!lib.has("unlisted.map"));
+        assert!(!lib.has("rules.ini"));
+        let saved = store::saved_in(&base, Some("ra2")).unwrap().1;
+        let reopened = Library::open(&[saved], "ra2").unwrap();
+        assert_eq!(reopened.read("ally.map").unwrap(), b"allied");
+        assert_eq!(reopened.read("red.map").unwrap(), b"soviet");
+        let verify = || {
+            store::prepare(
+                &base,
+                ProfileId::Ra2,
+                Request::Existing(entry.clone()),
+                &Progress::default(),
+            )
+        };
+        assert!(verify().is_ok());
+        fs::write(path.join("red.map"), b"broken").unwrap();
+        assert!(verify().is_err());
+        fs::write(path.join("red.map"), b"soviet").unwrap();
+        fs::write(
+            path.join("maps01.mix"),
+            campaign_pack("ALLY.map", b"broken"),
+        )
+        .unwrap();
+        assert!(verify().is_err());
+        fs::write(path.join("extra.map"), b"keep").unwrap();
+        assert!(store::remove(&base, &entry).is_err());
+        fs::remove_file(path.join("extra.map")).unwrap();
+        store::remove(&base, &entry).unwrap();
+        assert!(!path.exists());
+        assert!(maps.join("Red.MAP").is_file());
+    }
+}
+
+#[test]
+fn campaign_import_only_mounts_the_profiles_optional_map_archives() {
+    let tmp = tempdir().unwrap();
+    let source_dir = tmp.path().join("source");
+    let base = tmp.path().join("store");
+    source(&source_dir, ProfileId::Ra2);
+    source(&source_dir, ProfileId::Yuri);
+    for (archive, mission) in [
+        ("maps01.mix", "allied.map"),
+        ("maps02.mix", "soviet.map"),
+        ("mapsmd03.mix", "expansion.map"),
+    ] {
+        fs::write(
+            source_dir.join(archive),
+            campaign_pack(mission, b"scenario"),
+        )
+        .unwrap();
+    }
+    for profile in [ProfileId::Ra2, ProfileId::Yuri] {
+        let prepared = store::prepare(
+            &base,
+            profile,
+            Request::Import(source_dir.clone()),
+            &Progress::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            prepared.library.has("allied.map"),
+            profile == ProfileId::Ra2
+        );
+        assert_eq!(
+            prepared.library.has("soviet.map"),
+            profile == ProfileId::Ra2
+        );
+        assert_eq!(
+            prepared.library.has("expansion.map"),
+            profile == ProfileId::Yuri
+        );
+        assert!(prepared.path.join("language.mix").is_file());
+    }
+}

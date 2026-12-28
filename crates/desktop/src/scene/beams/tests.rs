@@ -1,6 +1,7 @@
 use super::*;
 use crate::art::{BEAM_LEPTONS_PER_TILE, beam_trunc1};
 use crate::canvas::Canvas;
+use crate::scene::VIEW_W;
 use rera21_assets::ini::Ini;
 
 fn shot_beam(tick: u32, from: u32, color: [u8; 3]) -> ShotDto {
@@ -248,9 +249,21 @@ fn two_bags_stay_isolated() {
 
 #[test]
 fn offscreen_segment_rejected() {
-    assert!(!segment_may_show((-200, -200), (-100, -100)));
-    assert!(segment_may_show((0, 0), (10, 10)));
-    assert!(segment_may_show((-10, 100), (10, 100)));
+    assert!(!segment_may_show(
+        (crate::scene::VIEW_W, crate::scene::VIEW_H),
+        (-200, -200),
+        (-100, -100)
+    ));
+    assert!(segment_may_show(
+        (crate::scene::VIEW_W, crate::scene::VIEW_H),
+        (0, 0),
+        (10, 10)
+    ));
+    assert!(segment_may_show(
+        (crate::scene::VIEW_W, crate::scene::VIEW_H),
+        (-10, 100),
+        (10, 100)
+    ));
 }
 
 #[test]

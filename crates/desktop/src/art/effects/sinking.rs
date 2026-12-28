@@ -66,7 +66,7 @@ impl Art {
             let [x, y, z] = body.position;
             let world = project_leptons(x.into(), y.into(), z.into());
             let at = view.on_canvas(world);
-            if !unit_near_view(at.0, at.1) {
+            if !unit_near_view(at.0, at.1, c.field_size()) {
                 continue;
             }
             let pose = SpritePose {

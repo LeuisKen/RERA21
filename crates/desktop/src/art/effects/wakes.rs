@@ -97,6 +97,7 @@ impl Art {
                 sample.from,
                 frame,
                 at,
+                c.field_size(),
                 |image, left, top| {
                     let mut shown = Cow::Borrowed(image);
                     // The wake lies on the water. A splash rises from it.

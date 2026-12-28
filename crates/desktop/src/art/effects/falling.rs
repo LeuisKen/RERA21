@@ -109,6 +109,7 @@ impl Loss {
             self.target,
             frame,
             (x, y),
+            canvas.field_size(),
             |image, left, top| {
                 let (cx, cy, deck) = self.cell;
                 let cell = (cx, cy, view.land.z_at(cx, cy).saturating_add(deck));

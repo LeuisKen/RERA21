@@ -6,8 +6,10 @@
 use crate::canvas::Canvas;
 
 /// Battlefield visible width (sidebar starts at this x).
+#[cfg(test)]
 const VIEW_W: i32 = 1112;
 /// Battlefield visible height (matches native canvas height).
+#[cfg(test)]
 const VIEW_H: i32 = 960;
 /// Pure-white hold length in sim ticks (verified).
 const WHITE_TICKS: u32 = 45;
@@ -25,6 +27,7 @@ enum Phase {
 /// for source/destination; white does not sample.
 #[derive(Debug, Default)]
 pub(super) struct ChronoScreen {
+    raster: (i32, i32),
     /// Battlefield RGBA8 snapshot (`VIEW_W * VIEW_H * 4`), empty when inactive.
     snapshot: Vec<u8>,
     snap_phase: Option<Phase>,
@@ -61,6 +64,10 @@ impl ChronoScreen {
     /// `phase_info` is [`BattleSession::chrono_screen_phase`] →
     /// `(start_tick, age, duration)`. `None` / inactive → release and return.
     pub(super) fn apply(&mut self, c: &mut Canvas, phase_info: Option<(u32, u32, u32)>) {
+        if self.raster != c.field_size() {
+            self.release();
+            self.raster = c.field_size();
+        }
         let Some((start, age, duration)) = phase_info else {
             self.release();
             return;
@@ -99,8 +106,8 @@ impl ChronoScreen {
     }
 
     fn capture(&mut self, c: &Canvas) {
-        let w = VIEW_W as usize;
-        let h = VIEW_H as usize;
+        let w = c.field_width() as usize;
+        let h = c.h;
         let need = w.saturating_mul(h).saturating_mul(4);
         if self.snapshot.len() != need {
             self.snapshot.resize(need, 0);
@@ -124,8 +131,8 @@ impl ChronoScreen {
         if self.snapshot.is_empty() || duration == 0 {
             return;
         }
-        let w = VIEW_W;
-        let h = VIEW_H;
+        let w = c.field_width();
+        let h = c.h as i32;
         let cx = w / 2;
         let cy = h / 2;
         let corner2 = ((cx * cx + cy * cy) as u32).max(1);
@@ -140,7 +147,7 @@ impl ChronoScreen {
 
         self.ensure_angle_table(step, corner2, amp);
 
-        let sw = VIEW_W as usize;
+        let sw = c.field_width() as usize;
         let cw = c.w;
         let ch = c.h;
         let max_x = (w - 1) as f32;
@@ -216,8 +223,8 @@ fn classify(age: u32, duration: u32) -> Option<(Phase, u32)> {
 }
 
 fn fill_battlefield_white(c: &mut Canvas) {
-    let w = VIEW_W.min(c.w as i32);
-    let h = VIEW_H.min(c.h as i32);
+    let w = c.field_width();
+    let h = c.h as i32;
     let white = [255_u8, 255, 255, 255];
     for y in 0..h as usize {
         let row = y * c.w * 4;
@@ -229,8 +236,8 @@ fn fill_battlefield_white(c: &mut Canvas) {
 }
 
 fn blit_snapshot_quantized(c: &mut Canvas, snap: &[u8], weight: u32) {
-    let w = VIEW_W as usize;
-    let h = VIEW_H as usize;
+    let w = c.field_width() as usize;
+    let h = c.h;
     let copy_w = w.min(c.w);
     let copy_h = h.min(c.h);
     for y in 0..copy_h {
@@ -248,7 +255,7 @@ fn blit_snapshot_quantized(c: &mut Canvas, snap: &[u8], weight: u32) {
 fn snapshot_pixel(snap: &[u8], w: usize, x: i32, y: i32) -> [u8; 4] {
     let x = x.max(0) as usize;
     let y = y.max(0) as usize;
-    if x >= w || y >= VIEW_H as usize {
+    if x >= w || y >= snap.len() / w {
         return [0, 0, 0, 255];
     }
     let i = (y * w + x) * 4;

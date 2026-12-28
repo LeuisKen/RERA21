@@ -232,10 +232,10 @@ impl Pointer {
         {
             let (hx, hy) = icon.hotspot(img.w as i32, img.h as i32);
             let (left, top) = (x - hx, y - hy);
-            c.labels.cursor(img, left, top);
+            c.labels.cursor(img, left, top, c.w as i32);
             c.blit(img, left, top);
         } else if let Some(Some(img)) = self.frames.first() {
-            c.labels.cursor(img, x, y);
+            c.labels.cursor(img, x, y, c.w as i32);
             c.blit(img, x, y);
         }
     }

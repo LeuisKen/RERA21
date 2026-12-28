@@ -60,6 +60,31 @@ fn vertical_trail_blends_each_depth_sample_from_the_new_end() {
 }
 
 #[test]
+fn trails_clip_to_the_active_field_without_crossing_the_sidebar() {
+    let mut canvas = Canvas::new();
+    let trail = Segment {
+        a: (0, 0),
+        b: (6, 0),
+        depth_steps: 0,
+        tick: 10,
+        line: Line {
+            color: [255; 3],
+            decrement: 16,
+        },
+    };
+    for (width, height) in [(1800, 1200), (520, 320)] {
+        canvas.resize(width, height);
+        canvas.clear([64, 64, 64, 255]);
+        let (w, h) = canvas.field_size();
+        trail.paint(&mut canvas, (w - 2, h - 1), 10);
+        let edge = ((height - 1) * width + w as usize) * 4;
+        assert_ne!(canvas.pixels[edge - 4], 64);
+        assert_eq!(canvas.pixels[edge], 64);
+        trail.paint(&mut canvas, (w - 3, h), 10);
+    }
+}
+
+#[test]
 fn first_guided_sample_does_not_connect_to_the_launcher() {
     let mut missile = flight(0.);
     missile.sampled = true;

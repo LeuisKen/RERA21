@@ -120,6 +120,21 @@ impl ProfileId {
         }
     }
 
+    pub(crate) fn campaign_archives(self) -> &'static [&'static str] {
+        match self {
+            Self::Ra2 => &["maps01.mix", "maps02.mix"],
+            Self::Yuri => &["mapsmd03.mix"],
+        }
+    }
+
+    pub(crate) fn import_archives(self) -> Vec<&'static str> {
+        self.base()
+            .iter()
+            .chain(self.campaign_archives())
+            .copied()
+            .collect()
+    }
+
     fn prefer(self) -> &'static [&'static str] {
         match self {
             Self::Ra2 => &[],
@@ -536,6 +551,10 @@ impl Library {
         Some((hit.path.to_owned(), hit.offset, hit.len))
     }
 
+    pub(crate) fn mod_active(&self) -> bool {
+        !self.overlays.is_empty()
+    }
+
     pub fn has(&self, name: &str) -> bool {
         normalize_logical_path(name).is_some_and(|key| self.resolve(&key).is_some())
     }
@@ -633,7 +652,7 @@ impl Layer {
         let mut lib = Self::empty(profile);
         let mut limits = WalkLimits::default();
         for root in roots {
-            walk_root(root, &mut lib.by_name, &mut limits)?;
+            walk_root(root, profile, &mut lib.by_name, &mut limits)?;
         }
         for name in profile.prefer() {
             lib.mount_top(name)?;
@@ -678,7 +697,10 @@ impl Layer {
             if is_side_mix(&key) {
                 continue;
             }
-            if !profile.allow_md() && is_md_pack(&key) {
+            if (!profile.allow_md() && is_md_pack(&key))
+                || (profile == ProfileId::Yuri
+                    && ProfileId::Ra2.campaign_archives().contains(&key.as_str()))
+            {
                 continue;
             }
             let _ = lib.mount_top(&key)?;
@@ -942,13 +964,24 @@ struct WalkLimits {
 
 fn walk_root(
     root: &Path,
+    profile: ProfileId,
     by_name: &mut HashMap<String, DiskFile>,
     limits: &mut WalkLimits,
 ) -> Result<(), String> {
     // Explicit root may be a directory symlink: canonicalize once, then scan
     // the real directory. Internal symlinks are still skipped in walk_dir.
     let root = resolve_root(root)?;
-    walk_dir(&root, 0, by_name, limits)
+    let (game, maps) =
+        rera21_assets::install::layout(&root, profile.required()).map_err(|e| e.to_string())?;
+    if game != root
+        && let Some(maps) = maps
+    {
+        // Split bundles expose only the game and maps, not sibling backups or mods.
+        walk_dir(&game, 0, by_name, limits, None)?;
+        walk_dir(&maps, 0, by_name, limits, Some(profile))
+    } else {
+        walk_dir(&root, 0, by_name, limits, None)
+    }
 }
 
 fn resolve_root(root: &Path) -> Result<PathBuf, String> {
@@ -977,6 +1010,7 @@ fn walk_dir(
     depth: usize,
     by_name: &mut HashMap<String, DiskFile>,
     limits: &mut WalkLimits,
+    maps_only: Option<ProfileId>,
 ) -> Result<(), String> {
     if depth > MAX_DEPTH || limits.entries_seen >= MAX_ENTRIES {
         return Ok(());
@@ -1009,8 +1043,8 @@ fn walk_dir(
             continue;
         }
 
-        if file_type.is_dir() {
-            walk_dir(&path, depth + 1, by_name, limits)?;
+        if file_type.is_dir() && maps_only.is_none() {
+            walk_dir(&path, depth + 1, by_name, limits, None)?;
             continue;
         }
         if !file_type.is_file() {
@@ -1022,6 +1056,12 @@ fn walk_dir(
             Err(_) => continue,
         };
         let key = basename.to_ascii_lowercase();
+        if let Some(profile) = maps_only
+            && !key.ends_with(".map")
+            && !profile.campaign_archives().contains(&key.as_str())
+        {
+            continue;
+        }
         if !is_game_data_name(&key) {
             continue;
         }

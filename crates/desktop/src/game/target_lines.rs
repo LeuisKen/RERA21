@@ -10,8 +10,8 @@ use crate::motion::Pose;
 use crate::terrain::Terrain;
 use rera21_match::battle::{BattleSession, OrderTarget, Request, UnitDto};
 
+#[cfg(test)]
 const VIEW_W: i32 = 1112;
-const VIEW_H: i32 = 960;
 const ORIGIN_X: i32 = 556;
 const ORIGIN_Y: i32 = 480;
 /// Endpoint marker edge length in screen pixels (centered on the footpoint).
@@ -554,9 +554,9 @@ fn paint_head(c: &mut Canvas, cx: i32, cy: i32, color: [u8; 4]) -> bool {
 /// Detection traces are single-pixel marching dashes without command handles.
 fn draw_psychic(c: &mut Canvas, start: (i32, i32), end: (i32, i32), tick: u32) {
     if start.0.max(end.0) < 0
-        || start.0.min(end.0) >= VIEW_W
+        || start.0.min(end.0) >= c.field_width()
         || start.1.max(end.1) < 0
-        || start.1.min(end.1) >= VIEW_H
+        || start.1.min(end.1) >= c.h as i32
         || start == end
     {
         return;
@@ -624,7 +624,7 @@ fn walk_line(mut x0: i32, mut y0: i32, x1: i32, y1: i32, mut visit: impl FnMut(i
 }
 
 pub(super) fn put_field(c: &mut Canvas, x: i32, y: i32, color: [u8; 4]) -> bool {
-    if x < 0 || y < 0 || x >= VIEW_W || y >= VIEW_H {
+    if x < 0 || y < 0 || x >= c.field_width() || y >= c.h as i32 {
         return false;
     }
     if (x as usize) >= c.w || (y as usize) >= c.h {

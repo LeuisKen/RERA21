@@ -1,6 +1,5 @@
 use super::{
-    BAR_Y0, BATTLE_W, BattleView, CAM_ORIGIN_X, CAM_ORIGIN_Y, Canvas, Capture, Game, Input, Mode,
-    Pose, Terrain, field_endpoint,
+    BattleView, CAM_ORIGIN_X, CAM_ORIGIN_Y, Canvas, Capture, Game, Input, Mode, Pose, Terrain,
 };
 use rera21_match::battle::{BattleSession, PlanBlock, PlannedOrder, Request};
 use std::collections::HashMap;
@@ -181,7 +180,7 @@ impl Plan {
         true
     }
     fn hit(&self, at: (i32, i32), land: &Terrain, view: &BattleView) -> Option<usize> {
-        if !self.active || field_endpoint(at) != at {
+        if !self.active {
             return None;
         }
         self.steps.iter().position(|step| {
@@ -590,7 +589,10 @@ impl Plan {
         if !self.active || self.steps.is_empty() {
             return false;
         }
-        let hovered = if input.mode == Mode::Normal && input.drag.is_none() {
+        let hovered = if input.mode == Mode::Normal
+            && input.drag.is_none()
+            && input.field.in_raster(input.hover)
+        {
             self.hit(input.hover, land, view)
                 .filter(|&i| input.selected.is_empty() || self.can_close(&input.selected, i))
         } else {
@@ -672,7 +674,7 @@ fn draw_marker(
         return;
     }
     let (cx, cy) = ((x + u) / 2, (y + v) / 2);
-    if !(-10..BATTLE_W + 10).contains(&cx) || !(-10..BAR_Y0 + 10).contains(&cy) {
+    if !(-10..c.field_width() + 10).contains(&cx) || !(-10..(c.h as i32 - 32) + 10).contains(&cy) {
         return;
     }
     let (ox, oy) = (img.w as i32 / 2 + 1, img.h as i32 / 2);
@@ -713,7 +715,7 @@ fn square(c: &mut Canvas, (x, y): (i32, i32), radius: i32, width: i32, color: Co
 }
 
 fn put(c: &mut Canvas, x: i32, y: i32, color: Color) {
-    if y < BAR_Y0 {
+    if y < (c.h as i32 - 32) {
         super::target_lines::put_field(c, x, y, color);
     }
 }
@@ -743,9 +745,9 @@ fn segment(
 ) {
     let vertical = start.1.abs_diff(end.1) > start.0.abs_diff(end.0);
     let ((a, b), (u, v), limit) = if vertical {
-        ((start.1, start.0), (end.1, end.0), BAR_Y0)
+        ((start.1, start.0), (end.1, end.0), (c.h as i32 - 32))
     } else {
-        (start, end, BATTLE_W)
+        (start, end, c.field_width())
     };
     let len = (u - a).abs();
     if len == 0 {
@@ -778,7 +780,10 @@ fn segment(
 }
 impl Game {
     pub(super) fn waypoint_at(&self, at: (i32, i32)) -> Option<usize> {
-        if !self.plan.active || self.input.mode != Mode::Normal {
+        if !self.plan.active
+            || self.input.mode != Mode::Normal
+            || !self.viewport.field.in_raster(at)
+        {
             return None;
         }
         self.plan

@@ -12,6 +12,7 @@ fn empty_catalog() -> Catalog {
         skirmish: Vec::new(),
         dialogs: MapDialogs::new(),
         campaigns: Vec::new(),
+        incomplete_campaign: false,
         filtered: Vec::new(),
         candidate_name: "maps/alpha.map".into(),
         candidate_label: "阿尔法".into(),

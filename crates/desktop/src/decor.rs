@@ -34,8 +34,6 @@ use rera21_match::battle::{BattleResponse, BattleSession, UnitDto};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-const VIEW_W: i32 = 1112;
-const VIEW_H: i32 = 960;
 const ORIGIN_X: i32 = 556;
 const ORIGIN_Y: i32 = 480;
 const VIEW_PAD: i32 = 160;
@@ -262,7 +260,6 @@ pub struct Decor {
     /// Looping Idle/Active layers referenced by `DrawItem::anims`.
     anim_layers: Vec<AnimLayer>,
     pub(crate) animation_speed: u32,
-    max_z: u8,
     /// Light sources that do not depend on a living building.
     lamps: Vec<Lamp>,
     /// Type id (lower) → the light of its buildings.
@@ -918,7 +915,6 @@ impl Decor {
         for frame in &mut frames {
             frame.index_coverage();
         }
-        let max_z = land_max_z(land);
         Self {
             cover,
             items,
@@ -934,7 +930,6 @@ impl Decor {
             ink,
             anim_layers,
             animation_speed: DEFAULT_ANIM_SPEED,
-            max_z,
             lamps,
             lamp_recipes,
             live_lamps: LiveLamps::default(),
@@ -1147,11 +1142,12 @@ impl Decor {
         }
         // Only initialize the index if a visible ore sprite needs a lookup.
         let mut depleted = None;
-        let range = cell_range_for_view(cam, self.max_z);
+        let (width, height) = c.field_size();
+        let range = crate::terrain::cell_range_for_view(cam, land.max_z(), (width, height));
         let left = -VIEW_PAD;
-        let right = VIEW_W + VIEW_PAD;
+        let right = width + VIEW_PAD;
         let top = -VIEW_PAD;
-        let bottom = VIEW_H + VIEW_PAD;
+        let bottom = height + VIEW_PAD;
         let bx0 = floor_div(range.0, CELL_BUCKET);
         let bx1 = floor_div(range.1, CELL_BUCKET);
         let by0 = floor_div(range.2, CELL_BUCKET);
@@ -1248,12 +1244,12 @@ impl Decor {
             );
             if dx + dw <= 0
                 || dy + dh <= 0
-                || dx > VIEW_W
-                || dy >= VIEW_H
+                || dx >= width
+                || dy >= height
                 || (item.deck_elev == 0
                     && item.anchor != Anchor::Foundation
                     && !body.has_relief()
-                    && shrouded(visible_rows, dx, dy, dw, dh))
+                    && shrouded(visible_rows, dx, dy, dw, dh, width))
             {
                 // Decks and structures still register depth. Animated layers
                 // have independent extents and may cross a visible edge.
@@ -1334,9 +1330,9 @@ impl Decor {
                 let ldy = sy - BUILDING_TOP_DY + layer.y - fh / 2;
                 if ldx + fw <= 0
                     || ldy + fh <= 0
-                    || ldx > VIEW_W
-                    || ldy >= VIEW_H
-                    || shrouded(visible_rows, ldx, ldy, fw, fh)
+                    || ldx >= width
+                    || ldy >= height
+                    || shrouded(visible_rows, ldx, ldy, fw, fh, width)
                 {
                     continue;
                 }
@@ -1368,8 +1364,8 @@ impl Decor {
 
 /// Only omit a sprite when the final mask covers its entire rectangle.
 /// Feathered edges count as visible. Empty row data means fog is disabled.
-pub(crate) fn shrouded(rows: &[(u16, u16)], x: i32, y: i32, w: i32, h: i32) -> bool {
-    if rows.is_empty() || x + w > VIEW_W {
+pub(crate) fn shrouded(rows: &[(u16, u16)], x: i32, y: i32, w: i32, h: i32, width: i32) -> bool {
+    if rows.is_empty() || x + w > width {
         return false;
     }
     let first = y.clamp(0, rows.len() as i32) as usize;
@@ -1383,11 +1379,6 @@ pub(crate) fn shrouded(rows: &[(u16, u16)], x: i32, y: i32, w: i32, h: i32) -> b
 fn item_light_z(land: &Terrain, item: &DrawItem) -> u8 {
     land.z_at(item.cell_rx, item.cell_ry)
         .saturating_add(item.deck_elev)
-}
-
-fn land_max_z(_land: &Terrain) -> u8 {
-    // `Terrain` keeps max_z private; a modest pad covers typical overlays.
-    8
 }
 
 /// Native snapshots preserve the ore field's (x, y) tree order. External
@@ -2765,37 +2756,6 @@ fn project_point(land: &Terrain, rx: f64, ry: f64) -> (i32, i32) {
         fy,
     );
     (x.round() as i32, y.round() as i32)
-}
-
-fn cell_range_for_view(cam: (i32, i32), max_z: u8) -> (i32, i32, i32, i32) {
-    const HALF_W: f64 = 30.0;
-    const HALF_H: f64 = 15.0;
-    let corners = [(0, 0), (VIEW_W, 0), (0, VIEW_H), (VIEW_W, VIEW_H)];
-    let mut min_rx = f64::INFINITY;
-    let mut max_rx = f64::NEG_INFINITY;
-    let mut min_ry = f64::INFINITY;
-    let mut max_ry = f64::NEG_INFINITY;
-    for z_assume in [0_i32, i32::from(max_z)] {
-        for &(px, py) in &corners {
-            let wx = f64::from(px + cam.0 - ORIGIN_X);
-            let wy = f64::from(py + cam.1 - ORIGIN_Y);
-            let a = wx / HALF_W;
-            let b = wy / HALF_H + f64::from(z_assume);
-            let rx = (a + b) * 0.5;
-            let ry = (b - a) * 0.5;
-            min_rx = min_rx.min(rx);
-            max_rx = max_rx.max(rx);
-            min_ry = min_ry.min(ry);
-            max_ry = max_ry.max(ry);
-        }
-    }
-    let pad = 4 + i32::from(max_z);
-    (
-        min_rx.floor() as i32 - pad,
-        max_rx.ceil() as i32 + pad,
-        min_ry.floor() as i32 - pad,
-        max_ry.ceil() as i32 + pad,
-    )
 }
 
 fn bucket_key(rx: i32, ry: i32) -> (i32, i32) {

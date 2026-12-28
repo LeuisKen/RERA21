@@ -868,6 +868,95 @@ fn missing_nav_sheets_fall_back_to_instant_page_change() {
 }
 
 #[test]
+fn build_label_is_confined_to_the_main_menu_cap() {
+    let root = temp_root("build-label");
+    let lib = open_yuri_lib(&root);
+    let cfg = base_cfg(&root);
+    let mut menu = Menu::new(&lib, &cfg);
+    let mut canvas = Canvas::new();
+    let has_ink = |menu: &Menu| {
+        menu.logic
+            .pixels
+            .chunks_exact(LOGIC_W as usize * 4)
+            .skip((LOGIC_H - skin::SDBTM_REMAIN_H) as usize)
+            .any(|row| {
+                row[632 * 4..]
+                    .chunks_exact(4)
+                    .any(|px| px[0] > 0 && px[1] > 0)
+            })
+    };
+    menu.draw(&mut canvas, &cfg, (0, 0));
+    assert!(has_ink(&menu));
+    menu.nav.show_labels = false;
+    menu.draw(&mut canvas, &cfg, (0, 0));
+    assert!(!has_ink(&menu));
+    menu.nav.show_labels = true;
+    menu.apply_page("options");
+    menu.draw(&mut canvas, &cfg, (0, 0));
+    assert!(!has_ink(&menu));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn display_choices_only_take_effect_on_apply() {
+    use crate::display::{Screen, WheelMode};
+    let root = temp_root("display");
+    let lib = open_yuri_lib(&root);
+    let mut cfg = base_cfg(&root);
+    let speed = cfg.speed;
+    let mut menu = Menu::new(&lib, &cfg);
+    let mut display = DisplayState::default();
+    display.install(
+        vec![
+            Screen::new("A".into(), (1280, 960), []),
+            Screen::new("B".into(), (1920, 1080), []),
+        ],
+        0,
+    );
+    let initial = display.applied();
+    let click = |m: &mut Menu, cfg: &mut Config, d: &mut DisplayState, x, y| {
+        let (x, y) = phys_of_logic(x, y);
+        for action in ["down", "up"] {
+            assert!(!m.pointer_with_display(action, x, y, cfg, &lib, d));
+        }
+    };
+    click_rail(&mut menu, &mut cfg, &lib, 4);
+    assert!(matches!(menu.take_action(), Some(MenuAction::Sound)));
+    click_rail(&mut menu, &mut cfg, &lib, 2);
+    assert_eq!(menu.page(), "display");
+    assert!(menu.take_action().is_none());
+    for y in [108, 158, 208, 328, 378, 428] {
+        click(&mut menu, &mut cfg, &mut display, 565, y);
+    }
+    let changed = display.draft();
+    assert!(changed.fullscreen && !changed.widescreen);
+    assert_eq!(changed.monitor, 1);
+    assert!(changed.resolution.is_some());
+    assert_eq!(changed.zoom_percent, 125);
+    assert_eq!(changed.wheel, WheelMode::Always);
+    assert_eq!(display.applied(), initial);
+    assert!(display.take_change().is_none());
+    click(&mut menu, &mut cfg, &mut display, 716, 262);
+    assert_eq!(display.draft().zoom_percent, 100);
+    assert_eq!(display.draft().wheel, WheelMode::Always);
+    menu.key_with_display("Escape", &mut cfg, &mut display);
+    assert_eq!(menu.page(), "options");
+    assert_eq!(display.draft(), initial);
+    assert!(menu.take_action().is_none());
+    click_rail(&mut menu, &mut cfg, &lib, 2);
+    for key in ["ArrowUp", "ArrowLeft", "Enter"] {
+        menu.key_with_display(key, &mut cfg, &mut display);
+    }
+    assert_eq!(display.applied().wheel, WheelMode::Off);
+    assert_eq!(display.take_change(), Some(initial));
+    assert_eq!(cfg.speed, speed);
+    assert_eq!(menu.page(), "options");
+    click_rail(&mut menu, &mut cfg, &lib, 8);
+    assert!(matches!(menu.take_action(), Some(MenuAction::Persist)));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn draw_keeps_sdbtm_residual_and_skips_version_cover() {
     let root = temp_root("sdbtm-footer");
     let pal = solid_pal();

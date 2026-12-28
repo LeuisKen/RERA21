@@ -1,6 +1,7 @@
 //! Native installation of player-supplied MIX sets. Only names from the profile
 //! are written. Neither ZIP paths nor unrelated files become part of an import.
 use crate::mix;
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -87,40 +88,105 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
     fs::create_dir(path)
 }
 
+/// Resolve only descendants of the folder selected by the player. In particular,
+/// selecting "game" alone does not authorize reading a sibling "maps" folder.
+pub fn layout(root: &Path, required: &[&str]) -> Result<(PathBuf, Option<PathBuf>)> {
+    let mut game = None;
+    let mut maps = None;
+    let mut flat = false;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        flat |= required.iter().any(|n| name.eq_ignore_ascii_case(n));
+        let target = if name.eq_ignore_ascii_case("game") {
+            &mut game
+        } else if name.eq_ignore_ascii_case("maps") {
+            &mut maps
+        } else {
+            continue;
+        };
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if entry.metadata()?.file_attributes() & 0x400 != 0 {
+                continue;
+            }
+        }
+        if target.replace(entry.path()).is_some() {
+            return Err("Ambiguous game data folder".into());
+        }
+    }
+    Ok((
+        game.filter(|_| !flat).unwrap_or_else(|| root.to_owned()),
+        maps,
+    ))
+}
+
+/// Per-file checksums cover exactly what was installed, including optional files.
+pub struct Installed {
+    pub required: Vec<u32>,
+    pub additional: BTreeMap<String, u32>,
+}
+
 /// Create a new directory or leave the destination untouched on failure.
-/// Returns CRCs in profile order for subsequent verification of managed copies.
 pub fn install(
     source: &Path,
     dest: &Path,
     names: &[&str],
-    mut progress: impl FnMut(u64) -> io::Result<()>,
+    progress: impl FnMut(u64) -> io::Result<()>,
 ) -> Result<Vec<u32>> {
+    Ok(install_package(source, dest, names, &[], |_| Ok(Vec::new()), progress)?.required)
+}
+
+/// Stage profile archives, then look up the registered mission names in the
+/// staged game data. Neither the ZIP nor a neighbouring mod defines that list.
+pub fn install_package(
+    source: &Path,
+    dest: &Path,
+    names: &[&str],
+    optional: &[&str],
+    missions: impl FnOnce(&Path) -> Result<Vec<String>>,
+    mut progress: impl FnMut(u64) -> io::Result<()>,
+) -> Result<Installed> {
+    let safe = |name: &str| !name.is_empty() && !name.contains(['/', '\\', ':', '\0']);
     if names.is_empty()
         || names
             .iter()
-            .any(|n| n.is_empty() || n.contains(['/', '\\', ':']) || !n.ends_with(".mix"))
+            .chain(optional)
+            .any(|n| !safe(n) || !n.ends_with(".mix"))
     {
         return Err("Invalid profile file list".into());
     }
     create_private_dir(dest)?;
+    let mut created = Vec::new();
     let result = (|| -> Result<_> {
         let mut remaining = LIMIT;
-        let mut hashes = vec![0; names.len()];
-        let mut extract = |i: usize, size: u64, input: &mut dyn Read| -> Result<()> {
+        let mut hashes = BTreeMap::new();
+        let mut extract = |name: &str, size: u64, input: &mut dyn Read| -> Result<()> {
             remaining = remaining.checked_sub(size).ok_or("Import exceeds 1 GiB")?;
-            let out = File::create_new(dest.join(names[i]))?;
+            let path = dest.join(name);
+            let out = File::create_new(&path)?;
+            created.push(path);
             let (len, hash) = stream(input, out, size, &mut progress)?;
             if len != size {
-                return Err("Incomplete MIX file".into());
+                return Err("Incomplete game data file".into());
             }
-            hashes[i] = hash;
+            hashes.insert(name.to_owned(), hash);
             Ok(())
         };
+        let mut folders = Vec::new();
+        let mut archive = None;
         if source.is_dir() {
-            for (i, path) in check_directory(source, names)?.iter().enumerate() {
+            let (game, maps) = layout(source, names)?;
+            for (name, path) in names.iter().zip(check_directory(&game, names)?) {
                 let mut file = File::open(path)?;
-                extract(i, file.metadata()?.len(), &mut file)?;
+                extract(name, file.metadata()?.len(), &mut file)?;
             }
+            folders.push(game);
+            folders.extend(maps);
         } else {
             let meta = fs::metadata(source)?;
             if !meta.is_file() || meta.len() > LIMIT {
@@ -138,7 +204,7 @@ pub fn install(
                     continue;
                 }
                 let (folder, leaf) = name.rsplit_once('/').unwrap_or(("", name));
-                let Some(i) = names.iter().position(|n| leaf.eq_ignore_ascii_case(n)) else {
+                let Some(&file) = names.iter().find(|n| leaf.eq_ignore_ascii_case(n)) else {
                     continue;
                 };
                 if name.starts_with('/')
@@ -153,16 +219,96 @@ pub fn install(
                 parent = Some(folder.to_owned());
                 let size = raw.size();
                 drop(raw);
-                extract(i, size, &mut zip.by_index(index)?)?;
+                extract(file, size, &mut zip.by_index(index)?)?;
             }
+            let game = parent.ok_or("Missing game files in ZIP")?;
+            let (base, leaf) = game.rsplit_once('/').unwrap_or(("", &game));
+            let maps = if leaf.eq_ignore_ascii_case("game") {
+                base
+            } else {
+                &game
+            };
+            let maps = if maps.is_empty() {
+                "maps".into()
+            } else {
+                format!("{maps}/maps")
+            };
+            archive = Some((zip, game, maps));
         }
         check_directory(dest, names)?;
-        Ok(hashes)
+        // Keep map data separate from unrelated files in a larger distribution.
+        // Loose scenarios are considered only after all archives have mounted.
+        let mut copy_optional = |allowed: &[&str]| -> Result<()> {
+            if allowed.is_empty() {
+                return Ok(());
+            }
+            if let Some((zip, game, maps)) = &mut archive {
+                for index in 0..zip.len() {
+                    let raw = zip.by_index_raw(index)?;
+                    let name = raw.name();
+                    let (folder, leaf) = name.rsplit_once('/').unwrap_or(("", name));
+                    if folder != game.as_str() && !folder.eq_ignore_ascii_case(maps) {
+                        continue;
+                    }
+                    let Some(&file) = allowed.iter().find(|n| leaf.eq_ignore_ascii_case(n)) else {
+                        continue;
+                    };
+                    if !raw.is_file() || raw.encrypted() {
+                        return Err("Unsafe game data entry".into());
+                    }
+                    let size = raw.size();
+                    if size == 0 {
+                        continue;
+                    }
+                    drop(raw);
+                    extract(file, size, &mut zip.by_index(index)?)?;
+                }
+            } else {
+                for folder in &folders {
+                    for entry in fs::read_dir(folder)? {
+                        let entry = entry?;
+                        let leaf = entry.file_name();
+                        let Some(&name) = allowed.iter().find(|n| leaf.eq_ignore_ascii_case(n))
+                        else {
+                            continue;
+                        };
+                        if !entry.file_type()?.is_file() {
+                            return Err("Invalid game data file".into());
+                        }
+                        let mut file = File::open(entry.path())?;
+                        let size = file.metadata()?.len();
+                        if size != 0 {
+                            extract(name, size, &mut file)?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+        copy_optional(optional)?;
+        for name in optional {
+            let path = dest.join(name);
+            if path.try_exists()? {
+                check_mix(&path).map_err(|e| format!("{name}: {e}"))?;
+            }
+        }
+        let maps = missions(dest)?;
+        if maps.iter().any(|n| !safe(n) || !n.ends_with(".map")) {
+            return Err("Invalid mission file name".into());
+        }
+        copy_optional(&maps.iter().map(String::as_str).collect::<Vec<_>>())?;
+        let required = names
+            .iter()
+            .map(|&n| hashes.remove(n).ok_or_else(|| format!("Missing {n}")))
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(Installed {
+            required,
+            additional: hashes,
+        })
     })();
     if result.is_err() {
-        // Only remove the files we could have created in the fresh directory.
-        for name in names {
-            let _ = fs::remove_file(dest.join(name));
+        for path in created {
+            let _ = fs::remove_file(path);
         }
         let _ = fs::remove_dir(dest);
     }

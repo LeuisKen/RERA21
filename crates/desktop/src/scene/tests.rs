@@ -710,7 +710,7 @@ fn flight_is_above_ground_bodies_even_when_only_its_shadow_intersects_the_view()
         pick_pose(2, 20, 92),
         pick_pose(3, 20, -UNIT_VIEW_PAD - 20),
     ];
-    let (order, _) = visible_order(&poses, &units, &[], &art, |_| false);
+    let (order, _) = visible_order(&poses, &units, &[], &art, (VIEW_W, VIEW_H), |_| false);
     assert_eq!(
         order.iter().map(|(_, u)| u.id).collect::<Vec<_>>(),
         [2, 3, 1]
@@ -731,7 +731,8 @@ fn a_landed_sortie_sits_behind_the_hull_only_at_the_shared_pivot() {
         pick_pose(3, 20, 31),
         pick_pose(4, 20, 30),
     ];
-    let (order, first_above) = visible_order(&poses, &units, &[], &art, |_| false);
+    let (order, first_above) =
+        visible_order(&poses, &units, &[], &art, (VIEW_W, VIEW_H), |_| false);
     assert_eq!(first_above, 3);
     assert_eq!(
         order.iter().map(|(_, u)| u.id).collect::<Vec<_>>(),
@@ -750,7 +751,8 @@ fn crossing_orders_the_ground_deck_and_air_before_drawing_pips() {
         pick_pose(3, 40, 20),
         pick_pose(4, 30, 110),
     ];
-    let (order, first_above) = visible_order(&poses, &units, &[], &art, |u| u.id == 2);
+    let (order, first_above) =
+        visible_order(&poses, &units, &[], &art, (VIEW_W, VIEW_H), |u| u.id == 2);
     assert_eq!(first_above, 2);
     assert_eq!(
         order.iter().map(|(_, u)| u.id).collect::<Vec<_>>(),
@@ -769,7 +771,8 @@ fn a_lifted_vehicle_stays_below_the_air_layer_for_two_levels() {
         pick_pose(2, 20, 90),
         pick_pose(3, 20, 60),
     ];
-    let (order, first_above) = visible_order(&poses, &units, &[], &art, |_| false);
+    let (order, first_above) =
+        visible_order(&poses, &units, &[], &art, (VIEW_W, VIEW_H), |_| false);
     assert_eq!(first_above, 1);
     assert_eq!(
         order.iter().map(|(_, u)| u.id).collect::<Vec<_>>(),
@@ -790,7 +793,7 @@ fn visible_order_matches_ids_with_missing_and_dead_poses() {
         pick_pose(2, 20, 20),
         pick_pose(5, -1, 19),
     ];
-    let (order, _) = visible_order(&poses, &units, &[], &art, |_| false);
+    let (order, _) = visible_order(&poses, &units, &[], &art, (VIEW_W, VIEW_H), |_| false);
     let pairs: Vec<_> = order.iter().map(|(p, u)| (p.id, u.id)).collect();
     assert_eq!(pairs, [(5, 5), (1, 1), (7, 7)]);
 }
@@ -802,7 +805,8 @@ fn shrouded_structures_are_drawn_in_depth_order_with_the_visible_units() {
     let poses = [pick_pose(1, 20, 20), pick_pose(2, 20, 60)];
     let hidden = unit(9, 1, KIND_BASE, 0, 0, "X");
     let shrouded = [(Pose::of_structure(9, (20, 40)), hidden)];
-    let (order, first_above) = visible_order(&poses, &units, &shrouded, &art, |_| false);
+    let (order, first_above) =
+        visible_order(&poses, &units, &shrouded, &art, (VIEW_W, VIEW_H), |_| false);
     assert_eq!(first_above, 3);
     let ids: Vec<_> = order.iter().map(|(p, u)| (p.id, u.id)).collect();
     assert_eq!(ids, [(1, 1), (9, 9), (2, 2)]);
@@ -846,7 +850,7 @@ fn camouflage_keeps_the_owners_rank_without_revealing_the_opponent() {
         let snap = Snapshot::from(&state).expect("battle");
         assert_eq!(session.camouflage(1).unwrap().terrain, appearance);
         assert_eq!(session.terrain_images().count(), 1);
-        let (order, _) = visible_order(&poses, snap.units, &[], &art, |_| false);
+        let (order, _) = visible_order(&poses, snap.units, &[], &art, (VIEW_W, VIEW_H), |_| false);
         assert_eq!(order.len(), 1);
         let (pose, unit) = order[0];
         let (mark, age) = UnitMark::from_visible(&session, unit, pose).unwrap();
@@ -880,7 +884,7 @@ fn hover_strip_survives_shroud_above_a_visible_body_but_not_a_stale_pose() {
     // The raised marker projects onto an unexplored row three cells up.
     let y = ORIGIN_Y - 66;
     let poses = [pick_pose(2, ORIGIN_X, y), pick_pose(3, ORIGIN_X + 120, y)];
-    let (order, _) = visible_order(&poses, snap.units, &[], &art, |_| false);
+    let (order, _) = visible_order(&poses, snap.units, &[], &art, (VIEW_W, VIEW_H), |_| false);
     let mut markers = UnitMarkers {
         status: Vec::new(),
         order,
@@ -941,7 +945,7 @@ fn overlapping_ground_hits_follow_distance_across_draw_orders() {
             for y in 210..=218 {
                 let mut input = Input::default();
                 input.hover = (x, y);
-                let mut hover = HoverPick::new(&input);
+                let mut hover = HoverPick::new(&input, (VIEW_W, VIEW_H));
                 hover.ground_from(0, &visible, (1, 1), (visible[0].0.x, visible[0].0.y));
                 hover.ground_from(1, &visible, (1, 1), (visible[1].0.x, visible[1].0.y));
                 let id = visible[hover.front.unwrap()].1.id;
@@ -977,7 +981,7 @@ fn painted_alpha_picks_frontmost_body_and_resets_between_frames() {
     let poses = [1, 2, 3].map(|id| pick_pose(id, 21, 22));
     let order: Vec<_> = poses.iter().zip(&units).collect();
     let pick = |input: &Input, alpha| {
-        let mut hover = HoverPick::new(input);
+        let mut hover = HoverPick::new(input, (VIEW_W, VIEW_H));
         for (i, &(pose, unit)) in order.iter().enumerate() {
             let a = if i == 1 { alpha } else { 255 };
             let img = Image::new(1, 1, vec![0, 0, 0, a]);
@@ -995,7 +999,7 @@ fn painted_alpha_picks_frontmost_body_and_resets_between_frames() {
     assert_eq!(pick(&input, 255), None);
     input.drag = None;
     input.hover = (VIEW_W, 20);
-    assert_eq!(HoverPick::new(&input).point, None);
+    assert_eq!(HoverPick::new(&input, (VIEW_W, VIEW_H)).point, None);
 }
 
 #[test]
@@ -1098,7 +1102,7 @@ fn skirmish_seats_and_campaign_passive_hover_pips() {
 fn drag_or_offmap_hover_yields_no_target() {
     // Hover is disabled while a marquee drag is active or the cursor is off-map.
     fn allow_hover(drag: Option<(i32, i32, i32, i32)>, hover: (i32, i32)) -> bool {
-        drag.is_none() && in_battlefield(hover.0, hover.1)
+        drag.is_none() && in_battlefield(hover.0, hover.1, (VIEW_W, VIEW_H))
     }
     assert!(!allow_hover(Some((10, 10, 40, 40)), (20, 20)));
     assert!(allow_hover(None, (20, 20)));
@@ -1813,19 +1817,19 @@ fn marquee_clips_to_battlefield_never_right_panel() {
 fn building_view_pad_keeps_offscreen_yard_visible() {
     // Construction yard foot at x=-90 is past the 80px mobile pad, but the
     // 4×4 foundation still overlaps the battlefield — must stay in view.
-    assert!(!unit_near_view(-90, 200));
-    assert!(!unit_near_view(-90, -90));
+    assert!(!unit_near_view(-90, 200, (VIEW_W, VIEW_H)));
+    assert!(!unit_near_view(-90, -90, (VIEW_W, VIEW_H)));
     let pad = building_view_pad(4, 4, 4);
     assert!(pad > UNIT_VIEW_PAD);
-    assert!(near_view_with_pad(-90, 200, pad));
-    assert!(near_view_with_pad(-90, 480, pad));
+    assert!(near_view_with_pad(-90, 200, pad, (VIEW_W, VIEW_H)));
+    assert!(near_view_with_pad(-90, 480, pad, (VIEW_W, VIEW_H)));
     // Far-off buildings still cull without decoding sprites.
-    assert!(!near_view_with_pad(-pad - 1, 200, pad));
+    assert!(!near_view_with_pad(-pad - 1, 200, pad, (VIEW_W, VIEW_H)));
     // Ordinary infantry / vehicle keep the fast 80px path.
-    assert!(unit_near_view(-80, 100));
-    assert!(!unit_near_view(-81, 100));
-    assert!(unit_near_view(VIEW_W + 80, 100));
-    assert!(!unit_near_view(VIEW_W + 81, 100));
+    assert!(unit_near_view(-80, 100, (VIEW_W, VIEW_H)));
+    assert!(!unit_near_view(-81, 100, (VIEW_W, VIEW_H)));
+    assert!(unit_near_view(VIEW_W + 80, 100, (VIEW_W, VIEW_H)));
+    assert!(!unit_near_view(VIEW_W + 81, 100, (VIEW_W, VIEW_H)));
     // 1×1 shed still expands past the bare mobile pad.
     assert!(building_view_pad(1, 1, 0) > UNIT_VIEW_PAD);
 }
@@ -1902,9 +1906,13 @@ fn bib_keeps_display_while_factory_delivery() {
 fn hidden_offscreen_units_skip_body_blit_gate() {
     // draw_units only blits when unit_in_view; flash_q8 must not paint ghosts.
     // Infantry/vehicle gate is unit_near_view (Art unused for that kind).
-    assert!(!unit_near_view(-500, -500));
-    assert!(!unit_near_view(VIEW_W + 400, VIEW_H + 400));
-    assert!(unit_near_view(100, 100));
+    assert!(!unit_near_view(-500, -500, (VIEW_W, VIEW_H)));
+    assert!(!unit_near_view(
+        VIEW_W + 400,
+        VIEW_H + 400,
+        (VIEW_W, VIEW_H)
+    ));
+    assert!(unit_near_view(100, 100, (VIEW_W, VIEW_H)));
     let flash_pose = Pose {
         id: 1,
         x: -500,
@@ -1919,7 +1927,7 @@ fn hidden_offscreen_units_skip_body_blit_gate() {
         occupied: false,
     };
     assert!(
-        !unit_near_view(flash_pose.x, flash_pose.y),
+        !unit_near_view(flash_pose.x, flash_pose.y, (VIEW_W, VIEW_H)),
         "off-screen flash pose must fail the body blit gate"
     );
 }

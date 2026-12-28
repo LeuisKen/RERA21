@@ -333,6 +333,7 @@ impl Playing {
             e.target,
             frame,
             at,
+            c.field_size(),
             |image, left, top| {
                 let mut shown = std::borrow::Cow::Borrowed(image);
                 walls.clip_from(&mut shown, (left, top), at.1, || {
@@ -375,10 +376,18 @@ fn paint_at(
     at: (i32, i32),
     surface: Option<(&View<'_>, (i32, i32, u8))>,
 ) {
-    paint_frame(drawn, clip, id, frame, at, |image, left, top| {
-        let gain = surface.map_or(4096, |(view, cell)| clip.gain(view, cell));
-        canvas.blit_animation(image, left, top, gain);
-    });
+    paint_frame(
+        drawn,
+        clip,
+        id,
+        frame,
+        at,
+        canvas.field_size(),
+        |image, left, top| {
+            let gain = surface.map_or(4096, |(view, cell)| clip.gain(view, cell));
+            canvas.blit_animation(image, left, top, gain);
+        },
+    );
 }
 
 fn paint_frame(
@@ -387,6 +396,7 @@ fn paint_frame(
     id: u32,
     frame: usize,
     (x, y): (i32, i32),
+    (width, height): (i32, i32),
     draw: impl FnOnce(&Image, i32, i32),
 ) {
     let Some(slot) = clip.frames.get(frame) else {
@@ -395,7 +405,7 @@ fn paint_frame(
     // Skip cold offscreen frames before allocating palettes or decoding pixels.
     if slot.get().is_none()
         && let Some(&[l, t, r, b]) = clip.bounds.get(frame)
-        && (x + l >= 1112 || y + t >= 960 || x + r <= 0 || y + b <= 0)
+        && (x + l >= width || y + t >= height || x + r <= 0 || y + b <= 0)
     {
         return;
     }
@@ -404,7 +414,10 @@ fn paint_frame(
     };
     let left = x + cel.dx;
     let top = y + cel.dy;
-    if left >= 1112 || top >= 960 || left + cel.image.w as i32 <= 0 || top + cel.image.h as i32 <= 0
+    if left >= width
+        || top >= height
+        || left + cel.image.w as i32 <= 0
+        || top + cel.image.h as i32 <= 0
     {
         return;
     }

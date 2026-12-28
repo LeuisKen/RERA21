@@ -42,7 +42,7 @@ impl Art {
             // already contains the offset for the rest of the foundation.
             let sy = top - crate::art::HALF_H as i32;
             let pad = 60 * i32::from(m.width.max(m.height));
-            if sx < -pad || sx >= 1112 + pad || sy < -pad || sy >= 960 + pad {
+            if sx < -pad || sx >= c.field_width() + pad || sy < -pad || sy >= c.h as i32 + pad {
                 continue;
             }
             if !self.effects.smudges.contains_key(&m.kind) {

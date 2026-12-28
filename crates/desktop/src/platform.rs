@@ -2,6 +2,7 @@
 
 #[cfg(target_os = "macos")]
 mod branding;
+mod displays;
 mod title;
 use std::collections::HashSet;
 use std::fs;
@@ -13,7 +14,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize, Size};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{ModifiersState, PhysicalKey};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::canvas::Canvas;
@@ -59,6 +60,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
 
     let mut app = App {
         title,
+        displays: displays::Displays::default(),
         game,
         canvas: Canvas::new(),
         window: None,
@@ -105,6 +107,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
     // Creating the native event loop alone can activate the application.
     // Scripted captures need neither a window nor a GPU surface.
     if offscreen {
+        app.game.display.use_virtual_screen();
         while !app.finished {
             if !fixed_step {
                 loop {
@@ -173,6 +176,7 @@ impl Visibility {
 
 struct App {
     title: title::Title,
+    displays: displays::Displays,
     game: Game,
     canvas: Canvas,
     window: Option<Arc<Window>>,
@@ -219,13 +223,13 @@ struct App {
     finished: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 struct ScriptEvent {
     frame: u32,
     kind: ScriptKind,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 enum ScriptKind {
     Pointer {
         action: String,
@@ -239,7 +243,8 @@ enum ScriptKind {
     Text(String),
     DropFile(PathBuf),
     HeldKey(String, bool),
-    Wheel(bool),
+    Wheel(f32),
+    Zoom(f32),
     Resize(PhysicalSize<u32>),
     Report,
     FixedStep,
@@ -414,6 +419,30 @@ impl App {
         self.set_cursor_hidden(false);
     }
 
+    fn canvas_size(&self) -> (u32, u32) {
+        (self.canvas.w as u32, self.canvas.h as u32)
+    }
+
+    fn logical_point(&self, x: f64, y: f64) -> Option<(i32, i32)> {
+        crate::present::logical_for(self.surface_w, self.surface_h, x, y, self.canvas_size())
+    }
+
+    fn prepare_surface(&mut self, resized: bool) {
+        self.commit_display();
+        let previous = self.canvas_size();
+        self.game
+            .set_surface(self.surface_w, self.surface_h, &mut self.canvas);
+        // Opening a fixed-size panel on a wide battlefield changes the
+        // projection even if the OS sends no resize or cursor event. Scripts
+        // already supply logical coordinates and must never be projected twice.
+        if (resized || previous != self.canvas_size())
+            && self.script.is_empty()
+            && let Some((x, y)) = self.cursor_physical
+        {
+            self.on_cursor(x, y);
+        }
+    }
+
     fn resize_surface(&mut self, size: PhysicalSize<u32>) {
         #[cfg(target_os = "macos")]
         if self.mouse.locked() && (size.width, size.height) != (self.surface_w, self.surface_h) {
@@ -423,11 +452,11 @@ impl App {
         self.surface_w = size.width;
         self.surface_h = size.height;
         self.update_visibility();
+        if size.width > 0 && size.height > 0 {
+            self.prepare_surface(true);
+        }
         if let Some(presenter) = self.presenter.as_mut() {
             presenter.resize(size.width, size.height);
-        }
-        if let Some((x, y)) = self.cursor_physical {
-            self.on_cursor(x, y);
         }
     }
 
@@ -468,7 +497,8 @@ impl App {
                         self.game.pointer(&action, x, y, shift, ctrl);
                     }
                 }
-                ScriptKind::Wheel(up) => self.game.wheel(up),
+                ScriptKind::Wheel(lines) => self.game.wheel_lines(lines),
+                ScriptKind::Zoom(lines) => self.game.zoom_wheel(lines),
                 ScriptKind::DropFile(path) => {
                     if self.offscreen.is_some() {
                         self.game.dropped_file(&path);
@@ -477,9 +507,16 @@ impl App {
                 ScriptKind::Text(value) => {
                     self.game.input_text(&value);
                 }
-                ScriptKind::Key(key) => {
-                    self.game.key(&key);
-                }
+                ScriptKind::Key(key) => match key.as_str() {
+                    "Ctrl+Shift+0" => self.game.key("Ctrl+Shift+Digit0"),
+                    "Alt+Enter" | "F11"
+                        if Chord::script(&key)
+                            .is_some_and(|chord| !self.game.has_battle_binding(chord)) =>
+                    {
+                        self.game.display.shortcut()
+                    }
+                    _ => self.game.key(&key),
+                },
                 ScriptKind::HeldKey(key, down) => {
                     if let Some(chord) = Chord::script(&key) {
                         self.game.key_event(chord, down);
@@ -487,11 +524,8 @@ impl App {
                 }
                 ScriptKind::Resize(size) => {
                     self.measure_size = size;
-                    if let Some(overlay) = self.offscreen.as_mut() {
-                        if let Some((_, _, w, h)) = crate::present::fit(size.width, size.height) {
-                            *overlay = Overlay::new(w.max(1), h.max(1));
-                            self.resize_surface(size);
-                        }
+                    if self.offscreen.is_some() {
+                        self.resize_surface(size);
                     } else if let Some(actual) = self
                         .window
                         .as_ref()
@@ -502,6 +536,7 @@ impl App {
                 }
                 ScriptKind::FixedStep | ScriptKind::Realtime => {}
                 ScriptKind::Report => {
+                    self.prepare_surface(false);
                     // `presented` is the zero-based frame about to be drawn.
                     let elapsed_ms = self.started.elapsed().as_secs_f64() * 1000.0;
                     println!(
@@ -603,6 +638,7 @@ impl App {
     fn prepare_until_paint(&mut self, at: Instant) {
         self.game.discard_prepared_view();
         if at < self.next_paint && !self.game.order_needs_paint() {
+            self.prepare_surface(false);
             self.canvas.labels.begin();
             self.game.prepare_world(&mut self.canvas);
             if self.measuring() {
@@ -665,6 +701,7 @@ impl App {
             self.pump(Instant::now());
         }
         let input_done = (self.measuring() && self.offscreen.is_none()).then(Instant::now);
+        self.prepare_surface(false);
         self.canvas.labels.begin();
         let after_submit = self.game.frame(wall_ms, &mut self.canvas);
         // Setup can install a new library during this frame. Replace the old
@@ -676,7 +713,7 @@ impl App {
         let pos = if self.script.is_empty() {
             self.cursor_physical
                 .filter(|_| self.focused)
-                .and_then(|(x, y)| logical(self.surface_w, self.surface_h, x, y))
+                .and_then(|(x, y)| self.logical_point(x, y))
         } else {
             self.pointer_logical
         };
@@ -697,7 +734,14 @@ impl App {
             self.shown_tick = self.game.tick();
             return Ok(());
         }
+        let canvas_size = self.canvas_size();
         if let Some(overlay) = self.offscreen.as_mut() {
+            if let Some((_, _, w, h)) =
+                crate::present::fit_for(self.surface_w, self.surface_h, canvas_size)
+                && (overlay.pixels.w, overlay.pixels.h) != (w as usize, h as usize)
+            {
+                *overlay = Overlay::new(w.max(1), h.max(1));
+            }
             if !self.fixed_step {
                 self.submissions
                     .push((submitting.duration_since(self.started), self.game.tick()));
@@ -806,7 +850,7 @@ impl App {
         if !self.focused || self.showing_title() {
             return;
         }
-        match logical(self.surface_w, self.surface_h, x, y) {
+        match self.logical_point(x, y) {
             Some((lx, ly)) => {
                 self.pointer_logical = Some((lx, ly));
                 self.game.pointer_with_alt(
@@ -828,7 +872,7 @@ impl App {
         }
         let logical_pos = self
             .cursor_physical
-            .and_then(|(x, y)| logical(self.surface_w, self.surface_h, x, y));
+            .and_then(|(x, y)| self.logical_point(x, y));
 
         match (button, state) {
             (MouseButton::Left, ElementState::Pressed) => {
@@ -946,14 +990,19 @@ impl App {
         }
     }
 
-    /// Vertical wheel → `ArrowUp` / `ArrowDown` via `Game::key`.
-    /// No public `in_shell`; always forward (battle pans, shell uses the same keys).
+    /// Preserve fractional vertical motion for camera input. A sidebar event
+    /// only asks for a direction, independent of the wheel's travel.
     fn on_wheel(&mut self, delta: MouseScrollDelta) {
         if !self.live_input() {
             return;
         }
-        if let Some(up) = wheel_direction(delta) {
-            self.game.wheel(up);
+        let Some(lines) = wheel_lines(delta) else {
+            return;
+        };
+        if self.ctrl() && self.game.running() && self.pointer_logical.is_some() {
+            self.game.zoom_wheel(lines);
+        } else {
+            self.game.wheel_lines(lines);
         }
     }
 
@@ -1023,6 +1072,10 @@ impl ApplicationHandler for App {
             .with_title("rera21")
             .with_active(!self.measuring())
             .with_inner_size(size);
+        let measuring = self.measuring();
+        let attrs = self
+            .displays
+            .startup(event_loop, &mut self.game.display, attrs, measuring);
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(err) => {
@@ -1070,6 +1123,7 @@ impl ApplicationHandler for App {
             && let (Some(window), Some(at)) = (&self.window, self.cursor_physical)
             && let Some((x, y)) = mac_mouse::advance(
                 (self.surface_w, self.surface_h),
+                self.canvas_size(),
                 window.scale_factor(),
                 at,
                 delta,
@@ -1094,6 +1148,28 @@ impl ApplicationHandler for App {
     ) {
         if self.finished {
             return;
+        }
+
+        if self.script.is_empty() && self.visibility.accepts_input(self.focused) {
+            if let WindowEvent::ModifiersChanged(mods) = &event {
+                self.modifiers = mods.state();
+            }
+            if let WindowEvent::KeyboardInput {
+                event: key,
+                is_synthetic: false,
+                ..
+            } = &event
+                && fullscreen_key(key.physical_key, self.modifiers)
+                && let PhysicalKey::Code(code) = key.physical_key
+                && Chord::physical(code, self.modifiers)
+                    .is_some_and(|chord| !self.game.has_battle_binding(chord))
+            {
+                if key.state == ElementState::Pressed && !key.repeat {
+                    self.game.display.shortcut();
+                    self.commit_display();
+                }
+                return;
+            }
         }
 
         if self.showing_title()
@@ -1124,7 +1200,9 @@ impl ApplicationHandler for App {
             } if self.measuring() => {
                 let _ = inner_size_writer.request_inner_size(self.measure_size);
             }
+            WindowEvent::Moved(_) => self.native_display(false),
             WindowEvent::Resized(size) => {
+                self.native_display(false);
                 self.resize_surface(size);
                 if self.measuring() {
                     println!(
@@ -1140,7 +1218,12 @@ impl ApplicationHandler for App {
                 self.visibility.occluded = occluded;
                 self.update_visibility();
             }
-            WindowEvent::Focused(focused) => self.set_focus(focused),
+            WindowEvent::Focused(focused) => {
+                if focused {
+                    self.native_display(true);
+                }
+                self.set_focus(focused);
+            }
             WindowEvent::ModifiersChanged(modifiers) if self.live_input() => {
                 self.modifiers = modifiers.state();
                 self.game
@@ -1173,12 +1256,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Touch(touch) if self.live_input() && self.game.asset_page.is_some() => {
                 use winit::event::TouchPhase;
-                let pos = logical(
-                    self.surface_w,
-                    self.surface_h,
-                    touch.location.x,
-                    touch.location.y,
-                );
+                let pos = self.logical_point(touch.location.x, touch.location.y);
                 if let Some(page) = &mut self.game.asset_page {
                     match (touch.phase, pos) {
                         (TouchPhase::Started, Some((x, y))) => page.pointer("down", x, y),
@@ -1216,14 +1294,18 @@ impl ApplicationHandler for App {
         {
             window.set_ime_allowed(edit_now.is_some());
             if let Some((left, top, width, height)) = edit_now
-                && let Some((x, y, w, h)) = crate::present::fit(self.surface_w, self.surface_h)
+                && let Some((x, y, w, h)) =
+                    crate::present::fit_for(self.surface_w, self.surface_h, self.canvas_size())
             {
                 window.set_ime_cursor_area(
                     winit::dpi::PhysicalPosition::new(
-                        (x + left as u32 * w / 1280) as i32,
-                        (y + top as u32 * h / 960) as i32,
+                        (x + left as u32 * w / self.canvas.w as u32) as i32,
+                        (y + top as u32 * h / self.canvas.h as u32) as i32,
                     ),
-                    PhysicalSize::new(width as u32 * w / 1280, height as u32 * h / 960),
+                    PhysicalSize::new(
+                        width as u32 * w / self.canvas.w as u32,
+                        height as u32 * h / self.canvas.h as u32,
+                    ),
                 );
             }
         }
@@ -1237,6 +1319,16 @@ impl ApplicationHandler for App {
         }
         if self.finished {
             return;
+        }
+        // macOS can finish a green-button transition *after* the last resize.
+        // Check the mode alone here and query the monitor only on a change.
+        #[cfg(target_os = "macos")]
+        if !self.measuring()
+            && self.window.as_ref().is_some_and(|window| {
+                window.fullscreen().is_some() != self.game.display.applied().fullscreen
+            })
+        {
+            self.native_display(false);
         }
         if self.window.is_none() || !self.visibility.needs_frames(self.game.running()) {
             event_loop.set_control_flow(ControlFlow::Wait);
@@ -1354,13 +1446,22 @@ fn live_window_logical(max_w: f64, max_h: f64) -> LogicalSize<f64> {
     LogicalSize::new(TARGET_W * scale, TARGET_H * scale)
 }
 
-/// Vertical wheel messages drive the sidebar regardless of cursor position.
-fn wheel_direction(delta: MouseScrollDelta) -> Option<bool> {
-    let dy = match delta {
-        MouseScrollDelta::LineDelta(_, y) => f64::from(y),
-        MouseScrollDelta::PixelDelta(pos) => pos.y,
+fn fullscreen_key(key: PhysicalKey, mods: ModifiersState) -> bool {
+    (key == PhysicalKey::Code(KeyCode::F11) && mods.is_empty())
+        || (mods == ModifiersState::ALT
+            && matches!(
+                key,
+                PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter)
+            ))
+}
+
+fn wheel_lines(delta: MouseScrollDelta) -> Option<f32> {
+    let lines = match delta {
+        MouseScrollDelta::LineDelta(_, y) => y,
+        MouseScrollDelta::PixelDelta(pos) if pos.y.is_finite() => (pos.y / 30.) as f32,
+        _ => return None,
     };
-    (dy != 0.0 && dy.is_finite()).then_some(dy > 0.0)
+    (lines != 0. && lines.is_finite()).then_some(lines)
 }
 
 pub(crate) fn write_png(path: &Path, canvas: &Canvas) -> Result<(), String> {
@@ -1554,6 +1655,11 @@ fn parse_script_line(line: &str) -> Result<ScriptEvent, String> {
                     .ok_or_else(|| "resize requires positive physical width and height".to_owned())
             };
             let size = PhysicalSize::new(dimension(parts.next())?, dimension(parts.next())?);
+            // The scripted surface can allocate an entire RGBA text overlay.
+            // Reject dimensions outside the portable texture envelope before allocation.
+            if size.width.max(size.height) > wgpu::Limits::default().max_texture_dimension_2d {
+                return Err("resize exceeds the texture dimension limit".into());
+            }
             if parts.next().is_some() {
                 return Err("resize takes only width and height".into());
             }
@@ -1598,15 +1704,25 @@ fn parse_script_line(line: &str) -> Result<ScriptEvent, String> {
             })
         }
         "wheel" => {
-            let up = match (parts.next(), parts.next()) {
-                (Some("up"), None) => true,
-                (Some("down"), None) => false,
-                _ => return Err("expected wheel up or down".into()),
+            let kind = match (parts.next(), parts.next(), parts.next()) {
+                (Some(amount), modifier @ (None | Some("ctrl")), None) => {
+                    let lines = match amount {
+                        "up" => 1.,
+                        "down" => -1.,
+                        _ => amount.parse::<f32>().map_err(|_| "invalid wheel lines")?,
+                    };
+                    if lines == 0. || !lines.is_finite() {
+                        return Err("wheel lines must be finite and nonzero".into());
+                    }
+                    if modifier.is_some() {
+                        ScriptKind::Zoom(lines)
+                    } else {
+                        ScriptKind::Wheel(lines)
+                    }
+                }
+                _ => return Err("expected wheel up/down or wheel <lines> ctrl".into()),
             };
-            Ok(ScriptEvent {
-                frame,
-                kind: ScriptKind::Wheel(up),
-            })
+            Ok(ScriptEvent { frame, kind })
         }
         "move" | "down" | "up" | "right" | "rightdown" | "rightup" => {
             let x_tok = parts.next().ok_or_else(|| format!("{action} requires x"))?;

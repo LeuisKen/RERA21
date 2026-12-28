@@ -47,20 +47,26 @@ fn ring(c: &mut Canvas, (x, y): (i32, i32), radius: i32, [r, g, b]: [u8; 3]) {
     for inset in 0..=1 {
         let rx = radius - inset;
         let ry = radius / 2 - inset;
-        if rx <= 0 || ry <= 0 || x + rx < 0 || x - rx >= VIEW_W || y + ry < 0 || y - ry >= VIEW_H {
+        if rx <= 0
+            || ry <= 0
+            || x + rx < 0
+            || x - rx >= c.field_width()
+            || y + ry < 0
+            || y - ry >= (c.h as i32)
+        {
             continue;
         }
         let edge = |u: i32, a: i32, b: i32| {
             let t = f64::from(u) / f64::from(a);
             (f64::from(b) * (1.0 - t * t).sqrt()).round() as i32
         };
-        for px in (x - rx).max(0)..=(x + rx).min(VIEW_W - 1) {
+        for px in (x - rx).max(0)..=(x + rx).min(c.field_width() - 1) {
             let dy = edge(px - x, rx, ry);
             put_battlefield(c, px, y - dy, color);
             put_battlefield(c, px, y + dy, color);
         }
         let shoulder = (ry + 1) / 2;
-        for py in (y - shoulder).max(0)..=(y + shoulder).min(VIEW_H - 1) {
+        for py in (y - shoulder).max(0)..=(y + shoulder).min((c.h as i32) - 1) {
             let dx = edge(py - y, ry, rx);
             put_battlefield(c, x - dx, py, color);
             put_battlefield(c, x + dx, py, color);
@@ -76,7 +82,7 @@ fn sweep(c: &mut Canvas, (x, y): (i32, i32), rx: i32, [r, g, b]: [u8; 3], tick: 
         let mut distance = 1.0 / (cosine / f64::from(rx)).hypot(sine / f64::from(ry));
         let mut first = 0.0_f64;
         // Clip before stepping so the amount of work depends on the viewport.
-        for (start, delta, limit) in [(x, cosine, VIEW_W), (y, -sine, VIEW_H)] {
+        for (start, delta, limit) in [(x, cosine, c.field_width()), (y, -sine, (c.h as i32))] {
             if delta == 0.0 {
                 if !(0..limit).contains(&start) {
                     distance = -1.0;
@@ -169,7 +175,7 @@ pub(super) fn draw(
         return;
     };
     let (hx, hy) = input.hover;
-    if !frame.preview || !(0..VIEW_W).contains(&hx) || !(0..VIEW_H).contains(&hy) {
+    if !frame.preview || !(0..c.field_width()).contains(&hx) || !(0..(c.h as i32)).contains(&hy) {
         return;
     }
     let Some(cell) = land.pick(hx + cam.0 - ORIGIN_X, hy + cam.1 - ORIGIN_Y) else {

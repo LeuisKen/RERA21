@@ -36,7 +36,9 @@ use crate::placement::place_spec;
 use crate::terrain::{SURFACE_LAND, SURFACE_WATER, Terrain};
 use rera21_match::rules::within_build_reach as rects_within;
 
+#[cfg(test)]
 pub(crate) const VIEW_W: i32 = 1112;
+#[cfg(test)]
 const VIEW_H: i32 = 960;
 const ORIGIN_X: i32 = 556;
 const ORIGIN_Y: i32 = 480;
@@ -319,7 +321,7 @@ pub(crate) fn draw(
             );
         }
     }
-    let shrouded = shrouded_structures(view, art, fog.visible_rows());
+    let shrouded = shrouded_structures(view, art, fog.visible_rows(), c.field_size());
     let scene = &Scene {
         shrouded: &shrouded,
         ..*scene
@@ -370,8 +372,8 @@ pub(crate) fn draw(
         };
         if let Some((range, lines)) = armed
             && range > 0.0
-            && (0..VIEW_W).contains(&input.hover.0)
-            && (0..VIEW_H).contains(&input.hover.1)
+            && (0..c.field_width()).contains(&input.hover.0)
+            && (0..(c.h as i32)).contains(&input.hover.1)
             && let Some(hit) = land.pointer_cell(
                 input.hover.0 + cam.0 - ORIGIN_X,
                 input.hover.1 + cam.1 - ORIGIN_Y,
@@ -433,6 +435,7 @@ fn visible_order<'a>(
     units: &'a [UnitDto],
     shrouded: &'a [(Pose, UnitDto)],
     art: &Art,
+    size: (i32, i32),
     on_deck: impl Fn(&UnitDto) -> bool,
 ) -> (Vec<(&'a Pose, &'a UnitDto)>, usize) {
     let mut order = Vec::with_capacity(poses.len());
@@ -445,7 +448,7 @@ fn visible_order<'a>(
         else {
             continue;
         };
-        if unit.hp > 0 && unit_in_view(unit, pose.x, pose.y, art) {
+        if unit.hp > 0 && unit_in_view(unit, pose.x, pose.y, art, size) {
             if unit.air_height != 0 || on_deck(unit) {
                 above.push((pose, unit));
             } else {
@@ -473,14 +476,19 @@ fn visible_order<'a>(
 /// Structures whose cells are all unexplored. The shroud painted later covers
 /// the cells, but the body and the shadow can reach explored ground. Leave out
 /// those whose whole surroundings are covered.
-fn shrouded_structures(view: &View<'_>, art: &Art, rows: &[(u16, u16)]) -> Vec<(Pose, UnitDto)> {
+fn shrouded_structures(
+    view: &View<'_>,
+    art: &Art,
+    rows: &[(u16, u16)],
+    size: (i32, i32),
+) -> Vec<(Pose, UnitDto)> {
     let at = |x, y| view.on_canvas(view.land.world(x, y));
     let near = |type_id: &str, x, y| {
         let (fw, fh, height) = art.building_shape(type_id);
         let (x, y) = at(x, y);
         let pad = building_view_pad(fw, fh, height);
-        near_view_with_pad(x, y, pad)
-            && !crate::decor::shrouded(rows, x - pad, y - pad, 2 * pad, 2 * pad)
+        near_view_with_pad(x, y, pad, size)
+            && !crate::decor::shrouded(rows, x - pad, y - pad, 2 * pad, 2 * pad, size.0)
     };
     let units = view.session.map(|s| s.shrouded_structures(near));
     let units = units.unwrap_or_default().into_iter();
@@ -577,7 +585,7 @@ fn draw_units<'a>(
         light,
     } = *view;
     let units = Snapshot::from(scene.state).map_or(&[][..], |snap| snap.units);
-    let (order, first_above) = visible_order(poses, units, shrouded, art, |unit| {
+    let (order, first_above) = visible_order(poses, units, shrouded, art, c.field_size(), |unit| {
         !decks.is_empty() && session.is_some_and(|s| s.deck_elevation(unit.id, unit.x, unit.y) != 0)
     });
     // The pointer and the status marks above the shroud ignore these.
@@ -620,6 +628,7 @@ fn draw_units<'a>(
                 lib,
                 art,
                 door::DoorPlanCtx {
+                    size: c.field_size(),
                     units,
                     poses,
                     unit,
@@ -686,14 +695,14 @@ fn draw_units<'a>(
     if let Some(session) = session {
         for form in session.terrain_images() {
             let (x, y) = world_to_screen(cam, land.world_lifted(form.x, form.y, form.lift));
-            if near_view_with_pad(x, y, UNIT_VIEW_PAD) {
+            if near_view_with_pad(x, y, UNIT_VIEW_PAD, c.field_size()) {
                 terrain.push(((form.lift != 0, y, x), SurfaceBody::Disguise(form)));
             }
         }
     }
     for (index, upper, world) in art.infantry_bodies() {
         let (x, y) = world_to_screen(cam, world);
-        if near_view_with_pad(x, y, UNIT_VIEW_PAD) {
+        if near_view_with_pad(x, y, UNIT_VIEW_PAD, c.field_size()) {
             terrain.push(((upper, y, x), SurfaceBody::Infantry(index)));
         }
     }
@@ -706,7 +715,7 @@ fn draw_units<'a>(
     terrain.sort_unstable_by_key(|(key, _)| *key);
     let mut terrain = terrain.into_iter().peekable();
     let mut walls = std::mem::take(&mut decks.scenery);
-    let mut hover = HoverPick::new(input);
+    let mut hover = HoverPick::new(input, c.field_size());
     if let (Some((x, y)), Some(session)) = (hover.point, session) {
         let (wx, wy) = crate::game::screen_to_world(cam, x, y);
         hover.surface = land.pointer_cell(wx, wy, session);
@@ -870,7 +879,7 @@ fn draw_units<'a>(
                 let (left, top) = (pose.x + ox, pose.y + oy);
                 let (w, h) = (img.w as i32, img.h as i32);
                 if is_shrouded(unit.id)
-                    && crate::decor::shrouded(fog.visible_rows(), left, top, w, h)
+                    && crate::decor::shrouded(fog.visible_rows(), left, top, w, h, c.field_width())
                 {
                     continue;
                 }
@@ -1050,7 +1059,7 @@ fn paint_wrecks(
         let lift = if shadow { body.floor } else { z };
         let world = crate::motion::project_leptons(x.into(), y.into(), lift.into());
         let at = view.on_canvas(world);
-        if !unit_near_view(at.0, at.1) {
+        if !unit_near_view(at.0, at.1, c.field_size()) {
             continue;
         }
         let mut incline = crate::art::Incline::default();
@@ -1168,26 +1177,26 @@ fn finish_world(
 }
 
 /// Infantry / vehicle: fixed [`UNIT_VIEW_PAD`]. Buildings expand by foundation.
-fn unit_in_view(unit: &UnitDto, x: i32, y: i32, art: &Art) -> bool {
+fn unit_in_view(unit: &UnitDto, x: i32, y: i32, art: &Art, size: (i32, i32)) -> bool {
     if unit.kind != KIND_BASE {
-        return unit_near_view(x, y)
-            || (unit.air_height > 0 && unit_near_view(x, y + air_lift(unit.air_height)));
+        return unit_near_view(x, y, size)
+            || (unit.air_height > 0 && unit_near_view(x, y + air_lift(unit.air_height), size));
     }
     let (fw, fh, height) = art.building_shape(unit_type_id_ref(unit));
-    near_view_with_pad(x, y, building_view_pad(fw, fh, height))
+    near_view_with_pad(x, y, building_view_pad(fw, fh, height), size)
 }
 
-pub(crate) fn unit_near_view(x: i32, y: i32) -> bool {
-    near_view_with_pad(x, y, UNIT_VIEW_PAD)
+pub(crate) fn unit_near_view(x: i32, y: i32, size: (i32, i32)) -> bool {
+    near_view_with_pad(x, y, UNIT_VIEW_PAD, size)
 }
 
-fn near_view_with_pad(x: i32, y: i32, pad: i32) -> bool {
-    if in_battlefield(x, y) {
+fn near_view_with_pad(x: i32, y: i32, pad: i32, size: (i32, i32)) -> bool {
+    if in_battlefield(x, y, size) {
         return true;
     }
     // Still allow near-edge sprites whose foot is slightly off-map.
     let pad = pad.max(0);
-    (-pad..=VIEW_W + pad).contains(&x) && (-pad..=VIEW_H + pad).contains(&y)
+    (-pad..=size.0 + pad).contains(&x) && (-pad..=size.1 + pad).contains(&y)
 }
 
 /// Conservative screen AABB from first-cell foot → selection chrome / roof / pips.
@@ -1231,12 +1240,12 @@ struct HoverPick {
 }
 
 impl HoverPick {
-    fn new(input: &Input) -> Self {
+    fn new(input: &Input, size: (i32, i32)) -> Self {
         let (x, y) = input.hover;
         Self {
             surface: None,
             point: (input.drag.is_none()
-                && in_battlefield(x, y)
+                && in_battlefield(x, y, size)
                 && !matches!(input.mode, Mode::Support(_) | Mode::ChronoTarget { .. }))
             .then_some((x, y)),
             front: None,
@@ -1848,7 +1857,7 @@ fn draw_chrono_range(
             index as f64 / f64::from(lines)
         };
         let rx = ((radius + 0.5) * pixels) as i32;
-        if rx > 2 * (VIEW_W + VIEW_H) {
+        if rx > 2 * (c.field_width() + (c.h as i32)) {
             break; // The whole circumference is now outside the tactical viewport.
         }
         let ry = rx / 2;
@@ -1888,7 +1897,7 @@ fn draw_cursors(
     session: Option<&BattleSession>,
 ) {
     let (hx, hy) = input.hover;
-    if hx < 0 || hy < 0 || hx >= VIEW_W || hy >= VIEW_H {
+    if hx < 0 || hy < 0 || hx >= c.field_width() || hy >= (c.h as i32) {
         return;
     }
     let wx = hx + cam.0 - ORIGIN_X;
@@ -1957,8 +1966,8 @@ fn draw_marquee(c: &mut Canvas, drag: Option<(i32, i32, i32, i32)>) {
         return;
     }
     // The release pixel belongs to the same inclusive band used for picking.
-    let x1 = (x + w).saturating_add(1).min(VIEW_W);
-    let y1 = (y + h).saturating_add(1).min(VIEW_H);
+    let x1 = (x + w).saturating_add(1).min(c.field_width());
+    let y1 = (y + h).saturating_add(1).min(c.h as i32);
     let x0 = x.max(0);
     let y0 = y.max(0);
     let w = x1 - x0;
@@ -2178,8 +2187,8 @@ fn fill_iso_cell(
         }
     }
     for (y, (from, to)) in (first..).zip(spans) {
-        let (x0, x1) = ((cx + from).max(0), (cx + to).min(VIEW_W));
-        if (0..VIEW_H).contains(&y) && x0 < x1 {
+        let (x0, x1) = ((cx + from).max(0), (cx + to).min(c.field_width()));
+        if (0..(c.h as i32)).contains(&y) && x0 < x1 {
             c.rect(x0, y, x1 - x0, 1, color);
         }
     }
@@ -2226,8 +2235,8 @@ fn marquee_rect(x0: i32, y0: i32, x1: i32, y1: i32) -> (i32, i32, i32, i32) {
     (left, top, right - left, bottom - top)
 }
 
-fn in_battlefield(x: i32, y: i32) -> bool {
-    x >= 0 && y >= 0 && x < VIEW_W && y < VIEW_H
+fn in_battlefield(x: i32, y: i32, size: (i32, i32)) -> bool {
+    x >= 0 && y >= 0 && x < size.0 && y < size.1
 }
 
 fn is_synthetic(type_id: &str) -> bool {
@@ -2284,7 +2293,7 @@ pub(crate) fn draw_line(
 }
 
 fn put_battlefield(c: &mut Canvas, x: i32, y: i32, color: [u8; 4]) {
-    if x < 0 || y < 0 || x >= VIEW_W || y >= VIEW_H {
+    if x < 0 || y < 0 || x >= c.field_width() || y >= (c.h as i32) {
         return;
     }
     if x as usize >= c.w || y as usize >= c.h {
