@@ -1,0 +1,428 @@
+//! Screen coordinates include the sidebar. World rendering and picking share
+//! a separate pixel grid, with its own camera origin and clipping rectangle.
+use super::{
+    BAR_Y0, BATTLE_H, BATTLE_W, BattleViews, Canvas, Game, Terrain, clamp_cam,
+    field_centered_camera,
+};
+use crate::canvas::{as_pixels, as_pixels_mut};
+use crate::display::{DisplayChoice, MAX_ZOOM, MIN_ZOOM, WheelMode};
+
+type Point = (i32, i32);
+const SIDE: i32 = crate::present::CONTENT_WIDTH as i32 - BATTLE_W;
+const FOOT: i32 = BATTLE_H - BAR_Y0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Field {
+    pub(super) width: i32,
+    raster: Point,
+}
+
+impl Default for Field {
+    fn default() -> Self {
+        Self {
+            width: BATTLE_W,
+            raster: (BATTLE_W, BAR_Y0),
+        }
+    }
+}
+
+impl Field {
+    fn layout(surface: (u32, u32), choice: DisplayChoice, zoom: f64) -> Self {
+        let (w, h) = choice.resolution.unwrap_or(surface);
+        // Bound pathological aspect ratios during live resize to the device's
+        // portable texture extent. Taller windows retain the classic safe area.
+        let full = if choice.widescreen {
+            (f64::from(w) * f64::from(BATTLE_H) / f64::from(h.max(1)))
+                .round()
+                .clamp(f64::from(BATTLE_W + SIDE), 4096.) as i32
+        } else {
+            BATTLE_W + SIDE
+        };
+        let width = full - SIDE;
+        let ratio = choice
+            .resolution
+            .map_or(1., |(_, h)| f64::from(h) / f64::from(BATTLE_H))
+            / zoom;
+        // Apply the same limit on both axes, including for a manually edited
+        // preference file. Leave room for the sidebar in the backing store.
+        let ratio = ratio.min(f64::from(8192 - SIDE) / f64::from(width));
+        let pixels = |v| (f64::from(v) * ratio).round().max(1.) as i32;
+        Self {
+            width,
+            raster: (pixels(width), pixels(BAR_Y0)),
+        }
+    }
+
+    pub(super) fn contains(self, (x, y): Point) -> bool {
+        (0..self.width).contains(&x) && (0..BAR_Y0).contains(&y)
+    }
+
+    pub(super) fn in_raster(self, p: Point) -> bool {
+        self.clip(p) == p
+    }
+
+    pub(crate) fn clip(self, (x, y): Point) -> Point {
+        (x.clamp(0, self.raster.0 - 1), y.clamp(0, self.raster.1 - 1))
+    }
+
+    pub(crate) fn distance(self, a: Point, b: Point) -> (u32, u32) {
+        let convert = |d: u32, span: i32, count: i32| {
+            ((d as u64 * span as u64 + count as u64 / 2) / count as u64) as u32
+        };
+        (
+            convert(a.0.abs_diff(b.0), self.width, self.raster.0),
+            convert(a.1.abs_diff(b.1), BAR_Y0, self.raster.1),
+        )
+    }
+
+    fn project((x, y): Point, from: Point, to: Point) -> Point {
+        let axis = |p: i32, span: i32, count: i32| {
+            ((2 * i64::from(p) + 1) * i64::from(count)).div_euclid(2 * i64::from(span)) as i32
+        };
+        (axis(x, from.0, to.0), axis(y, from.1, to.1))
+    }
+
+    pub(super) fn point(self, at: Point) -> Point {
+        Self::project(at, (self.width, BAR_Y0), self.raster)
+    }
+
+    pub(super) fn hover(self, at: Option<Point>) -> Point {
+        at.filter(|&p| self.contains(p))
+            .map_or((-1, -1), |p| self.point(p))
+    }
+
+    /// Script coordinates use the same space as pointer events, including
+    /// when the camera raster and the HUD have different scales.
+    pub(super) fn screen(self, at: Point) -> Point {
+        Self::project(at, self.raster, (self.width, BAR_Y0))
+    }
+
+    pub(super) fn camera(self, cam: Point) -> Point {
+        (
+            cam.0 + BATTLE_W / 2 - self.raster.0 / 2,
+            cam.1 + BAR_Y0 / 2 - self.raster.1 / 2,
+        )
+    }
+
+    pub(super) fn limits(self, land: &Terrain) -> (Point, Point) {
+        let (lo, hi) = land.camera_limits(self.raster);
+        (field_centered_camera(lo), field_centered_camera(hi))
+    }
+
+    fn anchor_to(
+        self,
+        next: Self,
+        pointer: Point,
+        camera: Point,
+        previous: Option<Anchor>,
+        limits: (Point, Point),
+    ) -> Anchor {
+        let world = previous
+            .filter(|a| a.pointer == pointer && a.camera == camera)
+            .map_or_else(
+                || {
+                    let offset = self.offset(pointer);
+                    (camera.0 + offset.0, camera.1 + offset.1)
+                },
+                |a| a.world,
+            );
+        let to = next.offset(pointer);
+        let camera = clamp_cam(limits, (world.0 - to.0, world.1 - to.1));
+        Anchor {
+            pointer,
+            world,
+            camera,
+        }
+    }
+
+    fn offset(self, at: Point) -> Point {
+        let p = self.point(at);
+        (p.0 - self.raster.0 / 2, p.1 - self.raster.1 / 2)
+    }
+}
+
+/// Clamping during a zoom-out can temporarily shift the world point under
+/// the mouse. Preserve the requested origin until the cursor or camera moves.
+#[derive(Clone, Copy)]
+struct Anchor {
+    pointer: Point,
+    world: Point,
+    camera: Point,
+}
+
+#[derive(Default)]
+pub(super) struct Viewport {
+    anchor: Option<Anchor>,
+    pub(super) field: Field,
+    zoom: Option<f64>,
+    surface: (u32, u32),
+    scratch: Option<Canvas>,
+    columns: Vec<Tap>,
+}
+
+// Filter only pixels that straddle a texel boundary on magnification.
+// Weights on each axis sum to 256. Integer magnifications remain exact.
+#[derive(Clone, Copy)]
+struct Tap {
+    a: usize,
+    b: usize,
+    t: u32,
+}
+
+fn tap(i: usize, n: usize, out: usize) -> Tap {
+    let p = ((2 * i + 1) * n) as i64;
+    let edge = (p + out as i64) / (2 * out as i64);
+    let offset = p - 2 * out as i64 * edge;
+    let t = (128 + 128 * offset / (n.min(out) as i64)).clamp(0, 256) as u32;
+    let a = (edge - 1).max(0) as usize;
+    let b = (edge as usize).min(n - 1);
+    match t {
+        0 => Tap { a, b: a, t: 0 },
+        256 => Tap { a: b, b, t: 0 },
+        _ => Tap { a, b, t },
+    }
+}
+
+impl Viewport {
+    pub(super) fn report(&self) -> serde_json::Value {
+        serde_json::json!({"zoom": self.zoom.unwrap_or(1.), "field":self.field.raster,"screen":[self.field.width,BAR_Y0]})
+    }
+    pub(super) fn buffer(&mut self) -> Option<Canvas> {
+        let (w, h) = self.field.raster;
+        if (w, h) == (self.field.width, BAR_Y0) {
+            return None;
+        }
+        let mut c = self.scratch.take().unwrap_or_default();
+        c.resize((w + SIDE) as usize, (h + FOOT) as usize);
+        Some(c)
+    }
+    pub(super) fn restore(&mut self, c: Option<Canvas>) {
+        self.scratch = c;
+    }
+    pub(super) fn finish(&mut self, src: Option<Canvas>, out: &mut Canvas) {
+        let Some(c) = src else { return };
+        let (w, h) = self.field.raster;
+        let width = self.field.width as usize;
+        if self.columns.is_empty() {
+            self.columns
+                .extend((0..width).map(|x| tap(x, w as usize, width)));
+        }
+        let base = as_pixels(&c.pixels);
+        for (y, line) in as_pixels_mut(&mut out.pixels)
+            .chunks_exact_mut(out.w)
+            .take(BAR_Y0 as usize)
+            .enumerate()
+        {
+            let sy = tap(y, h as usize, BAR_Y0 as usize);
+            let a = &base[sy.a * c.w..][..w as usize];
+            let b = &base[sy.b * c.w..][..w as usize];
+            for (dst, sx) in line.iter_mut().zip(&self.columns) {
+                if sx.a == sx.b && sy.a == sy.b {
+                    *dst = a[sx.a];
+                    continue;
+                }
+                let mix = |v: u8, w: u8| u32::from(v) * (256 - sx.t) + u32::from(w) * sx.t;
+                for k in 0..3 {
+                    let u = mix(a[sx.a][k], a[sx.b][k]);
+                    let v = mix(b[sx.a][k], b[sx.b][k]);
+                    dst[k] = ((u * (256 - sy.t) + v * sy.t + 32768) >> 16) as u8;
+                }
+                dst[3] = 255;
+            }
+        }
+        self.scratch = Some(c);
+    }
+}
+
+impl Game {
+    fn battle_surface(&self) -> bool {
+        self.session.is_some()
+            && !self.is_loading()
+            && !self.hud.menu
+            && self.results.is_none()
+            && self.debrief.is_none()
+    }
+
+    pub(crate) fn set_surface(&mut self, width: u32, height: u32, c: &mut Canvas) {
+        if width != 0 && height != 0 {
+            self.viewport.surface = (width, height);
+        }
+        if !self.battle_surface() {
+            c.resize((BATTLE_W + SIDE) as usize, BATTLE_H as usize);
+            return;
+        }
+        self.sync_field(c);
+    }
+
+    pub(super) fn begin_view(&mut self) {
+        let surface = self.viewport.surface;
+        let choice = self.display.applied();
+        let zoom = f64::from(choice.zoom_percent) / 100.;
+        self.viewport = Viewport {
+            surface,
+            field: Field::layout(surface, choice, zoom),
+            zoom: Some(zoom),
+            ..Default::default()
+        };
+    }
+
+    pub(super) fn sync_field(&mut self, c: &mut Canvas) {
+        let zoom = self.viewport.zoom.unwrap_or(1.);
+        self.reframe(zoom, None);
+        c.resize(
+            (self.viewport.field.width + SIDE) as usize,
+            BATTLE_H as usize,
+        );
+    }
+
+    pub(super) fn bind_field(&mut self) {
+        let field = self.viewport.field;
+        self.input.field = field;
+        self.mouse_scroll.width = field.width + SIDE;
+        self.hud.set_viewport(field.width, field.raster);
+        self.audio.set_listener(field.raster);
+        if let Some(bar) = self.bar.as_mut() {
+            bar.set_width(field.width);
+        }
+    }
+
+    fn reframe(&mut self, zoom: f64, pointer: Option<Point>) {
+        let old = self.viewport.field;
+        self.viewport.zoom = Some(zoom);
+        let field = Field::layout(self.viewport.surface, self.display.applied(), zoom);
+        if old == field {
+            return;
+        }
+        self.abort_field_gesture();
+        self.views = BattleViews::default();
+        self.body_hit = None;
+        self.viewport.columns.clear();
+        self.viewport.field = field;
+        self.bind_field();
+        if let Some(land) = self.land.as_ref() {
+            self.cam_lim = field.limits(land);
+            let anchor = self.viewport.anchor.take();
+            if let Some(point) = pointer {
+                self.nav.follow = None;
+                let next = old.anchor_to(field, point, self.cam, anchor, self.cam_lim);
+                self.cam = next.camera;
+                self.viewport.anchor = Some(next);
+            } else {
+                self.cam = clamp_cam(self.cam_lim, self.cam);
+            }
+        }
+    }
+    pub(super) fn can_zoom(&self) -> bool {
+        self.battle_surface()
+            && !self.hud.paused
+            && !self.camera_locked()
+            && self.press_origin.is_none()
+            && self
+                .hover
+                .is_some_and(|pt| self.viewport.field.contains(pt))
+    }
+    pub(crate) fn wheel_lines(&mut self, lines: f32) {
+        if self.display.applied().wheel == WheelMode::Always && self.can_zoom() {
+            self.zoom_wheel(lines);
+        } else if lines.is_finite() && lines != 0. {
+            self.wheel(lines > 0.);
+        }
+    }
+    pub(crate) fn zoom_wheel(&mut self, lines: f32) {
+        if !lines.is_finite() || lines == 0. {
+            return;
+        }
+        if self.display.applied().wheel == WheelMode::Off || !self.can_zoom() {
+            self.wheel(lines > 0.);
+            return;
+        }
+        let previous = self.viewport.zoom.unwrap_or(1.);
+        let next = (previous * (f64::from(lines) / 4.).exp2())
+            .clamp(f64::from(MIN_ZOOM) / 100., f64::from(MAX_ZOOM) / 100.);
+        self.reframe(next, self.hover);
+    }
+    pub(crate) fn reset_zoom(&mut self) {
+        if self.battle_surface()
+            && !self.hud.paused
+            && !self.camera_locked()
+            && self.press_origin.is_none()
+        {
+            self.reframe(1., self.hover.filter(|&p| self.viewport.field.contains(p)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn widescreen_and_zoom_keep_pointer_inside_visible_field() {
+        for zoom in [0.5, 0.75, 1., 1.25, 2., 4.] {
+            let f = Field::layout((1920, 1080), DisplayChoice::default(), zoom);
+            assert_eq!(f.width, 1539);
+            for p in [(0, 0), (1538, 927), (1112, 460), (980, 78)] {
+                assert!(f.in_raster(f.point(p)));
+            }
+            for p in [(-1, 0), (1539, 0), (0, 928)] {
+                assert!(!f.in_raster(f.point(p)));
+            }
+            let p = (1136, 654);
+            let a = Field::default();
+            let origin = a.offset(p);
+            let next = f.offset(p);
+            let camera = f.camera((origin.0 - next.0, origin.1 - next.1));
+            assert_eq!((camera.0 + f.point(p).0, camera.1 + f.point(p).1), p);
+        }
+    }
+    #[test]
+    fn reported_footpoints_and_clicks_use_the_same_projection() {
+        for zoom in [0.5, 1., 1.5, 2., 4.] {
+            let f = Field::layout((1920, 1080), DisplayChoice::default(), zoom);
+            assert_eq!(f.hover(Some((1112, 928))), (-1, -1));
+            for point in [(27, 112), (1123, 711), (1512, 352)] {
+                let raster = f.point(point);
+                let (x, y) = f.point(f.screen(raster));
+                assert_eq!((x, y), raster);
+            }
+        }
+    }
+
+    #[test]
+    fn clipping_at_map_edges_does_not_accumulate_zoom_drift() {
+        let from = Field::default();
+        let to = Field::layout((1280, 960), DisplayChoice::default(), 0.5);
+        let p = (320, 180);
+        let camera = (10, 20);
+        let clamped = from.anchor_to(to, p, camera, None, ((900, 900), (1100, 1100)));
+        assert_eq!(clamped.camera, (900, 900));
+        let restored = to.anchor_to(
+            from,
+            p,
+            clamped.camera,
+            Some(clamped),
+            ((0, 0), (2000, 2000)),
+        );
+        assert_eq!(restored.camera, camera);
+        let moved = to.anchor_to(from, p, (950, 910), Some(clamped), ((0, 0), (2000, 2000)));
+        assert_ne!(moved.camera, camera);
+    }
+
+    #[test]
+    fn integer_zoom_does_not_blur_or_touch_the_sidebar() {
+        let mut v = Viewport {
+            field: Field::layout((1280, 960), DisplayChoice::default(), 2.),
+            ..Default::default()
+        };
+        let mut c = Canvas::new();
+        let mut src = v.buffer().unwrap();
+        src.clear([255, 122, 48, 255]);
+        src.pixels[4..8].copy_from_slice(&[0, 0, 0, 255]);
+        v.finish(Some(src), &mut c);
+        assert_eq!(
+            &c.pixels[..12],
+            &[255, 122, 48, 255, 255, 122, 48, 255, 0, 0, 0, 255]
+        );
+        assert_eq!(c.pixels[4 * 1112], 0);
+        assert_eq!(c.pixels[4 * 928 * c.w], 0);
+    }
+}

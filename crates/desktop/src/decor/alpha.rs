@@ -10,7 +10,6 @@ use crate::scene::View;
 use rera21_assets::shp::Shp;
 use std::collections::HashMap;
 
-use super::{VIEW_H, VIEW_W};
 /// Diamond-top lift: floor((iso tile size + 1) / 2).
 pub const ALPHA_LIFT: i32 = 15;
 
@@ -207,15 +206,14 @@ fn blit_alpha(c: &mut Canvas, view: &View<'_>, sprite: &AlphaSprite, frame: &Ima
     let dx = sx - fw / 2;
     let dy = sy - sprite.lift - fh / 2;
     // Coarse reject before walking pixels.
-    if dx + fw <= 0 || dy + fh <= 0 || dx >= VIEW_W || dy >= VIEW_H {
+    let (width, height) = c.field_size();
+    if dx + fw <= 0 || dy + fh <= 0 || dx >= width || dy >= height {
         return;
     }
-    let iw = frame.w as i32;
-    let ih = frame.h as i32;
     let dst_x0 = dx.max(0);
     let dst_y0 = dy.max(0);
-    let dst_x1 = dx.saturating_add(iw).min(VIEW_W);
-    let dst_y1 = dy.saturating_add(ih).min(VIEW_H);
+    let dst_x1 = dx.saturating_add(fw).min(width);
+    let dst_y1 = dy.saturating_add(fh).min(height);
     if dst_x0 >= dst_x1 || dst_y0 >= dst_y1 {
         return;
     }
@@ -346,13 +344,19 @@ mod tests {
         let frame = Image::new(4, 4, vec![255; 4 * 4 * 4]);
         let sprite = Alphas::recipe(0, (1, 1)).to_sprite(1.0, 1.0);
         let mut c = Canvas::new();
-        c.clear([50, 50, 50, 255]);
         let (wx, wy) = land.world(1, 1);
-        let cam = (wx + ORIGIN_X - VIEW_W, wy + ORIGIN_Y - ALPHA_LIFT - 100);
-        blit_alpha(&mut c, &View::unlit(&land, cam, 0), &sprite, &frame);
-        let boundary = (100 * c.w + VIEW_W as usize) * 4;
-        assert_eq!(&c.pixels[boundary - 4..boundary], &[100, 100, 100, 255]);
-        assert_eq!(&c.pixels[boundary..boundary + 4], &[50, 50, 50, 255]);
+        for (w, h) in [(1280, 960), (1820, 1090), (496, 240)] {
+            c.resize(w, h);
+            c.clear([50, 50, 50, 255]);
+            let cam = (
+                wx + ORIGIN_X - c.field_width(),
+                wy + ORIGIN_Y - ALPHA_LIFT - h as i32,
+            );
+            blit_alpha(&mut c, &View::unlit(&land, cam, 0), &sprite, &frame);
+            let boundary = ((h - 1) * c.w + c.field_width() as usize) * 4;
+            assert_eq!(&c.pixels[boundary - 4..boundary], &[100, 100, 100, 255]);
+            assert_eq!(&c.pixels[boundary..boundary + 4], &[50, 50, 50, 255]);
+        }
     }
 
     fn raw_shp(w: i16, h: i16, frames: &[&[u8]]) -> Vec<u8> {

@@ -1,12 +1,17 @@
 //! Projected terrain depth. Static foliage can be clipped once at load time.
 //! Moving sprites and animated structures share the current ground raster.
 
-use super::{Art, HALF_H, HashMap, Image, TERRAIN_CLIFF, Terrain, VIEW_H, VIEW_W, world_point};
+use super::{Art, HALF_H, HashMap, Image, TERRAIN_CLIFF, Terrain, world_point};
 
+#[cfg(test)]
+use super::{VIEW_H, VIEW_W};
+#[cfg(test)]
 const STRIDE: usize = VIEW_W as usize;
+#[cfg(test)]
 const ROWS: usize = VIEW_H as usize;
 const EMPTY: i16 = i16::MIN;
 const SIDE: usize = 32;
+#[cfg(test)]
 const COLS: usize = STRIDE.div_ceil(SIDE);
 
 /// Store the distance *from the current row* to the projected ground row.
@@ -14,6 +19,9 @@ const COLS: usize = STRIDE.div_ceil(SIDE);
 /// The maximum per square lets a whole sprite skip the pixel pass.
 #[derive(Clone, Default, Debug, PartialEq)]
 pub(crate) struct Surface {
+    stride: usize,
+    height: usize,
+    cols: usize,
     rows: Vec<i16>,
     maxima: Vec<i16>,
 }
@@ -27,17 +35,24 @@ impl Surface {
 
     /// A single sample for the sparse overlap of animated ground layers.
     pub(crate) fn above(&self, x: i32, y: i32, lift: i32) -> bool {
-        (x as usize) < STRIDE
-            && (y as usize) < ROWS
+        (x as usize) < self.stride
+            && (y as usize) < self.height
             && self
                 .rows
-                .get(y as usize * STRIDE + x as usize)
+                .get(y as usize * self.stride + x as usize)
                 .is_some_and(|&z| Self::raised(z, lift))
     }
 
+    #[cfg(test)]
     pub(super) fn reset(&mut self) {
+        self.reset_for(STRIDE, ROWS)
+    }
+    pub(super) fn reset_for(&mut self, width: usize, height: usize) {
+        self.stride = width;
+        self.height = height;
+        self.cols = width.div_ceil(SIDE);
         self.rows.clear();
-        self.rows.resize(STRIDE * ROWS, EMPTY);
+        self.rows.resize(self.stride * self.height, EMPTY);
     }
 
     pub(super) fn scroll(&mut self, dx: i32, dy: i32) {
@@ -45,19 +60,19 @@ impl Surface {
         let y = (-dy).max(0) as usize;
         let sx = dx.max(0) as usize;
         let sy = dy.max(0) as usize;
-        let w = STRIDE - x - sx;
-        let h = ROWS - y - sy;
+        let w = self.stride - x - sx;
+        let h = self.height - y - sy;
         // Move overlapping rows in the order that preserves unread samples.
         for i in 0..h {
             let row = if dy < 0 { h - 1 - i } else { i };
-            let dst = (y + row) * STRIDE;
-            let src = (sy + row) * STRIDE + sx;
+            let dst = (y + row) * self.stride;
+            let src = (sy + row) * self.stride + sx;
             self.rows.copy_within(src..src + w, dst + x);
             self.rows[dst..dst + x].fill(EMPTY);
-            self.rows[dst + x + w..dst + STRIDE].fill(EMPTY);
+            self.rows[dst + x + w..dst + self.stride].fill(EMPTY);
         }
-        self.rows[..y * STRIDE].fill(EMPTY);
-        self.rows[(y + h) * STRIDE..].fill(EMPTY);
+        self.rows[..y * self.stride].fill(EMPTY);
+        self.rows[(y + h) * self.stride..].fill(EMPTY);
     }
 
     pub(super) fn tile(&mut self, art: &Art, x: i32, y: i32, level: u8) {
@@ -65,7 +80,7 @@ impl Surface {
             return;
         }
         let first = x.max(0);
-        let last = (x + art.image.w as i32).min(VIEW_W);
+        let last = (x + art.image.w as i32).min(self.stride as i32);
         if first >= last {
             return;
         }
@@ -73,9 +88,9 @@ impl Surface {
         // bottom. The extra art's crop does not move the depth origin.
         let bottom = y + art.oy + art.bh + i32::from(level) * HALF_H;
         let width = (last - first) as usize;
-        for row in y.max(0)..(y + art.image.h as i32).min(VIEW_H) {
+        for row in y.max(0)..(y + art.image.h as i32).min(self.height as i32) {
             let src = (row - y) as usize * art.image.w + (first - x) as usize;
-            let dst = row as usize * STRIDE + first as usize;
+            let dst = row as usize * self.stride + first as usize;
             let offset = (bottom - row) as i16;
             let samples = &art.depth[src..src + width];
             for (slot, &sample) in self.rows[dst..dst + width].iter_mut().zip(samples) {
@@ -87,22 +102,23 @@ impl Surface {
     }
 
     pub(super) fn finish(&mut self) {
-        self.maxima.resize(COLS * ROWS.div_ceil(SIDE), EMPTY);
+        self.maxima
+            .resize(self.cols * self.height.div_ceil(SIDE), EMPTY);
         // Reduce full blocks at a fixed width so the inner max can be
         // vectorized. Only the rightmost partial block needs a variable bound.
         for (band, maxima) in self
             .rows
-            .chunks(STRIDE * SIDE)
-            .zip(self.maxima.as_chunks_mut::<COLS>().0)
+            .chunks(self.stride * SIDE)
+            .zip(self.maxima.chunks_exact_mut(self.cols))
         {
             maxima.fill(EMPTY);
-            for line in band.as_chunks::<STRIDE>().0 {
+            for line in band.chunks_exact(self.stride) {
                 let (full, tail) = line.as_chunks::<SIDE>();
                 for (top, samples) in maxima.iter_mut().zip(full) {
                     *top = (*top).max(samples.iter().copied().max().unwrap());
                 }
                 if let Some(last) = tail.iter().copied().max() {
-                    maxima[COLS - 1] = maxima[COLS - 1].max(last);
+                    maxima[self.cols - 1] = maxima[self.cols - 1].max(last);
                 }
             }
         }
@@ -118,15 +134,15 @@ impl Surface {
         mut visit: impl FnMut(i32, usize, &[i16]),
     ) {
         let first = x.max(0) as usize;
-        let last = (x + w as i32).clamp(0, VIEW_W) as usize;
+        let last = (x + w as i32).clamp(0, self.stride as i32) as usize;
         let top = y.max(0) as usize;
-        let end = (y + h as i32).clamp(0, VIEW_H) as usize;
+        let end = (y + h as i32).clamp(0, self.height as i32) as usize;
         if first >= last || top >= end || self.maxima.is_empty() {
             return;
         }
         let cols = first / SIDE..last.div_ceil(SIDE);
         for band in top / SIDE..end.div_ceil(SIDE) {
-            let start = band * COLS;
+            let start = band * self.cols;
             if self.maxima[start + cols.start..start + cols.end]
                 .iter()
                 .all(|&z| !Self::raised(z, lift))
@@ -135,7 +151,7 @@ impl Surface {
             }
             for row in top.max(band * SIDE)..end.min((band + 1) * SIDE) {
                 let src = (row as i32 - y) as usize * w + (first as i32 - x) as usize;
-                let start = row * STRIDE;
+                let start = row * self.stride;
                 visit(row as i32, src, &self.rows[start + first..start + last]);
             }
         }

@@ -4,6 +4,7 @@ use crate::library::{Library, ProfileId};
 use rera21_assets::install::{self, LIMIT};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::{self, Read},
     path::{Path, PathBuf},
@@ -17,7 +18,12 @@ pub(super) type Result<T> = std::result::Result<T, Box<dyn std::error::Error + S
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 enum Source {
     Folder(PathBuf),
-    Import { slot: String, crc: Vec<u32> },
+    Import {
+        slot: String,
+        crc: Vec<u32>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        additional: BTreeMap<String, u32>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -46,6 +52,22 @@ impl Entry {
         }
     }
 
+    fn files(&self) -> Result<Vec<&str>> {
+        let mut names = self.profile.required().to_vec();
+        if let Source::Import { additional, .. } = &self.source {
+            let packs = self.profile.import_archives();
+            for name in additional.keys() {
+                if name.contains(['/', '\\', ':', '\0'])
+                    || !(name.ends_with(".map") || packs.contains(&name.as_str()))
+                {
+                    return Err("Invalid receipt file name".into());
+                }
+                names.push(name);
+            }
+        }
+        Ok(names)
+    }
+
     pub(super) fn check_owner(&self, base: &Path) -> Result<()> {
         let path = self.path(base)?;
         if !self.managed() {
@@ -57,6 +79,7 @@ impl Entry {
                 return Err("Invalid pack directory".into());
             }
         }
+        self.files()?;
         let receipt = dir.join("receipt.json");
         if !fs::symlink_metadata(&receipt)?.is_file() || read_json::<Entry>(&receipt)? != *self {
             return Err("The import receipt does not match".into());
@@ -139,7 +162,7 @@ pub(super) fn remove(base: &Path, entry: &Entry) -> Result<()> {
     {
         return Err("Another source uses this folder".into());
     }
-    let names = entry.profile.required();
+    let names = entry.files()?;
     // Refuse to remove unexpected content, even from our own directory.
     for item in fs::read_dir(&path)? {
         let file = item?;
@@ -231,14 +254,26 @@ pub(super) fn prepare(
             if e.profile != profile {
                 return Err("Wrong game profile".into());
             }
-            if let Source::Import { crc, .. } = &e.source {
+            if let Source::Import {
+                crc, additional, ..
+            } = &e.source
+            {
                 e.check_owner(base)?;
-                let paths = install::check_directory(&e.path(base)?, names)?;
-                for (i, path) in paths.iter().enumerate() {
+                let root = e.path(base)?;
+                for (i, name) in e.files()?.into_iter().enumerate() {
+                    let path = root.join(name);
+                    if !fs::symlink_metadata(&path)?.is_file() {
+                        return Err(format!("Invalid imported file: {name}").into());
+                    }
                     let (_, hash) =
                         install::stream(File::open(path)?, io::sink(), LIMIT, |n| progress.add(n))?;
-                    if crc.get(i) != Some(&hash) {
-                        return Err(format!("Checksum mismatch: {}", names[i]).into());
+                    let expected = if i < names.len() {
+                        crc.get(i)
+                    } else {
+                        additional.get(name)
+                    };
+                    if expected != Some(&hash) {
+                        return Err(format!("Checksum mismatch: {name}").into());
                     }
                 }
             }
@@ -272,19 +307,36 @@ pub(super) fn prepare(
             progress.downloading.store(false, Relaxed);
             progress.bytes.store(0, Relaxed);
             progress.add(0)?;
-            let crc =
-                install::install(input, &dir.path().join("data"), names, |n| progress.add(n))?;
+            let installed = install::install_package(
+                input,
+                &dir.path().join("data"),
+                names,
+                &profile.import_archives(),
+                |staged| {
+                    let lib = Library::open(&[staged.to_owned()], profile.name())?;
+                    Ok(crate::menu::campaign_catalog::loose_missions(&lib))
+                },
+                |n| progress.add(n),
+            )?;
             staging = Some(dir);
             Entry {
                 profile,
-                source: Source::Import { slot, crc },
+                source: Source::Import {
+                    slot,
+                    crc: installed.required,
+                    additional: installed.additional,
+                },
                 bytes: 0,
             }
         }
     };
     progress.add(0)?;
     let path = entry.path(base)?;
-    let files = install::check_directory(&path, names)?;
+    let (game, _) = install::layout(&path, names)?;
+    let mut files = install::check_directory(&game, names)?;
+    if let Source::Import { additional, .. } = &entry.source {
+        files.extend(additional.keys().map(|name| path.join(name)));
+    }
     entry.bytes = files
         .iter()
         .try_fold(0, |n, p| fs::metadata(p).map(|meta| n + meta.len()))?;

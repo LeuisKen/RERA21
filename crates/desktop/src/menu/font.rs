@@ -361,8 +361,8 @@ impl Labels {
             self.ops.push(Op::Cover { x, y, w, h, grid });
         }
     }
-    pub fn cursor(&mut self, img: &crate::canvas::Image, x: i32, y: i32) {
-        if !self.active || !self.intersects(x, y, img.w as i32, img.h as i32, 1280) {
+    pub fn cursor(&mut self, img: &crate::canvas::Image, x: i32, y: i32, grid: i32) {
+        if !self.active || !self.intersects(x, y, img.w as i32, img.h as i32, grid) {
             return;
         }
         let w = img.w;
@@ -384,7 +384,7 @@ impl Labels {
                             y: y + row as i32,
                             w: (col - start) as i32,
                             h: 1,
-                            grid: 1280,
+                            grid,
                         });
                     }
                 }
@@ -395,7 +395,7 @@ impl Labels {
                     y: y + row as i32,
                     w: (w - start) as i32,
                     h: 1,
-                    grid: 1280,
+                    grid,
                 });
             }
         }
@@ -501,7 +501,7 @@ impl Overlay {
                                 .min(dim)
                         };
                         let (x0, x1) = (edge(x, c.w, grid), edge(x + w, c.w, grid));
-                        for row in edge(y, c.h, grid * 3 / 4)..edge(y + h, c.h, grid * 3 / 4) {
+                        for row in edge(y, c.w, grid).min(c.h)..edge(y + h, c.w, grid).min(c.h) {
                             c.pixels[(row * c.w + x0) * 4..(row * c.w + x1) * 4].fill(0);
                         }
                     }

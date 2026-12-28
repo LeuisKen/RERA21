@@ -4,6 +4,7 @@ pub(crate) mod campaign_catalog;
 mod campaign_page;
 pub(crate) mod debrief;
 pub(crate) mod dialogs;
+mod display_page;
 pub(crate) mod font;
 pub(crate) mod gallery;
 use crate::audio::Settings;
@@ -21,6 +22,7 @@ pub(crate) mod title;
 
 use crate::canvas::{Canvas, as_pixels_mut};
 use crate::config::Config;
+use crate::display::DisplayState;
 use crate::library::Library;
 use gallery::Gallery;
 use maps::Catalog;
@@ -142,6 +144,7 @@ pub struct Menu {
     sound: Settings,
     sound_press: Option<Channel>,
     assist_press: Option<Assist>,
+    display_page: display_page::Page,
     control_art: ShellAssets,
     pending_action: Option<MenuAction>,
     error: Option<String>,
@@ -180,6 +183,7 @@ impl Menu {
             sound: Settings::default(),
             sound_press: None,
             assist_press: None,
+            display_page: display_page::Page::default(),
             control_art: ShellAssets::load(lib),
             pending_action: None,
             error: None,
@@ -254,7 +258,7 @@ impl Menu {
         }
     }
 
-    /// Current shell page: `main` / `single` / `setup` / `maps` / `campaign` / `load` / `options` / `gallery` / `notice`.
+    /// The visible shell page, including the original page during its exit slide.
     pub fn page(&self) -> &'static str {
         self.page
     }
@@ -299,8 +303,19 @@ impl Menu {
         self.tick_nav();
     }
 
-    /// Paint the shell into the physical 1280×960 canvas. `hover` is physical pixels.
+    #[cfg(test)]
     pub fn draw(&mut self, c: &mut Canvas, cfg: &Config, hover: (i32, i32)) {
+        self.draw_with_display(c, cfg, hover, &DisplayState::default());
+    }
+
+    /// Paint the shell into the physical 1280×960 canvas. `hover` is physical pixels.
+    pub(crate) fn draw_with_display(
+        &mut self,
+        c: &mut Canvas,
+        cfg: &Config,
+        hover: (i32, i32),
+        display: &DisplayState,
+    ) {
         self.tick_nav();
         let now = self.ui_now_ms();
         if let Some(clip) = self.briefing.as_mut() {
@@ -426,6 +441,10 @@ impl Menu {
                 logic_hover,
             );
         }
+        if self.page == "display" && self.nav.show_labels {
+            self.display_page
+                .draw(&mut self.logic, display, logic_hover);
+        }
         if self.page == "load" && self.nav.show_labels {
             self.saves.draw(
                 &mut self.logic,
@@ -440,14 +459,14 @@ impl Menu {
 
         // Gallery list: main backdrop + rail only (no left status / filename table).
 
-        // Footer shows the residual `sdbtm` band only; do not paint a local version label
-        // or a black cover over stock chrome glyphs.
+        if self.page == "main" && self.nav.show_labels {
+            Skin::version(&mut self.logic);
+        }
         present_logic(&self.logic, c);
         std::mem::swap(&mut self.logic.labels, &mut c.labels);
     }
 
-    /// Pointer in physical 1280×960 pixels. Returns `true` when the match should start.
-    /// `lib` is borrowed only for gallery clip open / availability refresh.
+    #[cfg(test)]
     pub fn pointer(
         &mut self,
         action: &str,
@@ -455,6 +474,20 @@ impl Menu {
         y: i32,
         cfg: &mut Config,
         lib: &Library,
+    ) -> bool {
+        self.pointer_with_display(action, x, y, cfg, lib, &mut DisplayState::default())
+    }
+
+    /// Pointer in physical 1280×960 pixels. Returns `true` when the match should start.
+    /// `lib` is borrowed only for gallery clip open / availability refresh.
+    pub(crate) fn pointer_with_display(
+        &mut self,
+        action: &str,
+        x: i32,
+        y: i32,
+        cfg: &mut Config,
+        lib: &Library,
+        display: &mut DisplayState,
     ) -> bool {
         self.tick_nav();
         if self.briefing.is_some() {
@@ -496,6 +529,9 @@ impl Menu {
             self.press_rail = false;
             self.press_row = None;
             return self.maps.commit(cfg) && self.try_start(cfg, true);
+        }
+        if self.page == "display" {
+            self.display_page.pointer(action, (lx, ly), display);
         }
         if self.page == "options" {
             if action == "down" {
@@ -601,7 +637,7 @@ impl Menu {
                     if let (Some(down_row), Some(up_row)) = (self.press_row, rail_row_at(lx, ly))
                         && down_row == up_row
                     {
-                        start = self.activate_row(down_row, cfg, lib);
+                        start = self.activate_row(down_row, cfg, lib, display);
                     }
                 } else if self.page == "setup" {
                     let players = self.maps.players(false).max(2);
@@ -627,8 +663,18 @@ impl Menu {
         }
     }
 
-    /// Keyboard (`Escape` / `Enter` / arrows…). Returns `true` when the match should start.
+    #[cfg(test)]
     pub fn key(&mut self, key: &str, cfg: &mut Config) -> bool {
+        self.key_with_display(key, cfg, &mut DisplayState::default())
+    }
+
+    /// Keyboard (`Escape` / `Enter` / arrows…). Returns `true` when the match should start.
+    pub(crate) fn key_with_display(
+        &mut self,
+        key: &str,
+        cfg: &mut Config,
+        display: &mut DisplayState,
+    ) -> bool {
         self.tick_nav();
         if self.briefing.is_some() {
             if matches!(key, "Escape" | "Enter" | "NumpadEnter" | " " | "Space") {
@@ -647,6 +693,14 @@ impl Menu {
             return false;
         }
         if self.transitioning() || self.nav.load_ready {
+            return false;
+        }
+        if self.page == "display" {
+            match key {
+                "Escape" => self.finish_display(display, false),
+                "Enter" | "NumpadEnter" => self.finish_display(display, true),
+                _ => self.display_page.key(key, display),
+            }
             return false;
         }
         if key == "Escape" && self.panel.open.take().is_some() {
@@ -698,7 +752,22 @@ impl Menu {
         }
     }
 
-    fn activate_row(&mut self, row: usize, cfg: &mut Config, lib: &Library) -> bool {
+    fn finish_display(&mut self, display: &mut DisplayState, apply: bool) {
+        if apply {
+            display.apply();
+        } else {
+            display.cancel();
+        }
+        self.set_page("options");
+    }
+
+    fn activate_row(
+        &mut self,
+        row: usize,
+        cfg: &mut Config,
+        lib: &Library,
+        display: &mut DisplayState,
+    ) -> bool {
         let rows = rail_rows(
             self.page,
             cfg,
@@ -829,12 +898,26 @@ impl Menu {
                     }
                     false
                 }
+                2 => {
+                    self.display_page = display_page::Page::default();
+                    self.set_page("display");
+                    false
+                }
                 8 => {
                     self.set_page("main");
                     false
                 }
                 _ => false,
             },
+            "display" => {
+                match row {
+                    0 => self.finish_display(display, true),
+                    1 => self.display_page.reset_zoom(display),
+                    8 => self.finish_display(display, false),
+                    _ => {}
+                }
+                false
+            }
             "gallery" => match row {
                 0..=2 => {
                     // Feature clip / credits must not share a decoder with the backdrop.
@@ -933,6 +1016,8 @@ impl Menu {
         self.save_press = None;
         self.pending_action = match page {
             "single" => Some(MenuAction::List),
+            "display" => None,
+            "options" if self.page == "display" => None,
             "options" => Some(MenuAction::Sound),
             _ if self.page == "options" => Some(MenuAction::Persist),
             _ => None,
@@ -1048,6 +1133,7 @@ impl Menu {
     }
 
     pub(crate) fn cancel_press(&mut self) {
+        self.display_page.cancel_press();
         self.assist_press = None;
         self.campaigns.cancel_press();
         self.save_press = None;
@@ -1205,7 +1291,8 @@ fn occupancy(page: &str) -> [bool; BTN_ROWS] {
         "setup" => &[(1, "", true), (2, "", true), (8, "", true)],
         "maps" => &[(0, "", true), (1, "", false), (8, "", true)],
         "campaign" | "load" => &[(0, "", true), (8, "", true)],
-        "options" => &[(0, "", true), (1, "", true), (8, "", true)],
+        "options" => &[(0, "", true), (1, "", true), (2, "", true), (8, "", true)],
+        "display" => &[(0, "", true), (1, "", true), (8, "", true)],
         "gallery" => &[(0, "", true), (1, "", true), (2, "", true), (8, "", true)],
         "notice" => &[(8, "", true)],
         _ => &[],
@@ -1294,6 +1381,7 @@ fn page_title(page: &str) -> &'static str {
         "maps" => "自訂戰役",
         "campaign" => "新戰役",
         "options" => "選項",
+        "display" => "顯示設定",
         "load" => "載入任務",
         "gallery" => "動畫及製作人員",
         "notice" => "暫不支援",
@@ -1341,7 +1429,7 @@ fn rail_rows<'a>(
             (8, "取消", true),
         ],
         "campaign" => vec![
-            (0, "選關", !maps.campaigns.is_empty()),
+            (0, "選關", true),
             (8, maps.caption("gui:back", "上一頁"), true),
         ],
         "load" => vec![
@@ -1351,8 +1439,10 @@ fn rail_rows<'a>(
         "options" => vec![
             (0, "減慢速度", cfg.speed > 0),
             (1, "加快速度", cfg.speed < MAX_SPEED),
+            (2, "顯示設定", true),
             (8, "主選單", true),
         ],
+        "display" => vec![(0, "套用", true), (1, "重設縮放", true), (8, "取消", true)],
         "gallery" => gallery.rail_rows(),
         "notice" => vec![(8, "上一頁", true)],
         _ => Vec::new(),
@@ -1383,6 +1473,8 @@ fn hover_hint(
             } else {
                 format!("遊戲速度：{}", crate::config::speed_label(cfg.speed))
             }
+        } else if page == "display" {
+            display_page::hint(hover).into()
         } else if page == "load" && dialogs::contains(hover, SHELL_LIST) {
             maps.caption("stt:loadlist", "列出可供載入的遊戲。").into()
         } else if page == "notice" {
@@ -1410,7 +1502,7 @@ fn hover_hint(
         ("main", 1) => "網際網路對戰暫不支援".into(),
         ("main", 2) => "區域網路對戰暫不支援".into(),
         ("main", 3) => "播放預告、片頭或滾動名單".into(),
-        ("main", 4) => "調整遊戲速度等選項".into(),
+        ("main", 4) => "調整顯示、遊戲速度、音量與遭遇戰輔助".into(),
         ("main", 5) => "選擇、匯入及管理本機遊戲資源".into(),
         ("main", 6) => "匯入、切換或停用 MOD".into(),
         ("main", 8) => "結束並關閉遊戲".into(),
@@ -1441,7 +1533,11 @@ fn hover_hint(
             "目前速度 {}，再加快一檔",
             crate::config::speed_label(cfg.speed)
         ),
+        ("options", 2) => "設定螢幕、解析度與戰場縮放".into(),
         ("options", 8) => "返回主選單".into(),
+        ("display", 0) => "儲存並套用顯示設定".into(),
+        ("display", 1) => "將戰場初始倍率重設為 100%，按套用後生效".into(),
+        ("display", 8) => "放棄變更並返回選項".into(),
         ("gallery", 0) => "播放預告片（renegade）".into(),
         ("gallery", 1) => "播放片頭動畫".into(),
         ("gallery", 2) => "滾動播放製作人員名單".into(),

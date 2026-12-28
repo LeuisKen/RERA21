@@ -158,7 +158,8 @@ fn message_strip_uses_closed_caps_and_does_not_tile_the_command_background() {
     write_bytes(&root.join("rendcap.shp"), &raw_shp(2, 2, &[&open]));
     write_bytes(&root.join("lspacer.shp"), &raw_shp(2, 2, &[&open]));
     write_bytes(&root.join("bttnbkgd.shp"), &raw_shp(2, 2, &[&closed]));
-    let bar = Bar::new(&open_ra2(&root));
+    let mut bar = Bar::new(&open_ra2(&root));
+    bar.set_width(1539);
     let mut canvas = Canvas::new();
     canvas.clear([0, 0, 0, 255]);
     bar.draw_message_strip(&mut canvas);
@@ -166,6 +167,11 @@ fn message_strip_uses_closed_caps_and_does_not_tile_the_command_background() {
     assert_eq!(sample(&canvas, 2, BAR_Y0), [0, 0, 0, 255]);
     assert_eq!(sample(&canvas, BATTLE_W - 4, BAR_Y0), [0, 252, 252, 255]);
     assert_eq!(sample(&canvas, BATTLE_W - 2, BAR_Y0), [252, 224, 80, 255]);
+    canvas.resize(1707, 960);
+    canvas.clear([0, 0, 0, 255]);
+    bar.draw_commands(&mut canvas, (-1, -1), false);
+    assert_eq!(sample(&canvas, 1537, BAR_Y0), [252, 224, 80, 255]);
+    assert_eq!(sample(&canvas, 1539, BAR_Y0), [0, 0, 0, 255]);
     let _ = fs::remove_dir_all(&root);
 }
 

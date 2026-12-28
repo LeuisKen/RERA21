@@ -1,11 +1,10 @@
 //! Battle messages are triggered by simulation events, then typed by the UI clock.
-use super::{BATTLE_W, Canvas, Hud};
+use super::{Canvas, Hud};
 use crate::art::{Art, SeatPalette};
 use crate::menu::font;
 use rera21_match::mission::MissionStatus;
 const ROWS: usize = 6;
 const SIZE: u32 = 16;
-const WIDTH: i32 = BATTLE_W - 14;
 
 use rera21_match::battle::PowerPhase;
 use std::time::{Duration, Instant};
@@ -138,6 +137,7 @@ impl Hud {
             Self::push_text(
                 &mut self.notices,
                 self.assets.as_ref(),
+                self.viewport.sidebar_x,
                 text,
                 ink,
                 now,
@@ -149,6 +149,7 @@ impl Hud {
     pub(super) fn push_text(
         notices: &mut Vec<Notice>,
         assets: Option<&super::HudAssets>,
+        field_width: i32,
         text: &str,
         ink: [u8; 3],
         now: Instant,
@@ -159,7 +160,7 @@ impl Hud {
                 ch == '\n' || ch == '\r' || f.width(ch.encode_utf8(&mut [0; 4])).is_some()
             })
         });
-        let lines = font::wrap_plain(text, WIDTH, |ch| {
+        let lines = font::wrap_plain(text, field_width - 14, |ch| {
             let mut buf = [0; 4];
             let s = ch.encode_utf8(&mut buf);
             face.and_then(|f| f.width(s))
@@ -208,9 +209,10 @@ impl Hud {
             if notice.height > 0 {
                 canvas.rect(2, y, notice.width + 2, notice.height, [0, 0, 0, 255]);
             }
-            if let Some(face) =
-                face.filter(|f| f.width(&notice.text).is_some_and(|w| w <= BATTLE_W - 3))
-            {
+            if let Some(face) = face.filter(|f| {
+                f.width(&notice.text)
+                    .is_some_and(|w| w <= self.viewport.sidebar_x - 3)
+            }) {
                 face.colored_line(canvas, &notice.text, 3, y, |i| notice.ink(i));
                 y += face.height() + 1;
             } else {
@@ -220,7 +222,7 @@ impl Hud {
                     &notice.text,
                     3,
                     y,
-                    BATTLE_W - 3,
+                    self.viewport.sidebar_x - 3,
                     size,
                     notice.cursor,
                     notice.color,

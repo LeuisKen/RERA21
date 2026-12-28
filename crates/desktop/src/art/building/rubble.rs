@@ -47,7 +47,7 @@ impl Art {
         let Some(session) = view.session else { return };
         let land = view.land;
         let (left, right, top, bottom) =
-            crate::terrain::cell_range_for_view(view.cam, land.max_z());
+            crate::terrain::cell_range_for_view(view.cam, land.max_z(), c.field_size());
         for (x, y, index, id) in session.ground_rubble((left, top), (right, bottom)) {
             if !self.effects.rubble.contains_key(&index) {
                 let sprite = self.rubble_sprite(lib, id, &land.ground_palette);

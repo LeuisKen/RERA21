@@ -67,6 +67,7 @@ impl Hud {
             Self::push_text(
                 &mut self.notices,
                 self.assets.as_ref(),
+                self.viewport.sidebar_x,
                 line,
                 color,
                 now,

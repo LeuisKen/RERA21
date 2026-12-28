@@ -709,6 +709,17 @@ fn bucket_cull_skips_far_cells() {
         as_pixels(&c.pixels).iter().any(|p| *p != [7, 7, 7, 255]),
         "overlay in viewport must draw"
     );
+    // Both the bucket query and per-sprite culling must reach a newly exposed corner.
+    c.resize(1900, 1240);
+    c.clear([7, 7, 7, 255]);
+    let corner = (cam.0 + ORIGIN_X - 1700, cam.1 + ORIGIN_Y - 1210);
+    decor.draw(&mut c, &land, corner, &state_depleted(vec![]));
+    assert!(
+        as_pixels(&c.pixels)
+            .chunks_exact(c.w)
+            .skip(1160)
+            .any(|row| row[1650..1732].iter().any(|p| *p != [7, 7, 7, 255]))
+    );
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -927,13 +938,14 @@ fn pixel_snow_and_urban_ore_use_theater_overlay_pal() {
 #[test]
 fn shroud_culling_keeps_partial_edges_and_clipped_sprites() {
     let rows = [(0, 0), (6, 13), (3, 18), (0, 0)];
-    assert!(!shrouded(&[], 0, 0, 30, 4));
-    assert!(shrouded(&rows, 0, -1, 6, 3));
-    assert!(!shrouded(&rows, 0, -1, 7, 3));
-    assert!(!shrouded(&rows, 17, 2, 5, 3));
-    assert!(shrouded(&rows, 18, 2, 5, 3));
-    assert!(shrouded(&rows, -5, 3, 14, 7));
-    assert!(!shrouded(&rows, -5, 2, 14, 7));
+    assert!(!shrouded(&[], 0, 0, 30, 4, 40));
+    assert!(shrouded(&rows, 0, -1, 6, 3, 40));
+    assert!(!shrouded(&rows, 0, -1, 7, 3, 40));
+    assert!(!shrouded(&rows, 17, 2, 5, 3, 40));
+    assert!(shrouded(&rows, 18, 2, 5, 3, 40));
+    assert!(!shrouded(&rows, 18, 2, 5, 3, 22));
+    assert!(shrouded(&rows, -5, 3, 14, 7, 40));
+    assert!(!shrouded(&rows, -5, 2, 14, 7, 40));
 }
 
 #[test]
@@ -2565,8 +2577,8 @@ fn alpha_brightens_destination_and_skips_hud() {
         lit[0] > bg[0] || lit[1] > bg[1] || lit[2] > bg[2],
         "AlphaImage must brighten destination color"
     );
-    // HUD strip (x >= VIEW_W) must stay the clear color.
-    let hud = pixel_at(&c, VIEW_W, sy.clamp(0, VIEW_H - 1));
+    // The HUD strip must stay the clear color.
+    let hud = pixel_at(&c, c.field_width(), sy.clamp(0, c.h as i32 - 1));
     assert_eq!(hud, bg, "AlphaImage must not paint the HUD strip");
     let _ = fs::remove_dir_all(&root);
 }

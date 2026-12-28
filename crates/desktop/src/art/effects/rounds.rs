@@ -1082,7 +1082,8 @@ impl Segment {
         }
         let (x, y) = (self.a.0 + offset.0, self.a.1 + offset.1);
         let (tx, ty) = (self.b.0 + offset.0, self.b.1 + offset.1);
-        if x.max(tx) < 0 || x.min(tx) >= 1112 || y.max(ty) < 0 || y.min(ty) >= 960 {
+        let (width, height) = c.field_size();
+        if x.max(tx) < 0 || x.min(tx) >= width || y.max(ty) < 0 || y.min(ty) >= height {
             return;
         }
         // Step in three dimensions. During a steep climb several consecutive
@@ -1093,7 +1094,7 @@ impl Segment {
         let (mut px, mut py) = (x, y);
         let (mut ex, mut ey) = (-count, -count);
         for _ in 0..count {
-            if (0..1112).contains(&px) && (0..960).contains(&py) {
+            if (0..width).contains(&px) && (0..height).contains(&py) {
                 let pos = (py as usize * c.w + px as usize) * 4;
                 for ((v, src), mask) in c.pixels[pos..pos + 3]
                     .iter_mut()

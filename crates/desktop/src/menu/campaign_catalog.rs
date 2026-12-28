@@ -94,6 +94,15 @@ pub(super) fn load_scheme(battle: &Ini, map: &str) -> &'static str {
         .unwrap_or_default();
     if cd == 0 { "AlliedLoad" } else { "SovietLoad" }
 }
+/// Managed base imports take the list from the profile's own BATTLE registry.
+/// A neighbouring loose INI cannot extend the set of copied scenarios.
+pub(crate) fn loose_missions(lib: &Library) -> Vec<String> {
+    scenarios(&battle_ini(lib, lib.profile().name()))
+        .into_iter()
+        .filter(|key| key.ends_with(".map") && !key.contains(['/', '\\', ':']) && !lib.has(key))
+        .collect()
+}
+
 pub(super) fn scenarios(battle: &Ini) -> BTreeSet<String> {
     parse_battles(battle)
         .into_iter()

@@ -231,7 +231,7 @@ impl<'a> Search<'a> {
                 &path,
                 Origin::History,
                 entry.managed().then_some(entry),
-                |_| {},
+                |_| true,
             );
         }
     }
@@ -312,7 +312,9 @@ impl<'a> Search<'a> {
                         pending.pop_last();
                         progress.partial.store(true, Relaxed);
                     }
+                    return true;
                 }
+                false
             });
         }
     }
@@ -322,7 +324,7 @@ impl<'a> Search<'a> {
         path: &Path,
         origin: Origin,
         managed: Option<Entry>,
-        mut visit: impl FnMut(&fs::DirEntry),
+        mut visit: impl FnMut(&fs::DirEntry) -> bool,
     ) {
         if managed.is_none()
             && path
@@ -343,6 +345,8 @@ impl<'a> Search<'a> {
         let expansion = ProfileId::Yuri.required();
         let mut has_base = false;
         let mut has_expansion = false;
+        let mut game = None;
+        let mut maps = false;
         for item in entries {
             if self.cancelled() {
                 return;
@@ -354,15 +358,34 @@ impl<'a> Search<'a> {
             let name = entry.file_name();
             has_base |= name.eq_ignore_ascii_case(base[0]);
             has_expansion |= name.eq_ignore_ascii_case(expansion[0]);
-            visit(&entry);
+            if visit(&entry) && managed.is_none() {
+                if name.eq_ignore_ascii_case("game") {
+                    game = Some(entry.path());
+                } else if name.eq_ignore_ascii_case("maps") {
+                    maps = plain_directory(&entry.path()).unwrap_or(false);
+                }
+            }
         }
-        if !has_base || self.cancelled() {
+        if self.cancelled() {
             return;
         }
-        let Ok(key) = fs::canonicalize(path) else {
+        // Offer the explicitly traversed package, not just its game subfolder.
+        // Never widen an indexed hit or a selected game folder to its parent.
+        let data = if has_base {
+            path
+        } else if maps
+            && let Some(game) = game.as_deref()
+            && plain_directory(game).unwrap_or(false)
+        {
+            has_expansion = true;
+            game
+        } else {
             return;
         };
-        if self.accepted.contains(&key) || check_directory(path, base).is_err() {
+        let Ok(key) = fs::canonicalize(data) else {
+            return;
+        };
+        if self.accepted.contains(&key) || check_directory(data, base).is_err() {
             return;
         }
         let ra2 = managed.as_ref().is_none_or(|e| e.profile == ProfileId::Ra2);
@@ -371,7 +394,7 @@ impl<'a> Search<'a> {
             && managed
                 .as_ref()
                 .is_none_or(|e| e.profile == ProfileId::Yuri)
-            && check_directory(path, expansion).is_ok();
+            && check_directory(data, expansion).is_ok();
         if ra2 || yuri {
             self.accepted.insert(key);
             self.found.push(Candidate {

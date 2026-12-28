@@ -71,6 +71,7 @@ fn route() -> (Plan, Terrain, BattleView) {
     );
     let view = BattleView {
         tick: 0,
+        pointer: (-1, -1),
         camera: land.world(48, 48),
         poses: vec![],
         hovered: None,

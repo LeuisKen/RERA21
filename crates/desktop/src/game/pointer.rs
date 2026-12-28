@@ -1,5 +1,7 @@
 //! Mouse capture and viewport scrolling use canvas pixels. Neither advances simulation time.
-use super::{BAR_Y0, BATTLE_H, BATTLE_W};
+use super::BATTLE_H;
+#[cfg(test)]
+use super::BATTLE_W;
 use crate::present::CONTENT_WIDTH;
 use rera21_assets::ini::Ini;
 
@@ -15,10 +17,6 @@ pub(super) enum Capture {
     Right(RightDrag),
 }
 
-pub(crate) fn field_endpoint((x, y): Point) -> Point {
-    (x.clamp(0, BATTLE_W - 1), y.clamp(0, BAR_Y0 - 1))
-}
-
 const WIDTH: i32 = CONTENT_WIDTH as i32;
 
 // Leave a small target on scaled macOS windows even when capture is disabled.
@@ -26,11 +24,15 @@ const EDGE_WIDTH: i32 = if cfg!(target_os = "macos") { 6 } else { 1 };
 
 /// The corners start further in along the edges, so a push close to a
 /// corner moves diagonally. The sidebar seam is not a window edge.
-pub(super) fn edge((x, y): Point) -> Option<Point> {
-    if !(0..WIDTH).contains(&x) || !(0..BATTLE_H).contains(&y) {
+#[cfg(test)]
+fn edge(p: Point) -> Option<Point> {
+    edge_at(p, WIDTH)
+}
+fn edge_at((x, y): Point, width: i32) -> Option<Point> {
+    if !(0..width).contains(&x) || !(0..BATTLE_H).contains(&y) {
         return None;
     }
-    if (EDGE_WIDTH..WIDTH - EDGE_WIDTH).contains(&x)
+    if (EDGE_WIDTH..width - EDGE_WIDTH).contains(&x)
         && (EDGE_WIDTH..BATTLE_H - EDGE_WIDTH).contains(&y)
     {
         return None;
@@ -44,10 +46,11 @@ pub(super) fn edge((x, y): Point) -> Option<Point> {
             0
         }
     }
-    Some((zone(x, WIDTH, 16), zone(y, BATTLE_H, 21)))
+    Some((zone(x, width, 16), zone(y, BATTLE_H, 21)))
 }
 
 pub(super) struct Scroll {
+    pub(super) width: i32,
     rate: usize,
     automatic: bool,
     distances: [i32; 9],
@@ -57,6 +60,9 @@ pub(super) struct Scroll {
 }
 
 impl Scroll {
+    pub(super) fn edge(&self, p: Point) -> Option<Point> {
+        edge_at(p, self.width)
+    }
     pub(super) fn new(options: Option<&Ini>, rules: Option<&Ini>) -> Self {
         let option = |key| {
             options
@@ -78,6 +84,7 @@ impl Scroll {
         let distances = [16, 32, 64, 128, 192, 256, 320, 384, 448]
             .map(|raw| (f64::from(raw) * multiplier) as i32);
         Self {
+            width: WIDTH,
             rate,
             automatic,
             distances,
@@ -106,7 +113,7 @@ impl Scroll {
         dt_ms: f64,
         can_move: impl FnOnce(Point) -> bool,
     ) -> Point {
-        let active = edge(pos);
+        let active = self.edge(pos);
         if let Some(dir) = active {
             self.direction = dir;
         } else if self.coast == 0 {

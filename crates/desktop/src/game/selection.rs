@@ -1,8 +1,6 @@
 //! Selection commands operate on a single immutable snapshot. Hidden cargo
 //! never becomes selectable, even when expanding a selection to the map.
-use super::{
-    BAR_Y0, BATTLE_W, BattleResponse, CAM_ORIGIN_X, CAM_ORIGIN_Y, Game, UnitDto, clamp_cam,
-};
+use super::{BattleResponse, CAM_ORIGIN_X, CAM_ORIGIN_Y, Game, UnitDto, clamp_cam};
 use crate::commands::Command;
 use crate::input::{passenger_id_set, pose_by_id, unit_by_sorted_id};
 use std::collections::HashSet;
@@ -48,14 +46,15 @@ impl Game {
         };
         let repeated = self.nav.previous == Some(cmd);
         let view = self.views.displayed.as_ref();
+        let field = self.viewport.field;
+        let cam = field.camera(self.cam);
         let visible = |unit: &UnitDto| {
             if let Some(p) = view.and_then(|v| pose_by_id(&v.poses, unit.id)) {
-                return (0..BATTLE_W).contains(&p.x) && (0..BAR_Y0).contains(&p.y);
+                return field.in_raster((p.x, p.y));
             }
             self.land.as_ref().is_some_and(|land| {
                 let (x, y) = land.world(unit.x, unit.y);
-                (0..BATTLE_W).contains(&(x - self.cam.0 + CAM_ORIGIN_X))
-                    && (0..BAR_Y0).contains(&(y - self.cam.1 + CAM_ORIGIN_Y))
+                field.in_raster((x - cam.0 + CAM_ORIGIN_X, y - cam.1 + CAM_ORIGIN_Y))
             })
         };
         let candidates = || {

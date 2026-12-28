@@ -1,7 +1,7 @@
 //! macOS winit has Locked but no Confined. While the native pointer is
 //! stationary, drive the game's own cursor with relative mouse movement.
-use super::{App, CONTENT_HEIGHT, CONTENT_WIDTH};
-use crate::present::fit;
+use super::App;
+use crate::present::fit_for;
 use std::sync::Arc;
 use winit::dpi::PhysicalPosition;
 use winit::window::{CursorGrabMode, Window};
@@ -129,8 +129,14 @@ impl App {
 /// NSEvent deltas are in points, but the renderer and input share a physical
 /// (possibly letterboxed) viewport. Discard overshoot so reversing at a map
 /// edge moves the cursor immediately, even after a long push against it.
-pub(super) fn advance(size: (u32, u32), scale: f64, at: Point, delta: Point) -> Option<Point> {
-    let (x, y, w, h) = fit(size.0, size.1)?;
+pub(super) fn advance(
+    size: (u32, u32),
+    canvas: (u32, u32),
+    scale: f64,
+    at: Point,
+    delta: Point,
+) -> Option<Point> {
+    let (x, y, w, h) = fit_for(size.0, size.1, canvas)?;
     if w == 0 || h == 0 || !scale.is_finite() || scale <= 0.0 {
         return None;
     }
@@ -142,8 +148,8 @@ pub(super) fn advance(size: (u32, u32), scale: f64, at: Point, delta: Point) -> 
         pos.is_finite().then(|| pos.clamp(min, max))
     };
     Some((
-        axis(x, w, CONTENT_WIDTH, at.0, delta.0)?,
-        axis(y, h, CONTENT_HEIGHT, at.1, delta.1)?,
+        axis(x, w, canvas.0, at.0, delta.0)?,
+        axis(y, h, canvas.1, at.1, delta.1)?,
     ))
 }
 
@@ -180,7 +186,7 @@ mod tests {
             for dx in [-1, 0, 1] {
                 for dy in [-1, 0, 1] {
                     let delta = (f64::from(dx) * 5000., f64::from(dy) * 5000.);
-                    let (x, y) = advance((w, h), scale, at, delta).unwrap();
+                    let (x, y) = advance((w, h), (1280, 960), scale, at, delta).unwrap();
                     let (lx, ly) = logical(w, h, x, y).unwrap();
                     assert_eq!(lx, [0, 640, 1279][(dx + 1) as usize]);
                     assert_eq!(ly, [0, 480, 959][(dy + 1) as usize]);
@@ -191,7 +197,7 @@ mod tests {
 
     #[test]
     fn retina_motion_keeps_fractional_points_and_discards_overshoot() {
-        let mov = |at, delta| advance((2560, 1920), 2., at, delta).unwrap();
+        let mov = |at, delta| advance((2560, 1920), (1280, 960), 2., at, delta).unwrap();
         let near = mov((0., 0.), (0.25, 0.75));
         assert_eq!(near, (0.5, 1.5));
         let pushed = mov(near, (9000., 9000.));
@@ -200,10 +206,23 @@ mod tests {
     }
 
     #[test]
+    fn confinement_reaches_the_right_edge_of_a_wide_battlefield() {
+        let logical_size = (1707, 960);
+        let (x, y) = advance((1920, 1080), logical_size, 2., (0., 0.), (9000., 9000.)).unwrap();
+        assert_eq!(
+            crate::present::logical_for(1920, 1080, x, y, logical_size),
+            Some((1706, 959))
+        );
+    }
+
+    #[test]
     fn invalid_inputs_are_ignored() {
         let p = (10., 10.);
-        assert_eq!(advance((0, 600), 2., p, p), None);
-        assert_eq!(advance((800, 600), 2., p, (f64::NAN, 0.)), None);
-        assert_eq!(advance((800, 600), 0., p, p), None);
+        assert_eq!(advance((0, 600), (1280, 960), 2., p, p), None);
+        assert_eq!(
+            advance((800, 600), (1280, 960), 2., p, (f64::NAN, 0.)),
+            None
+        );
+        assert_eq!(advance((800, 600), (1280, 960), 0., p, p), None);
     }
 }

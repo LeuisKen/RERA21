@@ -224,7 +224,7 @@ impl Skin {
         let preview_pages = page == "setup" || page == "maps";
         let warn_pages = matches!(
             page,
-            "main" | "single" | "results" | "options" | "load" | "campaign"
+            "main" | "single" | "results" | "options" | "display" | "load" | "campaign"
         );
         let preview_hole = preview_pages && nav.preview_anim_frame.is_none();
 
@@ -398,6 +398,22 @@ impl Skin {
                 YELLOW,
             );
         }
+    }
+
+    /// Center the running engine version over the existing bottom cap.
+    pub(super) fn version(c: &mut Canvas) {
+        let size = 14;
+        let width = super::font::line_width(crate::BUILD_LABEL, size).min(RAIL_W);
+        super::font::label(
+            c,
+            crate::BUILD_LABEL,
+            RAIL_X + (RAIL_W - width) / 2,
+            LOGIC_H - (SDBTM_REMAIN_H + size as i32) / 2,
+            width,
+            size,
+            false,
+            YELLOW,
+        );
     }
 
     /// Scale `img` into the upper-right preview box (setup/maps).

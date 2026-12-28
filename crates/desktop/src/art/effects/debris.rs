@@ -525,9 +525,9 @@ impl Art {
                     let i = cycle.image_at(sample.age, sample.delay);
                     let shadow_y = y + lift(position[2] - sample.floor);
                     let [l, t, r, b] = clip.bounds[i];
-                    if x + l >= 1112
+                    if x + l >= c.field_width()
                         || x + r <= 0
-                        || y.min(shadow_y) + t >= 960
+                        || y.min(shadow_y) + t >= c.h as i32
                         || y.max(shadow_y) + b <= 0
                     {
                         continue;

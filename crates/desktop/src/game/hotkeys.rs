@@ -23,6 +23,9 @@ impl Default for Held {
     }
 }
 impl Game {
+    pub(crate) fn has_battle_binding(&self, chord: Chord) -> bool {
+        self.session.is_some() && !self.hud.menu && self.bindings.lookup(chord).is_some()
+    }
     /// A script tap is a paired press and release. Holding a physical key
     /// remembers the pressed binding even if its modifiers change first.
     pub fn key(&mut self, key: &str) {
@@ -78,6 +81,10 @@ impl Game {
                 return;
             }
             let Some((command, release)) = self.bindings.lookup(chord) else {
+                // Preserve all ten control groups and customized bindings.
+                if chord.zoom_reset() {
+                    self.reset_zoom();
+                }
                 return;
             };
             let stroke = Stroke {

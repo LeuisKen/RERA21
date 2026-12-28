@@ -23,6 +23,8 @@ mod cursor;
 #[cfg(not(target_arch = "wasm32"))]
 mod decor;
 #[cfg(not(target_arch = "wasm32"))]
+mod display;
+#[cfg(not(target_arch = "wasm32"))]
 mod fog;
 #[cfg(not(target_arch = "wasm32"))]
 mod game;
@@ -59,12 +61,15 @@ mod settings;
 mod terrain;
 
 #[cfg(not(target_arch = "wasm32"))]
+const BUILD_LABEL: &str = concat!("RERA21 v", env!("CARGO_PKG_VERSION"));
+
+#[cfg(not(target_arch = "wasm32"))]
 fn main() {
     if std::env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == "--version" || arg == "-V")
     {
-        println!("RERA21 v{}", env!("CARGO_PKG_VERSION"));
+        println!("{BUILD_LABEL}");
         return;
     }
     if let Err(err) = config::Config::parse().and_then(platform::run) {

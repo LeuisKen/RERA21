@@ -142,6 +142,10 @@ impl Setup {
     }
 
     fn draw(&self, screen: &mut RadarScreen) -> Canvas {
+        self.draw_with_field(screen, FIELD)
+    }
+
+    fn draw_with_field(&self, screen: &mut RadarScreen, field: (i32, i32)) -> Canvas {
         let mut c = Canvas::new();
         let scene = Scene {
             window: (0, 0),
@@ -156,6 +160,7 @@ impl Setup {
             }),
             tick: self.tick,
             cam: self.land.world(26, 26),
+            field,
             rules: &self.rules,
             trim: [1, 2, 3, 255],
         };
@@ -288,4 +293,20 @@ fn hits_make_own_units_blink() {
             (142, false)
         ]
     );
+}
+
+#[test]
+fn stationary_radar_camera_reacts_to_zoom_and_width_without_a_simulation_step() {
+    let setup = Setup::new(vec![], "");
+    let mut screen = RadarScreen::default();
+    setup.draw_with_field(&mut screen, (560, 464));
+    let normal = screen.camera.as_ref().unwrap().frame;
+    setup.draw_with_field(&mut screen, (840, 464));
+    let wide = screen.camera.as_ref().unwrap().frame;
+    assert!(wide[2] > normal[2]);
+    assert_eq!(wide[3], normal[3]);
+    setup.draw_with_field(&mut screen, (420, 232));
+    let zoomed = screen.camera.as_ref().unwrap().frame;
+    assert!(zoomed[2] < normal[2]);
+    assert!(zoomed[3] < normal[3]);
 }

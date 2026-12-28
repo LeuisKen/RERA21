@@ -592,7 +592,7 @@ fn clipped_opaque_diamonds_keep_the_half_pixel_test() {
     let mut actual = vec![71; w * 71];
     let mut expected = actual.clone();
     for (cx, cy) in [(-20, 2), (320, 31), (1111, 71), (460, 68), (340, 45)] {
-        stamp_solid_diamond(&mut actual, cx, cy);
+        stamp_solid_diamond(VIEW_W, &mut actual, cx, cy);
         for (i, alpha) in expected.iter_mut().enumerate() {
             let dx = ((i % w) as f32 + 0.5 - cx as f32).abs() / SEAL_HW;
             let dy = ((i / w) as f32 + 0.5 - cy as f32).abs() / SEAL_HH;
@@ -625,7 +625,12 @@ fn adjacent_flat_masks_cover_the_entire_view_without_height_seams() {
     let mut mask = vec![0u8; mask_len()];
     for y in -4..=4 {
         for x in -4..=4 {
-            stamp_solid_diamond(&mut mask, 400 + (x - y) * HALF_W, 400 + (x + y) * HALF_H);
+            stamp_solid_diamond(
+                VIEW_W,
+                &mut mask,
+                400 + (x - y) * HALF_W,
+                400 + (x + y) * HALF_H,
+            );
         }
     }
     for y in 340..460 {

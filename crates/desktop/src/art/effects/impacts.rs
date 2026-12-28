@@ -71,7 +71,7 @@ impl Bursts {
     /// A light that its owner redraws on every step instead of fading out.
     pub(super) fn paint_light(&mut self, canvas: &mut Canvas, level: u8, (x, y): (i32, i32)) {
         let radius = i32::from(level) * 2 + 1;
-        if in_view(radius, (x, y)) {
+        if in_view(radius, (x, y), canvas.field_size()) {
             let mask = self
                 .gradients
                 .entry(level)
@@ -81,8 +81,8 @@ impl Bursts {
     }
 }
 
-fn in_view(radius: i32, (x, y): (i32, i32)) -> bool {
-    x + radius >= 0 && x - radius < 1112 && y + radius / 2 >= 0 && y - radius / 2 < 960
+fn in_view(radius: i32, (x, y): (i32, i32), (width, height): (i32, i32)) -> bool {
+    x + radius >= 0 && x - radius < width && y + radius / 2 >= 0 && y - radius / 2 < height
 }
 
 impl Art {
@@ -302,7 +302,7 @@ impl Art {
             }
             if let Some(level) = event.brightness.and_then(|b| pulse(b, age)) {
                 let radius = i32::from(level) * 2 + 1;
-                if in_view(radius, (x, y)) {
+                if in_view(radius, (x, y), canvas.field_size()) {
                     let sprite = bursts
                         .gradients
                         .entry(level)

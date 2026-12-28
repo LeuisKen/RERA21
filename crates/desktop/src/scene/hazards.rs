@@ -72,7 +72,7 @@ pub(super) fn draw_charges(
         let Some(unit) = unit_by_id(snap.units, pose.id) else {
             continue;
         };
-        if unit.hp <= 0 || !unit_in_view(unit, pose.x, pose.y, art) {
+        if unit.hp <= 0 || !unit_in_view(unit, pose.x, pose.y, art, c.field_size()) {
             continue;
         }
         let fuse = Fuse {

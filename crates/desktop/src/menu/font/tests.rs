@@ -148,9 +148,9 @@ fn native_cursor_preserves_transparent_gaps_over_text() {
     let mut pixels = vec![255; 12];
     pixels[7] = 0;
     let img = crate::canvas::Image::new(3, 1, pixels);
-    q.cursor(&img, 0, 0);
+    q.cursor(&img, 0, 0, 1280);
     assert_eq!(q.ops.len(), 1);
-    q.cursor(&img, 160, 160);
+    q.cursor(&img, 160, 160, 1280);
     assert!(matches!(q.ops[1], Op::Cover { x: 160, w: 1, .. }));
     assert!(matches!(q.ops[2], Op::Cover { x: 162, w: 1, .. }));
 }

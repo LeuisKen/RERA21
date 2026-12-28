@@ -4010,3 +4010,20 @@ fn mixed_support_production_odd_page_and_tip_timing() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn widened_sidebar_repositions_existing_hits_before_the_next_draw() {
+    let mut hud = Hud::default();
+    hud.seed_contract_hits();
+    let dx = 427;
+    let x = OPTIONS_CONTRACT_X;
+    let y = OPTIONS_CONTRACT_Y;
+    assert_eq!(hud.hit_at(x, y).unwrap().kind, HitKind::Options);
+    hud.set_viewport(BATTLE_W + dx, (1539, 928));
+    assert!(hud.hit_at(x, y).is_none());
+    assert_eq!(hud.hit_at(x + dx, y).unwrap().kind, HitKind::Options);
+    hud.set_viewport(BATTLE_W + dx, (770, 464));
+    assert_eq!(hud.hit_at(x + dx, y).unwrap().kind, HitKind::Options);
+    hud.set_viewport(BATTLE_W, (BATTLE_W, crate::game::BAR_Y0));
+    assert_eq!(hud.hit_at(x, y).unwrap().kind, HitKind::Options);
+}

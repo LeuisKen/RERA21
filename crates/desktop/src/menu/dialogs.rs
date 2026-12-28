@@ -97,7 +97,7 @@ pub(crate) fn counter(lib: &Library) -> Option<Image> {
     Some(Image::new(W, h, pixels))
 }
 
-fn bevel(c: &mut Canvas, (x, y, w, h): Rect) {
+pub(super) fn bevel(c: &mut Canvas, (x, y, w, h): Rect) {
     let shade = [106, 123, 130, 255];
     c.outline(x, y, w - 1, h - 1, TRACK);
     c.outline(x + 1, y + 1, w - 1, h - 1, shade);

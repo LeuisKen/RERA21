@@ -1,4 +1,4 @@
-//! Fixed-size RGBA8 software canvas and image blit helpers.
+//! Resizable RGBA8 software canvas and image blit helpers.
 
 pub(crate) mod depth;
 pub(crate) mod shade;
@@ -162,7 +162,7 @@ impl Image {
     }
 }
 
-/// Fixed 1280×960 RGBA8 drawing surface.
+/// RGBA8 drawing surface in logical pixels.
 #[derive(Clone, Debug)]
 pub struct Canvas {
     pub(crate) labels: crate::menu::font::Labels,
@@ -172,6 +172,26 @@ pub struct Canvas {
 }
 
 impl Canvas {
+    pub(crate) fn resize(&mut self, w: usize, h: usize) {
+        if (self.w, self.h) != (w, h) {
+            self.w = w;
+            self.h = h;
+            self.pixels.resize(w * h * 4, 0);
+            self.labels.clear();
+        }
+    }
+
+    /// World buffers reserve the same right gutter as the native sidebar.
+    /// This lets a 1:1 battlefield render straight into the output canvas.
+    #[inline]
+    pub(crate) fn field_width(&self) -> i32 {
+        self.w.saturating_sub(168) as i32
+    }
+
+    pub(crate) fn field_size(&self) -> (i32, i32) {
+        (self.field_width(), self.h as i32)
+    }
+
     pub fn new() -> Self {
         Self {
             labels: Default::default(),

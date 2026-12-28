@@ -84,6 +84,7 @@ pub struct Catalog {
     pub skirmish: Vec<Entry>,
     dialogs: MapDialogs,
     pub campaigns: Vec<Entry>,
+    pub(super) incomplete_campaign: bool,
     pub filtered: Vec<usize>,
     pub candidate_name: String,
     pub candidate_label: String,
@@ -106,7 +107,7 @@ impl Catalog {
         let profile = cfg.profile.as_str();
         let mut csf = load_csf(lib, profile);
         let mut dialogs = MapDialogs::new();
-        let campaigns = collect_campaign(lib, profile, &csf);
+        let (campaigns, incomplete_campaign) = collect_campaign(lib, profile, &csf);
         let mut skirmish = collect_skirmish(lib, profile, &csf, &mut dialogs);
         let campaign_names: HashSet<_> = campaigns
             .iter()
@@ -161,6 +162,7 @@ impl Catalog {
             skirmish,
             dialogs,
             campaigns,
+            incomplete_campaign,
             filtered: Vec::new(),
             candidate_name: String::new(),
             candidate_label: String::new(),
@@ -769,7 +771,11 @@ fn collect_skirmish(
         .collect()
 }
 
-fn collect_campaign(lib: &Library, profile: &str, csf: &HashMap<String, String>) -> Vec<Entry> {
+fn collect_campaign(
+    lib: &Library,
+    profile: &str,
+    csf: &HashMap<String, String>,
+) -> (Vec<Entry>, bool) {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mission = super::campaign_catalog::mission_ini(lib, profile);
@@ -817,7 +823,13 @@ fn collect_campaign(lib: &Library, profile: &str, csf: &HashMap<String, String>)
         });
     }
     out.sort_by_key(|a| campaign_ord(&a.name));
-    out
+    // Releases may also register demo/debug scenarios that have no mission
+    // metadata. An add-on can deliberately offer a subset of the base game.
+    let incomplete = !lib.mod_active()
+        && registrations
+            .iter()
+            .any(|path| mission.section(path).is_some() && !seen.contains(&basename_key(path)));
+    (out, incomplete)
 }
 
 pub(super) fn load_preview(

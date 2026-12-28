@@ -160,9 +160,26 @@ pub(crate) enum BattleAlert {
     StructureAbandoned = 15,
 }
 
+/// The sidebar uses logical canvas pixels. The radar frame represents
+/// world pixels and can change independently when the player zooms.
+struct Viewport {
+    sidebar_x: i32,
+    field: (i32, i32),
+}
+
+impl Default for Viewport {
+    fn default() -> Self {
+        Self {
+            sidebar_x: BATTLE_W,
+            field: (BATTLE_W, crate::game::BAR_Y0),
+        }
+    }
+}
+
 /// Right-side HUD with pause / menu overlays and production controls.
 #[derive(Default)]
 pub struct Hud {
+    viewport: Viewport,
     pub paused: bool,
     pub menu: bool,
     panel: panel::Panel,
@@ -383,6 +400,25 @@ struct HudAssets {
 }
 
 impl Hud {
+    pub(crate) fn set_viewport(&mut self, width: i32, field: (i32, i32)) {
+        self.viewport.field = field;
+        let width = width.max(BATTLE_W);
+        let dx = width - self.viewport.sidebar_x;
+        if dx == 0 {
+            return;
+        }
+        self.viewport.sidebar_x = width;
+        // Mouse events can arrive before the next draw. Move the retained
+        // control rectangles and the origins used for tab changes together.
+        for hit in &mut self.hits {
+            hit.x += dx;
+        }
+        if let Some(grid) = &mut self.catalog_grid {
+            grid.origin.0 += dx;
+        }
+        self.clear_hover_tip_state();
+    }
+
     /// None indicates a snapshot without authoritative radar state.
     pub(crate) fn set_radar_signal(&mut self, online: Option<bool>) {
         self.radar_signal = online;
@@ -503,7 +539,7 @@ impl Hud {
         self.sync_tabs(state, owners.map(|(session, _)| session));
         self.apply_mission_cues(mission, *tick);
 
-        let sx = SIDEBAR_X;
+        let sx = self.viewport.sidebar_x;
         let credits_h = self.art_h("credits.shp", CREDITS_FALLBACK_H);
         let top_h = self.art_h("top.shp", 32);
         let now = self.ui_now();
@@ -579,6 +615,7 @@ impl Hud {
                 vision,
                 tick: *tick,
                 cam,
+                field: self.viewport.field,
                 rules,
                 trim: sidebar_ink(self.side),
             };
@@ -864,13 +901,25 @@ impl Hud {
         }
 
         match &input.mode {
-            Mode::Repair => c.text("REPAIR", BATTLE_W / 2 - 40, 8, 14, COLOR_GOLD),
-            Mode::Sell => c.text("SELL", BATTLE_W / 2 - 24, 8, 14, COLOR_GOLD),
+            Mode::Repair => c.text(
+                "REPAIR",
+                self.viewport.sidebar_x / 2 - 40,
+                8,
+                14,
+                COLOR_GOLD,
+            ),
+            Mode::Sell => c.text("SELL", self.viewport.sidebar_x / 2 - 24, 8, 14, COLOR_GOLD),
             Mode::Place(id) => {
                 let label = format!("PLACE {id}");
                 c.text(&label, 16, 8, 12, COLOR_GOLD);
             }
-            Mode::AttackMove => c.text("ATTACK MOVE", BATTLE_W / 2 - 60, 8, 14, COLOR_GOLD),
+            Mode::AttackMove => c.text(
+                "ATTACK MOVE",
+                self.viewport.sidebar_x / 2 - 60,
+                8,
+                14,
+                COLOR_GOLD,
+            ),
             Mode::Normal | Mode::Support(_) | Mode::ChronoTarget { .. } => {}
         }
         radar_change
@@ -1229,7 +1278,7 @@ impl Hud {
         self.catalog_grid = None;
         // Allied fallback strip: (1145,35) briefing, (1234,34) options — sprite-sized, not half-sidebar.
         let (dip_x, dip_y) = side_diplo_pos(0);
-        let diplo_x = SIDEBAR_X + dip_x;
+        let diplo_x = self.viewport.sidebar_x + dip_x;
         let diplo_y = CREDITS_FALLBACK_H + dip_y;
         self.push_hit(region(
             diplo_x,
@@ -1250,7 +1299,7 @@ impl Hud {
             self.panel_text("tip:optionsbutton", "选项"),
         ));
         self.push_hit(HitRegion {
-            x: SIDEBAR_X,
+            x: self.viewport.sidebar_x,
             y: 0,
             w: SIDEBAR_W,
             h: CANVAS_H,
@@ -1381,7 +1430,7 @@ impl Hud {
         self.tip_bounds = Some(panel.pointer(
             c,
             hover,
-            BATTLE_W,
+            self.viewport.sidebar_x,
             crate::game::BAR_Y0,
             sidebar_ink(self.side),
         ));
@@ -1476,11 +1525,11 @@ impl Hud {
         self.tip_bounds = Some(match self.tip_hover_id {
             TipHoverId::Build(_) | TipHoverId::Support(_) => {
                 // Card tips follow the slot even if the cursor moves within it.
-                let x = (hx + hw - 5).clamp(0, CANVAS_W - panel.w);
+                let x = (hx + hw - 5).clamp(0, (self.viewport.sidebar_x + SIDEBAR_W) - panel.w);
                 let y = (hy + hh - 5).clamp(0, CANVAS_H - panel.h);
                 panel.draw(c, x, y, ink)
             }
-            _ => panel.pointer(c, hover, CANVAS_W, CANVAS_H, ink),
+            _ => panel.pointer(c, hover, self.viewport.sidebar_x + SIDEBAR_W, CANVAS_H, ink),
         });
     }
 
@@ -1813,8 +1862,14 @@ impl Hud {
     }
 
     fn draw_fallback_strip(&mut self, c: &mut Canvas) {
-        c.rect(SIDEBAR_X, 0, SIDEBAR_W, CANVAS_H, [32, 32, 40, 255]);
-        c.text("HUD", SIDEBAR_X + 8, 12, 14, COLOR_GOLD);
+        c.rect(
+            self.viewport.sidebar_x,
+            0,
+            SIDEBAR_W,
+            CANVAS_H,
+            [32, 32, 40, 255],
+        );
+        c.text("HUD", self.viewport.sidebar_x + 8, 12, 14, COLOR_GOLD);
         self.seed_contract_hits();
     }
 
@@ -1828,12 +1883,16 @@ impl Hud {
         let y = height / 2 - 3;
         let numbers = self.assets.as_ref().and_then(|a| a.game_font.as_ref());
         if let (SidebarReadout::Funds, Some(numbers)) = (readout, numbers) {
-            numbers.draw(c, credits, SIDEBAR_X + SIDEBAR_W / 2, true);
+            numbers.draw(c, credits, self.viewport.sidebar_x + SIDEBAR_W / 2, true);
             return;
         }
         let ink = sidebar_ink(self.side);
         let label = |canvas: &mut Canvas, text: &str, right: Option<i32>| {
-            let left = |width| right.map_or(SIDEBAR_X + (SIDEBAR_W - width) / 2, |x| x - width);
+            let left = |width| {
+                right.map_or(self.viewport.sidebar_x + (SIDEBAR_W - width) / 2, |x| {
+                    x - width
+                })
+            };
             if let Some(font) = numbers
                 && let Some(width) = font.width(text)
             {
@@ -1854,13 +1913,18 @@ impl Hud {
             }
             SidebarReadout::Both(seconds) => {
                 let clock = compact_time(seconds);
-                let right = SIDEBAR_X + SIDEBAR_W - CLOCK_TEXT_RIGHT;
+                let right = self.viewport.sidebar_x + SIDEBAR_W - CLOCK_TEXT_RIGHT;
                 if let Some(numbers) = numbers {
-                    numbers.draw(c, credits, SIDEBAR_X + CREDITS_TEXT_LEFT, false);
+                    numbers.draw(
+                        c,
+                        credits,
+                        self.viewport.sidebar_x + CREDITS_TEXT_LEFT,
+                        false,
+                    );
                 } else {
                     c.text(
                         &credits.to_string(),
-                        SIDEBAR_X + CREDITS_TEXT_LEFT,
+                        self.viewport.sidebar_x + CREDITS_TEXT_LEFT,
                         y,
                         12,
                         ink,
@@ -1923,7 +1987,7 @@ impl Hud {
         // have an asymmetric foundation without moving the readout.
         let x = pose.x - panel.w / 2;
         let y = pose.y - panel.h + TIP_PAD_Y * 2;
-        if x < BATTLE_W && x + panel.w > 0 && y < CANVAS_H && y + panel.h > 0 {
+        if x < self.viewport.sidebar_x && x + panel.w > 0 && y < CANVAS_H && y + panel.h > 0 {
             panel.draw(c, x, y, ink);
         }
     }

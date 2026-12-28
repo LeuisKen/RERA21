@@ -1,5 +1,5 @@
 //! Match clocks use simulation frames. Only the zero-time flash uses UI time.
-use super::{BATTLE_W, Canvas, Hud, cameo, radar};
+use super::{Canvas, Hud, cameo, radar};
 use crate::art::Art;
 use crate::menu::font;
 use rera21_match::battle::{BattleSession, support::TacticalClock};
@@ -196,7 +196,7 @@ impl Hud {
                 ink
             };
             // The plate of the digits overlaps the end of the label, never the reverse.
-            let mut end = BATTLE_W - 3;
+            let mut end = self.viewport.sidebar_x - 3;
             let [digits, label] = [(&row.digits, tint), (&row.label, ink)].map(|(text, color)| {
                 let bitmap = face.and_then(|f| f.width(text));
                 let w = bitmap.unwrap_or_else(|| font::line_width(text, SIZE));

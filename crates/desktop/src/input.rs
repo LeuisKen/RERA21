@@ -73,9 +73,8 @@ struct FieldPress {
 }
 
 impl FieldPress {
-    fn is_drag(&self, x: i32, y: i32) -> bool {
-        let dx = x.abs_diff(self.origin.0);
-        let dy = y.abs_diff(self.origin.1);
+    fn is_drag(&self, x: i32, y: i32, field: crate::game::Field) -> bool {
+        let (dx, dy) = field.distance(self.origin, (x, y));
         self.dragging
             || dx >= DRAG_PX as u32
             || dy >= DRAG_PX as u32
@@ -187,6 +186,7 @@ impl PointerOverride {
 /// Pointer / selection state consumed by scene and HUD.
 #[derive(Clone, Default, Debug)]
 pub struct Input {
+    pub(crate) field: crate::game::Field,
     pub selected: Vec<u32>,
     /// Previously selected actors temporarily travelling as projectiles.
     returning: Vec<u32>,
@@ -280,8 +280,8 @@ impl Input {
             self.drag = None;
             return;
         }
-        press.dragging = press.is_drag(x, y);
-        let (end_x, end_y) = crate::game::field_endpoint((x, y));
+        press.dragging = press.is_drag(x, y, self.field);
+        let (end_x, end_y) = self.field.clip((x, y));
         self.drag = press
             .dragging
             .then_some((press.origin.0, press.origin.1, end_x, end_y));
@@ -424,8 +424,8 @@ impl Input {
 
         // A captured band can finish over chrome. The clamped endpoint is
         // only a selection boundary, never a synthetic click on an edge cell.
-        let end = crate::game::field_endpoint((x, y));
-        let drag = press.filter(|p| self.mode == Mode::Normal && p.is_drag(x, y));
+        let end = self.field.clip((x, y));
+        let drag = press.filter(|p| self.mode == Mode::Normal && p.is_drag(x, y, self.field));
         if let Some(press) = &drag
             && (self.box_select(press.origin, end, shift, &world) || shift)
         {

@@ -1,7 +1,7 @@
 //! Mission camera commands are dated by simulation step. Rendering a frame
 //! twice must not move the view, and a batch may contain several commands.
 
-use super::{BAR_Y0, BATTLE_W, clamp_cam, field_centered_camera};
+use super::{clamp_cam, field_centered_camera};
 use crate::motion::project_leptons;
 use crate::terrain::{SURFACE_VOID, Terrain};
 use rera21_match::mission::MissionCue;
@@ -14,11 +14,6 @@ const MOVE: u32 = 48;
 const CENTER: u32 = 112;
 /// Fraction of the original distance travelled per simulation step.
 const RATES: [f32; 5] = [0.0015, 0.003, 0.0075, 0.03, 0.06];
-
-pub(super) fn limits(land: &Terrain) -> Limits {
-    let (min, max) = land.camera_limits((BATTLE_W, BAR_Y0));
-    (field_centered_camera(min), field_centered_camera(max))
-}
 
 /// A waypoint is already at the centre of its cell. A team can be partway
 /// through a stride when the script captures its position.
@@ -175,7 +170,7 @@ mod tests {
             [4, 7, 60, 50],
             vec![(66, 67, 2, 13), (110, 104, 0, 13)],
         );
-        let bounds = limits(&land);
+        let bounds = crate::game::Field::default().limits(&land);
         assert_eq!(bounds, ((-1604, 1800), (884, 2507)));
         let at = (66, 67);
         let target = focus(&land, at, (0, 0), 0).unwrap();
@@ -190,7 +185,7 @@ mod tests {
         assert!(camera.pan.is_none());
 
         let small = test_terrain_with_map(20, 20, [2, 4, 12, 8], vec![]);
-        let (min, max) = limits(&small);
+        let (min, max) = crate::game::Field::default().limits(&small);
         assert_eq!(min, max);
     }
 

@@ -1,6 +1,6 @@
 //! Bands of moving rings that displace and tint the finished picture. Sonar
 //! pulses and magnetic fields differ in shape, tint and depth only.
-use super::{Canvas, Fog, VIEW_H, VIEW_W};
+use super::{Canvas, Fog};
 
 pub(super) type Point = (i32, i32);
 
@@ -121,15 +121,19 @@ impl Band<'_> {
         tint: impl Fn([u8; 3], u8) -> [u8; 3],
     ) {
         let width = c.w as i32;
-        let limit = VIEW_W.min(width) - MARGIN;
+        let limit = c.field_width() - MARGIN;
         let rows = || self.corners.iter().map(|p| p.1);
         let y0 = rows().min().unwrap_or(0).max(MARGIN);
-        let y1 = rows()
-            .max()
-            .unwrap_or(0)
-            .min(VIEW_H.min(c.h as i32) - MARGIN);
+        let y1 = rows().max().unwrap_or(0).min(c.h as i32 - MARGIN);
         let (sx, sy) = self.step;
-        let mut hidden = [false; VIEW_W as usize];
+        let mut local = [false; 2048];
+        let mut extra;
+        let hidden: &mut [bool] = if width as usize <= local.len() {
+            &mut local
+        } else {
+            extra = vec![false; width as usize];
+            &mut extra
+        };
         let mut radius = Radius(0);
         // Walk towards the source of each sample, so that a tinted pixel
         // never feeds the next one.

@@ -147,6 +147,7 @@ pub(super) struct Scene<'a> {
     pub vision: Option<VisionSnap<'a>>,
     pub tick: u32,
     pub cam: (i32, i32),
+    pub field: (i32, i32),
     pub rules: &'a Ini,
     /// Colour of the two frames.
     pub trim: [u8; 4],
@@ -168,6 +169,13 @@ pub(crate) struct Spot {
 pub(crate) fn camera_over(land: &Terrain, (x, y): (i32, i32)) -> (i32, i32) {
     let (wx, wy) = land.world(x, y);
     (wx, wy + CAMERA_ROW - FIELD.1 / 2)
+}
+
+struct CameraFrame {
+    cam: (i32, i32),
+    field: (i32, i32),
+    area: u32,
+    frame: [i32; 4],
 }
 
 /// Retained layers of the small map. Each is rebuilt only when its input has
@@ -195,7 +203,7 @@ pub(super) struct RadarScreen {
     marks: HashMap<String, Mark>,
     /// Units that blink, with the step at which it started.
     flashes: HashMap<u32, u32>,
-    camera: Option<((i32, i32), u32, [i32; 4])>,
+    camera: Option<CameraFrame>,
 }
 
 impl RadarScreen {
@@ -499,19 +507,25 @@ impl RadarScreen {
 
     /// The frame follows the ground in the middle of the battlefield.
     fn camera_frame(&mut self, scene: &Scene<'_>, radar: &Radar) -> [i32; 4] {
-        if let Some((cam, area, frame)) = self.camera
-            && cam == scene.cam
-            && area == radar.area()
+        if let Some(cached) = &self.camera
+            && cached.cam == scene.cam
+            && cached.field == scene.field
+            && cached.area == radar.area()
         {
-            return frame;
+            return cached.frame;
         }
         let middle = (scene.cam.0, scene.cam.1 + FIELD.1 / 2 - CAMERA_ROW);
         let cell = scene
             .land
             .pick(middle.0, middle.1)
             .unwrap_or_else(|| crate::terrain::flat_cell(middle.0, middle.1));
-        let frame = radar.camera_frame(cell, FIELD);
-        self.camera = Some((scene.cam, radar.area(), frame));
+        let frame = radar.camera_frame(cell, scene.field);
+        self.camera = Some(CameraFrame {
+            cam: scene.cam,
+            field: scene.field,
+            area: radar.area(),
+            frame,
+        });
         frame
     }
 }

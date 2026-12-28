@@ -194,6 +194,9 @@ fn flags(shift: bool, ctrl: bool, alt: bool) -> u16 {
     (u16::from(shift) * SHIFT) | (u16::from(ctrl) * CTRL) | (u16::from(alt) * ALT)
 }
 impl Chord {
+    pub(crate) fn zoom_reset(self) -> bool {
+        self.0 == CTRL | SHIFT | 48 || self.0 == CTRL | SHIFT | 96
+    }
     pub(crate) fn shifted(self) -> bool {
         self.0 & SHIFT != 0
     }
@@ -563,6 +566,18 @@ mod tests {
 
     fn bindings(data: &[u8]) -> Bindings {
         Bindings::compile(Some(&Ini::parse(data).unwrap()))
+    }
+
+    #[test]
+    fn resetting_zoom_leaves_team_zero_available() {
+        for key in ["Digit0", "Numpad0"] {
+            assert!(!Chord::script(&format!("Ctrl+{key}")).unwrap().zoom_reset());
+            assert!(
+                Chord::script(&format!("Ctrl+Shift+{key}"))
+                    .unwrap()
+                    .zoom_reset()
+            );
+        }
     }
 
     #[test]

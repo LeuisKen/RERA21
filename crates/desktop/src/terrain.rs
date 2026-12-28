@@ -20,7 +20,9 @@ use std::collections::HashMap;
 
 const HALF_W: i32 = 30;
 pub(crate) const HALF_H: i32 = 15;
+#[cfg(test)]
 const VIEW_W: i32 = 1112;
+#[cfg(test)]
 const VIEW_H: i32 = 960;
 const ORIGIN_X: i32 = 556;
 const ORIGIN_Y: i32 = 480;
@@ -84,6 +86,7 @@ struct Cell {
 /// are drawn afterwards, so changes to them never invalidate this cache.
 #[derive(Default)]
 pub(crate) struct GroundFrame {
+    size: (usize, usize),
     lighting: (Option<rera21_match::battle::SceneLight>, u64, u64),
     frame: Option<((i32, i32), Vec<u8>)>,
     /// Byte offset of the viewport origin in the circular RGBA buffer.
@@ -99,13 +102,18 @@ impl GroundFrame {
         cam: (i32, i32),
         light: crate::lighting::FrameLight<'_>,
     ) {
+        if self.size != (c.w, c.h) {
+            self.size = (c.w, c.h);
+            self.frame = None;
+            self.start = 0;
+        }
         let key = light.key();
         let relight = self.lighting != key;
         self.lighting = key;
         let Some((origin, pixels)) = &mut self.frame else {
             c.clear([0, 0, 0, 255]);
             let surface = std::sync::Arc::make_mut(&mut self.surface);
-            surface.reset();
+            surface.reset_for(c.field_width() as usize, c.h);
             land.draw(c, cam, None, light, Some(surface));
             self.frame = Some((cam, c.pixels.clone()));
             return;
@@ -128,8 +136,8 @@ impl GroundFrame {
         let surface = std::sync::Arc::make_mut(&mut self.surface);
         let dx = cam.0.saturating_sub(origin.0);
         let dy = cam.1.saturating_sub(origin.1);
-        let w = VIEW_W.min(c.w as i32);
-        let h = VIEW_H.min(c.h as i32);
+        let w = c.field_width();
+        let h = c.h as i32;
         if !relight && dx.unsigned_abs() < w as u32 && dy.unsigned_abs() < h as u32 {
             let left = (-dx).max(0);
             let top = (-dy).max(0);
@@ -185,7 +193,7 @@ impl GroundFrame {
             }
         } else {
             c.clear([0, 0, 0, 255]);
-            surface.reset();
+            surface.reset_for(c.field_width() as usize, c.h);
             land.draw(c, cam, None, light, Some(surface));
             pixels.copy_from_slice(&c.pixels);
             self.start = 0;
@@ -776,11 +784,12 @@ impl Terrain {
         light: crate::lighting::FrameLight<'_>,
         mut surface: Option<&mut occlusion::Surface>,
     ) {
-        let range = cell_range_for_view(cam, self.max_z);
+        let (width, height) = (c.field_width(), c.h as i32);
+        let range = cell_range_for_view(cam, self.max_z, (width, height));
         let left = -VIEW_PAD;
-        let right = VIEW_W + VIEW_PAD;
+        let right = width + VIEW_PAD;
         let top = -VIEW_PAD;
-        let bottom = VIEW_H + VIEW_PAD;
+        let bottom = height + VIEW_PAD;
         let bx0 = floor_div(range.0, CELL_BUCKET);
         let bx1 = floor_div(range.1, CELL_BUCKET);
         let by0 = floor_div(range.2, CELL_BUCKET);
@@ -813,7 +822,7 @@ impl Terrain {
                     let dx = sx - (art.ox + art.bw / 2);
                     let dy = sy - (art.oy + art.bh / 2);
                     let (iw, ih) = (art.image.w as i32, art.image.h as i32);
-                    if dx + iw <= 0 || dy + ih <= 0 || dx > VIEW_W || dy > VIEW_H {
+                    if dx + iw <= 0 || dy + ih <= 0 || dx > width || dy > height {
                         continue;
                     }
                     if retained.is_some_and(|(l, t, r, b)| {
@@ -1217,8 +1226,12 @@ fn floor_div(v: i32, d: i32) -> i32 {
     if v >= 0 { v / d } else { -(((-v) + d - 1) / d) }
 }
 
-pub(crate) fn cell_range_for_view(cam: (i32, i32), max_z: u8) -> (i32, i32, i32, i32) {
-    let corners = [(0, 0), (VIEW_W, 0), (0, VIEW_H), (VIEW_W, VIEW_H)];
+pub(crate) fn cell_range_for_view(
+    cam: (i32, i32),
+    max_z: u8,
+    (width, height): (i32, i32),
+) -> (i32, i32, i32, i32) {
+    let corners = [(0, 0), (width, 0), (0, height), (width, height)];
     let mut min_rx = f64::INFINITY;
     let mut max_rx = f64::NEG_INFINITY;
     let mut min_ry = f64::INFINITY;
