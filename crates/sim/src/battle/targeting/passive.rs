@@ -425,7 +425,18 @@ impl Battle {
         a.order = Order::Attack { target };
     }
 
+    pub(in crate::battle) fn keeps_patrol_reply(&self, ui: usize) -> bool {
+        let a = &self.agents[ui];
+        matches!(
+            a.maneuver,
+            super::super::maneuvers::Maneuver::WaypointReply { engage: true, .. }
+        ) && matches!(a.order, Order::Attack { target } if self.maneuver_target_valid(ui, target))
+    }
+
     pub(in crate::battle) fn update_waypoint_reply(&mut self, ui: usize, x: i32, y: i32) {
+        if self.keeps_patrol_reply(ui) {
+            return;
+        }
         let a = &self.agents[ui];
         if a.move_cooldown == 0
             && matches!(a.order, Order::Attack { .. })

@@ -319,7 +319,6 @@ pub fn fresh_passive_bits(state: &VeteranState) -> u16 {
             | ability_bits::EXPLODES
             | ability_bits::RADAR_INVISIBLE
             | ability_bits::SENSORS
-            | ability_bits::FEARLESS
             | ability_bits::C4
             | ability_bits::GUARD_AREA
             | ability_bits::CRUSHER);

@@ -343,6 +343,11 @@ pub struct UnitAbility {
 }
 
 impl UnitAbility {
+    /// Rank immunity can be acquired while a fear reaction is already active.
+    pub(super) fn resists_fear(&self) -> bool {
+        self.fearless || self.veteran.has_ability(ability_bits::FEARLESS)
+    }
+
     /// Combine persistent bonuses before converting the final speed or damage to whole units.
     #[inline]
     pub(super) fn effective_rate(&self, bit: u16, rules: &VeteranRules) -> VeteranRate {
@@ -1721,9 +1726,6 @@ impl Battle {
         }
         if fresh & ability_bits::SENSORS != 0 {
             row.detect.sensors = true;
-        }
-        if fresh & ability_bits::FEARLESS != 0 {
-            row.fearless = true;
         }
         if fresh & ability_bits::C4 != 0 {
             row.c4 = true;

@@ -442,3 +442,56 @@ fn script_battle_bunker_rejects_map_garrison_shelter() {
     // bit4 = battle bunker mark; map_garrison quarters still reject.
     assert!(!b.script_facility_ok(1, 10, FACILITY_BATTLE_BUNKER, 16));
 }
+
+#[test]
+fn regroup_routes_distant_members_to_the_open_mean_in_either_order() {
+    for ids in [[1, 2], [2, 1]] {
+        let mut b = Battle::new(
+            24,
+            16,
+            vec![
+                u(1, SIDE_ALLY, KIND_TANK, 4, 5),
+                u(2, SIDE_ALLY, KIND_TANK, 10, 5),
+            ],
+            open_map(24, 16),
+        );
+        b.set_campaign(true);
+        assert!(!b.script_regroup(SIDE_ALLY, &ids, 512));
+        for id in ids {
+            assert_eq!(
+                b.agents[b.index_of(id).unwrap()].order,
+                Order::Move { x: 7, y: 5 }
+            );
+        }
+    }
+}
+
+#[test]
+fn blocked_regroup_uses_the_first_field_member_and_keeps_patrol_routes() {
+    let mut b = Battle::new(
+        24,
+        16,
+        vec![
+            u(1, SIDE_ALLY, KIND_TANK, 4, 4),
+            u(2, SIDE_ALLY, KIND_TANK, 7, 5),
+            u(3, SIDE_ALLY, KIND_TANK, 9, 5),
+        ],
+        open_map(24, 16),
+    );
+    b.set_campaign(true);
+    let order = |b: &Battle, id| b.agents[b.index_of(id).unwrap()].order;
+    assert!(!b.script_regroup(SIDE_ALLY, &[3, 1, 2], 512));
+    assert_eq!(order(&b, 1), Order::Move { x: 8, y: 4 });
+    assert_eq!(order(&b, 2), Order::Idle);
+    assert_eq!(order(&b, 3), Order::Idle);
+    assert!(b.script_regroup(SIDE_ALLY, &[3, 1, 2], 512));
+    assert!(b.script_gather(SIDE_ALLY, &[1, 2, 3], (18, 10), 512, false, false));
+    assert_eq!(order(&b, 1), Order::Move { x: 8, y: 4 });
+    assert_eq!(order(&b, 3), Order::Move { x: 18, y: 10 });
+    b.script_stop(SIDE_ALLY, &[1]);
+    assert!(b.script_gather(SIDE_ALLY, &[1, 2, 3], (18, 10), 512, false, false));
+    assert_eq!(order(&b, 1), Order::Move { x: 18, y: 10 });
+    b.script_stop(SIDE_ALLY, &[1, 2, 3]);
+    assert!(b.script_regroup(SIDE_ALLY, &[3, 1, 2], 6 * 256));
+    assert!(b.script_regroup(SIDE_ALLY, &[1], 512));
+}

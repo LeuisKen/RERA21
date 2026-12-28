@@ -1378,3 +1378,44 @@ fn destroy_team_releases_all_owners_of_that_type_and_allows_later_creation() {
         assert_eq!(teams.members_for_flash("allyTeam"), [1, 2]);
     }
 }
+
+#[test]
+fn blocked_centre_uses_task_slot_order_without_overwriting_the_approach() {
+    use rera21_sim::battle::OrderTarget::Move;
+    for (first, second, anchor, other, x, y) in [
+        ("1,SCOUT", "1,TANK", 2, 1, 8, 4),
+        ("1,TANK", "1,SCOUT", 1, 2, 5, 5),
+    ] {
+        let mut secs = catalog_two_houses(false, 1);
+        secs.insert(
+            "tf".into(),
+            vec![("0".into(), first.into()), ("1".into(), second.into())],
+        );
+        secs.insert("sc".into(), vec![("0".into(), "16,0".into())]);
+        let mut rec = Recruiter::new(&secs);
+        let mut teams = Teams::new(&secs);
+        let (owners, houses) = owners_two_houses();
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_PLAYER, KIND_TANK, 4, 4),
+            unit(2, SIDE_PLAYER, KIND_TANK, 9, 5),
+            unit(3, SIDE_PLAYER, KIND_TANK, 7, 5),
+        ]);
+        rec.observe(&battle, |id| {
+            (id != 3).then_some((if id == 1 { "TANK" } else { "SCOUT" }, false))
+        });
+        rec.queue(ACT_CREATE_TEAM, "allyTeam");
+        let mut locals = HashMap::new();
+        for _ in 0..4 {
+            rec.run(&mut battle, &mut teams, &owners, &houses, &[]);
+            teams.tick(&mut battle, &mut locals);
+        }
+        assert_eq!(
+            battle.player_order_target(anchor),
+            Some(Move { x: 1, y: 1 })
+        );
+        assert_eq!(battle.player_order_target(other), Some(Move { x, y }));
+        battle.script_stop(SIDE_PLAYER, &[other]);
+        teams.tick(&mut battle, &mut locals);
+        assert_eq!(battle.player_order_target(other), Some(Move { x: 1, y: 1 }));
+    }
+}

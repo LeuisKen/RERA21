@@ -114,7 +114,7 @@ impl Battle {
     pub(in crate::battle) fn can_pack_for_mission(&self, i: usize) -> bool {
         self.foot_deployment(i)
             .is_some_and(|p| p.undeploy_delay < 0)
-            && self.computer_controlled(i)
+            && !self.person_controlled(i)
     }
 
     pub(in crate::battle) fn set_sentry_post(&mut self, i: usize, post: Option<(i32, i32)>) {
@@ -172,8 +172,10 @@ impl Battle {
             }
         }
         let a = &self.agents[i];
-        let computer = self.computer_controlled(i);
-        let guarding = computer
+        // Sentries act for any owner without human command, including
+        // allied and passive houses that have no computer commander.
+        let autonomous = !self.person_controlled(i);
+        let guarding = autonomous
             && !a.hunting
             && !a.sleeping
             && !a.worker
@@ -213,7 +215,7 @@ impl Battle {
             self.agents[i].scan.visit = ready;
             return self.tick < ready;
         }
-        if computer && moving && profile.undeploy_delay < 0 && self.is_braced(i) {
+        if autonomous && moving && profile.undeploy_delay < 0 && self.is_braced(i) {
             self.leave_stance(i);
             return self.transitioning_on_foot(i);
         }
@@ -239,7 +241,7 @@ impl Battle {
             || a.move_cooldown != 0
             || a.motion.walk_arrival == self.tick
             || a.motion.bridge_fall != 0
-            || a.motion.panic
+            || a.motion.posture.panicked()
             || a.motion.air_height != 0
             || self.factory_delivering(i)
             || self.grip_blocks_action(i)

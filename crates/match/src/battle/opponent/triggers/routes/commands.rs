@@ -233,9 +233,6 @@ impl Route {
         let now = c.b.tick_count();
         match self.phase {
             Phase::Moving(goal) if c.coordinate(*team, ids, goal, false) => return true,
-            Phase::Scattering if ids.iter().any(|&id| c.b.script_scatter_pending(id)) => {
-                return true;
-            }
             Phase::Attacking(target)
                 if c.b.ai_team_target(c.side, target)
                     && ids
@@ -339,10 +336,12 @@ impl Route {
                     self.pc -= 1;
                 }
             }
-            21 => {
-                c.b.ai_team_scatter(c.side, ids);
-                self.phase = Phase::Scattering;
+            19 | 41 => {
+                for &id in ids.iter() {
+                    c.b.set_script_panic(c.side, id, action.kind == 19);
+                }
             }
+            21 => c.b.ai_team_scatter(c.side, ids),
             11 => {
                 c.b.ai_team_stop(c.side, ids);
                 c.b.ai_team_assign(c.side, ids, arg, c.enemy);

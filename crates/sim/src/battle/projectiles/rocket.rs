@@ -136,6 +136,8 @@ impl Rack {
 /// enlarging every conventional projectile by a full rocket controller.
 #[derive(Default)]
 pub(super) struct Rockets {
+    trail_clock: (u32, u32),
+    takeoff_clock: (u32, u32),
     live: Vec<Rocket>,
     free: Vec<u32>,
     next_id: u32,
@@ -157,6 +159,8 @@ impl Rockets {
 struct Rocket {
     /// Stable roster id from tilt until detonation. Independent of rack reuse.
     aircraft: u32,
+    last_lift: Option<u32>,
+    last_trail: Option<u32>,
     kind: RocketRules,
     launched: u32,
     position: [i32; 3],
@@ -177,9 +181,15 @@ fn direction(phase_q8: i32) -> (i64, i64) {
 }
 
 impl RocketRules {
+    // Only a pause can transition into a vertical lift. With no pause,
+    // even a tube launcher proceeds directly to the ordinary tilt.
+    fn lifts(self) -> bool {
+        self.height_gated && self.pause != 0
+    }
+
     // Vertical tubes begin to rise on the visit following the pause.
     fn tilt_start(self) -> u32 {
-        u32::from(self.pause) + u32::from(self.raise != 0)
+        u32::from(self.pause) + u32::from(self.lifts())
     }
 
     fn motor_start(self) -> u32 {
@@ -217,11 +227,38 @@ impl Rocket {
         self.along_axis(i32::from(self.kind.body))
     }
 
+    fn motor_age(&self, tick: u32) -> Option<u32> {
+        tick.checked_sub(self.launched)?
+            .checked_sub(self.kind.motor_start())
+    }
+
+    // A skipped visit delays the next puff and starts a new interval.
+    // Vertical lift ends one visit before the first powered displacement.
+    fn exhaust(&mut self, tick: u32) {
+        let age = tick.saturating_sub(self.launched);
+        let ignition = u32::from(self.kind.pause) + u32::from(self.kind.tilt);
+        let rising = self.kind.lifts();
+        if rising && age <= ignition && self.last_lift.is_none_or(|t| tick.saturating_sub(t) >= 24)
+            || !rising && age >= ignition && self.last_lift.is_none()
+        {
+            self.last_lift = Some(tick);
+        }
+        if age >= ignition && self.last_trail.is_none_or(|t| tick.saturating_sub(t) >= 3) {
+            self.last_trail = Some(tick);
+        }
+    }
+
+    // A tube produces a launch puff separately from the lift sequence.
+    fn takeoff_puffs(&self, tick: u32) -> u8 {
+        u8::from(self.last_lift == Some(tick))
+            + u8::from(self.kind.height_gated && self.launched == tick)
+    }
+
     fn sample(self, tick: u32, from: u32, slot: u8) -> MissileSample {
         MissileSample {
-            motor_age: tick
-                .checked_sub(self.launched)
-                .and_then(|age| age.checked_sub(self.kind.motor_start())),
+            motor_age: self.motor_age(tick),
+            takeoff_puffs: self.takeoff_puffs(tick),
+            trail: self.last_trail == Some(tick),
             from,
             launched: self.launched,
             tick,
@@ -247,7 +284,7 @@ impl Rocket {
                 + ((i64::from(k.final_pitch - k.initial) * 256 * i64::from(age))
                     / i64::from(k.tilt)) as i32;
             // A vertical tube spends the final preparation visit igniting.
-            if t + 1 < k.motor_start() {
+            if k.lifts() && t + 1 < k.motor_start() {
                 self.position[2] += i32::from(k.raise);
             }
             return false;
@@ -255,7 +292,7 @@ impl Rocket {
         // The transition to powered flight ends this visit. The first
         // acceleration happens on the next one. A vertical tube has
         // already spent this visit finishing the lift.
-        if t == k.motor_start() && k.raise == 0 {
+        if t == k.motor_start() && !k.lifts() {
             self.pitch_q8 = i32::from(k.final_pitch) * 256;
             return false;
         }
@@ -418,6 +455,8 @@ impl Battle {
     ) -> u32 {
         self.projectiles.rockets.launch(Rocket {
             aircraft: 0,
+            last_lift: None,
+            last_trail: None,
             kind,
             launched: self.tick,
             position: origin,
@@ -454,6 +493,18 @@ impl Battle {
         Some(rocket.sample(self.tick, flight.from_id, flight.slot))
     }
 
+    pub fn set_rocket_exhaust_clocks(&mut self, takeoff: (u32, u32), trail: (u32, u32)) {
+        self.projectiles.rockets.takeoff_clock = takeoff;
+        self.projectiles.rockets.trail_clock = trail;
+    }
+
+    pub(super) fn stamp_rocket_exhaust(&self, index: u32, stamp: &mut super::super::SyncStamp) {
+        if let Some(r) = self.projectiles.rockets.live.get((index - 1) as usize) {
+            stamp.word(r.last_lift.unwrap_or(u32::MAX));
+            stamp.word(r.last_trail.unwrap_or(u32::MAX));
+        }
+    }
+
     pub(super) fn fly_rocket(&mut self, flight: &mut Flight) -> Course {
         let slot = (flight.rocket - 1) as usize;
         let [x, y, _] = self.projectiles.rockets.live[slot].position;
@@ -471,6 +522,20 @@ impl Battle {
         let index = (aircraft != 0).then(|| self.index_of(aircraft)).flatten();
         let intercepted = aircraft != 0 && index.is_none_or(|i| self.units[i].hp <= 0);
         if !hit && !outside && !intercepted {
+            // Timed images share the visit order with subsequent rounds,
+            // including when no camera can see the launcher.
+            let rocket = &mut self.projectiles.rockets.live[slot];
+            rocket.exhaust(self.tick);
+            let takeoff = rocket.takeoff_puffs(self.tick);
+            let trail = rocket.last_trail == Some(self.tick);
+            let (duration, step) = self.projectiles.rockets.takeoff_clock;
+            for _ in 0..takeoff {
+                self.admit_timed_animation(duration, step);
+            }
+            if trail {
+                let (duration, step) = self.projectiles.rockets.trail_clock;
+                self.admit_timed_animation(duration, step);
+            }
             if has_aircraft {
                 self.track_rocket(flight, index, x, y);
             }
@@ -524,6 +589,8 @@ mod tests {
     fn descending_round() -> Rocket {
         Rocket {
             aircraft: 0,
+            last_lift: None,
+            last_trail: None,
             kind: RocketRules {
                 body: 128,
                 turn: 65,
@@ -541,6 +608,74 @@ mod tests {
             acceleration: 0,
             cruise_distance: 2048,
             diving: true,
+        }
+    }
+
+    #[test]
+    fn exhaust_resets_from_the_next_visit_and_does_not_replay_missed_puffs() {
+        let mut r = descending_round();
+        r.kind.pause = 2;
+        r.kind.tilt = 4;
+        r.kind.raise = 1;
+        r.kind.height_gated = true;
+        for t in [0, 5, 6, 7, 8, 10, 11, 12, 13] {
+            r.exhaust(t);
+            let s = r.sample(t, 1, 0);
+            assert_eq!(s.takeoff_puffs, if t == 0 { 2 } else { 0 });
+            assert_eq!(s.trail, matches!(t, 6 | 10 | 13));
+        }
+        assert!(!r.sample(16, 1, 0).trail);
+    }
+
+    #[test]
+    fn zero_pause_uses_tilt_without_vertical_travel() {
+        let mut r = descending_round();
+        r.kind.height_gated = true;
+        r.kind.pause = 0;
+        r.kind.tilt = 12;
+        r.kind.raise = 3;
+        let origin = r.position;
+        for t in 0..=12 {
+            r.exhaust(t);
+            assert!(!r.advance(t, None));
+            assert_eq!(r.position, origin);
+            assert_eq!(r.takeoff_puffs(t), u8::from(matches!(t, 0 | 12)));
+            assert_eq!(r.last_trail, (t == 12).then_some(t));
+        }
+    }
+
+    #[test]
+    fn active_exhaust_occupies_its_own_visit_between_a_rocket_and_a_round() {
+        for (duration, should_wait) in [(0, true), (6, false)] {
+            let mut b = Battle::new(7, 7, alloc::vec![], alloc::vec![false; 49]);
+            b.set_rocket_exhaust_clocks((0, 0), (duration, 2));
+            let mut r = descending_round();
+            r.kind.tilt = 2;
+            r.kind.final_pitch = 1024;
+            r.position[2] = 768;
+            let key = b.projectiles.rockets.launch(r);
+            b.projectiles.flights.push(Flight {
+                rocket: key,
+                ..Default::default()
+            });
+            b.tick = 1;
+            b.visit_projectiles(0);
+            assert!(b.projectiles.animations.is_empty());
+            b.tick = 2;
+            b.visit_projectiles(0);
+            assert_eq!(b.projectiles.animations.len(), usize::from(duration != 0));
+            b.projectiles.rockets.live[0].position[0] = -1024;
+            b.projectiles.flights.push(Flight {
+                due_tick: 42,
+                ..Default::default()
+            });
+            b.tick = 3;
+            b.visit_projectiles(0);
+            assert_eq!(b.projectiles.flights.len(), 1);
+            assert_eq!(
+                b.projectiles.flights[0].due_tick,
+                42 + u32::from(should_wait)
+            );
         }
     }
 
@@ -687,12 +822,15 @@ mod tests {
         ] {
             let mut r = Rocket {
                 aircraft: 0,
+                last_lift: None,
+                last_trail: None,
                 kind: RocketRules {
                     pause,
                     tilt,
                     initial,
                     final_pitch,
                     raise,
+                    height_gated: raise != 0,
                     lazy,
                     turn: 65,
                     body: 128,

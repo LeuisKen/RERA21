@@ -59,7 +59,6 @@ impl Support {
 enum Phase {
     Ready,
     Moving(rera21_sim::battle::TeamDestination),
-    Scattering,
     Deploying,
     Attacking(u32),
     Guard(u32),

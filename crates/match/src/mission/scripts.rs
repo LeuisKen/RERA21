@@ -255,8 +255,6 @@ enum Phase {
     WaitingFull,
     /// ForceFacing (42): turn already issued in Ready; advance when all bound idle.
     Turning,
-    /// Panic (19) / Scatter (21): moves issued once; advance when tracked movers settle.
-    Scattering,
     /// Deploy (9): wait then retry only vehicles that returned Some(false).
     Deploying {
         waited: u32,
@@ -314,8 +312,6 @@ struct Group {
     snap_carriers: Vec<u32>,
     /// Cabin members snapshotted when unload (8) begins.
     snap_passengers: Vec<u32>,
-    /// Members that successfully received a Panic/Scatter move this line (per group).
-    scatter_movers: Vec<u32>,
     /// Vehicles awaiting Deploy retry after Some(false); never holds infantry.
     deploy_retry: Vec<u32>,
     /// Interrupted movers still owe this script line a visit to the waypoint.
@@ -634,7 +630,6 @@ impl Teams {
                 in_transit: false,
                 snap_carriers: Vec::new(),
                 snap_passengers: Vec::new(),
-                scatter_movers: Vec::new(),
                 deploy_retry: Vec::new(),
                 suspended_movers: Vec::new(),
                 succeeded: false,
@@ -1185,15 +1180,26 @@ impl Teams {
             else {
                 continue;
             };
-            if damage > 0
-                && matches!(g.phase, Phase::Moving { issued: true, .. })
-                && self.scripts[g.script]
+            // The member answers incoming fire before a patrol acquires its
+            // shared contact. This does not consume the team's waypoint.
+            let en_route = match g.phase {
+                Phase::Moving { issued: true, .. } => self.scripts[g.script]
                     .actions
                     .get(g.index)
-                    .is_some_and(|a| a.kind == ACT_MOVE_WAYPOINT)
-                && self.teams.get(&g.team).is_some_and(|t| !t.suicide)
+                    .is_some_and(|a| a.kind == ACT_MOVE_WAYPOINT),
+                Phase::Patrolling {
+                    issued: true,
+                    contact: None,
+                    ..
+                } => true,
+                _ => false,
+            };
+            if damage > 0
+                && en_route
+                && let Some(team) = self.teams.get(&g.team).filter(|team| !team.suicide)
             {
-                battle.script_answer_fire(g.side, id, source, owner);
+                let engage = team.aggressive && matches!(g.phase, Phase::Patrolling { .. });
+                battle.script_answer_fire(g.side, id, source, owner, engage);
             }
         }
         self.scratch_ids.clear();
@@ -1380,7 +1386,7 @@ impl Teams {
                     return false;
                 }
                 Assembly::Regroup => {
-                    if battle.script_regroup(g.side, &g.members, self.stray) {
+                    if battle.script_regroup(g.side, g.arrivals(), self.stray) {
                         g.assembly = Assembly::Ready;
                     }
                     return false;
@@ -1498,7 +1504,14 @@ impl Teams {
                 }
                 if let Some(target) = current {
                     if contact != current || team_all_idle(battle, members) {
-                        battle.script_attack(side, members, target);
+                        self.scratch_members.clear();
+                        self.scratch_members.extend(
+                            members
+                                .iter()
+                                .copied()
+                                .filter(|&id| !battle.script_patrol_reply(id)),
+                        );
+                        battle.script_attack(side, &self.scratch_members, target);
                     }
                 } else {
                     // Releasing a contact restores the waypoint. Test the same
@@ -1518,6 +1531,15 @@ impl Teams {
                     };
                     let arrived = if members.is_empty() {
                         true
+                    } else if group.recruit_owner.is_some()
+                        && index == 0
+                        && contact.is_none()
+                        && battle.cell_playable(x, y)
+                    {
+                        // The team's first patrol starts while some recruits still
+                        // own a rendezvous route. Give idle members the new goal
+                        // and let the others pick it up as their routes end.
+                        !battle.script_gather(side, members, (x, y), self.stray, false, false)
                     } else if dispatch {
                         if battle.cell_playable(x, y) {
                             !battle.script_gather(side, members, (x, y), self.stray, false, true)
@@ -1916,24 +1938,6 @@ impl Teams {
                 self.scratch_members = members;
                 return false;
             }
-            Phase::Scattering => {
-                // Wait on tracked movers only — no re-draw, no full-group copy.
-                let settled = {
-                    let Some(g) = self.groups.get(&group_id) else {
-                        return false;
-                    };
-                    scatter_movers_settled(battle, &self.unit_group, group_id, &g.scatter_movers)
-                };
-                if settled {
-                    if let Some(g) = self.groups.get_mut(&group_id) {
-                        g.scatter_movers.clear();
-                        g.index = index.saturating_add(1);
-                        g.phase = Phase::Ready;
-                    }
-                    return true;
-                }
-                return false;
-            }
             Phase::Deploying { waited } => {
                 return self.step_deploy_retry(group_id, battle, side, index, waited, fx);
             }
@@ -2087,26 +2091,26 @@ impl Teams {
                 }
                 false
             }
-            ACT_PANIC => self.dispatch_scatter(group_id, battle, side, index, true),
-            ACT_SCATTER => self.dispatch_scatter(group_id, battle, side, index, false),
-            ACT_UNPANIC => {
-                // Unpanic (41): clear infantry panic only; no move; advance same step.
+            ACT_PANIC | ACT_UNPANIC | ACT_SCATTER => {
+                // Panic changes infantry state without replacing navigation.
+                // Scatter issues moves, but the team never waits for arrival.
                 if !self.load_bound_members(group_id) {
                     if let Some(g) = self.groups.get_mut(&group_id) {
                         g.done = true;
                     }
                     return false;
                 }
-                let members = std::mem::take(&mut self.scratch_members);
-                for &id in &members {
-                    let _ = battle.set_script_panic(side, id, false);
+                for &id in &self.scratch_members {
+                    if action.kind == ACT_SCATTER {
+                        battle.script_scatter_one(side, id, &mut |upper| self.rng.pick(upper));
+                    } else {
+                        battle.set_script_panic(side, id, action.kind == ACT_PANIC);
+                    }
                 }
-                self.scratch_members = members;
                 if let Some(g) = self.groups.get_mut(&group_id) {
-                    g.index = index.saturating_add(1);
-                    g.phase = Phase::Ready;
+                    g.phase = Phase::JumpPending { index: index + 1 };
                 }
-                true
+                false
             }
             ACT_FORCE_FACING => {
                 // ForceFacing: issue once per member; zero-ROT snaps and may advance
@@ -2626,7 +2630,6 @@ impl Teams {
             g.preload = false;
             g.snap_carriers.clear();
             g.snap_passengers.clear();
-            g.scatter_movers.clear();
             g.deploy_retry.clear();
         }
     }
@@ -2840,63 +2843,6 @@ impl Teams {
         if let Some(g) = self.groups.get_mut(&group_id) {
             g.deploy_retry = retry;
         }
-    }
-
-    /// Panic (19) / Scatter (21): infantry panic (19 only), then one scatter draw per
-    /// bound member in stable roster order. Tracks successful movers; waits without
-    /// re-picking. Empty / all-settled issue advances the same step (no forced delay).
-    fn dispatch_scatter(
-        &mut self,
-        group_id: u32,
-        battle: &mut Battle,
-        side: u8,
-        index: usize,
-        set_panic: bool,
-    ) -> bool {
-        if !self.load_bound_members(group_id) {
-            if let Some(g) = self.groups.get_mut(&group_id) {
-                g.scatter_movers.clear();
-                g.done = true;
-            }
-            return false;
-        }
-        let members = std::mem::take(&mut self.scratch_members);
-        if set_panic {
-            for &id in &members {
-                let _ = battle.set_script_panic(side, id, true);
-            }
-        }
-        // Write successes straight into the group buffer — tick_with_targets already
-        // took scratch_ids, so a side buffer here would be copied then dropped.
-        if let Some(g) = self.groups.get_mut(&group_id) {
-            g.scatter_movers.clear();
-        }
-        for &id in &members {
-            let ok = battle.script_scatter_one(side, id, &mut |upper| self.rng.pick(upper));
-            if ok && let Some(g) = self.groups.get_mut(&group_id) {
-                g.scatter_movers.push(id);
-            }
-        }
-        let settled = {
-            let Some(g) = self.groups.get(&group_id) else {
-                self.scratch_members = members;
-                return false;
-            };
-            scatter_movers_settled(battle, &self.unit_group, group_id, &g.scatter_movers)
-        };
-        self.scratch_members = members;
-        if settled {
-            if let Some(g) = self.groups.get_mut(&group_id) {
-                g.scatter_movers.clear();
-                g.index = index.saturating_add(1);
-                g.phase = Phase::Ready;
-            }
-            return true;
-        }
-        if let Some(g) = self.groups.get_mut(&group_id) {
-            g.phase = Phase::Scattering;
-        }
-        false
     }
 
     /// ChangeHouse (20): transfer bound living members to the House id when it
@@ -3131,7 +3077,6 @@ impl Teams {
             g.phase = Phase::LineHold;
             g.snap_carriers.clear();
             g.snap_passengers.clear();
-            g.scatter_movers.clear();
             g.deploy_retry.clear();
         }
 
@@ -3168,7 +3113,6 @@ impl Teams {
                 in_transit: false,
                 snap_carriers: Vec::new(),
                 snap_passengers: Vec::new(),
-                scatter_movers: Vec::new(),
                 deploy_retry: Vec::new(),
                 suspended_movers: Vec::new(),
                 succeeded: false,
@@ -3388,12 +3332,6 @@ fn team_all_body_idle(battle: &Battle, members: &[u32]) -> bool {
     true
 }
 
-/// True when every still-bound scatter mover has finished this move / stride cool.
-///
-/// Uses `Battle::script_scatter_pending`: missing, dead, and boarded (off the
-/// sorted active roster) clear without a cargo scan; auto Guard / Attack after
-/// the last stride must not keep the line waiting. Detached / taken-over ids are
-/// skipped via `unit_group`. Scale-0 (no stride) waits only while Move remains.
 /// Living, same-side, still-bound, not-carried member eligible for a Deploy order.
 fn deploy_member_actionable(
     battle: &Battle,
@@ -3413,23 +3351,6 @@ fn deploy_member_actionable(
         return false;
     };
     units[i].hp > 0 && units[i].side == side
-}
-
-fn scatter_movers_settled(
-    battle: &Battle,
-    unit_group: &HashMap<u32, u32>,
-    group_id: u32,
-    movers: &[u32],
-) -> bool {
-    for &id in movers {
-        if unit_group.get(&id) != Some(&group_id) {
-            continue;
-        }
-        if battle.script_scatter_pending(id) {
-            return false;
-        }
-    }
-    true
 }
 
 fn target_alive(battle: &Battle, id: u32) -> bool {

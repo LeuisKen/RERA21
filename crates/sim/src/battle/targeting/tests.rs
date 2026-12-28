@@ -942,6 +942,58 @@ fn secondary_land_orders_do_not_grant_passive_shore_acquisition() {
 }
 
 #[test]
+fn low_flights_use_the_surface_weapon_for_orders_and_patrols() {
+    use crate::battle::{AIR_TARGET_HEIGHT, FLAG_ON_BRIDGE, MOBILITY_AMPHIBIOUS, TARGETS_ALL};
+
+    let mut b = Battle::new(
+        24,
+        8,
+        vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 1, 2),
+            u(2, SIDE_ENEMY, KIND_TANK, 13, 2),
+        ],
+        open_map(24, 8),
+    );
+    b.set_campaign(true);
+    b.set_surfaces(vec![true; 24 * 8], vec![]);
+    let mut spec = ground_primary_air_secondary(7, 20);
+    spec.secondary.as_mut().unwrap().targets = TARGETS_ALL;
+    assert!(b.configure(1, spec));
+    b.agents[0].naval.land = 2;
+    b.agents[0].naval.sea = 7;
+    assert!(b.set_mobility(2, MOBILITY_FLY));
+    b.agents[1].motion.jet = 1;
+    b.prepare_targeting_index();
+    for (height, slot, contact) in [
+        (AIR_TARGET_HEIGHT - 1, 0, None),
+        (AIR_TARGET_HEIGHT, 1, Some(2)),
+        (0, 0, None),
+    ] {
+        b.agents[1].motion.air_height = height;
+        assert_eq!(b.attack_slot(1, 2), Some(slot));
+        assert_eq!(
+            b.nearest_living_in_weapon_range_scan(0, SIDE_ENEMY),
+            contact
+        );
+        assert_eq!(
+            b.try_nearest_living_in_weapon_range_spatial(0, SIDE_ENEMY),
+            Some(contact)
+        );
+        assert_eq!(
+            b.script_patrol_target(SIDE_PLAYER, &[1], &[], &mut vec![]),
+            contact
+        );
+    }
+    assert!(b.set_mobility(2, MOBILITY_AMPHIBIOUS));
+    assert_eq!(b.attack_slot(1, 2), Some(0));
+    b.agents[1].motion.flags |= FLAG_ON_BRIDGE;
+    assert_eq!(b.attack_slot(1, 2), Some(1));
+    b.agents[1].motion.flags &= !FLAG_ON_BRIDGE;
+    b.set_surfaces(open_map(24, 8), vec![]);
+    assert_eq!(b.attack_slot(1, 2), Some(1));
+}
+
+#[test]
 fn equal_air_contacts_use_insertion_order_in_both_searches() {
     let mut b = Battle::new(
         12,

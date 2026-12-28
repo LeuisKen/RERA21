@@ -229,7 +229,7 @@ fn only_eligible_foot_units_go_down_and_human_navigation_delays_down() {
     b.fear_on_hit(0, true);
     assert_eq!(b.agents[0].motion.posture.fear, 300);
     assert!(b.panic_animation(1));
-    assert!(!b.unit_panicked(1));
+    assert!(b.unit_panicked(1));
     b.visit_infantry_posture(0);
     assert_eq!(b.infantry_posture(1), None);
     b.abilities.rows[0].fearless = false;
@@ -337,7 +337,11 @@ fn a_waypoint_responder_releases_once_at_the_footfall() {
     use crate::battle::{Order, maneuvers::Maneuver};
     let mut b = sentry();
     b.attack(&[1], 2);
-    b.agents[0].maneuver = Maneuver::WaypointReply { x: 6, y: 1 };
+    b.agents[0].maneuver = Maneuver::WaypointReply {
+        x: 6,
+        y: 1,
+        engage: false,
+    };
     b.agents[0].motion.posture.prone = true;
     b.agents[0].move_cooldown = 1;
     b.resolve_combat();
@@ -348,4 +352,23 @@ fn a_waypoint_responder_releases_once_at_the_footfall() {
     assert_eq!(b.shots().len(), 1);
     b.resolve_combat();
     assert_eq!(b.shots().len(), 1);
+}
+
+#[test]
+fn script_fear_expires_on_infantry_visits_and_refreshes_after_a_hit() {
+    let mut b = scene();
+    b.set_campaign(true);
+    let side = b.units[0].side;
+    b.fear_on_hit(0, true);
+    assert_eq!(b.agents[0].motion.posture.fear, 100);
+    assert!(b.set_script_panic(side, 1, true));
+    assert_eq!(b.agents[0].motion.posture.fear, 300);
+    for _ in 0..299 {
+        b.visit_infantry_posture(0);
+    }
+    assert_eq!(b.agents[0].motion.posture.fear, 1);
+    b.visit_infantry_posture(0);
+    assert_eq!(b.agents[0].motion.posture.fear, 0);
+    b.visit_infantry_posture(0);
+    assert_eq!(b.agents[0].motion.posture.fear, 0);
 }

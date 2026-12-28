@@ -15,19 +15,21 @@ pub(super) struct Posture {
     changed: u32,
 }
 
-const FEAR_LIMIT: u16 = 300;
+pub(super) const FEAR_LIMIT: u16 = 300;
 const HIT_FEAR: u16 = 100;
 const PANIC_THRESHOLD: u16 = 200;
 const PRONE_THRESHOLD: u16 = 50;
 
+impl Posture {
+    pub(super) fn panicked(&self) -> bool {
+        self.fear >= PANIC_THRESHOLD
+    }
+}
+
 impl Battle {
-    /// Scripted running and a fear reaction can both select the panic strip.
-    /// The latter does not change the mission's configured travel speed.
     pub fn panic_animation(&self, id: u32) -> bool {
-        self.index_of(id).is_some_and(|i| {
-            let motion = &self.agents[i].motion;
-            motion.panic || motion.posture.fear >= PANIC_THRESHOLD
-        })
+        self.index_of(id)
+            .is_some_and(|i| self.agents[i].motion.posture.panicked())
     }
 
     pub fn configure_infantry_posture(&mut self, id: u32, crawls: bool, fraidycat: bool) {
@@ -49,7 +51,7 @@ impl Battle {
         }
         let p = self.agents[i].motion.posture;
         let latch = sourced && p.fear < HIT_FEAR;
-        if !(latch && p.fraidycat) && self.abilities.rows.get(i).is_some_and(|r| r.fearless) {
+        if !(latch && p.fraidycat) && self.abilities.rows[i].resists_fear() {
             return;
         }
         let fear = if latch {
@@ -68,10 +70,12 @@ impl Battle {
             }
             (p.fear + add).min(FEAR_LIMIT)
         };
+        self.set_infantry_fear(i, fear);
+    }
+
+    pub(super) fn set_infantry_fear(&mut self, i: usize, fear: u16) {
         let m = &mut self.agents[i].motion;
-        if !m.panic
-            && p.fear < PANIC_THRESHOLD
-            && fear >= PANIC_THRESHOLD
+        if m.posture.panicked() != (fear >= PANIC_THRESHOLD)
             && let Some(walk) = &mut m.walk
         {
             walk.restart_action(self.tick);
@@ -85,7 +89,9 @@ impl Battle {
         if p.fear == 0 && !p.prone {
             return;
         }
-        p.fear = p.fear.saturating_sub(1);
+        if !self.abilities.rows[i].fearless {
+            p.fear = p.fear.saturating_sub(1);
+        }
         let deployed = self.is_braced(i)
             || self.changing_deployment(i)
             || self.is_rad_deployed_unit(self.units[i].id);
@@ -109,8 +115,7 @@ impl Battle {
             scan.discharge_slot = None;
         }
         let m = &mut self.agents[i].motion;
-        if (m.posture.prone != p.prone
-            || (!m.panic && m.posture.fear >= PANIC_THRESHOLD && p.fear < PANIC_THRESHOLD))
+        if (m.posture.prone != p.prone || m.posture.panicked() != p.panicked())
             && let Some(walk) = &mut m.walk
         {
             walk.restart_action(self.tick);

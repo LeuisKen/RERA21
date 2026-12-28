@@ -1,5 +1,5 @@
 use super::super::{
-    KIND_BASE, KIND_INFANTRY, KIND_TANK, SIDE_ALLY, SIDE_ENEMY, SIDE_PLAYER, Special,
+    KIND_BASE, KIND_INFANTRY, KIND_TANK, SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, Special,
     TARGETS_GROUND, Unit, UnitSpec, WeaponSpec, default_hp, maneuvers::Maneuver,
 };
 use super::*;
@@ -164,6 +164,65 @@ fn assigned_attacks_sleep_and_remote_players_do_not_auto_deploy() {
             b.tick();
             assert!(!b.is_deployed(1), "case {case}");
         }
+    }
+}
+
+fn campaign_sentry(side: u8, house: u32) -> Battle {
+    let mut b = Battle::new(8, 4, vec![u(1, side, KIND_INFANTRY, 1, 1)], open_map(8, 4));
+    b.set_campaign(true);
+    b.configure_mission_houses(Some(0), [(0, 1), (1, 0), (0, 2), (2, 0)]);
+    b.set_mission_controlled_houses([1, 3]);
+    b.configure_mission_sight(false, [4]);
+    b.assign_mission_house(1, house);
+    b.set_infantry_guard_ticks(8, 15, 5, 36);
+    b.set_default_auto_deploy_delay(0);
+    ready_brace(&mut b, 1);
+    assert!(b.configure_infantry_deploy(1, foot_profile()));
+    b
+}
+
+#[test]
+fn sentry_follows_house_command_rights_instead_of_alliances_or_passivity() {
+    for (side, house, automatic) in [
+        (SIDE_PLAYER, 0, false),
+        (SIDE_ALLY, 1, false),
+        (SIDE_ALLY, 2, true),
+        (SIDE_ENEMY, 3, false),
+        (SIDE_NEUTRAL, 4, true),
+    ] {
+        let mut b = campaign_sentry(side, house);
+        b.tick();
+        assert_eq!(b.is_deployed(1), automatic, "house {house}");
+        assert_eq!(b.can_pack_for_mission(0), automatic, "house {house}");
+    }
+}
+
+#[test]
+fn deployed_sentry_rechecks_command_after_a_same_side_transfer() {
+    let mut b = campaign_sentry(SIDE_ALLY, 2);
+    for _ in 0..=foot_profile().deploy_frames {
+        b.tick();
+    }
+    assert!(b.is_deployed(1));
+    // Resume an existing route. A fresh move command would pack immediately.
+    b.agents[0].order = Order::Move { x: 5, y: 1 };
+    b.assign_mission_house(1, 1);
+    assert!(!b.can_pack_for_mission(0));
+    assert!(!b.visit_foot_deployment(0));
+    assert!(b.is_deployed(1));
+    b.assign_mission_house(1, 2);
+    assert!(b.can_pack_for_mission(0));
+    assert!(b.visit_foot_deployment(0));
+    assert!(!b.is_deployed(1));
+}
+
+#[test]
+fn skirmish_sentry_respects_remote_human_and_computer_seats() {
+    for computer in [false, true] {
+        let mut b = sentry_battle(20, foot_profile(), computer);
+        b.tick();
+        assert_eq!(b.is_deployed(1), computer);
+        assert_eq!(b.can_pack_for_mission(0), computer);
     }
 }
 
@@ -1273,14 +1332,17 @@ fn regroup_packs_only_the_braced_members_outside_the_rally_radius() {
         ready_brace(&mut b, id);
         assert!(b.script_toggle_stance(SIDE_ENEMY, id));
     }
-    let team = &[1, 2, 3];
+    // The middle sentry joined first and is the assembly point.
+    let team = &[2, 1, 3];
     assert!(!b.script_regroup(SIDE_ENEMY, team, 2 * 256));
     assert!(b.is_deployed(2));
     for id in [1, 3] {
         assert!(!b.is_deployed(id));
         assert_eq!(primary_damage(&b, id), 10);
         let i = b.index_of(id).unwrap();
-        assert!(matches!(b.agents[i].order, Order::Move { x: 7, y: 1 }));
+        // The occupied anchor cell is approached from each side.
+        let x = if id == 1 { 6 } else { 8 };
+        assert_eq!(b.agents[i].order, Order::Move { x, y: 1 });
     }
     assert!(b.script_regroup(SIDE_ENEMY, team, 2 * 256));
     assert!(b.is_deployed(2));
@@ -1302,8 +1364,8 @@ fn regroup_preserves_routes_and_only_stationary_members_brace() {
     for id in 1..=3 {
         ready_brace(&mut b, id);
     }
-    assert!(!b.script_regroup(SIDE_PLAYER, &[1, 2, 3], 2 * 256));
-    assert!(b.script_regroup(SIDE_PLAYER, &[1, 2, 3], 2 * 256));
+    assert!(!b.script_regroup(SIDE_PLAYER, &[2, 1, 3], 2 * 256));
+    assert!(b.script_regroup(SIDE_PLAYER, &[2, 1, 3], 2 * 256));
     for id in 1..=3 {
         assert_eq!(b.script_toggle_stance(SIDE_PLAYER, id), id == 2);
         assert_eq!(b.order_idle(id), id == 2);

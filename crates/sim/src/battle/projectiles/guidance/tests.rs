@@ -447,3 +447,31 @@ fn stalled_round_expires_and_extreme_ranges_do_not_overflow() {
     let _ = fast.advance([i32::MAX, i32::MIN, i32::MAX], Target::Aircraft, flat);
     assert!(length(fast.velocity) > 0);
 }
+
+#[test]
+fn release_keeps_the_air_contact_before_the_target_moves() {
+    let mut shot = flight([0, 0, 100], 270 * 32);
+    shot.air_lock = true;
+    shot.initial_aim = [900, 0, 1100];
+    let moved = [900, 0, 100];
+    assert_eq!(shot.advance(moved, Target::Aircraft, flat), Course::Flying);
+    assert_eq!(shot.initial_aim, [900, 0, 1100]);
+    assert!(shot.position[2] > 100);
+}
+
+#[test]
+fn an_interceptor_without_a_contact_climbs_on_its_existing_heading() {
+    let mut shot = flight([0, 0, 400], 0);
+    shot.air_lock = true;
+    shot.initial_aim = [1500, 0, 600];
+    shot.velocity = [30 * UNIT, -15 * UNIT, 2 * UNIT];
+    shot.age = 2;
+    let start = shot.position;
+    assert_eq!(
+        shot.advance(shot.initial_aim, Target::LostAirContact, flat),
+        Course::Flying
+    );
+    let [x, y, rise] = core::array::from_fn(|i| shot.position[i] - start[i]);
+    assert!(x > 0 && y < 0 && (x + 2 * y).abs() <= 1);
+    assert!((rise as i64 - length([i64::from(x), i64::from(y), 0])).abs() <= 1);
+}

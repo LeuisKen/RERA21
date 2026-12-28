@@ -868,3 +868,41 @@ fn depleted_skirmish_force_regroups_until_full_even_after_crossing_the_threshold
         assert_eq!(c.b.ai_team_attacking(4, id, 2), id == 11);
     }
 }
+
+#[test]
+fn fear_and_scatter_advance_on_successive_team_visits() {
+    let rules = rules();
+    let mut p = rules.ai_plan.as_ref().unwrap().programs.clone();
+    p.actions[0] = [19, 21, 41, 49]
+        .into_iter()
+        .map(|kind| crate::mission::TeamAction { kind, param: 0 })
+        .collect();
+    let (original, mut meta) = arena();
+    let mut units = original.units().to_vec();
+    units.iter_mut().find(|u| u.id == 5).unwrap().kind = rera21_sim::battle::KIND_INFANTRY;
+    let mut b = Battle::new(24, 10, units, vec![false; 240]);
+    assert!(b.set_skirmish_seats([(0, 0, false), (1, 1, false), (4, 1, true)]));
+    let mut engine = TriggerEngine::default();
+    engine.launch(&p, 0, None, false, &mut vec![(5, 0), (6, 0)]);
+    let mut powers = crate::battle::support::Support::default();
+    let share = StrategyShare::default();
+    let mut c = ScriptContext {
+        b: &mut b,
+        rules: &rules,
+        programs: &p,
+        meta: &mut meta,
+        powers: &mut powers,
+        side: 4,
+        enemy: Some(0),
+        share: &share,
+    };
+    engine.run_scripts(&mut c);
+    assert!(c.b.unit_panicked(5));
+    assert!(!c.b.unit_panicked(6));
+    assert!(c.b.order_idle(5));
+    engine.run_scripts(&mut c);
+    assert!(c.b.script_scatter_pending(5));
+    engine.run_scripts(&mut c);
+    assert!(!c.b.unit_panicked(5));
+    assert!(c.b.script_scatter_pending(5));
+}

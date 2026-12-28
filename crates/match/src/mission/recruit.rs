@@ -1494,10 +1494,11 @@ impl Recruiter {
             if take < ranked.len() {
                 ranked.select_nth_unstable(take - 1);
             }
+            // The first slot can anchor a blocked rally. Keep task order
+            // across slots and deterministic distance/id order within one.
+            ranked[..take].sort_unstable();
             out.extend(ranked[..take].iter().map(|&(_, id)| id));
         }
-        // Stable attachment order is independent of the partition algorithm.
-        out.sort_unstable();
     }
 
     fn has_automatic_capacity(
