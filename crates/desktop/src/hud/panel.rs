@@ -203,7 +203,10 @@ impl Graphics {
                 2 => background("pudlgbgy.shp", "dialogy.pal"),
                 _ => background("pudlgbga.shp", "dialog.pal"),
             }
-            .or_else(|| background("pudlgbgn.shp", "dialogn.pal")),
+            .or_else(|| {
+                let (sprite, palette) = menu::dialogs::neutral_popup(lib.profile());
+                background(sprite, palette)
+            }),
             backdrop: None,
             check: ["cue_i.pcx", "cce_i.pcx"].map(|file| menu::load_pcx(lib, file)),
             flags: std::array::from_fn(|i| menu::load_pcx(lib, menu::FLAG_FILES[i])),

@@ -3,7 +3,7 @@ use super::{
     BTN_ROWS, Canvas, Config, LOGIC_H, LOGIC_W, Library, NavPhase, RailNav, SLIDE_FRAMES, Skin,
     campaign_catalog::{Closing, Verdict},
     clear_logic,
-    dialogs::{Rect, contains},
+    dialogs::{Rect, contains, neutral_popup},
     font, load_csf, phase_complete, present_logic,
     results::continue_press,
     skin, slot_frame, to_logic, ui_ticks,
@@ -393,9 +393,10 @@ impl Replay {
     pub(crate) fn new(lib: &Library, cfg: &Config) -> Self {
         let text = load_csf(lib, &cfg.profile);
         let sheet = |shp, pal| skin::load_frames(lib, shp, skin::load_pal(lib, pal).as_ref());
+        let (popup, palette) = neutral_popup(lib.profile());
         Self {
             skin: Skin::new(lib),
-            popup: sheet("pudlgbgn.shp", "dialogn.pal").into_iter().next(),
+            popup: sheet(popup, palette).into_iter().next(),
             button: sheet("mnbttn.shp", "mainbttn.pal"),
             question: caption(
                 &text,

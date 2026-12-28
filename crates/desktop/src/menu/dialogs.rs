@@ -3,6 +3,7 @@ use super::{Canvas, Library, font, load_pcx};
 use crate::audio::Settings;
 use crate::canvas::Image;
 use crate::game::saves::SaveInfo;
+use crate::library::ProfileId;
 use chrono::{DateTime, Local, Utc};
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,16 @@ pub(crate) const INK: [u8; 4] = [255, 255, 0, 255];
 pub(crate) const TRACK: [u8; 4] = [165, 193, 198, 255];
 const FOCUS: [u8; 4] = [245, 0, 0, 255];
 const STEP: i32 = 19;
+
+/// Both profiles use the same neutral dialog sprite. Only the expansion
+/// supplies a dedicated palette for it, alongside the base game's palette.
+pub(crate) fn neutral_popup(profile: ProfileId) -> (&'static str, &'static str) {
+    let palette = match profile {
+        ProfileId::Ra2 => "dialog.pal",
+        ProfileId::Yuri => "dialogn.pal",
+    };
+    ("pudlgbgn.shp", palette)
+}
 
 pub(crate) fn contains((px, py): (i32, i32), (x, y, w, h): Rect) -> bool {
     px >= x && px < x + w && py >= y && py < y + h
