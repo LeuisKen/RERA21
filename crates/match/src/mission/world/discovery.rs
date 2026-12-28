@@ -6,7 +6,8 @@
 //! as well, and its triggers have then missed the event.
 use std::collections::HashSet;
 
-use super::{Battle, Mission, TargetId, WorldEvents};
+use super::{Battle, Mission, RepeatMode, TargetId, WorldEvents, normalize};
+use crate::battle::{MAX_MAP_AXIS, MapMarker};
 
 /// Why the host looks at the objects.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -35,8 +36,24 @@ pub(crate) enum Glimpse {
     Reported,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MarkerState {
+    Hidden,
+    BeforeFeed,
+    Known,
+}
+
+struct Marker {
+    origin: [i32; 2],
+    foundation: [i32; 2],
+    owner: Option<usize>,
+    tag: String,
+    state: MarkerState,
+}
+
 #[derive(Default)]
 pub(super) struct Discovery {
+    markers: Vec<Marker>,
     /// Whether any trigger waits for event 4.
     watched: bool,
     known: HashSet<u32>,
@@ -63,6 +80,94 @@ impl WorldEvents {
 }
 
 impl Mission {
+    /// A map marker retains its object tag but never enters combat or pathfinding.
+    pub(crate) fn register_markers(&mut self, markers: Vec<MapMarker>) {
+        for marker in markers {
+            let tag = normalize(&marker.tag);
+            if tag.is_empty()
+                || !marker
+                    .foundation
+                    .iter()
+                    .all(|axis| (1..=MAX_MAP_AXIS).contains(axis))
+                || !marker
+                    .origin
+                    .iter()
+                    .all(|axis| (0..MAX_MAP_AXIS).contains(axis))
+            {
+                continue;
+            }
+            let owner = self.house_pop_index.get(&normalize(&marker.owner)).copied();
+            let id = self.world.discovery.markers.len();
+            for (idx, bind) in self.world.binds.iter().enumerate() {
+                if let Some(bind) = bind
+                    && bind.repeat == RepeatMode::OnceAll
+                    && bind.tag == tag
+                {
+                    self.world
+                        .once_all
+                        .entry(idx)
+                        .or_default()
+                        .insert(TargetId::Marker(id));
+                }
+            }
+            self.world.discovery.markers.push(Marker {
+                origin: marker.origin,
+                foundation: marker.foundation,
+                owner,
+                tag,
+                state: MarkerState::Hidden,
+            });
+        }
+    }
+
+    /// Static markers use the same opening, reveal and feed rules as buildings.
+    pub(crate) fn discover_markers(
+        &mut self,
+        survey: Survey,
+        visible: impl Fn([i32; 2], [i32; 2]) -> bool,
+    ) {
+        if survey == Survey::Placed || (!self.world.discovery.watched && !self.awaits_house()) {
+            return;
+        }
+        for id in 0..self.world.discovery.markers.len() {
+            let marker = &self.world.discovery.markers[id];
+            match marker.state {
+                MarkerState::Known => continue,
+                MarkerState::BeforeFeed if survey != Survey::Step => continue,
+                MarkerState::BeforeFeed => {}
+                MarkerState::Hidden => {
+                    if !visible(marker.origin, marker.foundation) {
+                        continue;
+                    }
+                    let owner = marker.owner;
+                    self.world.discovery.markers[id].state = MarkerState::Known;
+                    if survey == Survey::Feed || (owner.is_some() && owner == self.basic_player_idx)
+                    {
+                        continue;
+                    }
+                    if let Some(slot) = owner {
+                        self.discover_house(slot);
+                    }
+                    match survey {
+                        Survey::Opening => continue,
+                        Survey::BeforeFeed => {
+                            self.world.discovery.markers[id].state = MarkerState::BeforeFeed;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let marker = &mut self.world.discovery.markers[id];
+            marker.state = MarkerState::Known;
+            self.world
+                .discovered
+                .entry(marker.tag.clone())
+                .or_default()
+                .push(TargetId::Marker(id));
+        }
+    }
+
     /// Survey the objects that the player does not know yet. `glimpse` takes
     /// the roster index and whether the object has just entered its cell.
     /// Returns whether a tag received event 4.

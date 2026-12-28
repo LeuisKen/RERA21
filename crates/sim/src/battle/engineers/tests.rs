@@ -342,6 +342,13 @@ fn sabotage_obeys_house_links_and_the_hut_can_restore_the_entire_span() {
     b.set_campaign(true);
     b.configure_c4(1, Some(3), false);
     b.configure_c4(2, None, true);
+    assert!(b.configure_abilities(
+        2,
+        crate::battle::UnitAbilityBind {
+            damage_immune: true,
+            ..Default::default()
+        }
+    ));
     b.configure_quarters(
         2,
         crate::battle::Quarters {
@@ -411,6 +418,7 @@ fn engineer_walks_to_full_health_hut_and_repairs_only_its_broken_span() {
     assert!(b.configure_quarters(
         2,
         crate::battle::Quarters {
+            repairable: true,
             bridge_repair_hut: true,
             ..Default::default()
         }
@@ -514,6 +522,7 @@ fn closed_gap_cancels_a_second_engineer_without_consuming_it() {
     b.configure_quarters(
         2,
         crate::battle::Quarters {
+            repairable: true,
             bridge_repair_hut: true,
             ..Default::default()
         },
@@ -545,6 +554,176 @@ fn closed_gap_cancels_a_second_engineer_without_consuming_it() {
     );
     b.tick_engineers();
     assert!(b.drain_radar_pulses().is_empty());
+}
+
+#[test]
+fn hostile_hut_uses_span_state_for_service_and_immunity_for_weapon_orders() {
+    use crate::battle::{MemberAction, Quarters, UnitAbilityBind};
+    use crate::map::terrain::Grid;
+    let mut b = Battle::new(
+        9,
+        7,
+        vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 3),
+            u(2, SIDE_ENEMY, KIND_BASE, 2, 3),
+            u(3, SIDE_PLAYER, KIND_INFANTRY, 1, 4),
+            u(4, SIDE_PLAYER, KIND_TANK, 0, 1),
+        ],
+        open_map(9, 7),
+    );
+    b.set_campaign(true);
+    b.configure_mission_houses(Some(10), []);
+    for id in [1, 3, 4] {
+        b.assign_mission_house(id, 10);
+    }
+    b.assign_mission_house(2, 20);
+    mark_engineer(&mut b, 1);
+    mark_engineer(&mut b, 3);
+    mark_capturable(&mut b, 2);
+    assert!(b.configure_abilities(
+        2,
+        UnitAbilityBind {
+            damage_immune: true,
+            ..Default::default()
+        }
+    ));
+    let hut = Quarters {
+        repairable: true,
+        bridge_repair_hut: true,
+        ..Default::default()
+    };
+    assert!(b.configure_quarters(2, hut));
+    let mut grid = Grid::default();
+    grid.resize(9, 7);
+    assert!(b.bind_terrain(grid));
+    b.field_seed_bridges(&[(4, 3, 94, 1), (5, 3, 74, 1), (6, 3, 92, 1)], 1337);
+    assert!(b.engineer_service_site(2));
+    assert_eq!(b.engineer_target(1, 2), None);
+    assert!(!b.repair_building(1, 2));
+    assert!(!b.capture(1, 2));
+    assert_eq!(b.group_pointer(&[4, 1], 2), Some(MemberAction::NoEnter));
+    assert!(b.field_destroy_bridge_at(5, 3));
+    assert!(b.configure_quarters(
+        2,
+        Quarters {
+            repairable: false,
+            ..hut
+        }
+    ));
+    assert_eq!(b.engineer_target(1, 2), None);
+    assert!(b.configure_quarters(2, hut));
+    assert_eq!(b.engineer_target(1, 2), Some(false));
+    assert_eq!(b.group_pointer(&[4], 2), Some(MemberAction::Approach));
+    assert!(!b.can_player_attack(&[4], 2));
+    assert!(!b.can_force_attack(&[4], 2));
+    for queued in [false, true] {
+        assert_eq!(b.order_force_attack(&[4], 2, queued), 0);
+        assert_eq!(b.order_attack(&[4], 2, queued), 0);
+    }
+    assert_eq!(b.group_pointer(&[4, 1, 3], 2), Some(MemberAction::Repair));
+    assert_eq!(b.order_group_target(vec![4, 1, 3], 2), [1, 3, 4]);
+    assert!(matches!(b.agents[3].order, Order::Move { .. }));
+    b.tick_engineers();
+    assert_eq!(b.units[0].hp, 0);
+    assert!(b.units[2].hp > 0);
+    assert_eq!(b.agents[2].engineer_target, None);
+    assert_eq!(
+        (b.units[1].side, b.units[1].hp),
+        (SIDE_ENEMY, default_hp(KIND_BASE))
+    );
+    assert!(!b.field_bridge_repairable(2, 3));
+    assert_eq!(b.drain_radar_pulses().len(), 1);
+    assert!(b.field_destroy_bridge_at(5, 3));
+    assert!(b.repair_building(3, 2));
+    assert_eq!(b.order_stop(&[3]), 1);
+    b.tick_engineers();
+    assert!(b.units[2].hp > 0);
+    assert!(b.field_bridge_repairable(2, 3));
+    assert!(b.repair_building(3, 2));
+    b.tick_engineers();
+    assert_eq!(b.units[2].hp, 0);
+    assert!(!b.field_bridge_repairable(2, 3));
+}
+
+#[test]
+fn bridge_service_finishes_on_landing_and_a_stop_before_landing_spares_the_engineer() {
+    use crate::battle::{LocomotorKind, Quarters, UnitSpec};
+    use crate::map::terrain::Grid;
+    let mut b = Battle::new(
+        9,
+        7,
+        vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 3),
+            u(2, SIDE_ENEMY, KIND_BASE, 2, 3),
+        ],
+        open_map(9, 7),
+    );
+    b.set_campaign(true);
+    mark_engineer(&mut b, 1);
+    assert!(b.configure_quarters(
+        2,
+        Quarters {
+            repairable: true,
+            bridge_repair_hut: true,
+            ..Default::default()
+        }
+    ));
+    assert!(b.reserve_structure(2, 1, 1));
+    // The generic base has a gun. This hut and its engineer are unarmed.
+    let unarmed = UnitSpec {
+        max_hp: default_hp(KIND_INFANTRY),
+        targets: 0,
+        range_256: 0,
+        damage: 0,
+        rof: 0,
+        speed: 4,
+        armor: 0,
+        verses: [1000; 11],
+        secondary: None,
+    };
+    assert!(b.configure(1, unarmed));
+    assert!(b.configure(
+        2,
+        UnitSpec {
+            max_hp: default_hp(KIND_BASE),
+            speed: 0,
+            ..unarmed
+        }
+    ));
+    assert!(b.configure_locomotor(1, LocomotorKind::Foot));
+    assert!(b.configure_motion(1, 100));
+    let mut grid = Grid::default();
+    grid.resize(9, 7);
+    assert!(b.bind_terrain(grid));
+    b.field_seed_bridges(&[(4, 3, 94, 1), (5, 3, 74, 1), (6, 3, 92, 1)], 1337);
+    assert!(b.field_destroy_bridge_at(5, 3));
+    assert!(b.repair_building(1, 2));
+    b.tick();
+    assert!(b.on_shelter_footprint(0, 1));
+    assert_eq!(b.player_interaction_target(1), Some(2));
+    assert!(b.field_bridge_repairable(2, 3));
+    b.stop(&[1]);
+    assert!(!b.on_shelter_footprint(0, 1));
+    assert_eq!(b.player_interaction_target(1), None);
+    assert!(b.field_bridge_repairable(2, 3));
+    assert!(b.repair_building(1, 2));
+    for _ in 0..128 {
+        b.tick();
+        if b.index_of(1).is_none() {
+            break;
+        }
+    }
+    assert!(b.campaign_events().contains(&CampaignEvent::Enter {
+        target: 2,
+        actor: 1
+    }));
+    assert!(
+        b.campaign_events()
+            .contains(&CampaignEvent::Consumed { id: 1 })
+    );
+    assert!(b.index_of(1).is_none());
+    assert!(!b.field_bridge_repairable(2, 3));
+    assert_eq!(b.drain_radar_pulses().len(), 1);
 }
 
 #[test]

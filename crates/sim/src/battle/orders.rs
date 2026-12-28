@@ -246,7 +246,7 @@ impl Battle {
             // Filter before queue cancellation. Other members may still drive into range.
             selected.retain(|&id| {
                 self.index_of(id)
-                    .is_some_and(|ui| self.position_allows_attack(ui, ti))
+                    .is_some_and(|ui| self.attack_order_allowed(ui, ti))
             });
         }
         if !spec.queued
@@ -1176,7 +1176,7 @@ impl Battle {
         let Some(ui) = self.index_of(id) else {
             return false;
         };
-        if !self.position_allows_attack(ui, ti) {
+        if !self.attack_order_allowed(ui, ti) {
             return false;
         }
         if !force {

@@ -1273,6 +1273,7 @@ fn queue_capacity_zero_clamp_and_illegal() {
 
 #[test]
 fn projectile_aa_ag_defaults_and_case() {
+    use rera21_sim::battle::{TARGETS_AIR, TARGETS_ALL, TARGETS_GROUND, TARGETS_SURFACE_OBJECT};
     let ini = sections(&[
         (
             "VehicleTypes",
@@ -1325,46 +1326,17 @@ fn projectile_aa_ag_defaults_and_case() {
         ),
         // AG omitted → default true; AA omitted → default false.
         ("GroundProj", &[]),
-        // Case-insensitive AA=yes, AG=no → air only.
+        // Case-insensitive AA=yes, AG=no permits air but not cells.
         ("FlakProj", &[("AA", "Yes"), ("AG", "NO")]),
         ("FlexProj", &[("aa", "1"), ("ag", "true")]),
         ("DummyProj", &[("AA", "false"), ("AG", "0")]),
     ]);
     let rules = Rules::new(&ini);
-    assert_eq!(
-        rules
-            .get("AGONLY")
-            .unwrap()
-            .primary
-            .as_ref()
-            .unwrap()
-            .targets,
-        1
-    );
-    assert_eq!(
-        rules
-            .get("AAONLY")
-            .unwrap()
-            .primary
-            .as_ref()
-            .unwrap()
-            .targets,
-        2
-    );
-    assert_eq!(
-        rules.get("BOTH").unwrap().primary.as_ref().unwrap().targets,
-        3
-    );
-    assert_eq!(
-        rules
-            .get("NEITHER")
-            .unwrap()
-            .primary
-            .as_ref()
-            .unwrap()
-            .targets,
-        0
-    );
+    let mask = |id| rules.get(id).unwrap().primary.as_ref().unwrap().targets;
+    assert_eq!(mask("AGONLY"), TARGETS_GROUND);
+    assert_eq!(mask("AAONLY"), TARGETS_AIR | TARGETS_SURFACE_OBJECT);
+    assert_eq!(mask("BOTH"), TARGETS_ALL);
+    assert_eq!(mask("NEITHER"), TARGETS_SURFACE_OBJECT);
 }
 
 #[test]

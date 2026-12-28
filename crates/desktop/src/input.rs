@@ -795,12 +795,16 @@ impl Input {
                 return TargetAction::Blocked(crate::cursor::Icon::Blocked);
             }
             if let [id] = ids {
-                if (t.kind != KIND_BASE || session.infantry_stance(*id).is_some_and(|s| s.deployed))
-                    && self.is_hostile(t.side)
-                    && session.group_pointer(ids, t.id)
-                        == Some(rera21_match::battle::MemberAction::NoFire)
-                {
-                    return TargetAction::Group(crate::cursor::Icon::Blocked);
+                if self.is_hostile(t.side) {
+                    use rera21_match::battle::MemberAction;
+                    let action = session.group_pointer(ids, t.id);
+                    if action == Some(MemberAction::Approach)
+                        || action == Some(MemberAction::NoFire)
+                            && (t.kind != KIND_BASE
+                                || session.infantry_stance(*id).is_some_and(|s| s.deployed))
+                    {
+                        return TargetAction::Group(crate::cursor::Icon::Blocked);
+                    }
                 }
                 if t.kind == KIND_BASE && session.is_player_engineer(*id) {
                     return TargetAction::Blocked(if session.engineer_service_site(t.id) {

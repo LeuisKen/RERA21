@@ -180,12 +180,15 @@ pub const ENEMY_AGGRO_TICKS: u32 = 225;
 /// With [`Battle::set_base_ai`], map-wide enemy chase waits at least 15×150 ticks.
 pub const BASE_AI_AGGRO_TICKS: u32 = 15 * 150;
 
-/// Weapon / unit may engage ground and water targets.
+/// Surface units, buildings and fixed cells (including water).
 pub const TARGETS_GROUND: u8 = 1;
-/// Weapon / unit may engage flying targets only.
+/// Airborne targets.
 pub const TARGETS_AIR: u8 = 2;
 /// Weapon / unit may engage any target class.
-pub const TARGETS_ALL: u8 = 3;
+pub const TARGETS_ALL: u8 = TARGETS_GROUND | TARGETS_AIR;
+/// Surface units and buildings without permission to fire at a fixed cell.
+/// A zero mask remains reserved for disabled weapons.
+pub const TARGETS_SURFACE_OBJECT: u8 = 4;
 
 /// One-shot visuals preserve the position at which the event occurred.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -383,7 +386,7 @@ impl Unit {
 /// none, flak, plate, light, medium, heavy, wood, steel, concrete, special_1, special_2.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WeaponSpec {
-    /// 0 forbid, 1 ground(+water), 2 air, 3 all.
+    /// Target mask. See [`TARGETS_GROUND`], [`TARGETS_SURFACE_OBJECT`] and [`TARGETS_AIR`].
     pub targets: u8,
     pub range_256: i32,
     pub damage: i32,
@@ -398,7 +401,7 @@ pub struct WeaponSpec {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UnitSpec {
     pub max_hp: i32,
-    /// 0 forbid, 1 ground(+water), 2 air, 3 all.
+    /// Target mask. See [`TARGETS_GROUND`], [`TARGETS_SURFACE_OBJECT`] and [`TARGETS_AIR`].
     pub targets: u8,
     pub range_256: i32,
     pub damage: i32,
@@ -439,13 +442,14 @@ fn secondary_weapon(spec: &WeaponSpec) -> WeaponRef<'_> {
     }
 }
 
+/// Object targeting is distinct from an order to fire at a fixed cell.
 fn targets_match(targets: u8, air: bool) -> bool {
-    match targets {
-        TARGETS_GROUND => !air,
-        TARGETS_AIR => air,
-        TARGETS_ALL => true,
-        _ => false,
-    }
+    let domain = if air {
+        TARGETS_AIR
+    } else {
+        TARGETS_GROUND | TARGETS_SURFACE_OBJECT
+    };
+    targets & domain != 0
 }
 
 fn weapon_can_hit(weapon: WeaponRef<'_>, air: bool, armor: u8) -> bool {
@@ -4736,9 +4740,28 @@ impl Battle {
             // Fast path: airborne targets ignore land/naval taboos.
             naval::WeaponSlotPref::Any
         } else if self.is_water_target(ti) {
+            let attacker = &self.agents[ai];
+            let target = &self.agents[ti];
+            // The anti-ship slot is a preference between viable warheads.
+            // Armor immunity takes precedence over the target's hull type.
+            if attacker.naval.sea == 4
+                && let Some(spec) = &attacker.spec
+                && let Some(other) = &spec.secondary
+            {
+                let armor = target
+                    .spec
+                    .as_ref()
+                    .map_or(0, |s| usize::from(s.armor.min(10)));
+                if other.targets == 0 || other.verses[armor] == 0 {
+                    return naval::WeaponSlotPref::Primary;
+                }
+                if spec.verses[armor] == 0 {
+                    return naval::WeaponSlotPref::Secondary;
+                }
+            }
             naval::sea_slot(
-                &self.agents[ai].naval,
-                &self.agents[ti].naval,
+                &attacker.naval,
+                &target.naval,
                 self.units[ti].kind == KIND_BASE,
             )
         } else {

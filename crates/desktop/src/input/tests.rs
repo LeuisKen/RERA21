@@ -1866,8 +1866,8 @@ fn session_with_neutral_shelter() -> (BattleSession, BattleResponse) {
     neutral_shelter_with_health(400)
 }
 
-fn neutral_shelter_with_health(hp: i32) -> (BattleSession, BattleResponse) {
-    let body = serde_json::json!({
+fn shelter_body(hp: i32) -> serde_json::Value {
+    serde_json::json!({
         "op": "start",
         "profileId": "ra2",
         "width": 16,
@@ -1934,7 +1934,11 @@ fn neutral_shelter_with_health(hp: i32) -> (BattleSession, BattleResponse) {
             {"id": 4, "side": 0, "kind": 0, "x": 1, "y": 1, "hp": 100},
             {"id": 9, "side": 1, "kind": 2, "x": 12, "y": 7, "hp": 1000}
         ]
-    });
+    })
+}
+
+fn neutral_shelter_with_health(hp: i32) -> (BattleSession, BattleResponse) {
+    let body = shelter_body(hp);
     let mut session = BattleSession::new();
     let started = session.handle(&serde_json::to_vec(&body).unwrap());
     assert!(
@@ -1942,6 +1946,49 @@ fn neutral_shelter_with_health(hp: i32) -> (BattleSession, BattleResponse) {
         "expected state, got {started:?}"
     );
     (session, started)
+}
+
+#[test]
+fn hostile_bridge_hut_separates_service_approach_and_weapons() {
+    use crate::cursor::Icon;
+    let mut body = shelter_body(400);
+    body["units"][2]["side"] = serde_json::json!(1);
+    body["rules"]["CIVH"] = serde_json::json!([
+        ["Strength", "400"],
+        ["BridgeRepairHut", "yes"],
+        ["Immune", "yes"],
+        ["Selectable", "yes"],
+        ["LegalTarget", "yes"]
+    ]);
+    for immune in [true, false] {
+        body["rules"]["CIVH"][2][1] = serde_json::json!(if immune { "yes" } else { "no" });
+        let mut session = BattleSession::new();
+        let state = session.handle(&serde_json::to_vec(&body).unwrap());
+        let BattleResponse::State { units, .. } = &state else {
+            panic!("{state:?}")
+        };
+        let hut = units.iter().find(|u| u.id == 3).unwrap();
+        let mut input = Input {
+            selected: vec![4],
+            ..Default::default()
+        };
+        assert_eq!(
+            input.target_action(hut, &session, None).icon(),
+            Icon::Repair(false)
+        );
+        input.selected = vec![1];
+        let action = input.target_action(hut, &session, None);
+        if immune {
+            assert!(matches!(action, TargetAction::Group(Icon::Blocked)));
+            input.selected.push(4);
+            assert_eq!(
+                input.target_action(hut, &session, None).icon(),
+                Icon::Repair(false)
+            );
+        } else {
+            assert!(matches!(action, TargetAction::Attack));
+        }
+    }
 }
 
 #[test]

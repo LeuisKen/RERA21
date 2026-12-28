@@ -306,6 +306,11 @@ where
         {
             continue;
         }
+        // The site pass keeps the initialization slot and construction
+        // reservation of hidden structures for every house.
+        if crate::scenario::invisible_structure(rules, fields[1].trim()) {
+            continue;
+        }
         repair_disabled[row] = parse_i32(&fields[15]) == 0;
         consider(
             &mut candidates,

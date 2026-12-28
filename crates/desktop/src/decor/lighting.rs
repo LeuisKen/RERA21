@@ -73,24 +73,6 @@ impl LampRecipe {
     }
 }
 
-/// Image name from rules `Image`, else type name; empty/`null` → type name.
-pub fn rules_image_name(rules: &HashMap<String, String>, type_name: &str) -> String {
-    let raw = rules_get(rules, "Image")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"))
-        .unwrap_or(type_name.trim());
-    raw.to_string()
-}
-
-/// Pure light post: rules image is exactly `GALITE` and intensity is non-zero.
-pub fn is_pure_lightpost(rules: &HashMap<String, String>, type_name: &str) -> bool {
-    if rules_image_name(rules, type_name) != "GALITE" {
-        return false;
-    }
-    let intensity = rules_f64(rules, "LightIntensity").unwrap_or(0.0);
-    intensity.is_finite() && intensity != 0.0
-}
-
 /// InvisibleInGame=yes hides the editor / structure model.
 pub fn is_invisible_in_game(rules: &HashMap<String, String>) -> bool {
     flag_yes(rules_get(rules, "InvisibleInGame"))
@@ -194,19 +176,6 @@ fn flag_yes(value: Option<&String>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn pure_lightpost_requires_galite_and_nonzero_intensity() {
-        let mut rules = HashMap::new();
-        rules.insert("Image".into(), "GALITE".into());
-        rules.insert("LightIntensity".into(), "0.02".into());
-        assert!(is_pure_lightpost(&rules, "GALITE"));
-        rules.insert("LightIntensity".into(), "0".into());
-        assert!(!is_pure_lightpost(&rules, "GALITE"));
-        rules.insert("Image".into(), "CABHUT".into());
-        rules.insert("LightIntensity".into(), "0.02".into());
-        assert!(!is_pure_lightpost(&rules, "CABHUT"));
-    }
 
     #[test]
     fn a_light_needs_a_positive_finite_visibility_and_reads_keys_in_any_case() {

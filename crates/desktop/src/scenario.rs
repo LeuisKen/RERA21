@@ -1915,6 +1915,12 @@ fn section_field<'a>(
         .map(|(_, v)| v.as_str())
 }
 
+/// A hidden map building owns only a construction reservation and any light
+/// sources. The house passes must not turn it into a tactical object.
+pub(crate) fn invisible_structure(rules: Option<&Sections>, type_id: &str) -> bool {
+    section_field(rules, type_id, "InvisibleInGame").is_some_and(sites::flag_yes)
+}
+
 fn parse_ore_gem_value(raw: &str, fallback: u32) -> u32 {
     let value = raw.trim();
     if value.is_empty() {
@@ -2244,6 +2250,7 @@ fn skirmish_units_with_sites(
             foundations: &mut req.foundations,
             facings: &mut facings,
             hidden: Some(&mut req.hidden_cells),
+            markers: None,
             placements: Some(&mut order),
             owners: Some(&mut req.owners),
             object_tags: None,

@@ -1,6 +1,7 @@
 //! Engineer capture / repair and spy infiltrate of buildings.
 //! Neutral capture sites require `special.capturable` and no garrison capacity (not shelters).
 //! Repair uses friendly (or neutral shelter) `Quarters::repairable` buildings below max HP.
+//! Bridge huts allow service of broken spans regardless of the owning house.
 //! Engineers of a computer house repair those buildings without the `repairable` test.
 //! Infiltrate uses `Quarters::spyable` buildings of anyone who is not an ally of the
 //! spy's house, map owners included, and spy `Quarters::infiltrate`.
@@ -92,7 +93,7 @@ impl Battle {
     }
 
     /// Order a living player engineer to repair a damaged repairable building.
-    /// Friendly combatant buildings, or neutral shelters with `repairable`, are admitted.
+    /// A bridge hut serves the span independently of the house that owns it.
     /// Consumes the engineer on a later [`Self::tick_engineers`] once adjacent.
     pub fn repair_building(&mut self, id: u32, target: u32) -> bool {
         if self.winner.is_some() {
@@ -247,8 +248,8 @@ impl Battle {
             }
             // An edge is only a staging point. Finish the stride onto the
             // reserved footprint before changing the owner or consuming the actor.
-            // A bridge hut is serviced from its matching road level.
-            if !self.is_bridge_hut(ti) && self.building_uses_ingress(ui) {
+            // Bridge access has already passed the road-level check above.
+            if self.building_uses_ingress(ui) {
                 if !self.on_shelter_footprint(ui, ti) {
                     let (x, y) = self.entry_goal(ti);
                     self.ensure_capture_move(ui, x, y);
@@ -299,8 +300,7 @@ impl Battle {
     fn commit_engineer_approach(&mut self, id: u32, target: u32, ui: usize, ti: usize) -> bool {
         let adjacent = self.adjacent_to_capture_target(ui, ti);
         let approach = if adjacent {
-            (self.agents[ui].motion.scale > 0 && !self.is_bridge_hut(ti))
-                .then(|| self.entry_goal(ti))
+            (self.agents[ui].motion.scale > 0).then(|| self.entry_goal(ti))
         } else {
             self.ensure_occupancy();
             let cell = self.ingress_approach_cell(ui, ti);
@@ -450,19 +450,19 @@ impl Battle {
             let u = self.units[ti];
             u.kind == KIND_BASE
                 && u.hp > 0
-                && (self.agents[ti].common_ally && u.side == SIDE_NEUTRAL
+                && (self.is_bridge_hut(ti)
+                    || self.agents[ti].common_ally && u.side == SIDE_NEUTRAL
                     || self.considers_friendly(
                         SIDE_PLAYER,
                         self.viewer_house(SIDE_PLAYER),
                         u.side,
                         self.controlling_house(ti),
                     )
-                    || (u.side == SIDE_NEUTRAL
-                        && (self.is_shelter_unit(ti) || self.is_bridge_hut(ti))))
+                    || u.side == SIDE_NEUTRAL && self.is_shelter_unit(ti))
         })
     }
 
-    /// A damaged friendly building or a neutral shelter the engineer may service.
+    /// A repairable span, damaged friendly building or neutral shelter.
     fn repair_building_ok(&self, ui: usize, ti: usize) -> bool {
         if ti >= self.units.len() || ui >= self.units.len() {
             return false;
@@ -477,22 +477,20 @@ impl Battle {
         if self.is_controlled(b.id) {
             return false;
         }
-        if self.building_up(ti) {
+        if self.building_up(ti) || !quarters.repairable {
             return false;
         }
-        let side = self.units[ui].side;
         if quarters.bridge_repair_hut {
-            // An intact, immune hut is a control point for its span.
-            return (b.side == SIDE_NEUTRAL || self.allied(side, b.side))
-                && self.field_bridge_repairable(b.x, b.y);
+            // A hut can serve its span even at full HP or under a hostile owner.
+            return self.field_bridge_repairable(b.x, b.y);
         }
-        if !quarters.repairable || b.hp >= self.unit_max_hp(ti) {
+        if b.hp >= self.unit_max_hp(ti) {
             return false;
         }
         if b.side == SIDE_NEUTRAL {
             return self.is_shelter_unit(ti);
         }
-        self.allied(side, b.side)
+        self.allied(self.units[ui].side, b.side)
     }
 
     fn infiltrate_building_ok(&self, ui: usize, ti: usize) -> bool {

@@ -1168,7 +1168,7 @@ pub struct SpinRules {
 }
 
 /// Resolved weapon with warhead verses as integer millipercent (1000 = 100%).
-/// `targets`: 0 none, 1 ground(+water), 2 air, 3 both — from Projectile AA/AG.
+/// `targets` carries the simulation weapon mask. Zero disables the weapon.
 #[derive(Debug, Clone)]
 pub struct Weapon {
     pub radiation: Option<RadHitSpec>,

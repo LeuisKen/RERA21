@@ -1,7 +1,7 @@
 //! A continuous screen-space shroud, separate from world-cell targeting.
 use super::{ExploredPlane, SightSource, VisionState};
 use crate::battle::{Battle, KIND_BASE};
-use crate::mission::Glimpse;
+use crate::mission::{Glimpse, Mission, Survey};
 use rera21_sim::battle::KIND_INFANTRY;
 
 /// World height of one terrain level.
@@ -128,22 +128,41 @@ impl ScreenSight {
         shown(half) || (level.rem_euclid(2) == 1 && shown(half + 1))
     }
 
+    fn ground_shown(&self, battle: &Battle, x: i32, y: i32) -> bool {
+        let level = battle
+            .terrain_grid()
+            .and_then(|grid| grid.get(x, y))
+            .map_or(0, |cell| i32::from(cell.z));
+        self.shows(x, y, level)
+    }
+
+    fn shows_foundation(&self, battle: &Battle, [x, y]: [i32; 2], [w, h]: [i32; 2]) -> bool {
+        (y..y + h).any(|row| (x..x + w).any(|col| self.ground_shown(battle, col, row)))
+    }
+
+    pub(in crate::battle) fn survey(
+        &self,
+        mission: &mut Mission,
+        battle: &Battle,
+        survey: Survey,
+    ) -> bool {
+        mission.discover_markers(survey, |origin, foundation| {
+            self.shows_foundation(battle, origin, foundation)
+        });
+        mission.discover(battle, survey, |i, entered| {
+            self.glimpse(battle, i, entered)
+        })
+    }
+
     /// How the unit at `ui` appears to the player, independent of the camera
     /// and of the logical grid used for weapon targeting. `entered` tells
     /// that it has just reached its cell.
     pub(in crate::battle) fn glimpse(&self, battle: &Battle, ui: usize, entered: bool) -> Glimpse {
         let unit = &battle.units()[ui];
-        let ground = |x: i32, y: i32| {
-            battle
-                .terrain_grid()
-                .and_then(|grid| grid.get(x, y))
-                .map_or(0, |cell| i32::from(cell.z))
-        };
         let visible = |shown: bool, glimpse| if shown { glimpse } else { Glimpse::Hidden };
         if unit.kind == KIND_BASE {
             let (w, h) = battle.structure_size(unit.id).unwrap_or((1, 1));
-            let shown = (unit.y..unit.y + h)
-                .any(|y| (unit.x..unit.x + w).any(|x| self.shows(x, y, ground(x, y))));
+            let shown = self.shows_foundation(battle, [unit.x, unit.y], [w, h]);
             return visible(shown, Glimpse::Reported);
         }
         let flying = battle.air_height(unit.id) > 0;
@@ -159,7 +178,7 @@ impl ScreenSight {
             };
             return visible(shown, glimpse);
         }
-        let shown = self.shows(unit.x, unit.y, ground(unit.x, unit.y));
+        let shown = self.ground_shown(battle, unit.x, unit.y);
         if entered {
             // The map cell itself counts as well, wherever it is drawn.
             let shown = shown || self.plane.is_explored(unit.x, unit.y);

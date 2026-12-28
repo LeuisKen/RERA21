@@ -231,6 +231,7 @@ pub struct UnitAbilityBind {
     pub perma_disguise: bool,
     pub house_side: u8,
     pub type_key: u16,
+    pub damage_immune: bool,
     pub type_immune: bool,
     pub powered_unit: bool,
     pub powers_key: u16,
@@ -303,6 +304,7 @@ pub struct UnitAbility {
     pub purchase: u32,
     /// Packed techno type key (disguise / PowersUnit match); 0 = unset.
     pub type_key: u16,
+    pub damage_immune: bool,
     pub type_immune: bool,
     /// First visit of this building's active animation, including restarts.
     active_since: u32,
@@ -379,6 +381,7 @@ impl Default for UnitAbility {
             detect: DetectProfile::default(),
             purchase: 0,
             type_key: 0,
+            damage_immune: false,
             type_immune: false,
             active_since: 0,
             last_kill_credit: u64::MAX,
@@ -632,6 +635,7 @@ impl Battle {
             row.active_since = self.tick.saturating_add(1);
         }
         row.type_key = bind.type_key;
+        row.damage_immune = bind.damage_immune;
         row.type_immune = bind.type_immune;
         row.overpower
             .bind(bind.overpower && kind == KIND_BASE, true);
@@ -1120,6 +1124,14 @@ impl Battle {
         } else {
             delay
         }
+    }
+
+    /// Intrinsic `Immune` is independent of timed defenses and `TypeImmune`.
+    pub(super) fn damage_immune(&self, ti: usize) -> bool {
+        self.abilities
+            .rows
+            .get(ti)
+            .is_some_and(|row| row.damage_immune)
     }
 
     /// Whether `attacker` may fire at `target` under alliance / berserk / AttackFriendlies.

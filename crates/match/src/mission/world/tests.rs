@@ -916,6 +916,44 @@ fn an_object_reports_once_and_the_opening_is_silent() {
 }
 
 #[test]
+fn tagged_markers_report_discovery_without_tactical_objects() {
+    let mut m = scouting(&[]);
+    let marker = |x, owner: &str| crate::battle::MapMarker {
+        owner: owner.to_owned(),
+        origin: [x, 2],
+        foundation: [1, 1],
+        tag: "Obj".to_owned(),
+    };
+    m.register_markers(vec![
+        marker(1, "Red"),
+        marker(2, "Blue"),
+        marker(3, "Red"),
+        marker(4, "Red"),
+        marker(5, "Red"),
+    ]);
+    let through = |edge| move |[x, _]: [i32; 2], _| x <= edge;
+    m.discover_markers(Survey::Opening, through(1));
+    assert!(!m.awaits_house());
+    m.discover_markers(Survey::Placed, through(5));
+    m.discover_markers(Survey::Step, through(2));
+    assert!(found(&m).is_empty());
+    m.discover_markers(Survey::Reveal, through(3));
+    assert!(found(&m) == [TargetId::Marker(2)]);
+    assert!(m.world.received(conditions::Notice::Discovery, "OBJ"));
+    assert!(m.world.object_tags.is_empty());
+
+    m.world.clear();
+    m.discover_markers(Survey::BeforeFeed, through(4));
+    m.discover_markers(Survey::Feed, through(5));
+    assert!(found(&m).is_empty());
+    m.discover_markers(Survey::Step, through(5));
+    assert!(found(&m) == [TargetId::Marker(3)]);
+    m.world.clear();
+    m.discover_markers(Survey::Step, through(5));
+    assert!(found(&m).is_empty());
+}
+
+#[test]
 fn a_feed_makes_visible_objects_known_without_any_event() {
     let mut m = scouting(&[1, 2, 3]);
     let at = |x| {

@@ -1,4 +1,4 @@
-//! Neutral / Special / Civilian Structures → side-3 kind-2 start units.
+//! Neutral map buildings and hidden sites of any house.
 //!
 //! Map ownership, entry and immunity are independent. A neutral building
 //! can carry an object tag, a weapon and a later change of house. Successful
@@ -7,7 +7,7 @@
 
 use crate::terrain::Terrain;
 use rera21_assets::ini::Ini;
-use rera21_match::battle::UnitDto;
+use rera21_match::battle::{MapMarker, UnitDto};
 use rera21_match::mission::Sections;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -26,16 +26,17 @@ enum SiteClass {
 }
 
 #[derive(Clone, Debug)]
-struct SiteCand {
+struct SiteCand<'a> {
     source_row: usize,
-    owner: String,
-    type_id: String,
+    owner: &'a str,
+    type_id: &'a str,
+    hidden: bool,
     health: i32,
     rx: i32,
     ry: i32,
     facing: u8,
     /// Structures seventh field (tag id); empty when the row is shorter.
-    tag_raw: String,
+    tag_raw: &'a str,
 }
 
 /// Mutable outputs for [`adopt_neutral_sites`] (keeps the public entry under clippy's arg limit).
@@ -47,6 +48,7 @@ pub(super) struct SiteOut<'a> {
     pub facings: &'a mut HashMap<u32, u8>,
     /// Ground under buildings that are never shown.
     pub hidden: Option<&'a mut Vec<[i32; 2]>>,
+    pub markers: Option<&'a mut Vec<MapMarker>>,
     pub placements: Option<&'a mut crate::campaign::PlacementOrder>,
     pub owners: Option<&'a mut BTreeMap<String, String>>,
     pub object_tags: Option<&'a mut BTreeMap<String, String>>,
@@ -76,6 +78,7 @@ pub(super) fn adopt_campaign_sites(
             foundations: &mut req.foundations,
             facings,
             hidden: Some(&mut req.hidden_cells),
+            markers: Some(&mut req.map_markers),
             placements: Some(order),
             owners: Some(&mut req.owners),
             object_tags: Some(&mut req.object_tags),
@@ -125,9 +128,11 @@ pub(super) fn adopt_neutral_sites(
     if let Some(hidden) = out.hidden.as_deref_mut() {
         hidden.clear();
     }
+    if let Some(markers) = out.markers.as_deref_mut() {
+        markers.clear();
+    }
     // Map file order only — do not sort by cell or split classes for id order.
-    let rows = collect_structure_rows(map);
-    for row in &rows {
+    for row in structure_rows(map, rules) {
         if next_id > MAX_SITE_ID {
             break;
         }
@@ -142,12 +147,22 @@ pub(super) fn adopt_neutral_sites(
         if row.health == 0 {
             continue;
         }
-        let (fw, fh) = site_foundation(rules, &row.type_id);
+        let (fw, fh) = site_foundation(rules, row.type_id);
         if !valid_foundation_axes(fw, fh) {
             continue;
         }
-        if is_excluded_light(rules, &row.type_id) {
-            // The post has no entity, but nothing can be built over it.
+        if row.hidden {
+            // The post has no entity, but can still announce discovery.
+            if let Some(markers) = out.markers.as_deref_mut()
+                && let Some(tag) = crate::campaign::resolve_object_tag(row.tag_raw, &known_tags)
+            {
+                markers.push(MapMarker {
+                    origin: [row.rx, row.ry],
+                    foundation: [fw, fh],
+                    owner: row.owner.to_owned(),
+                    tag,
+                });
+            }
             if let Some(hidden) = out.hidden.as_deref_mut() {
                 for dy in 0..fh {
                     hidden.extend((0..fw).map(|dx| [row.rx + dx, row.ry + dy]));
@@ -156,15 +171,15 @@ pub(super) fn adopt_neutral_sites(
             continue;
         }
         // Classify against live rules (map overlay may clear occupy / capturable).
-        if classify_site(rules, &row.type_id).is_none() {
+        if classify_site(rules, row.type_id).is_none() {
             continue;
         }
 
         // Already entityized at this anchor (parallel bind / re-entry): keep the
         // final id, attach tag/owner, never recreate or rewrite side.
         if land.site_size(row.rx, row.ry).is_some() {
-            if let Some(id) = find_existing_site_id(out, row.rx, row.ry, &row.type_id) {
-                bind_site_meta(out, id, row, &known_tags);
+            if let Some(id) = find_existing_site_id(out, row.rx, row.ry, row.type_id) {
+                bind_site_meta(out, id, &row, &known_tags);
             }
             continue;
         }
@@ -205,13 +220,13 @@ pub(super) fn adopt_neutral_sites(
             flash_until: 0,
         });
         let key = id.to_string();
-        out.types.insert(key.clone(), row.type_id.clone());
+        out.types.insert(key.clone(), row.type_id.to_owned());
         out.foundations.insert(key, [fw, fh]);
         out.facings.insert(id, row.facing);
         if let Some(order) = out.placements.as_deref_mut() {
             order.site(row.source_row, Some((id, row.facing)));
         }
-        bind_site_meta(out, id, row, &known_tags);
+        bind_site_meta(out, id, &row, &known_tags);
         claim_footprint(out.occupied, row.rx, row.ry, fw, fh);
         land.mark_site(row.rx, row.ry, fw, fh);
     }
@@ -243,17 +258,22 @@ fn find_existing_site_id(out: &SiteOut<'_>, rx: i32, ry: i32, type_id: &str) -> 
 /// Write resolved tag + real house name onto StartRequest maps for `id`.
 ///
 /// First successful bind wins: later same-anchor rows must not overwrite.
-fn bind_site_meta(out: &mut SiteOut<'_>, id: u32, row: &SiteCand, known_tags: &HashSet<String>) {
+fn bind_site_meta(
+    out: &mut SiteOut<'_>,
+    id: u32,
+    row: &SiteCand<'_>,
+    known_tags: &HashSet<String>,
+) {
     let key = id.to_string();
     if let Some(ref mut owners_map) = out.owners
         && !row.owner.is_empty()
     {
         owners_map
             .entry(key.clone())
-            .or_insert_with(|| row.owner.clone());
+            .or_insert_with(|| row.owner.to_owned());
     }
     if let Some(ref mut tags_map) = out.object_tags
-        && let Some(tag) = crate::campaign::resolve_object_tag(&row.tag_raw, known_tags)
+        && let Some(tag) = crate::campaign::resolve_object_tag(row.tag_raw, known_tags)
     {
         tags_map.entry(key).or_insert(tag);
     }
@@ -281,50 +301,36 @@ pub(super) fn initial_rubble(map: &Ini) -> Vec<(i32, i32, String)> {
         .collect()
 }
 
-fn collect_structure_rows(map: &Ini) -> Vec<SiteCand> {
-    let mut out = Vec::new();
-    let Some(entries) = map.section("Structures") else {
-        return out;
-    };
-    for (row, (_, value)) in entries.iter().enumerate() {
-        let fields: Vec<&str> = value.split(',').map(str::trim).collect();
-        // owner, type, health, x, y — facing optional; tag is the seventh field.
-        if fields.len() < 5 {
-            continue;
-        }
-        let owner = fields[0].trim();
-        if !is_neutral_house(owner) {
-            continue;
-        }
-        let type_id = fields[1].trim();
-        if type_id.is_empty() {
-            continue;
-        }
-        let health = parse_health(fields[2]);
-        let rx = parse_i32(fields[3]);
-        let ry = parse_i32(fields[4]);
-        let facing = if fields.len() > 5 {
-            facing_byte(parse_i32(fields[5]))
-        } else {
-            0
-        };
-        let tag_raw = if fields.len() > 6 {
-            fields[6].to_string()
-        } else {
-            String::new()
-        };
-        out.push(SiteCand {
-            source_row: row,
-            owner: owner.to_string(),
-            type_id: type_id.to_string(),
-            health,
-            rx,
-            ry,
-            facing,
-            tag_raw,
-        });
-    }
-    out
+/// Read only the fields needed for site admission. Hidden sites never
+/// need their own copies of the type, owner or tag.
+fn structure_rows<'a>(map: &'a Ini, rules: &'a Sections) -> impl Iterator<Item = SiteCand<'a>> {
+    map.section("Structures")
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+        .filter_map(move |(source_row, (_, value))| {
+            let mut fields = value.split(',').map(str::trim);
+            let owner = fields.next()?;
+            let type_id = fields.next()?;
+            if owner.is_empty() || type_id.is_empty() {
+                return None;
+            }
+            let hidden = super::invisible_structure(Some(rules), type_id);
+            if !hidden && !is_neutral_house(owner) {
+                return None;
+            }
+            Some(SiteCand {
+                source_row,
+                owner,
+                type_id,
+                hidden,
+                health: parse_health(fields.next()?),
+                rx: parse_i32(fields.next()?),
+                ry: parse_i32(fields.next()?),
+                facing: fields.next().map_or(0, |v| facing_byte(parse_i32(v))),
+                tag_raw: fields.next().unwrap_or_default(),
+            })
+        })
 }
 
 fn classify_site(rules: &Sections, type_id: &str) -> Option<SiteClass> {
@@ -354,16 +360,6 @@ fn shelter_capacity(rules: &Sections, type_id: &str) -> i32 {
     } else {
         0
     }
-}
-
-fn is_excluded_light(rules: &Sections, type_id: &str) -> bool {
-    if flag_yes(super::section_field(Some(rules), type_id, "InvisibleInGame").unwrap_or("")) {
-        return true;
-    }
-    let image = super::section_field(Some(rules), type_id, "Image")
-        .unwrap_or("")
-        .trim();
-    image.eq_ignore_ascii_case("GALITE")
 }
 
 /// Merged rules/art `Foundation` (map overlay already applied by the loader).
@@ -457,15 +453,18 @@ pub(super) fn claim_existing_units(
 }
 
 fn is_neutral_house(owner: &str) -> bool {
-    matches!(
-        owner.trim().to_ascii_lowercase().as_str(),
-        "neutral" | "special" | "civilian"
-    )
+    let owner = owner.trim();
+    owner.eq_ignore_ascii_case("neutral")
+        || owner.eq_ignore_ascii_case("special")
+        || owner.eq_ignore_ascii_case("civilian")
 }
 
 pub(super) fn flag_yes(raw: &str) -> bool {
-    let v = raw.trim().to_ascii_lowercase();
-    v == "yes" || v == "1" || v == "true" || v == "on"
+    let v = raw.trim();
+    v == "1"
+        || v.eq_ignore_ascii_case("yes")
+        || v.eq_ignore_ascii_case("true")
+        || v.eq_ignore_ascii_case("on")
 }
 
 fn parse_i32(raw: &str) -> i32 {

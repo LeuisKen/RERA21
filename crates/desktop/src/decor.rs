@@ -24,8 +24,7 @@ use crate::scene::View;
 use crate::terrain::Terrain;
 use alpha::{AlphaRecipe, AlphaSprite, Alphas, alpha_image_name, draw_alpha_items};
 use lighting::{
-    Lamp, LampRecipe, LightHints, ObjectKind, is_invisible_in_game, is_pure_lightpost,
-    resolve_object_mode,
+    Lamp, LampRecipe, LightHints, ObjectKind, is_invisible_in_game, resolve_object_mode,
 };
 use rera21_assets::ini::Ini;
 use rera21_assets::pal::Palette;
@@ -763,8 +762,9 @@ impl Decor {
                 let foundation = parse_foundation(&art.foundation);
                 let frx = f64::from(rx) + f64::from(foundation.0 - 1) * 0.5;
                 let fry = f64::from(ry) + f64::from(foundation.1 - 1) * 0.5;
-                let independent = is_invisible_in_game(&rules_fields)
-                    || is_pure_lightpost(&rules_fields, type_name);
+                // Visible buildings can share their artwork with hidden
+                // emitters. Only the latter are independent of a live unit.
+                let independent = is_invisible_in_game(&rules_fields);
                 let entityized = land.site_size(rx, ry).is_some();
                 let live_owner = !is_neutral_owner(owner);
                 let recipe_key = type_name.to_ascii_lowercase();
@@ -803,8 +803,7 @@ impl Decor {
                     }
                 }
 
-                let hide_model = independent;
-                if hide_model {
+                if independent {
                     continue;
                 }
                 // Live side-3 entity already owns this anchor — skip static SHP ghost.
