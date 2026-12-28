@@ -182,7 +182,7 @@ impl Battle {
     }
 
     /// Apply positive HP damage to living `id`. Returns applied amount.
-    /// `ignore_defenses` deals raw damage (no verses).
+    /// `ignore_defenses` deals raw damage even to an immune type.
     /// `firer_id == 0` is source-free (seat from `firer_side` only — often 0);
     /// a living player-0 unit uses `firer_id != 0` with `firer_side == 0`.
     /// Iron Curtain / Force Shield / chrono warp (`status_invulnerable`) block all hits.
@@ -204,20 +204,11 @@ impl Battle {
         let Some(ui) = self.index_of(id) else {
             return 0;
         };
-        if self.units[ui].hp <= 0 {
-            return 0;
-        }
-        let applied = if ignore_defenses {
-            amount
-        } else {
-            // No armor/verses table here — caller already scaled; treat as final.
-            amount
-        };
-        if applied <= 0 {
+        if self.units[ui].hp <= 0 || (!ignore_defenses && self.damage_immune(ui)) {
             return 0;
         }
         let before = self.units[ui].hp;
-        let after = before.saturating_sub(applied).max(0);
+        let after = before.saturating_sub(amount).max(0);
         let dealt = before.saturating_sub(after);
         if dealt == 0 {
             return 0;

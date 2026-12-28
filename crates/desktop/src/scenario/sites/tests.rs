@@ -41,9 +41,9 @@ fn merged_foundation_used_for_ordinary_sites() {
 }
 
 #[test]
-fn lights_and_invisible_posts_excluded() {
+fn only_the_visibility_flag_hides_a_post() {
     let galite = rules_with(&[("GALITE", &[("Image", "GALITE"), ("Capturable", "yes")])]);
-    assert!(is_excluded_light(&galite, "GALITE"));
+    assert!(!super::super::invisible_structure(Some(&galite), "GALITE"));
 
     let lamp = rules_with(&[(
         "MAPLIT",
@@ -53,7 +53,7 @@ fn lights_and_invisible_posts_excluded() {
             ("Capturable", "yes"),
         ],
     )]);
-    assert!(is_excluded_light(&lamp, "MAPLIT"));
+    assert!(super::super::invisible_structure(Some(&lamp), "MAPLIT"));
 
     let hut = rules_with(&[(
         "CABHUT",
@@ -63,7 +63,7 @@ fn lights_and_invisible_posts_excluded() {
             ("MaxNumberOccupants", "2"),
         ],
     )]);
-    assert!(!is_excluded_light(&hut, "CABHUT"));
+    assert!(!super::super::invisible_structure(Some(&hut), "CABHUT"));
 }
 
 #[test]
@@ -171,7 +171,8 @@ fn structure_rows_keep_map_file_order() {
 2=Civilian,CAOUTP,256,5,5,0\n",
     )
     .expect("ini");
-    let rows = collect_structure_rows(&map);
+    let rules = Sections::new();
+    let rows: Vec<_> = structure_rows(&map, &rules).collect();
     assert_eq!(rows.len(), 3);
     assert_eq!(rows[0].type_id, "CAOILD");
     assert_eq!(rows[0].rx, 9);
@@ -192,7 +193,8 @@ fn invalid_structure_rows_and_non_neutral_skipped() {
 4=Civilian,CAOUTP,0,4,4,0\n",
     )
     .expect("ini");
-    let rows = collect_structure_rows(&map);
+    let rules = Sections::new();
+    let rows: Vec<_> = structure_rows(&map, &rules).collect();
     // Americans skipped; short row skipped; zero-health structure stays in the map.
     assert!(rows.iter().any(|r| r.type_id == "CAOILD" && r.rx == 1));
     assert!(
@@ -406,6 +408,7 @@ fn empty_out<'a>(
         foundations,
         facings,
         hidden: None,
+        markers: None,
         placements: None,
         owners: Some(owners),
         object_tags: Some(object_tags),
@@ -471,6 +474,91 @@ Player=Local
     assert_eq!(req.map_health.get(&5), Some(&128));
     assert_eq!(req.owners["4"], "Special");
     assert_eq!(req.owners["5"], "Neutral");
+}
+
+#[test]
+fn map_visibility_overrides_apply_before_ownership_and_collision() {
+    let map = Ini::parse(
+        br#"
+[Basic]
+Player=Local
+[Local]
+Allies=Ally
+[Tags]
+Probe=0,Scout,Entered
+[Marker]
+invisibleingame=Yes
+[Lamp]
+InvisibleInGame=no
+[Units]
+0=Local,TANK,256,31,33,0,Guard,None,0,-1,0,1,0
+[Structures]
+9=Local,Marker,256,31,33,0,None,1,0,1,0,0,None,None,None,0,0
+6=Ally,Marker,256,32,33,0,None,1,0,1,0,0,None,None,None,0,0
+3=Map House,Marker,256,33,33,0,Probe,1,0,1,0,0,None,None,None,0,0
+0=Neutral,Marker,256,34,33,0,None,1,0,1,0,0,None,None,None,0,0
+8=Neutral,Lamp,256,35,33,0,None,1,0,1,0,0,None,None,None,0,0
+7=Map House,Lamp,256,36,33,0,None,1,0,1,0,0,None,None,None,0,0
+2=Local,Depot,256,37,33,0,None,1,0,1,0,0,None,None,None,0,0
+"#,
+    )
+    .unwrap();
+    let mut rules = rules_with(&[
+        (
+            "Marker",
+            &[
+                ("Strength", "100"),
+                ("Image", "GALITE"),
+                ("Capturable", "yes"),
+            ],
+        ),
+        (
+            "Lamp",
+            &[
+                ("Strength", "100"),
+                ("Image", "GALITE"),
+                ("InvisibleInGame", "yes"),
+            ],
+        ),
+        ("Depot", &[("Strength", "100")]),
+    ]);
+    rules.insert("VehicleTypes".into(), vec![("0".into(), "TANK".into())]);
+    let mut req = rera21_match::battle::StartRequest {
+        width: HARNESS_W,
+        height: HARNESS_H,
+        rules: Some(super::super::apply_map_rules_overlay(
+            rules,
+            &super::super::ini_to_sections(&map),
+        )),
+        ..Default::default()
+    };
+    let mut land = harness_land();
+    let (mut facings, mut order) = crate::campaign::populate(&mut req, &map, &land).unwrap();
+    adopt_campaign_sites(&mut req, &mut land, &map, &mut facings, &mut order);
+    order.finish(&mut req);
+
+    // The tank keeps its authored cell, even on a marker of its own house.
+    assert_eq!(req.units.len(), 4);
+    let at = |x| {
+        let u = req.units.iter().find(|u| u.x == x && u.y == 33).unwrap();
+        (req.types[&u.id.to_string()].as_str(), u.side)
+    };
+    assert_eq!(at(31), ("TANK", 0));
+    assert_eq!(at(35), ("Lamp", SIDE_NEUTRAL));
+    assert_eq!(at(36), ("Lamp", 1));
+    assert_eq!(at(37), ("Depot", 0));
+    assert_eq!(req.hidden_cells, [[31, 33], [32, 33], [33, 33], [34, 33]]);
+    assert_eq!(req.unplaced_reports, [1, 2, 3, 4]);
+    assert_eq!(req.map_markers.len(), 1);
+    let marker = &req.map_markers[0];
+    assert_eq!(marker.origin, [33, 33]);
+    assert_eq!(marker.owner, "Map House");
+    assert_eq!(marker.tag, "Probe");
+    assert!(req.object_tags.is_empty());
+    for x in 31..=34 {
+        assert_eq!(land.site_size(x, 33), None);
+    }
+    assert_eq!(land.site_size(35, 33), Some((1, 1)));
 }
 
 #[test]
@@ -954,7 +1042,8 @@ fn structure_rows_capture_seventh_field_tag() {
         b"[Structures]\n0=Neutral,CAOILD,256,1,1,0,MyTag,extra\n1=Special,CABIN,128,2,2\n",
     )
     .expect("ini");
-    let rows = collect_structure_rows(&map);
+    let rules = Sections::new();
+    let rows: Vec<_> = structure_rows(&map, &rules).collect();
     assert_eq!(rows[0].tag_raw, "MyTag");
     assert!(rows[1].tag_raw.is_empty());
 }

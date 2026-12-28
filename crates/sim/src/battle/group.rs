@@ -177,12 +177,13 @@ impl Battle {
             // inspects the object.
             return None;
         }
-        if neutral && (self.is_bridge_hut(ti) || self.declared_ally(ui, ti)) {
-            // A friendly or indestructible object blocks the shot but can
-            // still be approached.
+        if neutral && self.declared_ally(ui, ti) {
             return self.unit_mobile(ui).then_some(Approach);
         }
         if self.hostile_contact(ui, ti) || neutral {
+            if self.damage_immune(ti) && !self.c4_pair(ui, ti) {
+                return (self.armed(ui) && self.unit_mobile(ui)).then_some(Approach);
+            }
             if self.accepts_player_attack(ui, ti) {
                 return Some(if self.sabotage_weapon(ui, ti) {
                     Sabotage
@@ -243,6 +244,16 @@ impl Battle {
         let open = self.shelter_open(ti);
         let owner = self.pointer_member(ids, target)?;
         let primary = self.member_action(owner, ti, open);
+        // A gunner can only approach an immune hut. Show a repair order
+        // when another selected member can actually restore the bridge.
+        if primary == Some(MemberAction::Approach)
+            && ids.len() > 1
+            && self.is_bridge_hut(ti)
+            && let Some(id) = ids.iter().copied().find(|&id| self.is_player_engineer(id))
+            && let Some(action) = self.member_action(id, ti, open)
+        {
+            return Some(action);
+        }
         // A mobile unit without a suitable weapon still approaches its
         // target. A denied cursor must not discard the current selection.
         if primary == Some(MemberAction::NoFire)

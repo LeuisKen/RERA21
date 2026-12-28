@@ -177,7 +177,7 @@ impl Battle {
     fn scenario_wound(&mut self, id: u32, amount: i32, infantry_death: u8) {
         let Some(ui) = self.index_of(id) else { return };
         let before = self.units[ui].hp;
-        if before <= 0 {
+        if before <= 0 || self.damage_immune(ui) {
             return;
         }
         let after = before.saturating_sub(amount);

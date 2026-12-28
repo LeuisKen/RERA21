@@ -1575,6 +1575,23 @@ fn galite_and_invisible_lights_have_no_model_pixels() {
 }
 
 #[test]
+fn map_can_make_a_light_visible_without_changing_its_image() {
+    let (root, lib) = fixture_lib_with_lights();
+    let mut land = bare_land("TEMPERATE", vec![]);
+    land.mark_site(3, 3, 1, 1);
+    let map =
+        Ini::parse(b"[GALITE]\ninvisibleingame=no\n[Structures]\n0=Neutral,GALITE,256,3,3,0\n")
+            .unwrap();
+    let mut decor = Decor::load(&lib, "ra2", &land, &map);
+    assert!(decor.lamps.is_empty());
+    let alive = state_with_units(vec![base_unit(1, 3, 3, 600, "GALITE")]);
+    assert!(cell_light(&mut decor, &land, &alive, (3, 3)).is_some());
+    let destroyed = state_depleted(vec![]);
+    assert_eq!(cell_light(&mut decor, &land, &destroyed, (3, 3)), None);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn site_size_skips_static_model_keeps_other_decor_and_lamps() {
     let (root, lib) = fixture_lib_with_lights();
     let mut land = bare_land("TEMPERATE", vec![]);

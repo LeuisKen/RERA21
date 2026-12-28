@@ -25,6 +25,7 @@ use conditions::{BridgeState, DeliveredEntries, is_immediate_entry_set, push_uni
 enum TargetId {
     Cell(i32),
     Unit(u32),
+    Marker(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -847,7 +848,7 @@ impl WorldEvents {
             Notice::Discovery => self
                 .discovered
                 .get(tag)
-                .is_some_and(|found| found.iter().any(|t| matches!(t, TargetId::Unit(_)))),
+                .is_some_and(|found| found.iter().any(|t| !matches!(t, TargetId::Cell(_)))),
             Notice::Attack => self.attacks.contains_key(tag),
             Notice::Loss => self.losses.reached(tag),
             Notice::Crossing => self.line_match_h(tag, None) || self.line_match_v(tag, None),

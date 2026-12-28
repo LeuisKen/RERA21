@@ -4,7 +4,10 @@
 
 use std::collections::BTreeMap;
 
-use rera21_sim::battle::{Ballistics, ImpactTiming, InstantAim, Shot, ShotContact, WeaponSpec};
+use rera21_sim::battle::{
+    Ballistics, ImpactTiming, InstantAim, Shot, ShotContact, TARGETS_AIR, TARGETS_GROUND,
+    TARGETS_SURFACE_OBJECT, WeaponSpec,
+};
 
 use super::{
     MAX_NAME, SectionIndex, Weapon, clamp_name, eq_key, missiles, normalize_key, parse_bool,
@@ -1379,7 +1382,8 @@ pub(crate) fn parse_ballistics(
 /// Classic `[AudioVisual] ChronoBeamColor` default when the key is missing / unparsable.
 const DEFAULT_CHRONO_BEAM: [u8; 3] = [128, 200, 255];
 
-/// Projectile AA defaults false, AG defaults true → targets 0/1/2/3.
+/// AA permits airborne targets. AG permits aiming at terrain or a cell.
+/// Surface objects use the attacker's land and naval targeting rules.
 pub(super) fn projectile_targets(lookup: &SectionIndex<'_>, weapon: &str) -> u8 {
     let proj = lookup.value(weapon, "Projectile").unwrap_or("").trim();
     let (aa, ag) = if proj.is_empty() || eq_key(proj, "none") {
@@ -1389,12 +1393,12 @@ pub(super) fn projectile_targets(lookup: &SectionIndex<'_>, weapon: &str) -> u8 
         let ag = parse_bool(lookup.value(proj, "AG").unwrap_or(""), true);
         (aa, ag)
     };
-    match (ag, aa) {
-        (true, true) => 3,
-        (true, false) => 1,
-        (false, true) => 2,
-        (false, false) => 0,
-    }
+    let surface = if ag {
+        TARGETS_GROUND
+    } else {
+        TARGETS_SURFACE_OBJECT
+    };
+    surface | if aa { TARGETS_AIR } else { 0 }
 }
 
 /// True when the weapon's Projectile has a nonzero ROT (style is not consulted).

@@ -1,14 +1,18 @@
 //! Explicit fire at a fixed cell. A cell is never converted to an object ID:
 //! fog, a departing victim and a later arrival cannot grant a tracking lock.
 use super::{
-    Battle, KIND_BASE, MOBILITY_FLY, Order, TARGETS_ALL, WeaponRef, kind_stats, naval, select_slot,
-    targets_match,
+    Battle, KIND_BASE, MOBILITY_FLY, Order, TARGETS_ALL, TARGETS_GROUND, WeaponRef, kind_stats,
+    naval, select_slot,
 };
 
 impl Battle {
     /// A deployed gun or parked vehicle cannot close the distance after
     /// the click. Test its live weapon without requiring reload or facing.
-    pub(super) fn position_allows_attack(&self, ui: usize, ti: usize) -> bool {
+    pub(super) fn attack_order_allowed(&self, ui: usize, ti: usize) -> bool {
+        // C4 at a bridge hut acts on the span, even when the hut is immune.
+        if self.damage_immune(ti) && !self.c4_pair(ui, ti) {
+            return false;
+        }
         if self.infantry_holds_ground_at(ui) {
             if !self.is_braced(ui) {
                 // Self-targeted deployments have no direct-fire slot.
@@ -24,7 +28,7 @@ impl Battle {
     pub(super) fn accepts_player_attack(&self, ui: usize, ti: usize) -> bool {
         !self.parachuting_at(ui)
             && (self.can_engage_target(ui, ti) || self.c4_pair(ui, ti))
-            && self.position_allows_attack(ui, ti)
+            && self.attack_order_allowed(ui, ti)
     }
 
     pub fn can_force_attack(&self, ids: &[u32], target: u32) -> bool {
@@ -39,10 +43,7 @@ impl Battle {
                         self.player_controls_at(ui)
                             && !self.is_berserk(id)
                             && self.can_engage_target(ui, ti)
-                            // No weapon harms a bridge hut. A charge there
-                            // brings down its span.
-                            && (!self.is_bridge_hut(ti) || self.c4_pair(ui, ti))
-                            && self.position_allows_attack(ui, ti)
+                            && self.attack_order_allowed(ui, ti)
                             && self.tracked_target_visible(ui, ti)
                             && self.hit_damage(ui, ti) > 0
                             && self.agents[ui].special.capacity == 0
@@ -75,7 +76,7 @@ impl Battle {
                 naval::land_slot(a.naval.land)
             };
             select_slot(spec, pref, a.naval.promoted, |w| {
-                w.damage > 0 && w.range_256 > 0 && targets_match(w.targets, false)
+                w.damage > 0 && w.range_256 > 0 && w.targets & TARGETS_GROUND != 0
             })?
         } else {
             let stats = kind_stats(u.kind);

@@ -246,6 +246,36 @@ fn shared_scenery_health_gates_damage_and_reopens_every_cell() {
 }
 
 #[test]
+fn intrinsic_immunity_blocks_cell_damage_but_keeps_ground_fire_and_forced_removal() {
+    let mut b = scene();
+    b.set_campaign(true);
+    assert!(b.configure_abilities(
+        2,
+        crate::battle::UnitAbilityBind {
+            damage_immune: true,
+            ..Default::default()
+        }
+    ));
+    let gun = Ballistics {
+        spread_256: 256,
+        affects_allies: true,
+        ..Default::default()
+    };
+    assert!(b.configure_ballistics(1, gun, Ballistics::default()));
+    assert!(!b.can_force_attack(&[1], 2));
+    let spec = OrderSpec::immediate(OrderKind::ForceAttack, OrderFocus::Cell { x: 4, y: 2 });
+    assert_eq!(b.issue_player_orders(&[1], spec), 1);
+    b.tick();
+    assert!(b.shots().iter().any(|s| s.from == 1 && s.to == 0));
+    b.scenario_damage(4, 2, 10);
+    assert_eq!(b.power_damage(2, 10, 1, SIDE_PLAYER, false), 0);
+    assert_eq!(b.units[1].hp, 240);
+    assert_eq!(b.power_damage(2, 10, 1, SIDE_PLAYER, true), 10);
+    b.scenario_destroy(&[2]);
+    assert_eq!(b.index_of(2), None);
+}
+
+#[test]
 fn cell_splash_is_resolved_at_impact_not_by_a_lock_on_the_occupant() {
     let mut b = scene();
     let gun = Ballistics {

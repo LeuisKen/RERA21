@@ -3202,7 +3202,7 @@ impl Battle {
 
     fn splash_eligible(&self, flight: &Flight, vi: usize, psychedelic: bool) -> bool {
         let victim = self.units[vi];
-        if victim.id == flight.from_id {
+        if victim.id == flight.from_id || self.damage_immune(vi) {
             return false;
         }
         // Fire-time firer_side + Battle::allied: no FF unless affects_allies

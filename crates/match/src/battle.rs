@@ -534,6 +534,15 @@ impl SkirmishAssists {
     }
 }
 
+/// An authored tag may be discovered by sight even without a tactical object.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct MapMarker {
+    pub origin: [i32; 2],
+    pub foundation: [i32; 2],
+    pub owner: String,
+    pub tag: String,
+}
+
 /// Groups `start` inputs so the handler stays within clippy's argument limit.
 /// Boxed inside [`Request::Start`] for `large_enum_variant`; JSON stays flat.
 #[derive(Debug, Deserialize, Serialize)]
@@ -652,6 +661,8 @@ pub struct StartRequest {
     /// Cells under map buildings that are never shown, such as light posts.
     #[serde(default, rename = "hiddenCells", skip_serializing_if = "Vec::is_empty")]
     pub hidden_cells: Vec<[i32; 2]>,
+    #[serde(default, rename = "mapMarkers", skip_serializing_if = "Vec::is_empty")]
+    pub map_markers: Vec<MapMarker>,
     /// Skirmish AI. Default false; only skirmish + rules + true starts it.
     #[serde(default, rename = "skirmishAi")]
     pub skirmish_ai: bool,
@@ -729,6 +740,7 @@ impl Default for StartRequest {
             placement_order: Vec::new(),
             unplaced_reports: Vec::new(),
             hidden_cells: Vec::new(),
+            map_markers: Vec::new(),
             skirmish_ai: false,
             skirmish_assists: SkirmishAssists::default(),
             difficulty: default_start_difficulty(),
@@ -3706,6 +3718,7 @@ impl BattleSession {
         if let Some(mission) = mission.as_mut() {
             let object_tags = registerable_object_tags(&req.object_tags);
             mission.configure_world(req.rules.as_ref(), &object_tags);
+            mission.register_markers(req.map_markers);
             for (id, timing) in &req.infantry_deploy_timing {
                 let key = session_bindings.abilities.type_key_of(id);
                 prepared.set_infantry_end_frames(key, timing.death);
@@ -3921,9 +3934,7 @@ impl BattleSession {
         if let (Some(screen), Some(mission), Some(battle)) =
             (&self.screen_sight, &mut self.mission, &self.battle)
         {
-            mission.discover(battle, Survey::Opening, |i, entered| {
-                screen.glimpse(battle, i, entered)
-            });
+            screen.survey(mission, battle, Survey::Opening);
             let sight = mission.drain_sight();
             self.apply_mission_sight(sight);
         }
@@ -5094,9 +5105,7 @@ impl BattleSession {
                 focus_buf.as_ref()
             };
             if let Some(screen) = &self.screen_sight {
-                mission.discover(battle, Survey::Step, |i, entered| {
-                    screen.glimpse(battle, i, entered)
-                });
+                screen.survey(mission, battle, Survey::Step);
             }
             mission.observe_selection(focus);
             mission.observe_types(
@@ -5175,11 +5184,7 @@ impl BattleSession {
             };
             let reveals = !matches!(effect, SightEffect::Hide { .. } | SightEffect::Reset);
             apply_sight_effects(vision, Some(screen), battle, [effect]);
-            if reveals
-                && mission.discover(battle, Survey::Reveal, |i, entered| {
-                    screen.glimpse(battle, i, entered)
-                })
-            {
+            if reveals && screen.survey(mission, battle, Survey::Reveal) {
                 let (mut pass, mission) = self.mission_pass();
                 if pass.discover(mission, &mut changes) {
                     fired = true;
@@ -6597,9 +6602,7 @@ impl BattleSession {
         if let (Some(screen), Some(battle), Some(mission)) =
             (&self.screen_sight, &self.battle, &mut self.mission)
         {
-            mission.discover(battle, survey, |i, entered| {
-                screen.glimpse(battle, i, entered)
-            });
+            screen.survey(mission, battle, survey);
         }
     }
 

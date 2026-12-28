@@ -181,8 +181,17 @@ fn a_bridge_hut_refuses_guns_and_an_idle_engineer_differently() {
     assert!(b.configure_quarters(
         5,
         Quarters {
+            repairable: true,
             bridge_repair_hut: true,
             ..Quarters::default()
+        }
+    ));
+    assert_eq!(b.group_pointer(&[1], 5), Some(MemberAction::Fire));
+    assert!(b.configure_abilities(
+        5,
+        crate::battle::UnitAbilityBind {
+            damage_immune: true,
+            ..Default::default()
         }
     ));
     assert_eq!(b.group_pointer(&[1], 5), Some(MemberAction::Approach));
@@ -197,6 +206,7 @@ fn a_bridge_hut_refuses_guns_and_an_idle_engineer_differently() {
     assert_eq!(b.group_pointer(&[1, 2], 5), Some(MemberAction::NoEnter));
     // An ordinary civilian structure offers an engineer no service.
     assert!(b.configure_quarters(5, Quarters::default()));
+    assert!(b.configure_abilities(5, Default::default()));
     assert!(!b.engineer_service_site(5));
     assert_eq!(b.group_pointer(&[2], 5), Some(MemberAction::Approach));
     assert_eq!(b.group_pointer(&[2], 3), Some(MemberAction::NoFire));

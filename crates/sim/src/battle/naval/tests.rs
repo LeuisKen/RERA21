@@ -232,6 +232,7 @@ fn all_land_and_naval_routes_pick_expected_slots() {
         4,
         NavalProfile {
             naval: true,
+            floats: true,
             underwater: true,
             ..NavalProfile::default()
         },
@@ -240,6 +241,7 @@ fn all_land_and_naval_routes_pick_expected_slots() {
         5,
         NavalProfile {
             naval: true,
+            floats: true,
             organic: true,
             ..NavalProfile::default()
         },
@@ -349,7 +351,7 @@ fn all_land_and_naval_routes_pick_expected_slots() {
     assert_eq!(slot_damage(&b, ai, org), Some((1, 55)));
     assert_eq!(slot_damage(&b, ai, ship), Some((0, 10)));
 
-    // Sea 4: float building → secondary; ship → primary.
+    // Sea 4: hulls and yards use the secondary, hover craft and swimmers the primary.
     assert!(b.configure_naval(
         1,
         NavalProfile {
@@ -359,7 +361,23 @@ fn all_land_and_naval_routes_pick_expected_slots() {
         }
     ));
     assert_eq!(slot_damage(&b, ai, float_b), Some((1, 55)));
+    assert_eq!(slot_damage(&b, ai, sub), Some((1, 55)));
     assert_eq!(slot_damage(&b, ai, ship), Some((0, 10)));
+    assert_eq!(slot_damage(&b, ai, org), Some((0, 10)));
+    assert_eq!(slot_damage(&b, ai, amph), Some((0, 10)));
+    // Armor can veto either choice, or both. Cells have no armor.
+    let mut restricted = dual();
+    restricted.verses[0] = 0;
+    assert!(b.configure(1, restricted));
+    assert_eq!(slot_damage(&b, ai, ship), Some((1, 55)));
+    assert_eq!(b.ground_attack_slot(1, 0, 2), Some(0));
+    restricted.secondary.as_mut().unwrap().verses[0] = 0;
+    assert!(b.configure(1, restricted));
+    assert_eq!(slot_damage(&b, ai, ship), None);
+    restricted.verses[0] = 1000;
+    assert!(b.configure(1, restricted));
+    assert_eq!(slot_damage(&b, ai, float_b), Some((0, 10)));
+    assert!(b.configure(1, dual()));
 
     // Sea 5: any water, including amphib on water cell.
     assert!(b.configure_naval(
@@ -415,6 +433,122 @@ fn all_land_and_naval_routes_pick_expected_slots() {
         }
     ));
     assert_eq!(slot_damage(&b, ai, ship), Some((1, 55)));
+}
+
+#[test]
+fn surface_object_weapon_fires_at_hulls_on_click_force_and_guard() {
+    use crate::battle::{MemberAction, SIDE_NEUTRAL, TARGETS_SURFACE_OBJECT};
+    let mut spec = dual();
+    spec.secondary.as_mut().unwrap().targets = TARGETS_SURFACE_OBJECT;
+    for (side, manual) in [
+        (SIDE_ENEMY, true),
+        (SIDE_NEUTRAL, true),
+        (SIDE_ENEMY, false),
+    ] {
+        let mut b = Battle::new(
+            16,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, side, KIND_TANK, 1, 0),
+                u(3, SIDE_ENEMY, KIND_BASE, 15, 0),
+            ],
+            open(16, 1),
+        );
+        assert!(b.configure(1, spec));
+        assert!(b.configure(2, bare()));
+        assert!(b.configure(3, bare()));
+        b.agents[0].ballistics[1].sabotage_cursor = true;
+        assert!(b.configure_naval(
+            1,
+            NavalProfile {
+                sea: 4,
+                ..Default::default()
+            }
+        ));
+        assert!(b.configure_naval(
+            2,
+            NavalProfile {
+                naval: true,
+                floats: true,
+                ..Default::default()
+            }
+        ));
+        assert_eq!(b.attack_slot(1, 2), Some(1));
+        assert_eq!(b.ground_attack_slot(1, 1, 0), Some(0));
+        if side == SIDE_NEUTRAL {
+            assert!(b.can_force_attack(&[1], 2));
+            assert_eq!(b.order_force_attack(&[1], 2, false), 1);
+        } else if manual {
+            assert_eq!(b.group_pointer(&[1], 2), Some(MemberAction::Sabotage));
+            assert_eq!(b.order_group_target(vec![1], 2), [1]);
+        } else {
+            b.set_base_ai(true);
+        }
+        b.tick();
+        assert!(
+            b.shots()
+                .iter()
+                .any(|s| s.from == 1 && s.to == 2 && s.slot == 1)
+        );
+        assert_eq!(b.units[1].hp, 45);
+    }
+}
+
+#[test]
+fn object_permission_does_not_override_cell_or_air_defense_gates() {
+    use crate::battle::TARGETS_SURFACE_OBJECT;
+    let mut b = Battle::new(
+        8,
+        1,
+        vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+            u(2, SIDE_ENEMY, KIND_TANK, 1, 0),
+            u(3, SIDE_ENEMY, KIND_TANK, 2, 0),
+            u(4, SIDE_ENEMY, KIND_TANK, 3, 0),
+        ],
+        open(8, 1),
+    );
+    assert!(b.set_mobility(3, MOBILITY_WATER));
+    assert!(b.set_mobility(4, MOBILITY_FLY));
+    let object = UnitSpec {
+        targets: TARGETS_SURFACE_OBJECT,
+        secondary: None,
+        ..dual()
+    };
+    assert!(b.configure(1, object));
+    assert_eq!(b.attack_slot(1, 2), Some(0));
+    assert_eq!(b.attack_slot(1, 3), Some(0));
+    assert_eq!(b.attack_slot(1, 4), None);
+    assert_eq!(b.ground_attack_reach(&[1], 5, 0), None);
+    let aa = TARGETS_AIR | TARGETS_SURFACE_OBJECT;
+    assert!(b.configure(
+        1,
+        UnitSpec {
+            targets: aa,
+            ..object
+        }
+    ));
+    assert_eq!(b.ground_attack_slot(1, 5, 0), None);
+    assert!(b.configure_naval(
+        1,
+        NavalProfile {
+            land: 1,
+            sea: 6,
+            ..Default::default()
+        }
+    ));
+    assert_eq!(b.attack_slot(1, 2), None);
+    assert_eq!(b.attack_slot(1, 3), None);
+    assert_eq!(b.attack_slot(1, 4), Some(0));
+    let mut hybrid = hybrid_aa();
+    hybrid.secondary.as_mut().unwrap().targets = aa;
+    assert!(b.configure_naval(1, NavalProfile::default()));
+    assert!(b.configure(1, hybrid));
+    assert_eq!(b.attack_slot(1, 2), Some(0));
+    assert_eq!(b.attack_slot(1, 3), Some(0));
+    assert_eq!(b.attack_slot(1, 4), Some(1));
+    assert_eq!(b.ground_attack_slot(1, 5, 0), Some(0));
 }
 
 #[test]
