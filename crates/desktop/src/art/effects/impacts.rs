@@ -206,6 +206,7 @@ impl Art {
             true
         };
         self.effects.victims.retain_mut(&mut sync);
+        self.effects.ground.retain_mut(&mut sync);
         self.effects.behind_wrecks.retain_mut(&mut sync);
         self.effects.top.retain_mut(&mut sync);
         self.effects.active.retain_mut(sync);

@@ -266,6 +266,45 @@ impl Battle {
         self.reinforce_as(unit, mode)
     }
 
+    /// Subsequent vehicles in a ground column use the first vehicle's
+    /// accepted entrance. Never share an unrelated occupant or a bridge.
+    pub fn reinforce_vehicle_member(&mut self, mut unit: Unit, mode: u8, leader: u32) -> bool {
+        if self.campaign
+            && unit.kind == KIND_TANK
+            && mode == super::MOBILITY_LAND
+            && let Some((i, first)) = self.index_of(leader).map(|i| (i, self.units[i]))
+            && first.kind == KIND_TANK
+            && first.hp > 0
+            && first.side == unit.side
+            && self.agents[i].mobility == mode
+            && let Some(cell) = self.cell_index(first.x, first.y)
+            && self.terrain_passable_at(cell, mode)
+            && !self.high_deck_at(cell)
+        {
+            self.ensure_occupancy();
+            let mark = self.layer_mark(cell, mode);
+            let leader_mark = i as u32 + 1;
+            let own_column = self.vehicle_columns.get(&cell).is_some_and(|members| {
+                members.first() == Some(&leader_mark) && members.last() == Some(&mark)
+            });
+            if own_column || (mark == leader_mark && !self.occ_covered.contains_key(&cell)) {
+                if !self.can_append_unit_id(unit.id) || unit.hp <= 0 || unit.id == 0 {
+                    return false;
+                }
+                self.record_column_pair(cell, first.id, unit.id);
+                unit.x = first.x;
+                unit.y = first.y;
+                return self.place_arrival(
+                    unit,
+                    mode,
+                    None,
+                    Some(ArrivalSite::Shared { cell, mark }),
+                );
+            }
+        }
+        self.reinforce_as(unit, mode)
+    }
+
     /// An unloaded transport and its infantry can enter at the same waypoint
     /// in one task force. Both remain active until a subsequent boarding order.
     pub fn reinforce_team_member(

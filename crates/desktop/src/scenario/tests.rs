@@ -1849,3 +1849,36 @@ fn country_overlay_keeps_new_definitions_and_existing_indices() {
     assert!(rules.country("NoSide").is_none());
     assert!(find_section_key(&merged, "Unlisted").is_none());
 }
+
+#[test]
+fn threat_defaults_follow_type_load_and_reload_order() {
+    let base = ini_to_sections(&Ini::parse(
+        b"[General]\nTargetEffectivenessCoefficientDefault=-200\nTargetDistanceCoefficientDefault=0\nEnemyHouseThreatBonus=1\n\
+        [VehicleTypes]\n0=A\n1=B\n2=C\n3=D\n4=E\n\
+        [A]\nStrength=50\n[B]\nTargetEffectivenessCoefficient=-55\n\
+        [C]\nTargetEffectivenessCoefficient=0\n[D]\nStrength=40\n[E]\nTargetEffectivenessCoefficient=0\n",
+    ).unwrap());
+    let map = ini_to_sections(&Ini::parse(
+        b"[general]\ntargeteffectivenesscoefficientdefault=-100\nTargetDistanceCoefficientDefault=-15\nEnemyHouseThreatBonus=2\n\
+        [VehicleTypes]\n9=New\n[a]\nStrength=60\n[C]\nStrength=50\n[D]\nTargetEffectivenessCoefficient=0\n[New]\nStrength=100\n",
+    ).unwrap());
+    let merged = apply_map_rules_overlay(base, &map);
+    let weight = |id, field| {
+        section_field(Some(&merged), id, field)
+            .or_else(|| section_field(Some(&merged), "General", &format!("{field}Default")))
+            .unwrap()
+    };
+    let effect = "TargetEffectivenessCoefficient";
+    assert_eq!(weight("A", effect), "-200");
+    assert_eq!(weight("B", effect), "-55");
+    assert_eq!(weight("C", effect), "-100");
+    assert_eq!(weight("D", effect), "0");
+    assert_eq!(weight("E", effect), "0");
+    assert_eq!(weight("New", effect), "-100");
+    assert_eq!(weight("A", "TargetDistanceCoefficient"), "-15");
+    assert_eq!(weight("B", "TargetDistanceCoefficient"), "0");
+    assert_eq!(
+        section_field(Some(&merged), "General", "EnemyHouseThreatBonus"),
+        Some("2")
+    );
+}

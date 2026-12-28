@@ -460,6 +460,46 @@ fn release_keeps_the_air_contact_before_the_target_moves() {
 }
 
 #[test]
+fn safety_fuse_uses_starting_clearance_and_bursts_after_the_move() {
+    let terrain = |_: i32, _: i32| {
+        Some(Surface {
+            floor: 200,
+            deck: None,
+        })
+    };
+    let mut shot = flight([0, 0, 800], 0);
+    shot.air_lock = true;
+    shot.initial_aim = [1500, 0, 600];
+    shot.velocity = [30 * UNIT, 0, 0];
+    let mut higher = shot;
+    let mut tracking = shot;
+    let edge = Target::LostAirContact {
+        safety_altitude: 600,
+    };
+    let above = Target::LostAirContact {
+        safety_altitude: 601,
+    };
+    assert_eq!(
+        shot.advance(shot.initial_aim, edge, terrain),
+        Course::Impact
+    );
+    assert!(shot.position[2] > 800);
+    assert_eq!(
+        higher.advance(higher.initial_aim, above, terrain),
+        Course::Flying
+    );
+    assert_eq!(higher.position, shot.position);
+    assert_eq!(
+        higher.advance(higher.initial_aim, above, terrain),
+        Course::Impact
+    );
+    assert_eq!(
+        tracking.advance(tracking.initial_aim, Target::Aircraft, terrain),
+        Course::Flying
+    );
+}
+
+#[test]
 fn an_interceptor_without_a_contact_climbs_on_its_existing_heading() {
     let mut shot = flight([0, 0, 400], 0);
     shot.air_lock = true;
@@ -467,10 +507,10 @@ fn an_interceptor_without_a_contact_climbs_on_its_existing_heading() {
     shot.velocity = [30 * UNIT, -15 * UNIT, 2 * UNIT];
     shot.age = 2;
     let start = shot.position;
-    assert_eq!(
-        shot.advance(shot.initial_aim, Target::LostAirContact, flat),
-        Course::Flying
-    );
+    let lost = Target::LostAirContact {
+        safety_altitude: Battle::DEFAULT_MISSILE_SAFETY_ALTITUDE,
+    };
+    assert_eq!(shot.advance(shot.initial_aim, lost, flat), Course::Flying);
     let [x, y, rise] = core::array::from_fn(|i| shot.position[i] - start[i]);
     assert!(x > 0 && y < 0 && (x + 2 * y).abs() <= 1);
     assert!((rise as i64 - length([i64::from(x), i64::from(y), 0])).abs() <= 1);

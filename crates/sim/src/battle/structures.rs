@@ -64,9 +64,19 @@ impl Battle {
         }
     }
 
-    /// Commit ownership after the caller has resolved orders and cargo.
     pub(super) fn assign_side(&mut self, ui: usize, side: u8) {
+        self.transfer_owner(ui, side, self.agents[ui].house);
+    }
+
+    /// Commit side and house together. A side can represent multiple houses,
+    /// and an old house binding may be invalid on the receiving side.
+    pub(super) fn transfer_owner(&mut self, ui: usize, side: u8, house: Option<(u32, u8)>) {
         let u = self.units[ui];
+        let transfer = u.kind == KIND_BASE
+            && (side != u.side || self.controlling_house(ui) != self.owner_slot(side, house));
+        if transfer {
+            self.dirty_grid(ui);
+        }
         if u.kind == KIND_BASE {
             // The owner decides which units may break through a structure.
             self.flow.invalidate();
@@ -80,6 +90,10 @@ impl Battle {
             self.wing_missions.remove(&u.id);
         }
         self.units[ui].side = side;
+        self.agents[ui].house = house;
+        if transfer {
+            self.dirty_grid(ui);
+        }
         // Scenario and control transfers can follow the detector tick. No query
         // in the same step should see the old owner credited for this disk.
         if side != u.side {
@@ -1027,6 +1041,8 @@ impl Battle {
         let local = self.morph_occ_local_ok(ui, (old_x, old_y), (x, y), kind, (w, h));
         if kind != self.units[ui].kind {
             let side = self.units[ui].side;
+            self.dirty_grid(ui);
+            self.agents[ui].grid_visit_hp = 0;
             if kind == KIND_BASE {
                 self.note_base_refresh(side, Some(id));
             } else {
@@ -1210,6 +1226,16 @@ impl Battle {
     pub(super) fn stack_ground_marks(&mut self, cell: usize, prior: u32, incoming: u32) {
         let old = (prior - 1) as usize;
         let new = (incoming - 1) as usize;
+        if !self.column_drives.is_empty() && self.same_column(cell, old, new) {
+            let members = self.vehicle_columns.entry(cell).or_default();
+            if members.is_empty() {
+                members.push(prior);
+            }
+            members.push(incoming);
+            self.occ_covered.insert(cell, prior);
+            self.set_layer_mark(cell, MOBILITY_LAND, incoming);
+            return;
+        }
         let keep = self.agents[old].motion.crush_layer == Some(false)
             || (self.campaign
                 && self.units[old].kind == KIND_TANK
@@ -1244,6 +1270,7 @@ impl Battle {
         self.apron_cells.clear();
         self.deck_traffic.clear();
         self.occ_covered.clear();
+        self.vehicle_columns.clear();
         let n = self.units.len();
         for i in 0..n {
             let u = self.units[i];

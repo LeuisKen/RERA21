@@ -88,7 +88,16 @@ impl Fragment {
         };
         self.floor = floor;
         let wet = !deck && battle.cell_is_water(x, y);
-        if expired || self.flight.below(self.floor) {
+        // A solid foundation catches tumbling parts within 150 leptons of
+        // local terrain. Resolve the burst at the floor, independent of the
+        // displayed roof, the camera, and any intervening ground vehicles.
+        const CONTACT_HEIGHT: i32 = 150;
+        let contact = self.flight.below(self.floor)
+            || (!expired
+                && !deck
+                && self.flight.below(self.floor.saturating_add(CONTACT_HEIGHT))
+                && battle.fragment_structure_at(x, y));
+        if expired || contact {
             // Lossless rebounds without an expiry can cycle forever on a
             // flat surface. Resolve that material at its first contact.
             let lossless = config.elasticity >= crate::combat::debris::SCALE;
@@ -143,6 +152,29 @@ impl Fragment {
 }
 
 impl Battle {
+    fn fragment_structure_at(&mut self, x: i32, y: i32) -> bool {
+        let Some(cell) = self.cell_index(x, y) else {
+            return false;
+        };
+        self.ensure_occupancy();
+        let solid = |mark: u32| {
+            let Some(i) = mark.checked_sub(1).map(|index| index as usize) else {
+                return false;
+            };
+            let unit = &self.units[i];
+            if unit.kind != crate::battle::KIND_BASE || unit.hp <= 0 {
+                return false;
+            }
+            // A deployed one-cell vehicle remains a low obstacle.
+            !(self.agents[i]
+                .quarters
+                .as_deref()
+                .is_some_and(|q| q.undeploys_to_vehicle)
+                && self.structure_size(unit.id).unwrap_or((1, 1)) == (1, 1))
+        };
+        solid(self.occ[cell]) || self.occ_covered.get(&cell).copied().is_some_and(solid)
+    }
+
     pub(in crate::battle) fn fall_surface(
         &self,
         wx: i32,

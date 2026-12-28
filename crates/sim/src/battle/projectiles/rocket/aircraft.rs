@@ -30,6 +30,19 @@ impl Battle {
         (rocket.aircraft == self.units[i].id).then_some(rocket)
     }
 
+    pub(in crate::battle) fn begin_rocket_crash(&mut self, i: usize) {
+        if self.agents[i].motion.air_height == 0
+            || !self
+                .tracked_rocket(i)
+                .is_some_and(|r| r.crash_spin.is_none())
+        {
+            return;
+        }
+        let slot = self.agents[i].naval.rocket_key as usize - 1;
+        let spin = self.crash_spin();
+        self.projectiles.rockets.live[slot].crash_spin = Some(spin);
+    }
+
     pub fn rocket_sight_at(&self, i: usize) -> Option<u16> {
         Some(self.tracked_rocket(i)?.kind.sight)
     }
@@ -59,6 +72,7 @@ impl Battle {
         let rules = rocket.kind;
         let mut actor = idle_agent();
         actor.house = owner;
+        actor.report_variant = rocket.report;
         actor.catalog_index = rules.type_key.checked_sub(1);
         actor.naval.rocket_key = flight.rocket;
         actor.naval.missile_spawn = true;
@@ -93,6 +107,11 @@ impl Battle {
         self.occ_note_insert(i, x, y);
         self.note_spawned_id(id);
         self.activate_object(i);
+        self.projectiles.rockets.departures.push(Departure {
+            id,
+            slot: flight.rocket - 1,
+            stage: Dispatch::Move,
+        });
         self.abilities.rows[i].type_key = rules.type_key;
         self.abilities.rows[i].dont_score = rules.dont_score;
         if rules.immune_psionics {
@@ -144,6 +163,10 @@ impl Battle {
             mix(rack.refill);
             mix(rack.designate);
             mix(u32::from(rack.launched));
+            mix(u32::from(rack.child_type));
+            for &report in &rack.reports {
+                mix(u32::from(report));
+            }
             if let Some((at, aim)) = rack.pending {
                 mix(at);
                 match aim {
@@ -155,6 +178,13 @@ impl Battle {
                     }
                 }
             }
+        }
+        for &(at, id) in &self.projectiles.rockets.refills {
+            mix(at);
+            mix(id);
+        }
+        for departure in &self.projectiles.rockets.departures {
+            departure.stamp(&mut mix);
         }
         if self.projectiles.rockets.live.is_empty() {
             return;
@@ -168,6 +198,15 @@ impl Battle {
             mix(flight.from_id);
             mix(rocket.launched);
             mix(rocket.aircraft);
+            mix(u32::from(rocket.report));
+            if let Some((roll, pitch)) = rocket.crash_spin {
+                mix(roll as u32);
+                mix(pitch as u32);
+            }
+            if let Some((x, y)) = rocket.exit {
+                mix(x as u32);
+                mix(y as u32);
+            }
             for &v in rocket.position.iter().chain(&rocket.target) {
                 mix(v as u32);
             }
@@ -181,5 +220,132 @@ impl Battle {
             mix(rocket.speed as u32);
             mix(rocket.cruise_distance as u32);
         }
+    }
+}
+
+/// The aircraft mission and the missile locomotor are independent. The
+/// latter keeps flying toward the designated impact point while the former
+/// releases its landing claim and obtains the owner's withdrawal order.
+#[derive(Clone, Copy)]
+enum Dispatch {
+    Move,
+    Approach {
+        waypoint: (i32, i32),
+        next_move: u32,
+    },
+    Attack {
+        waypoint: (i32, i32),
+    },
+    BreakOff {
+        waypoint: (i32, i32),
+    },
+    Retreat,
+}
+
+pub(super) struct Departure {
+    id: u32,
+    slot: u32,
+    stage: Dispatch,
+}
+
+impl Departure {
+    fn stamp(&self, mix: &mut impl FnMut(u32)) {
+        mix(self.id);
+        match self.stage {
+            Dispatch::Move => mix(0),
+            Dispatch::Approach {
+                waypoint: (x, y),
+                next_move,
+            } => {
+                mix(1);
+                mix(x as u32);
+                mix(y as u32);
+                mix(next_move);
+            }
+            Dispatch::Attack { waypoint: (x, y) } => {
+                mix(2);
+                mix(x as u32);
+                mix(y as u32);
+            }
+            Dispatch::BreakOff { waypoint: (x, y) } => {
+                mix(3);
+                mix(x as u32);
+                mix(y as u32);
+            }
+            Dispatch::Retreat => mix(4),
+        }
+    }
+
+    fn claim(&self) -> Option<(i32, i32)> {
+        match self.stage {
+            Dispatch::Approach { waypoint, .. }
+            | Dispatch::Attack { waypoint }
+            | Dispatch::BreakOff { waypoint } => Some(waypoint),
+            _ => None,
+        }
+    }
+}
+
+impl Battle {
+    /// Previously placed objects visit before newly admitted aircraft.
+    /// Keep only the active handoffs, in order of admission.
+    pub(in crate::battle) fn visit_departures(&mut self) {
+        if self.projectiles.rockets.departures.is_empty() {
+            return;
+        }
+        let mut queue = core::mem::take(&mut self.projectiles.rockets.departures);
+        queue.retain_mut(|d| {
+            let slot = d.slot as usize;
+            let rocket = &self.projectiles.rockets.live[slot];
+            let Some(i) = self
+                .index_of(d.id)
+                .filter(|&i| self.units[i].hp > 0 && rocket.aircraft == d.id)
+            else {
+                self.airfield.update_deck_claim(d.id, d.claim(), None);
+                return false;
+            };
+            d.stage = match d.stage {
+                Dispatch::Move => {
+                    let (x, y) = Self::deck_cell(rocket.target);
+                    let waypoint = self.landing_waypoint(d.id, (x * 256, y * 256));
+                    self.airfield.update_deck_claim(d.id, None, Some(waypoint));
+                    Dispatch::Approach {
+                        waypoint,
+                        next_move: self.next_deck_move(),
+                    }
+                }
+                Dispatch::Approach {
+                    mut waypoint,
+                    next_move,
+                } => {
+                    // The pending attack supersedes Move on its own visit.
+                    if self.tick >= next_move {
+                        let next = self.landing_waypoint(d.id, waypoint);
+                        self.airfield
+                            .update_deck_claim(d.id, Some(waypoint), Some(next));
+                        waypoint = next;
+                    }
+                    Dispatch::Attack { waypoint }
+                }
+                Dispatch::Attack { waypoint } => {
+                    // Self-propelled ordnance has no separate attack run.
+                    // The move destination remains claimed until break-off.
+                    Dispatch::BreakOff { waypoint }
+                }
+                Dispatch::BreakOff { waypoint } => {
+                    self.airfield.update_deck_claim(d.id, Some(waypoint), None);
+                    let exit = self.exit_course(Default::default());
+                    self.projectiles.rockets.live[slot].exit = exit;
+                    Dispatch::Retreat
+                }
+                Dispatch::Retreat => {
+                    let exit = self.exit_course(self.withdrawal_edge(i));
+                    self.projectiles.rockets.live[slot].exit = exit;
+                    return false;
+                }
+            };
+            true
+        });
+        self.projectiles.rockets.departures = queue;
     }
 }

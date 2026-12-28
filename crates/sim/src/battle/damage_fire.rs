@@ -77,6 +77,7 @@ pub struct DamageFireSample {
 struct Layout {
     threshold: u16,
     offsets: Box<[(i32, i32)]>,
+    loops: usize,
 }
 
 struct Burning {
@@ -90,6 +91,7 @@ pub(super) struct DamageFires {
     clips: Vec<DamageFireClip>,
     layouts: Vec<Option<Layout>>,
     active: BTreeMap<u32, Burning>,
+    refits: BTreeMap<u32, u64>,
     pending: Vec<(u64, u32, u16)>,
 }
 
@@ -107,7 +109,7 @@ impl Battle {
     }
 
     pub fn bind_damage_fires(&mut self, key: u16, threshold: u16, offsets: Vec<(i32, i32)>) {
-        if key == 0 || self.damage_fires.clips.is_empty() {
+        if key == 0 {
             return;
         }
         let layouts = &mut self.damage_fires.layouts;
@@ -118,11 +120,65 @@ impl Battle {
         layouts[index] = Some(Layout {
             threshold,
             offsets: offsets.into_boxed_slice(),
+            loops: 0,
         });
     }
 
+    pub fn bind_structure_loops(&mut self, key: u16, count: usize) {
+        if let Some(Some(layout)) = self.damage_fires.layouts.get_mut(usize::from(key)) {
+            layout.loops = count;
+        }
+    }
+
+    /// An attachment is a logical object even when cropped or offscreen.
+    /// Replacing a loop appends its successor at the back. A second hit
+    /// from the same salvo must not remove that successor in front of itself.
+    pub(super) fn refit_building_layers(&mut self, ui: usize, before: i32, after: i32) {
+        let Some(row) = self.abilities.rows.get(ui) else {
+            return;
+        };
+        let Some(Some(layout)) = self.damage_fires.layouts.get(usize::from(row.type_key)) else {
+            return;
+        };
+        let band = i64::from(layout.threshold) * i64::from(self.unit_max_hp(ui));
+        let damaged = |hp| i64::from(hp) * 1000 <= band;
+        if after > 0 && damaged(before) == damaged(after) {
+            return;
+        }
+        let id = self.units[ui].id;
+        let p = &mut self.projectiles;
+        if let Some(cursor) = p.effect_prefix {
+            // Destroyed structures release their persistent loops at the end
+            // of the pass. A live state change replaces them immediately.
+            if after > 0
+                && self
+                    .damage_fires
+                    .refits
+                    .get(&id)
+                    .is_none_or(|&start| start <= cursor)
+            {
+                p.displaced_layers += layout.loops;
+            }
+            if after <= 0
+                && let Some(site) = self.damage_fires.active.get(&id)
+            {
+                p.displaced_layers += site
+                    .flames
+                    .iter()
+                    .filter(|f| f.animation != 0 && f.animation <= cursor)
+                    .count();
+            }
+        }
+        if after <= 0 {
+            self.damage_fires.refits.remove(&id);
+        } else if layout.loops > 0 {
+            p.animation_id += 1;
+            self.damage_fires.refits.insert(id, p.animation_id);
+        }
+    }
+
     pub(super) fn observe_building_fire(&mut self, ui: usize) {
-        if self.damage_fires.layouts.is_empty() {
+        if self.damage_fires.clips.is_empty() || self.damage_fires.layouts.is_empty() {
             return;
         }
         let unit = self.units[ui];
@@ -154,16 +210,35 @@ impl Battle {
         }
     }
 
-    pub(super) fn ignite_buildings(&mut self) {
-        if self.damage_fires.pending.is_empty() {
+    /// Interleave fire starts with mission visits in object order. A strike
+    /// after the clock pass remains pending until the next building visit.
+    pub(super) fn order_building_fires(&mut self) {
+        // Arrivals are enqueued by the mobile pass, before the building pass.
+        let mixed = self.building_visits.first().is_some_and(|&id| {
+            self.index_of(id)
+                .is_some_and(|i| self.units[i].kind != KIND_BASE)
+        });
+        if self.damage_fires.pending.is_empty() && !mixed {
             return;
         }
-        // The roster is sorted by id. Only simultaneous changes need restoring
-        // to object activation order before touching the scenario stream.
-        self.damage_fires.pending.sort_unstable();
-        let count = self.damage_fires.clips.len();
-        for i in 0..self.damage_fires.pending.len() {
-            let (_, id, kind) = self.damage_fires.pending[i];
+        self.damage_fires.pending.sort_unstable_by(|a, b| b.cmp(a));
+        let (agents, units) = (&self.agents, &self.units);
+        self.building_visits.sort_unstable_by_key(|&id| {
+            crate::battle::Unit::index_in_sorted(units, id).map(|i| (agents[i].activation, id))
+        });
+    }
+
+    pub(super) fn ignite_before(&mut self, limit: (u64, u32)) {
+        while let Some(&(activation, id, kind)) = self.damage_fires.pending.last() {
+            if (activation, id) >= limit {
+                break;
+            }
+            self.damage_fires.pending.pop();
+            if !self.index_of(id).is_some_and(|i| self.units[i].hp > 0) {
+                continue;
+            }
+            let count = self.damage_fires.clips.len();
+
             let key = usize::from(kind);
             let Some(layout) = &self.damage_fires.layouts[key] else {
                 continue;
@@ -191,7 +266,6 @@ impl Battle {
                 .active
                 .insert(id, Burning { kind, flames });
         }
-        self.damage_fires.pending.clear();
     }
 
     fn extinguish(&mut self, site: &Burning) {
@@ -200,7 +274,21 @@ impl Battle {
         }
     }
 
+    pub(super) fn stamp_structure_refits(&self, stamp: &mut super::SyncStamp) {
+        for (&id, &ordinal) in &self.damage_fires.refits {
+            stamp.word(id);
+            stamp.word(ordinal as u32);
+            stamp.word((ordinal >> 32) as u32);
+        }
+    }
+
     pub(super) fn prune_building_fires(&mut self) {
+        if !self.damage_fires.refits.is_empty() {
+            let units = &self.units;
+            self.damage_fires.refits.retain(|&id, _| {
+                super::Unit::index_in_sorted(units, id).is_some_and(|i| units[i].hp > 0)
+            });
+        }
         if self.damage_fires.active.is_empty() {
             return;
         }
@@ -287,8 +375,55 @@ mod tests {
     fn visit(b: &mut Battle) {
         b.tick += 1;
         b.tick_cooldowns();
-        b.ignite_buildings();
+        b.order_building_fires();
+        b.ignite_before((u64::MAX, u32::MAX));
         b.visit_projectiles(0);
+    }
+
+    #[test]
+    fn replacing_a_loop_changes_only_visits_behind_its_original_slot() {
+        for loops in [0, 1, 3] {
+            let mut b = building();
+            let full = b.unit_max_hp(0);
+            b.bind_structure_loops(1, loops);
+            b.projectiles.effect_prefix = Some(b.projectiles.animation_id);
+            b.refit_building_layers(0, full, full - 1);
+            assert_eq!(b.projectiles.displaced_layers, 0);
+            b.refit_building_layers(0, full - 1, full / 2);
+            assert_eq!(core::mem::take(&mut b.projectiles.displaced_layers), loops);
+            // A second projectile already in flight precedes the replacement.
+            b.refit_building_layers(0, full / 2, 0);
+            assert_eq!(b.projectiles.displaced_layers, 0);
+            assert!(b.damage_fires.refits.is_empty());
+        }
+    }
+
+    #[test]
+    fn changing_building_layers_is_independent_of_fire_art() {
+        let mut b = building();
+        let full = b.unit_max_hp(0);
+        b.set_damage_fire_clips(vec![]);
+        b.bind_damage_fires(1, 500, vec![(1, 1)]);
+        b.bind_structure_loops(1, 1);
+        b.projectiles.effect_prefix = Some(b.projectiles.animation_id);
+        b.refit_building_layers(0, full, full / 2);
+        assert_eq!(b.projectiles.displaced_layers, 1);
+        b.units[0].hp = full / 2;
+        visit(&mut b);
+        assert!(b.damage_fires.active.is_empty());
+    }
+
+    #[test]
+    fn lethal_hits_remove_earlier_fire_sockets_but_defer_the_persistent_loop() {
+        let mut b = building();
+        let full = b.unit_max_hp(0);
+        b.bind_structure_loops(1, 1);
+        b.refit_building_layers(0, full, full / 2);
+        b.units[0].hp = full / 2;
+        visit(&mut b);
+        b.projectiles.effect_prefix = Some(b.projectiles.animation_id);
+        b.refit_building_layers(0, full / 2, 0);
+        assert_eq!(b.projectiles.displaced_layers, 2);
     }
 
     #[test]

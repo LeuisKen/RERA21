@@ -92,7 +92,7 @@ impl super::Flight {
 }
 
 impl super::AirTraffic {
-    pub(super) fn update_deck_claim(
+    pub(in crate::battle) fn update_deck_claim(
         &mut self,
         id: u32,
         old: Option<(i32, i32)>,
@@ -301,7 +301,7 @@ impl Battle {
         }
     }
 
-    fn next_deck_move(&mut self) -> u32 {
+    pub(in crate::battle) fn next_deck_move(&mut self) -> u32 {
         // The session binds [Move].Rate in minutes. Standalone simulations
         // without a rule set use the same .016-minute movement default.
         const DEFAULT_MOVE: u32 = 16 * 60 * crate::time::BASE_TICKS_PER_SECOND / 1000;
@@ -350,7 +350,11 @@ impl Battle {
             .all(|&(_, owner)| owner == id)
     }
 
-    pub(super) fn landing_waypoint(&mut self, id: u32, requested: (i32, i32)) -> (i32, i32) {
+    pub(in crate::battle) fn landing_waypoint(
+        &mut self,
+        id: u32,
+        requested: (i32, i32),
+    ) -> (i32, i32) {
         let (x, y) = (requested.0 / CELL, requested.1 / CELL);
         // A ship reserves its next path cell before the hull crosses the
         // boundary. Sample the flight's own deck once for the entire search.

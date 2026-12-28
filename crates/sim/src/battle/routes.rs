@@ -42,6 +42,12 @@ impl Battle {
             return false;
         }
         let oi = (occ as usize).saturating_sub(1);
+        if let Some(ui) = self.column_probe
+            && self.units[ui].id == id
+            && self.column_traffic(ui, oi)
+        {
+            return false;
+        }
         oi >= self.units.len()
             || (self.units[oi].id != id
                 && !self.vehicle_lane(oi, cell, id)

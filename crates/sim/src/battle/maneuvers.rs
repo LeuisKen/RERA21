@@ -676,6 +676,9 @@ impl Battle {
         } else if a.motion.parked_guard {
             self.poll_jumpjet_guard(ui);
         } else if a.ground_guard.is_some() {
+            if self.schedule_crew_guard(ui) {
+                return;
+            }
             self.visit_ground_guard_with_sight(ui, explored);
         }
         self.visit_mobile_search(ui);

@@ -1095,3 +1095,38 @@ fn overload_health_cross_threshold_lethal_zero_same_tick_warhead_no_replay() {
     assert_eq!(b.units[b.index_of(2).unwrap()].side, SIDE_ENEMY);
     assert!(b.control.overload.is_empty());
 }
+
+#[test]
+fn grid_settlement_follows_site_visits_and_invalidates_only_the_same_owner() {
+    let mut b = Battle::new(
+        10,
+        8,
+        vec![
+            u(1, SIDE_PLAYER, KIND_BASE, 1, 1),
+            u(2, SIDE_PLAYER, KIND_BASE, 5, 2),
+            u(3, SIDE_ENEMY, KIND_BASE, 6, 6),
+        ],
+        open_map(10, 8),
+    );
+    for i in 0..3 {
+        b.visit_grid_site(i);
+    }
+    b.begin_grid_visits();
+    let rated = b.units[0].hp;
+    b.visit_grid_site(0);
+    b.units[0].hp = rated / 4;
+    b.units[2].hp -= 1;
+    b.visit_grid_site(2);
+    assert_eq!(b.grid_health(0), rated);
+    b.units[1].hp -= 1;
+    b.visit_grid_site(1);
+    assert_eq!(b.grid_health(0), rated / 4);
+    b.begin_grid_visits();
+    b.visit_grid_site(0);
+    assert_eq!(b.grid_health(0), rated / 4);
+    b.begin_grid_visits();
+    b.units[0].hp = rated;
+    assert_eq!(b.grid_health(0), rated / 4);
+    b.visit_grid_site(0);
+    assert_eq!(b.grid_health(0), rated);
+}

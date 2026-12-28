@@ -325,8 +325,13 @@ impl Support {
         self.flights.edge(b, side)
     }
 
-    pub(super) fn reopen_edges(&mut self, view: super::MapView) {
+    pub(super) fn bind_air_routes(&self, battle: &mut Battle) {
+        self.flights.bind_routes(battle);
+    }
+
+    pub(super) fn reopen_edges(&mut self, view: super::MapView, battle: &mut Battle) {
         self.flights.reopen(view);
+        self.flights.rebind_map(battle);
     }
 
     pub(super) fn configure_airspace(&mut self, req: &super::StartRequest, rules: Option<&Rules>) {

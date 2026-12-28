@@ -436,3 +436,49 @@ fn skirmish_transfer_moves_on_map_units() {
     b.set_campaign(true);
     assert_eq!(b.skirmish_transfer_assets(SIDE_PLAYER, 4), 0);
 }
+
+#[test]
+fn building_transfers_refresh_both_house_grids_without_touching_other_seats() {
+    for to in [SIDE_ENEMY, SIDE_ALLY] {
+        let site = |id, side, x| Unit {
+            kind: KIND_BASE,
+            hp: default_hp(KIND_BASE),
+            ..u(id, side, x, 1)
+        };
+        let mut b = Battle::new(
+            16,
+            4,
+            vec![
+                site(1, SIDE_ENEMY, 1),
+                site(2, SIDE_ENEMY, 4),
+                site(3, to, 7),
+                site(4, to, 10),
+                site(5, to, 13),
+            ],
+            open(16, 4),
+        );
+        b.set_campaign(true);
+        b.configure_mission_houses(None, []);
+        b.assign_mission_house(1, 6);
+        b.assign_mission_house(2, 6);
+        b.assign_mission_house(3, 7);
+        b.assign_mission_house(4, 8);
+        for i in 0..5 {
+            b.visit_grid_site(i);
+        }
+        b.begin_grid_visits();
+        let rated = b.units[0].hp;
+        // Damage after a visit stays pending unless this house changes owners.
+        for unit in &mut b.units[1..5] {
+            unit.hp -= 1;
+        }
+        b.assign_mission_house(1, 6);
+        assert_eq!(b.grid_health(1), rated);
+        b.transfer_owner(0, to, Some((7, to)));
+        assert_eq!(b.mission_house(1), Some(7));
+        assert_eq!(b.grid_health(1), rated - 1);
+        assert_eq!(b.grid_health(2), rated - 1);
+        assert_eq!(b.grid_health(3), rated);
+        assert_eq!(b.grid_health(4), rated);
+    }
+}

@@ -910,8 +910,7 @@ impl Battle {
         }
         self.clear_scenario_orders(building_ui);
         self.set_auto_repair(building_id, false);
-        self.assign_side(building_ui, new_side);
-        self.agents[building_ui].house = house.map(|slot| (slot, new_side));
+        self.transfer_owner(building_ui, new_side, house.map(|slot| (slot, new_side)));
         self.agents[building_ui].scan.retarget(self.tick);
         if let Some(row) = self.abilities.rows.get_mut(building_ui) {
             row.captured = true;

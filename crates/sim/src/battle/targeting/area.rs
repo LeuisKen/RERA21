@@ -74,12 +74,7 @@ impl Battle {
         post: (i32, i32),
         explored: &'a dyn Fn(u8, i32, i32) -> bool,
     ) -> Search<'a> {
-        let u = self.units[i];
-        let island = if self.agents[i].motion.jet != 0 || self.agents[i].mobility == MOBILITY_FLY {
-            None
-        } else {
-            self.island_id(u.x, u.y, self.unit_on_bridge(u.id), u.id)
-        };
+        let island = self.search_region(i);
         let a = &self.agents[i];
         let range = if a.guard_range_256 > 0 {
             a.guard_range_256

@@ -7,6 +7,8 @@ use alloc::{
 };
 
 mod airlift;
+mod edges;
+pub use edges::{AirEdge, Airspace};
 mod deck;
 mod stamp;
 use deck::{DeckPhase, can_bank, center_step};
@@ -254,6 +256,7 @@ struct Aircraft {
 
 #[derive(Default)]
 pub(super) struct AirTraffic {
+    routes: edges::Routes,
     pose_dir: u8,
     aircraft: BTreeMap<u32, Aircraft>,
     airports: BTreeMap<u32, Airport>,

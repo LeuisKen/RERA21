@@ -16,6 +16,18 @@ fn sections(entries: &[(&str, &[(&str, &str)])]) -> Sections {
 }
 
 #[test]
+fn missile_safety_altitude_is_a_signed_ground_clearance() {
+    assert_eq!(
+        Rules::new(&sections(&[])).general.missile_safety_altitude,
+        500
+    );
+    for (value, expected) in [("invalid", 500), ("0", 0), ("-5", -5), ("730", 730)] {
+        let ini = sections(&[("General", &[("MissileSafetyAltitude", value)])]);
+        assert_eq!(Rules::new(&ini).general.missile_safety_altitude, expected);
+    }
+}
+
+#[test]
 fn multiplayer_aicm_wires_through_rules_general() {
     let missing = Rules::new(&sections(&[]));
     assert_eq!(missing.general.multiplayer_aicm, [0, 0, 0]);
@@ -5013,4 +5025,23 @@ fn a_delayed_warhead_and_its_receiving_building_opt_in_independently() {
         (default.delay_kill_frames, default.delay_kill_at_max_1000),
         (5, 1000)
     );
+}
+
+#[test]
+fn infantry_body_lists_override_defaults_and_distinguish_nonhuman_actors() {
+    let rules = Rules::new(&sections(&[
+        ("General", &[("DeadBodies", "Ash, Dust, Ash")]),
+        (
+            "InfantryTypes",
+            &[("0", "Person"), ("1", "Animal"), ("2", "Droid")],
+        ),
+        ("Person", &[("Strength", "100")]),
+        ("Animal", &[("NotHuman", "yes")]),
+        ("Droid", &[("NotHuman", "yes"), ("DeadBodies", "Scrap")]),
+    ]));
+    let bodies = |name: &str| rules.dead_bodies(rules.get(name).unwrap().index);
+    assert_eq!(bodies("Person"), ["Ash", "Dust", "Ash"]);
+    assert!(bodies("Animal").is_empty());
+    assert_eq!(bodies("Droid"), ["Scrap"]);
+    assert!(Rules::new(&sections(&[])).general.dead_bodies.is_empty());
 }

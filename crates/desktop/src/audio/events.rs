@@ -1509,6 +1509,7 @@ impl Audio {
             }
             CombatVisualKind::ImpactDebris
             | CombatVisualKind::ChronoSparkle(_)
+            | CombatVisualKind::InfantryRemains { .. }
             | CombatVisualKind::WreckSmoke(_)
             | CombatVisualKind::Restored => return,
             CombatVisualKind::WarpOut(_)

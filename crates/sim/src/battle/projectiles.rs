@@ -9,7 +9,6 @@
 //! on fire (no ordinary HP). Cloak / disguise gates use [`Battle::auto_target_visible`].
 
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
-use core::cmp::Reverse;
 
 use crate::combat::{ImpactCollision, ImpactProfile};
 mod animation;
@@ -17,6 +16,7 @@ mod boarding;
 mod clusters;
 mod death;
 mod disk;
+mod escapes;
 mod fragments;
 pub use animation::ImpactTiming;
 pub use fragments::{FragmentEffect, FragmentSample};
@@ -127,8 +127,8 @@ struct BlastReceiver {
     surface_pass: bool,
     cell: BlastCell,
     layer: u8,
-    arrival: Reverse<u32>,
-    activation: Reverse<u64>,
+    arrival: u32,
+    activation: u64,
     id: u32,
     distance: u32,
 }
@@ -367,8 +367,12 @@ pub(super) struct Projectiles {
     local_move_flash_ticks: u32,
     pub(super) infantry_blast_ticks: u32,
     animations: Vec<animation::Animation>,
+    escapes: Vec<escapes::Escape>,
     ground_contacts: Vec<animation::GroundContact>,
-    animation_id: u64,
+    pub(super) animation_id: u64,
+    /// Last effect in front of the current object, including persistent layers.
+    pub(super) effect_prefix: Option<u64>,
+    pub(super) displaced_layers: usize,
     fragments: Vec<fragments::Fragment>,
     fragment_effects: Vec<FragmentEffect>,
     debris_profiles: BTreeMap<u32, crate::combat::debris::Profile>,
@@ -420,11 +424,49 @@ struct BoundDrain {
     slots: [bool; 2],
 }
 
+impl Projectiles {
+    pub(super) fn has_following_object(&self, actor: u64) -> bool {
+        self.flights.last().is_some_and(|r| r.after_unit >= actor)
+            || self
+                .animations
+                .last()
+                .is_some_and(|a| a.after_unit >= actor)
+    }
+
+    /// A removed actor shifts only its immediate successor behind the visit
+    /// cursor. Both compact arrays are in insertion order. Each record retains
+    /// the actor frontier at insertion, even as earlier records disappear.
+    pub(super) fn displace_after(&mut self, actor: u64, next_actor: u64) -> bool {
+        if actor == 0 || actor >= next_actor {
+            return false;
+        }
+        let i = self.flights.partition_point(|r| r.after_unit < actor);
+        let j = self.animations.partition_point(|a| a.after_unit < actor);
+        if let Some(fx) = self.animations.get_mut(j)
+            && fx.before <= i
+            && fx.after_unit < next_actor
+        {
+            fx.displaced = true;
+            return true;
+        }
+        if let Some(round) = self.flights.get_mut(i)
+            && round.after_unit < next_actor
+        {
+            round.displaced = true;
+            return true;
+        }
+        false
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Flight {
+    after_unit: u64,
+    displaced: bool,
     boarding: bool,
     /// Row of a newly launched guided round, valid only during this visit.
     launch_row: Option<usize>,
+    effect_prefix: u64,
     elite: bool,
     gunner_mode: Option<u8>,
     /// One-based index into the active rocket pool.
@@ -519,17 +561,22 @@ impl Battle {
                 charge.stamp(stamp);
             }
         }
+        self.stamp_structure_refits(stamp);
+        self.stamp_crew_strides(stamp);
         stamp.word(self.projectiles.flights.len() as u32);
         for flight in &self.projectiles.flights {
             stamp.word(flight.from_id);
             stamp.word(flight.to_id);
             stamp.word(flight.due_tick);
             stamp.word(flight.payload_id);
+            stamp.wide(flight.after_unit);
+            stamp.word(flight.effect_prefix as u32);
+            stamp.word((flight.effect_prefix >> 32) as u32);
             if flight.rocket != 0 {
                 self.stamp_rocket_exhaust(flight.rocket, stamp);
             }
             if let Some(missile) = &flight.missile {
-                missile.stamp(stamp);
+                missile.stamp(stamp, self.missile_safety_altitude);
             }
         }
     }
@@ -791,18 +838,29 @@ impl Battle {
         &self.projectiles.holds
     }
 
-    fn removed_vehicles_since(&self, first: usize) -> usize {
-        self.combat_visuals[first..]
-            .iter()
-            .filter(|row| row.kind == super::CombatVisualKind::VehicleDeath)
-            .count()
+    fn removed_predecessors_since(&mut self, first: usize) -> usize {
+        self.projectiles.effect_prefix = None;
+        core::mem::take(&mut self.projectiles.displaced_layers)
+            + self.combat_visuals[first..]
+                .iter()
+                .filter(|row| {
+                    matches!(
+                        row.kind,
+                        super::CombatVisualKind::VehicleDeath
+                            | super::CombatVisualKind::BuildingDeath
+                    )
+                })
+                .count()
     }
 
     /// Visit rounds in insertion order, including fragments appended during
     /// this pass. Removing a slot moves its successor into the slot just
     /// visited. Keep that successor for the next tick. Compact in one pass.
     pub(super) fn visit_projectiles(&mut self, start: usize) {
-        if start == self.projectiles.flights.len() && self.projectiles.animations.is_empty() {
+        if start == self.projectiles.flights.len()
+            && self.projectiles.animations.is_empty()
+            && self.projectiles.escapes.is_empty()
+        {
             self.projectiles.ground_contacts.clear();
             return;
         }
@@ -817,14 +875,24 @@ impl Battle {
         let mut sonic = sonic::Pass::default();
         let mut read_fx = 0;
         let mut write_fx = 0;
-        while read < self.projectiles.flights.len() || read_fx < self.projectiles.animations.len() {
+        let mut crew = escapes::Pass::default();
+        loop {
+            if crew.due(&self.projectiles, read, read_fx) {
+                crew.visit(self, write, write_fx, &mut skipped);
+                continue;
+            }
+            if read >= self.projectiles.flights.len()
+                && read_fx >= self.projectiles.animations.len()
+            {
+                break;
+            }
             // Both arrays keep insertion order. Store the flight prefix on each
             // animation so a timer never needs a full projectile-sized slot.
             if let Some(mut fx) = self.projectiles.animations.get(read_fx).copied()
                 && fx.before <= read
             {
                 read_fx += 1;
-                let held = skipped != 0;
+                let held = core::mem::take(&mut fx.displaced) || skipped != 0;
                 skipped = skipped.saturating_sub(1);
                 // Fragment ids are a sparse, ordered subset of animation ids.
                 // Both vectors can grow during this pass and compact in place.
@@ -834,8 +902,9 @@ impl Battle {
                 {
                     read_piece += 1;
                     let first = self.combat_visuals.len();
+                    self.projectiles.effect_prefix = Some(fx.id);
                     let done = !held && piece.visit(self);
-                    skipped += self.removed_vehicles_since(first);
+                    skipped += self.removed_predecessors_since(first);
                     if !done {
                         self.projectiles.fragments[write_piece] = piece;
                         write_piece += 1;
@@ -843,8 +912,9 @@ impl Battle {
                     done
                 } else if sonic.owns(&self.projectiles, fx.id) {
                     let first = self.combat_visuals.len();
+                    self.projectiles.effect_prefix = Some(fx.id);
                     let done = sonic.visit(self, fx.id, held);
-                    skipped += self.removed_vehicles_since(first);
+                    skipped += self.removed_predecessors_since(first);
                     done
                 } else if smoke.owns(&self.damage_smoke, fx.id) {
                     smoke.visit(self, held)
@@ -864,8 +934,8 @@ impl Battle {
             let mut flight = self.projectiles.flights[read];
             read += 1;
             let row = flight.launch_row.take();
-            let course = if skipped != 0 {
-                skipped -= 1;
+            let course = if core::mem::take(&mut flight.displaced) || skipped != 0 {
+                skipped = skipped.saturating_sub(1);
                 if flight.style == 1 && !flight.is_shrapnel {
                     self.projectiles.holds.push(RoundHold {
                         launched: flight.due_tick.saturating_sub(u32::from(flight.flight)),
@@ -905,17 +975,19 @@ impl Battle {
                     self.boarding_contact(flight, false)
                 }
                 guidance::Course::Impact => {
-                    // Vehicles already had their turn. Each removal before
+                    self.projectiles.effect_prefix = Some(flight.effect_prefix);
+                    // Structures and vehicles already had their turn. Each removal before
                     // the cursor also moves a successor behind that cursor.
                     let first = self.combat_visuals.len();
                     self.resolve_clusters(flight);
-                    skipped += self.removed_vehicles_since(first);
+                    skipped += self.removed_predecessors_since(first);
                 }
                 guidance::Course::Expired => {}
             }
         }
         self.projectiles.flights.truncate(write);
         self.projectiles.animations.truncate(write_fx);
+        crew.finish(&mut self.projectiles);
         debug_assert_eq!(read_piece, self.projectiles.fragments.len());
         self.projectiles.fragments.truncate(write_piece);
         smoke.finish(&mut self.damage_smoke);
@@ -1047,6 +1119,31 @@ impl Battle {
         if !self.launch_payload(launch, payload) {
             self.shot_buf.pop();
         }
+    }
+
+    /// A rocket remembers the ground contact at release, not the cell reserved
+    /// for movement. The target can move away without steering it afterwards.
+    fn rocket_aim_point(
+        &self,
+        target: Option<usize>,
+        (x, y): (i32, i32),
+        collision: ImpactCollision,
+        scattered: bool,
+    ) -> [i32; 3] {
+        if !scattered
+            && collision != ImpactCollision::Wall
+            && let Some(i) = target
+            && self.units[i].hp > 0
+            && self.units[i].kind != super::KIND_BASE
+            && !self.air_target(i)
+        {
+            return self.surface_position_at(i).0;
+        }
+        let mut point = self.ground_aim_point(x, y);
+        if collision == ImpactCollision::OnBridge {
+            point[2] = self.missile_target(target, x, y)[2];
+        }
+        point
     }
 
     fn launch_payload(&mut self, launch: Launch, payload: ShotPayload) -> bool {
@@ -1492,7 +1589,12 @@ impl Battle {
                 origin[1] = origin[1].saturating_sub(40);
             }
             let floor = self.missile_target(Some(ai), 0, 0)[2];
-            let mut target = self.missile_target(None, flight_aim_x, flight_aim_y);
+            let mut target = self.rocket_aim_point(
+                ti,
+                (flight_aim_x, flight_aim_y),
+                collision,
+                scattered.is_some() || (impact.inaccurate && impact.scatter_256 > 0),
+            );
             if collision == ImpactCollision::None
                 && let Some(fp) = self.footprint(to_id)
             {
@@ -1501,12 +1603,14 @@ impl Battle {
                 flight_aim_x = (target[0] + 128).div_euclid(256);
                 flight_aim_y = (target[1] + 128).div_euclid(256);
             }
-            if collision == ImpactCollision::OnBridge {
-                target[2] = self.missile_target(ti, flight_aim_x, flight_aim_y)[2];
-            }
             self.shot_buf[index].effect.projectile_position = Some(origin);
-            self.fire_rail(from_id, usize::from(rail - 1), kind);
-            self.launch_rocket(kind, ballistics, origin, target, hull_yaw32, floor)
+            let report = self.fire_rail(from_id, usize::from(rail - 1), kind);
+            let pose = rocket::LaunchPose {
+                origin,
+                yaw: hull_yaw32,
+                floor,
+            };
+            self.launch_rocket(report, kind, &ballistics, pose, target)
         } else {
             0
         };
@@ -1514,6 +1618,9 @@ impl Battle {
             boarding,
             rocket,
             launch_row: missile.map(|_| output),
+            after_unit: self.order_bank.next_activation.saturating_sub(1),
+            displaced: false,
+            effect_prefix: self.projectiles.animation_id,
             elite,
             gunner_mode,
             inviso: ballistics.inviso,
@@ -1990,6 +2097,11 @@ impl Battle {
             return rof;
         }
         if burst.left == 0 {
+            // A launcher waits for its manager to replace the child.
+            // Only physical shots on the weapon timer start a full rearm.
+            if ballistics.rocket.is_some() {
+                return 0;
+            }
             return self.full_rearm(unit_id, rider, reload);
         }
         let index = usize::from(burst.index);
@@ -2158,8 +2270,11 @@ impl Battle {
         let position = flight.missile.map(|m| m.position).or(flight.contact_point);
         let impact_index = self.open_impact(&flight, impact_x, impact_y, homing_alive);
 
-        // Destruction and any wreck parts precede the weapon's own
-        // presentation and debris. The latter keep the physical hit point.
+        // A powered warhead starts its blast at the nose before dealing
+        // damage. Its timer therefore precedes any wreckage freed by the hit.
+        if flight.rocket != 0 {
+            self.admit_impact(impact_index);
+        }
         self.apply_contact(flight, impact_x, impact_y, homing_alive, impact_index);
         if let Some(point) = offset_origin {
             self.offset_impact_image(impact_index, point);
@@ -2627,6 +2742,9 @@ impl Battle {
             let before = self.units[vi].hp;
             self.units[vi].hp = self.units[vi].hp.saturating_sub(applied);
             let after = self.units[vi].hp;
+            if self.units[vi].kind == super::KIND_BASE {
+                self.refit_building_layers(vi, before, after);
+            }
             // All battles: wound packet for skirmish threat (firer seat snapshot).
             if applied > 0 && before > after {
                 if after > 0 {
@@ -2864,6 +2982,14 @@ impl Battle {
                 if let Some(i) = self.covered_crush_target(ci, false) {
                     self.push_spread_mark(flight, site, (cx, cy), i as u32 + 1);
                 }
+                // Continue below the two ordinary marks in the same order
+                // as departures. Each member has its own impact position.
+                if let Some(column) = self.vehicle_columns.get(&ci) {
+                    for index in (0..column.len().saturating_sub(2)).rev() {
+                        let mark = self.vehicle_columns[&ci][index];
+                        self.push_spread_mark(flight, site, (cx, cy), mark);
+                    }
+                }
             }
             // A drivable foundation cell has a separate owner so a vehicle
             // can share it. Both still participate in the same blast.
@@ -2985,12 +3111,31 @@ impl Battle {
             if !flying && cell.ring > site.radius {
                 return;
             }
+            // Air bursts visit sector lists in entry order. The ground
+            // occupancy stack is newest-first and has no bearing on that pass.
+            let raised = flying && site.raised;
+            let (cell, arrival, activation) = if raised {
+                let sector = super::air_traffic::sector_order(
+                    self.air_sector((impact_x, impact_y)),
+                    self.air_sector((self.units[ui].x, self.units[ui].y)),
+                );
+                (
+                    BlastCell {
+                        row: sector,
+                        ..Default::default()
+                    },
+                    agent.air_membership.entered,
+                    agent.activation,
+                )
+            } else {
+                (cell, !agent.motion.walk_arrival, !agent.activation)
+            };
             self.projectiles.candidates.push(BlastReceiver {
-                surface_pass: !(flying && site.raised),
+                surface_pass: !raised,
                 cell,
                 layer: if flying { 2 } else { u8::from(foundation) },
-                arrival: Reverse(agent.motion.walk_arrival),
-                activation: Reverse(agent.activation),
+                arrival,
+                activation,
                 id,
                 distance: dist,
             });
@@ -3322,6 +3467,9 @@ impl Battle {
             let child = Flight {
                 boarding: false,
                 launch_row: None,
+                after_unit: self.order_bank.next_activation.saturating_sub(1),
+                displaced: false,
+                effect_prefix: self.projectiles.animation_id,
                 elite: parent.elite,
                 gunner_mode: parent.gunner_mode,
                 inviso: false,
@@ -3399,6 +3547,9 @@ impl Battle {
             let child = Flight {
                 boarding: false,
                 launch_row: None,
+                after_unit: self.order_bank.next_activation.saturating_sub(1),
+                displaced: false,
+                effect_prefix: self.projectiles.animation_id,
                 elite: parent.elite,
                 gunner_mode: parent.gunner_mode,
                 inviso: false,

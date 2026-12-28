@@ -419,6 +419,7 @@ impl Default for UnitAbility {
 #[derive(Default)]
 pub(super) struct Abilities {
     pub(super) lasers: Vec<LaserProfile>,
+    pub(super) threat_overrides: alloc::collections::BTreeMap<u16, ThreatGlobals>,
     prism_support: Option<PrismSupport>,
     prism_charges: alloc::collections::BTreeMap<u32, prism::Charge>,
     prism_links: alloc::collections::BTreeMap<u32, u32>,
@@ -502,6 +503,7 @@ struct CrewType {
 /// Actual insertion waits for the boundary of the damage pass. This keeps
 /// the active damage iterator from striking its own newly created units.
 struct CrewArrival {
+    after_effect: Option<u64>,
     side: u8,
     owner: Option<u32>,
     kind: u16,
@@ -550,6 +552,15 @@ impl Battle {
     /// Replace battle-wide ability globals (veteran / repair / cloak / crew).
     pub fn set_ability_globals(&mut self, globals: AbilityGlobals) {
         self.abilities.globals = globals;
+    }
+
+    /// Replace the sparse weights keyed by the same type keys as the ability rows.
+    pub fn set_threat_overrides(
+        &mut self,
+        entries: impl IntoIterator<Item = (u16, ThreatGlobals)>,
+    ) {
+        self.abilities.threat_overrides.clear();
+        self.abilities.threat_overrides.extend(entries);
     }
 
     /// Read ability globals.
@@ -1585,6 +1596,10 @@ impl Battle {
             CrewSite::Vehicle { .. } => 0,
         };
         self.abilities.crew_arrivals.push_back(CrewArrival {
+            after_effect: self
+                .projectiles
+                .effect_prefix
+                .map(|_| self.projectiles.animation_id),
             side,
             owner,
             kind,
@@ -1626,6 +1641,11 @@ impl Battle {
         let ui = self.index_of(id)?;
         if let CrewSite::Building(x, y, w, h) = a.site {
             self.scatter_survivor(ui, a.scatter, (x, y, w, h));
+            if let Some(after) = a.after_effect
+                && matches!(self.agents[ui].order, super::Order::Move { .. })
+            {
+                self.queue_crew_stride(id, after);
+            }
         } else if self.computer_controlled(ui) {
             self.power_set_hunt(id, true);
         }
@@ -1641,7 +1661,19 @@ impl Battle {
         if matches!(self.agents[i].order, super::Order::Move { .. }) {
             self.start_move_maneuver(i, true);
         }
-        self.agents[i].scan.visit = self.tick;
+        self.agents[i].scan.start_on_visit(self.tick);
+    }
+
+    /// Crew appended after the normal movement pass still own an object
+    /// visit before the houses act. Early arrivals already went through
+    /// that pass. A failed scatter and a vehicle bailout have no escape order.
+    pub fn visit_crew_escapes(&mut self, first: usize) {
+        for ui in first..self.units.len() {
+            if self.agents[ui].maneuver == super::maneuvers::Maneuver::WalkMove {
+                self.ensure_occupancy();
+                self.resolve_movers(ui..ui + 1, true);
+            }
+        }
     }
 
     /// Plan the crew that leaves a sold unit. The refund pays for its members.

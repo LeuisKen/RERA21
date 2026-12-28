@@ -114,75 +114,37 @@ pub(super) struct Flights {
 
 use crate::mission::Edge;
 
-#[derive(Clone, Copy)]
-struct Airspace {
-    width: i32,
-    left: i32,
-    top: i32,
-    span: i32,
-    rows: i32,
+use rera21_sim::battle::Airspace;
+
+fn read_airspace(map: &crate::mission::Sections) -> Option<Airspace> {
+    let rect = |key| {
+        let mut n = super::super::section_entry(map, "Map", key)?
+            .split(',')
+            .map(|v| v.trim().parse::<i32>().ok());
+        Some([n.next()??, n.next()??, n.next()??, n.next()??])
+    };
+    let [_, _, width, height] = rect("Size")?;
+    let [left, top, span, rows] = rect("LocalSize")?;
+    if width <= 0
+        || height <= 0
+        || width > 32_768
+        || height > 32_768
+        || left < 0
+        || top < 0
+        || span <= 0
+        || rows <= 0
+        || span > width
+        || rows > height
+        || left > width - span
+        || top > height - rows
+    {
+        return None;
+    }
+    Some(Airspace::new(width, left, top, span, rows))
 }
 
-impl Airspace {
-    fn from_scenario(map: &crate::mission::Sections) -> Option<Self> {
-        let rect = |key| {
-            let mut n = super::super::section_entry(map, "Map", key)?
-                .split(',')
-                .map(|v| v.trim().parse::<i32>().ok());
-            Some([n.next()??, n.next()??, n.next()??, n.next()??])
-        };
-        let [_, _, width, height] = rect("Size")?;
-        let [left, top, span, rows] = rect("LocalSize")?;
-        if width <= 0
-            || height <= 0
-            || width > 32_768
-            || height > 32_768
-            || left < 0
-            || top < 0
-            || span <= 0
-            || rows <= 0
-            || span > width
-            || rows > height
-            || left > width - span
-            || top > height - rows
-        {
-            return None;
-        }
-        Some(Self {
-            width,
-            left,
-            top: 2 * top - 4,
-            span,
-            rows: 2 * rows,
-        })
-    }
-
-    fn opened(view: crate::battle::MapView) -> Self {
-        Self {
-            width: view.map.0,
-            left: view.x,
-            top: 2 * view.y - 4,
-            span: view.w,
-            rows: 2 * view.h,
-        }
-    }
-
-    fn edge_cell(self, b: &mut Battle, edge: Edge) -> (i32, i32) {
-        let horizontal = matches!(edge, Edge::North | Edge::South);
-        let index =
-            b.airlift_entry_index(if horizontal { self.span } else { self.rows } as u32) as i32;
-        let (col, row) = match edge {
-            Edge::North => (index, -1),
-            Edge::East => (self.span, index),
-            Edge::South => (index, self.rows + 1),
-            Edge::West => (-1, index),
-        };
-        let (u, v) = (self.left + col, self.top + row);
-        (
-            u + v.div_euclid(2) + 1,
-            self.width - u + (v + 1).div_euclid(2),
-        )
-    }
+fn opened_airspace(view: crate::battle::MapView) -> Airspace {
+    Airspace::new(view.map.0, view.x, view.y, view.w, view.h)
 }
 
 #[cfg(test)]
@@ -225,11 +187,25 @@ struct DropRun<'a> {
 }
 
 impl Flights {
+    pub(super) fn bind_routes(&self, battle: &mut Battle) {
+        battle.set_airspace(self.map);
+        for (&side, &edge) in &self.edges {
+            battle.set_air_side_edge(side, edge);
+        }
+        for (&house, &edge) in &self.slot_edges {
+            battle.set_air_house_edge(house, edge);
+        }
+    }
+
+    pub(super) fn rebind_map(&self, battle: &mut Battle) {
+        battle.set_airspace(self.map);
+    }
+
     pub(super) fn configure(&mut self, req: &super::super::StartRequest) {
         let Some(map) = req.scenario.as_ref() else {
             return;
         };
-        self.map = Airspace::from_scenario(map);
+        self.map = read_airspace(map);
         if req.campaign {
             self.index_house_edges(map);
         }
@@ -253,7 +229,7 @@ impl Flights {
     /// Later arrivals enter at the border of the area that is open now.
     pub(super) fn reopen(&mut self, view: crate::battle::MapView) {
         if self.map.is_some() && view.w > 0 && view.h > 0 {
-            self.map = Some(Airspace::opened(view));
+            self.map = Some(opened_airspace(view));
         }
     }
 

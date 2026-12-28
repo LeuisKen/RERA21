@@ -7,6 +7,13 @@ use crate::time::scenario::ScenarioRng;
 
 const INITIAL_DELAY: u32 = 45;
 
+/// A free sentry can retain its search result across the movement pass
+/// while its next timer is assigned in object order.
+enum GuardContact {
+    Pending,
+    Observed(Option<u32>),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Duty {
     Guard,
@@ -57,11 +64,14 @@ pub(in crate::battle) struct PassiveScan {
     pub(super) next: u32,
     pub(in crate::battle) visit: u32,
     pending: u32,
+    /// An automatic interception owns the mission timer through its final visit.
+    intercepting: bool,
     pub(in crate::battle) flight: FlightContact,
     /// A weapon contact never takes the place of a navigation order.
     opportunity: u32,
     /// A computer-led Move may search on its next visit, independently of the unit flag.
     team_search: bool,
+    crew: bool,
     /// A committed foot Attack owns the visit timer even after losing its target.
     foot_attack: FootAttack,
     /// A sentry answering a hit inherits Guard's pending mission visit.
@@ -83,9 +93,11 @@ impl PassiveScan {
             next: first.saturating_add(INITIAL_DELAY),
             visit: first,
             pending: 0,
+            intercepting: false,
             flight: FlightContact::None,
             opportunity: 0,
             team_search: false,
+            crew: false,
             foot_attack: FootAttack::Inactive,
             drive_response: false,
             fire_at: 0,
@@ -94,6 +106,14 @@ impl PassiveScan {
             errand: Errand::Ordered,
             visited_release: false,
         }
+    }
+
+    /// Surviving crew enter the simulation during a visit. Both clocks
+    /// originate on that visit, even while the escape order is active.
+    pub(in crate::battle) fn start_on_visit(&mut self, now: u32) {
+        self.crew = true;
+        self.visit = now;
+        self.next = now.saturating_add(INITIAL_DELAY);
     }
 
     /// Losing allegiance replaces both the current and any pending contact.
@@ -117,6 +137,7 @@ impl PassiveScan {
             self.foot_attack = FootAttack::Inactive;
         }
         self.pending = 0;
+        self.intercepting = false;
         self.flight = FlightContact::None;
         self.opportunity = 0;
         self.team_search = false;
@@ -126,6 +147,14 @@ impl PassiveScan {
         self.discharge_slot = None;
     }
 
+    /// The first visit after committing to an air target or firing a round
+    /// is due on the next step. Subsequent tracking visits are two steps apart.
+    pub(in crate::battle) fn note_interceptor_release(&mut self, now: u32) {
+        if self.intercepting {
+            self.visit = now.saturating_add(1);
+        }
+    }
+
     pub(in crate::battle) fn lost(&mut self, now: u32, rng: &mut ScenarioRng) {
         // Losing the object shortens a long wait. An imminent or overdue
         // search keeps its deadline and consumes no random value.
@@ -133,7 +162,17 @@ impl PassiveScan {
             self.next = now.saturating_add(rng.range(4..=8));
         }
         let reply = self.drive_response;
+        let intercepting = self.intercepting;
         self.ordered();
+        if intercepting {
+            // An impact follows the building visit. Advance the cadence to
+            // the first remaining Attack visit without polling every tick.
+            self.intercepting = true;
+            if self.visit <= now {
+                let elapsed = now - self.visit;
+                self.visit = now.saturating_add(2 - elapsed % 2);
+            }
+        }
         if reply {
             self.foot_attack = FootAttack::ReplyEnding;
         }
@@ -161,6 +200,10 @@ impl Battle {
         for (i, a) in self.agents.iter().enumerate() {
             let scan = &a.scan;
             state.word(u32::from(a.commissioned));
+            if self.units[i].kind == KIND_BASE {
+                state.word(a.grid_visit_hp as u32);
+                state.word(self.grid_health(i) as u32);
+            }
             if a.stance.is_some() {
                 state.word(
                     u32::from(self.landing_for_deploy(i))
@@ -177,7 +220,12 @@ impl Battle {
             }
             state.word(scan.opportunity);
             state.word(scan.foot_attack as u32);
-            state.word(u32::from(scan.drive_response) | u32::from(scan.team_search) << 1);
+            state.word(
+                u32::from(scan.drive_response)
+                    | u32::from(scan.team_search) << 1
+                    | u32::from(scan.intercepting) << 2
+                    | u32::from(scan.crew) << 3,
+            );
             if a.wing_slots != 0 {
                 state.word(a.wing_command as u32);
             }
@@ -777,6 +825,57 @@ impl Battle {
         self.guard_aa_ticks = guard;
     }
 
+    /// Free crew take their place among the guards already on the map.
+    /// The mobile pass still handles orders and any immediate enemy contact.
+    pub(in crate::battle) fn schedule_crew_guard(&mut self, ui: usize) -> bool {
+        let a = &self.agents[ui];
+        if !a.scan.crew
+            || a.order != Order::Idle
+            || a.sleeping
+            || a.hunting
+            || a.maneuver != super::super::maneuvers::Maneuver::None
+            || a.ground_guard
+                .is_none_or(|g| g.watch != Watch::Local || g.duty != Duty::Guard)
+            || a.special.engineer
+            || a.scan.firing_at_id != 0
+            || a.move_cooldown != 0
+            || self.guard_unavailable(ui)
+            || !self.foot_sentry(ui)
+            || self.is_braced(ui)
+        {
+            return false;
+        }
+        let search = self.targeting_delay != 0 && self.tick >= a.scan.next;
+        if self.tick < a.scan.visit && !search {
+            return false;
+        }
+        if search && let Some(target) = self.nearest_hostile_in_weapon_range(ui) {
+            self.visit_ground_guard(ui);
+            self.visit_mobile_search_with(ui, GuardContact::Observed(Some(target)));
+            return true;
+        }
+        self.building_visits.push(self.units[ui].id);
+        true
+    }
+
+    /// An interceptor that loses power leaves Attack on its next mission
+    /// visit. Its contact is released before impacts, so a subsequent
+    /// destruction cannot shorten the independent passive search timer.
+    pub(in crate::battle) fn check_interceptor_supply(&mut self, ui: usize) {
+        let scan = &self.agents[ui].scan;
+        if !scan.intercepting
+            || self.tick < scan.visit
+            || !(self.tick - scan.visit).is_multiple_of(2)
+            || self.weapon_powered(ui)
+        {
+            return;
+        }
+        let a = &mut self.agents[ui];
+        a.order = Order::Idle;
+        a.scan.ordered();
+        a.scan.visit = self.tick.saturating_add(1);
+    }
+
     /// A tower's Guard visit is a separate mission from firing at a contact.
     /// Keep only due ids, since boarded units can leave the roster before then.
     pub(in crate::battle) fn schedule_building_visit(&mut self, ui: usize) -> bool {
@@ -796,14 +895,21 @@ impl Battle {
     /// Mobile weapons have rearmed, but no projectiles have been visited.
     /// The building may switch to attack here. It first aims on its next visit.
     pub(in crate::battle) fn visit_building_guards(&mut self) {
+        self.order_building_fires();
         let mut indexed = false;
         for entry in 0..self.building_visits.len() {
             let Some(ui) = self.index_of(self.building_visits[entry]) else {
                 continue;
             };
             let unit = self.units[ui];
+            self.ignite_before((self.agents[ui].activation, unit.id));
             let agent = &self.agents[ui];
             if unit.hp <= 0 || agent.sleeping || !matches!(agent.order, Order::Idle) {
+                continue;
+            }
+            if unit.kind != KIND_BASE {
+                self.visit_ground_guard(ui);
+                self.visit_mobile_search_with(ui, GuardContact::Observed(None));
                 continue;
             }
             if !self.has_weapon(ui) {
@@ -825,6 +931,7 @@ impl Battle {
         if indexed {
             self.invalidate_targeting_index();
         }
+        self.ignite_before((u64::MAX, u32::MAX));
         self.building_visits.clear();
     }
 
@@ -943,6 +1050,10 @@ impl Battle {
     /// An active building attack, a direct order or a flight mission owns
     /// its own target and does not refresh the passive guard clock.
     pub(in crate::battle) fn visit_mobile_search(&mut self, ui: usize) {
+        self.visit_mobile_search_with(ui, GuardContact::Pending);
+    }
+
+    fn visit_mobile_search_with(&mut self, ui: usize, contact: GuardContact) {
         if self.guard_unavailable(ui) {
             return;
         }
@@ -1027,7 +1138,13 @@ impl Battle {
                 }
             }
         } else {
-            self.refresh_guard_contact(ui);
+            match contact {
+                GuardContact::Pending => self.refresh_guard_contact(ui),
+                GuardContact::Observed(found) => {
+                    self.agents[ui].order =
+                        found.map_or(Order::Idle, |target| Order::Guard { target });
+                }
+            }
         }
     }
 
@@ -1098,7 +1215,10 @@ impl Battle {
 
     pub(in crate::battle) fn passive_target(&mut self, ui: usize) -> Option<u32> {
         let tick = self.tick;
-        if self.guard_unavailable(ui)
+        // A failed Hunt search still owns the next visit. Falling back to
+        // Guard here would admit contacts outside the hunter's region.
+        if self.agents[ui].hunting
+            || self.guard_unavailable(ui)
             || self.finishing_drive(ui)
             || self.agents[ui]
                 .ground_guard
@@ -1119,6 +1239,16 @@ impl Battle {
         let guard = self
             .guard_aa_ticks
             .filter(|_| self.units[ui].kind == KIND_BASE);
+        if self.agents[ui].scan.intercepting {
+            let scan = &mut self.agents[ui].scan;
+            if tick < scan.visit {
+                return None;
+            }
+            // Returning to Guard permits a due passive search immediately.
+            // The Guard interval is rolled only on the next mission visit.
+            scan.intercepting = false;
+            scan.visit = tick.saturating_add(1);
+        }
         let scan = self.agents[ui].scan;
         if scan.pending != 0 {
             if tick < scan.visit && tick < scan.next {
@@ -1127,12 +1257,19 @@ impl Battle {
             // A guard visit that accepts a contact changes mission before
             // the passive block runs. Until then the search clock still runs.
             if self.passive_contact_valid(ui, scan.pending) {
-                let live = &mut self.agents[ui].scan;
                 if tick >= scan.visit {
+                    let intercepting = guard.is_some()
+                        && self
+                            .index_of(scan.pending)
+                            .is_some_and(|ti| self.air_target(ti));
+                    let live = &mut self.agents[ui].scan;
+                    live.intercepting = intercepting;
                     live.visit = tick.saturating_add(1);
                     return Some(core::mem::take(&mut live.pending));
                 }
-                live.schedule(tick, self.targeting_delay, &mut self.scenario_rng);
+                self.agents[ui]
+                    .scan
+                    .schedule(tick, self.targeting_delay, &mut self.scenario_rng);
                 return None;
             }
             self.agents[ui].scan.pending = 0;

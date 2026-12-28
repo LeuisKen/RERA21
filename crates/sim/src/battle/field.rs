@@ -288,6 +288,13 @@ impl Battle {
         if let Some(&prev) = self.occ_covered.get(&ci) {
             push_occ_mark(self, prev, out);
         }
+        if let Some(column) = self.vehicle_columns.get(&ci) {
+            // The two newest occupants are the visible mark and its cover.
+            out.extend(column.iter().rev().skip(2).filter_map(|&mark| {
+                let unit = self.units.get((mark - 1) as usize)?;
+                (unit.hp > 0).then_some(unit.id)
+            }));
+        }
         // Multi-infantry: layer mark holds only one id; sub-slots hold the rest.
         if let Some(slots) = self.occ_subs.sub_slots(x, y) {
             for &id in slots.slots() {

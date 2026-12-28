@@ -56,6 +56,8 @@ enum Successor {
 
 #[derive(Clone, Copy)]
 pub(super) struct Animation {
+    pub(super) after_unit: u64,
+    pub(super) displaced: bool,
     successor: Successor,
     /// How many rounds precede this effect in the shared visit order.
     pub before: usize,
@@ -67,6 +69,7 @@ pub(super) struct Animation {
 
 impl Animation {
     pub(super) fn stamp_timing(&self, stamp: &mut crate::battle::SyncStamp) {
+        stamp.wide(self.after_unit);
         stamp.word(self.before as u32);
         stamp.word(self.duration);
         stamp.word(self.elapsed);
@@ -145,6 +148,18 @@ impl GroundPass {
 }
 
 impl super::Projectiles {
+    pub(in crate::battle) fn stamp_infantry_ground_effect(
+        &self,
+        id: u64,
+        stamp: &mut crate::battle::SyncStamp,
+    ) {
+        if let Ok(i) = self.animations.binary_search_by_key(&id, |row| row.id) {
+            stamp.wide(id);
+            stamp.word(i as u32);
+            self.animations[i].stamp_timing(stamp);
+        }
+    }
+
     pub(in crate::battle) fn has_animation(&self, id: u64) -> bool {
         self.animations
             .binary_search_by_key(&id, |row| row.id)
@@ -268,7 +283,8 @@ impl Battle {
         let Successor::Active(id) = head.successor else {
             return None;
         };
-        if head.before != 0
+        if head.displaced
+            || head.before != 0
             || !head.finished(false)
             || !self.index_of(id).is_some_and(|i| self.units[i].hp > 0)
         {
@@ -317,6 +333,8 @@ impl Battle {
         let p = &mut self.projectiles;
         p.animation_id += 1;
         p.animations.push(Animation {
+            after_unit: self.order_bank.next_activation.saturating_sub(1),
+            displaced: false,
             successor: Successor::Effect,
             before: p.flights.len(),
             id: p.animation_id,
@@ -463,6 +481,8 @@ mod tests {
     #[test]
     fn only_a_due_frame_waits_for_a_visit_and_restarts_its_timer_once() {
         let mut fx = Animation {
+            after_unit: 0,
+            displaced: false,
             successor: Successor::Effect,
             before: 0,
             id: 1,

@@ -1425,6 +1425,38 @@ fn fixed_weapon_uses_selected_projectile_turn_for_unit_and_cell_fire() {
 }
 
 #[test]
+fn a_fixed_rail_keeps_the_launch_offset_inside_the_selected_projectile_arc() {
+    for (turn, offset, holds) in [(0, 7, true), (0, 9, false), (1, 15, true), (1, 17, false)] {
+        let mut b = Battle::new(
+            10,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
+                u(2, SIDE_ENEMY, KIND_TANK, 7, 1),
+            ],
+            open_map(10, 3),
+        );
+        assert!(b.configure(1, armed(8, 10, 1)));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure_body_turn(1, STEP_ROT8));
+        assert!(b.configure_ballistics(
+            1,
+            Ballistics {
+                turn,
+                rocket: Some(crate::battle::RocketRules::default()),
+                ..Ballistics::default()
+            },
+            Ballistics::default()
+        ));
+        let heading = b.contact_bearing(0, 1).unwrap();
+        assert!(b.seed_body_yaw(1, ((heading >> 8) as u8).wrapping_add(offset)));
+        b.attack(&[1], 2);
+        b.aim_turrets();
+        assert_eq!(b.body_turn_idle(1), holds, "turn={turn} offset={offset}");
+    }
+}
+
+#[test]
 fn attack_without_turret_gates_fire_on_hull_facing() {
     let mut b = Battle::new(
         3,

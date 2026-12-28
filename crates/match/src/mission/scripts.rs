@@ -3376,12 +3376,12 @@ struct Quarry {
 impl Teams {
     fn pick_quarry_target(
         &self,
-        battle: &Battle,
+        battle: &mut Battle,
         side: u8,
         members: &[u32],
         quarry: i32,
     ) -> Option<u32> {
-        battle.script_quarry_target(side, members, &self.leadership, |u, index| {
+        battle.script_quarry_target(side, members, &self.leadership, |battle, u, index| {
             let profile = index
                 .and_then(|i| self.quarry.get(usize::from(i)))
                 .copied()

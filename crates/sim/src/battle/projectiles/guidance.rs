@@ -19,7 +19,7 @@ enum Target {
     Airborne,
     Aircraft,
     ParkedAircraft,
-    LostAirContact,
+    LostAirContact { safety_altitude: i32 },
 }
 
 #[derive(Clone, Copy, Default)]
@@ -236,8 +236,11 @@ impl Missile {
         }
     }
 
-    pub(super) fn stamp(&self, state: &mut super::super::SyncStamp) {
+    pub(super) fn stamp(&self, state: &mut super::super::SyncStamp, safety_altitude: i32) {
         state.word(u32::from(self.air_lock));
+        if self.air_lock {
+            state.word(safety_altitude as u32);
+        }
         for v in self.initial_aim.into_iter().chain(self.position) {
             state.word(v as u32);
         }
@@ -376,7 +379,7 @@ impl Missile {
             self.last_half_range = length(self.delta(self.initial_aim));
         }
         self.age = self.age.saturating_add(1);
-        let lost = kind == Target::LostAirContact;
+        let lost = matches!(kind, Target::LostAirContact { .. });
         let mut velocity = self.accelerate(self.initial_aim);
         if lost {
             velocity = self.climb_after_loss(velocity);
@@ -401,6 +404,14 @@ impl Missile {
                 self.pitch([x, y, vz], [dx, dy, dz], (cos, sin), kind, &surface)
             }
         };
+        // On a lost lock the fuse samples clearance at the start of the
+        // step. The round still travels before it bursts at the new position.
+        let safety_fuse = if let Target::LostAirContact { safety_altitude } = kind {
+            surface(origin[0], origin[1])
+                .is_some_and(|s| origin[2].saturating_sub(s.floor) >= safety_altitude)
+        } else {
+            false
+        };
         let contact = self.contact(origin, surface);
         // A surface collision and the armed fuse can occur in the same
         // integration step. Resolve the fuse on the contacted layer before
@@ -411,6 +422,9 @@ impl Missile {
                 && (self.age <= self.arm || self.position[2] != target[2]))
         {
             return contact;
+        }
+        if safety_fuse {
+            return Course::Impact;
         }
         // The live target and the armed launch-point fuse are independent.
         // A ground target does not have the half-cell anti-air hit sphere.
@@ -507,6 +521,13 @@ impl Missile {
 }
 
 impl Battle {
+    pub const DEFAULT_MISSILE_SAFETY_ALTITUDE: i32 = 500;
+
+    /// Clearance above local ground in leptons for a missile whose air target is gone.
+    pub fn set_missile_safety_altitude(&mut self, altitude: i32) {
+        self.missile_safety_altitude = altitude;
+    }
+
     pub(in crate::battle) fn ground_aim_point(&self, x: i32, y: i32) -> [i32; 3] {
         self.missile_target(None, x, y)
     }
@@ -614,7 +635,9 @@ impl Battle {
                 && !self.units[i].in_parasite_limbo()
         });
         let fallback = if missile.air_lock {
-            Target::LostAirContact
+            Target::LostAirContact {
+                safety_altitude: self.missile_safety_altitude,
+            }
         } else {
             Target::Ground
         };
@@ -629,7 +652,7 @@ impl Battle {
                 (false, false) => Target::Ground,
             }
         });
-        let target = if kind == Target::LostAirContact {
+        let target = if matches!(kind, Target::LostAirContact { .. }) {
             missile.initial_aim
         } else {
             self.missile_target(ti, flight.aim_x, flight.aim_y)

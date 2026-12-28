@@ -349,9 +349,10 @@ impl Facilities {
         meta: &HashMap<u32, UnitMeta>,
         building: u32,
     ) -> i32 {
-        let Some(unit) = super::unit_by_sorted_id(battle.units(), building) else {
+        let Some(ui) = crate::battle::Unit::index_in_sorted(battle.units(), building) else {
             return 0;
         };
+        let unit = &battle.units()[ui];
         if unit.hp <= 0 || unit.kind != KIND_BASE {
             return 0;
         }
@@ -377,7 +378,7 @@ impl Facilities {
             .and_then(|m| m.max_hp)
             .filter(|&h| h > 0)
             .unwrap_or_else(|| unit.hp.max(1));
-        scaled_power_output(marks.power, passenger, unit.hp, max_hp)
+        scaled_power_output(marks.power, passenger, battle.grid_health(ui), max_hp)
     }
 
     fn ingest(&mut self, sections: &Sections) {
@@ -595,7 +596,7 @@ impl Facilities {
         if self.cargo_heads.is_empty() {
             return;
         }
-        for unit in battle.units() {
+        for (ui, unit) in battle.units().iter().enumerate() {
             if unit.hp <= 0 || unit.kind != KIND_BASE {
                 continue;
             }
@@ -622,7 +623,7 @@ impl Facilities {
                 .filter(|&h| h > 0)
                 .unwrap_or_else(|| unit.hp.max(1));
             // Factory scan already added HP-scaled max(0, Power=); fold the GetPowerOutput delta.
-            let adjust = grid_power_adjust(marks.power, passenger, unit.hp, max_hp);
+            let adjust = grid_power_adjust(marks.power, passenger, battle.grid_health(ui), max_hp);
             if adjust == 0 {
                 continue;
             }

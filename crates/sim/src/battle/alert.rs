@@ -340,11 +340,11 @@ impl Battle {
         self.agents[ui].scan.visit = self.tick.saturating_add(interval);
     }
 
-    /// Ordinary missions pick their nearest combatant foe. A berserk mission
-    /// can also pursue its own side and rates eligible contacts by threat.
+    /// Hunt ranks contacts from the mobile search origin. Berserk units
+    /// also consider members of their own side.
     /// Skips targets that fail [`Battle::can_engage_target`] (weapon / captive rules)
     /// or [`Battle::auto_target_visible`] (cloak / disguise), matching auto-acquire.
-    pub(super) fn hunt_nearest_foe(&self, ui: usize) -> Option<u32> {
+    pub(super) fn hunt_nearest_foe(&mut self, ui: usize) -> Option<u32> {
         if !self.has_weapon(ui) || self.agents[ui].worker {
             return None;
         }
@@ -354,12 +354,16 @@ impl Battle {
         if self.is_berserk(self.units[ui].id) {
             return self.berserk_hunt_target(ui);
         }
+        let region = self.search_region(ui);
         // A global search measures between object centers in world units.
         // Using cell rings here collapses entire rows of distinct targets.
         let origin = self.object_center_256(ui);
         let mut best = None;
         for (ti, u) in self.units.iter().enumerate() {
             if u.hp <= 0 || !self.combat_may_target(ui, ti) {
+                continue;
+            }
+            if !self.in_search_region(ti, region) {
                 continue;
             }
             if !self.acquisition_candidate(ui, ti)
@@ -371,7 +375,8 @@ impl Battle {
             if !self.auto_target_visible(ui, ti) {
                 continue;
             }
-            let key = (self.threat_distance(origin, ti), u.id);
+            let distance = self.threat_distance(origin, ti);
+            let key = (-self.threat_score(ui, ti, distance), u.id);
             if best.is_none_or(|old| key < old) {
                 best = Some(key);
             }

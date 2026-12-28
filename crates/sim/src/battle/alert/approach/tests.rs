@@ -322,6 +322,48 @@ fn unplaced_objects_draw_in_creation_order_without_receiving_visits() {
 }
 
 #[test]
+fn hunting_drive_finishes_its_approach_after_entering_range() {
+    let mut b = Battle::new(
+        16,
+        8,
+        vec![
+            unit(1, SIDE_ENEMY, KIND_TANK, 3, 3),
+            unit(2, SIDE_PLAYER, KIND_BASE, 9, 3),
+        ],
+        vec![false; 16 * 8],
+    );
+    b.set_campaign(true);
+    bind_drive(&mut b, 1, spec(6 * 256));
+    assert!(b.configure(
+        2,
+        UnitSpec {
+            speed: 0,
+            ..spec(0)
+        }
+    ));
+    assert!(b.reserve_structure(2, 1, 1));
+    b.configure_ground_hunt(14, 1, &[(1, 0)]);
+    b.scenario_hunt(&[1]);
+    b.ensure_occupancy();
+    let goal = Some((4, 3));
+    assert!(b.in_attack_range(0, 1, 6));
+    assert_eq!(b.hunt_approach(0, 1, None, 1), None);
+    assert_eq!(b.hunt_approach(0, 1, goal, 1), goal);
+    assert_eq!(b.hunt_approach(0, 1, Some((3, 3)), 1), None);
+    assert_eq!(b.hunt_approach(0, 1, Some((2, 3)), 1), None);
+    let cell = b.cell_index(4, 3).unwrap();
+    b.blocked[cell] = true;
+    assert_eq!(b.hunt_approach(0, 1, goal, 1), None);
+    b.blocked[cell] = false;
+
+    b.agents[0].firing_goal = goal;
+    b.agents[0].order = Order::Attack { target: 2 };
+    b.resolve_movers(0..1, false);
+    assert_eq!((b.units[0].x, b.units[0].y), (4, 3));
+    assert_eq!(b.hunt_approach(0, 1, goal, 1), None);
+}
+
+#[test]
 fn hunt_and_guard_share_placement_order_through_the_next_visit() {
     for (guard, hunter) in [(1, 2), (2, 1)] {
         let mut b = scene(guard, hunter);

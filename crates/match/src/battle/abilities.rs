@@ -23,6 +23,10 @@ use rera21_sim::battle::{
 use super::UnitMeta;
 use crate::rules::{AbilityProfile, CountrySide, General, RepairGlobals, Rules, Techno};
 
+pub(super) fn grazing_idle(type_id: &str) -> bool {
+    type_id.eq_ignore_ascii_case("COW")
+}
+
 impl super::BattleSession {
     pub fn inactive_brightness(&self, id: u32) -> Option<u16> {
         if !self.unit_offline(id) {
@@ -182,6 +186,14 @@ impl SessionAbilities {
             session.apply_open_topped_combat(battle, rules);
         }
         battle.set_ability_globals(session.globals);
+        battle.set_threat_overrides(
+            rules
+                .into_iter()
+                .flat_map(|r| &r.threat_overrides)
+                .filter_map(|&(index, weights)| {
+                    session.type_keys.get(&index).map(|&key| (key, weights))
+                }),
+        );
         session
     }
 
@@ -401,7 +413,7 @@ impl SessionAbilities {
                 id,
                 rules.general.audio_visual.idle_period_q16,
                 profile.fraidycat,
-                type_id.eq_ignore_ascii_case("COW"),
+                grazing_idle(type_id),
             );
         }
         if techno.turret.is_some() {

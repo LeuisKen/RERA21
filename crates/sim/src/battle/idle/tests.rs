@@ -229,3 +229,50 @@ fn area_watch_runs_grounded_idle_before_visit_jitter() {
     assert_eq!(b.agents[0].scan.visit, 79);
     assert_eq!(b.scenario_rng, at_cursor(226));
 }
+
+#[test]
+fn escaped_crew_first_free_guard_uses_an_aged_clock_once() {
+    let mut b = foot_guard();
+    b.agents[0].sentry_idle = None;
+    b.tick = 100;
+    b.agents[0].order = Order::Move { x: 3, y: 1 };
+    b.activate_survivor(1, 26);
+    b.configure_survivor_idle(1, 135 << 16, true, false);
+    assert!(b.foot_sentry(0));
+    assert_eq!(b.agents[0].sentry_idle.unwrap().due, 102);
+    let before = b.scenario_rng.clone();
+    b.tick = 127;
+    b.visit_sentry_idle(0);
+    assert_eq!(b.scenario_rng, before);
+    b.agents[0].order = Order::Idle;
+    b.configure_survivor_idle(1, 0, false, true);
+    b.visit_sentry_idle(0);
+    let clock = b.agents[0].sentry_idle.unwrap();
+    assert_eq!(clock.start, 127);
+    assert!(clock.fraidycat && !clock.cow);
+    assert!(clock.due > 127);
+    assert_ne!(b.scenario_rng, before);
+    let after = b.scenario_rng.clone();
+    b.visit_sentry_idle(0);
+    assert_eq!(b.scenario_rng, after);
+}
+
+#[test]
+fn later_rebinds_and_non_sentries_do_not_gain_a_crew_clock() {
+    let mut b = foot_guard();
+    b.agents[0].sentry_idle = None;
+    b.tick = 100;
+    b.configure_infantry_idle(1, 135 << 16, false, false);
+    assert!(b.agents[0].sentry_idle.is_none());
+    b.set_campaign(false);
+    b.configure_survivor_idle(1, 135 << 16, false, false);
+    assert!(b.agents[0].sentry_idle.is_none());
+    b.set_campaign(true);
+    b.agents[0].motion.jet = 1;
+    b.configure_survivor_idle(1, 135 << 16, false, false);
+    assert!(b.agents[0].sentry_idle.is_none());
+    b.agents[0].motion.jet = 0;
+    b.agents[0].ground_guard = None;
+    b.configure_survivor_idle(1, 135 << 16, false, false);
+    assert!(b.agents[0].sentry_idle.is_none());
+}

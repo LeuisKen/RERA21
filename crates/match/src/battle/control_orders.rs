@@ -94,7 +94,7 @@ fn campaign_resources(
         })
         .map_or(0, |p| p.credits);
     let mut balance = 0i64;
-    for u in battle.units() {
+    for (ui, u) in battle.units().iter().enumerate() {
         if u.side != change.controller_side
             || u.kind != KIND_BASE
             || u.hp <= 0
@@ -113,7 +113,12 @@ fn campaign_resources(
             if grid.absorber_loaded(u.id, meta).is_some() {
                 grid.absorb_power_output(battle, meta, u.id)
             } else {
-                facilities::facility_scaled_power(kind.power, 0, u.hp, unit.max_hp.unwrap_or(u.hp))
+                facilities::facility_scaled_power(
+                    kind.power,
+                    0,
+                    battle.grid_health(ui),
+                    unit.max_hp.unwrap_or(u.hp),
+                )
             }
         } else {
             kind.power

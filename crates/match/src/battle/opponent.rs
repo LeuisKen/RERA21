@@ -581,7 +581,7 @@ impl Opponent {
             self.area.sync(b, rules, plan, meta, self.side);
         }
         let mut yard_faction = None;
-        for unit in b.units() {
+        for (ui, unit) in b.units().iter().enumerate() {
             if unit.side != self.side || unit.hp <= 0 || unit.kind != KIND_BUILDING {
                 continue;
             }
@@ -605,8 +605,12 @@ impl Opponent {
                 }
                 if techno.power >= 0 {
                     let max_hp = info.max_hp.filter(|&h| h > 0).unwrap_or(unit.hp);
-                    let output =
-                        super::facilities::facility_scaled_power(techno.power, 0, unit.hp, max_hp);
+                    let output = super::facilities::facility_scaled_power(
+                        techno.power,
+                        0,
+                        b.grid_health(ui),
+                        max_hp,
+                    );
                     self.power_out = self.power_out.saturating_add(output);
                 } else {
                     self.power_drain = self

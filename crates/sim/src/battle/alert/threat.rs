@@ -16,11 +16,15 @@ impl Battle {
 
     /// Hunt uses world coordinates. A guard scores whole cells within a search band.
     pub(in crate::battle) fn threat_score(&self, ui: usize, ti: usize, distance: i128) -> i128 {
-        let weights = self.abilities.globals.threat;
+        let override_weights = self
+            .abilities
+            .threat_overrides
+            .get(&self.abilities.rows[ui].type_key);
+        let weights = override_weights.unwrap_or(&self.abilities.globals.threat);
         let hunter = self.units[ui];
         let target = self.units[ti];
         let enemy = self.campaign_anger(hunter.side);
-        if weights == Default::default() {
+        if override_weights.is_none() && *weights == Default::default() {
             -distance
         } else {
             // Keep fractional coefficients until the final score.
@@ -31,7 +35,16 @@ impl Battle {
                     .map_or(0, |s| usize::from(s.armor.min(10)))
             };
             let mut rate = 0_i128;
-            if let Some((_, weapon)) = self.select_engage_weapon(ti, ui) {
+            // Threat measures the opposing warhead against our armour. A
+            // projectile unable to acquire us can still have a rated warhead.
+            let opponent = self
+                .select_engage_weapon(ti, ui)
+                .map(|(_, gun)| gun)
+                .or_else(|| {
+                    let spec = self.agents[ti].spec.as_ref()?;
+                    (spec.targets != 0).then(|| super::super::primary_weapon(spec))
+                });
+            if let Some(weapon) = opponent {
                 let directed = matches!(self.agents[ti].order,
                     Order::Attack { target } | Order::Guard { target } if target == hunter.id);
                 let multiplier = i128::from(weapon.verses[armor(ui)]);
