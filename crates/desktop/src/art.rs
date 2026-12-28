@@ -1171,6 +1171,26 @@ impl Art {
                 &remapped
             }
         };
+        Self::raster_indexed(
+            lib,
+            shp_name,
+            body,
+            shadow_start,
+            pal,
+            anchor,
+            FrameKind::Unit,
+        )
+    }
+
+    fn raster_indexed(
+        lib: &Library,
+        shp_name: &str,
+        body: usize,
+        shadow_start: usize,
+        pal: &Palette,
+        anchor: ShpAnchor,
+        kind: FrameKind,
+    ) -> Option<CachedSprite> {
         let bytes = lib.read(shp_name).ok()?;
         let shp = Shp::parse(&bytes).ok()?;
         let sheet_w = shp.width.max(1);
@@ -1197,7 +1217,7 @@ impl Art {
             blit_frame_indices(&mut image, shadow, pal, FrameKind::Shadow);
         }
         image.shp_bottom = Some(fr.y + fr.height as i32);
-        blit_frame_indices(&mut image, &fr, pal, FrameKind::Unit);
+        blit_frame_indices(&mut image, &fr, pal, kind);
 
         let bytes = image.storage_bytes();
         Some(CachedSprite {
@@ -2115,6 +2135,7 @@ fn decoded_normals(mode: u8) -> &'static [f32] {
 
 enum FrameKind {
     Shadow,
+    Terrain,
     Unit,
     Animation,
 }

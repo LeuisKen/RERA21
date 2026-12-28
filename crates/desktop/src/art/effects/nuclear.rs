@@ -33,8 +33,15 @@ impl Art {
                 .unwrap_or_else(|| {
                     let body = match team {
                         Some(team) => self.house_palettes.get(team).and_then(|palette| {
-                            Clip::load(lib, &self.art_ini, image, palette.clone(), None)
-                                .map(Rc::new)
+                            Clip::load(
+                                lib,
+                                &self.art_ini,
+                                &self.theater,
+                                image,
+                                palette.clone(),
+                                None,
+                            )
+                            .map(Rc::new)
                         }),
                         None => self.clip(lib, image),
                     };

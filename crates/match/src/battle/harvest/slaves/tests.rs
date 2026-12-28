@@ -483,7 +483,7 @@ fn every_load_opens_the_vents_of_the_depot() {
     ]);
     let mut yard = Yard::new("1", &[[16, 13, 11, 25]]);
     yard.harvest
-        .read_smoke(None, Some(&smoke), std::iter::empty());
+        .read_smoke(None, Some(&smoke), std::iter::empty(), None);
     let credits = yard.b.credits();
     while yard.b.credits() == credits {
         assert_eq!(yard.harvest.smoke.outlets(), 0);

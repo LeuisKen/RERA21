@@ -9,6 +9,8 @@
 
 mod alpha;
 mod bridges;
+mod terrain_animation;
+pub(crate) use terrain_animation::terrain_animations;
 mod ground_ink;
 mod walls;
 pub(crate) use bridges::Decks;
@@ -152,8 +154,10 @@ impl Anchor {
 enum OverlayState {
     Cached,
     Terrain,
+    AnimatedTerrain(u32),
     Bridge { authored: bool },
     Wall(u8),
+    Obstacle(u8),
 }
 
 struct DrawItem {
@@ -249,6 +253,7 @@ pub struct Decor {
     buckets: HashMap<(i32, i32), Vec<usize>>,
     frames: Vec<Image>,
     bridges: bridges::Sheets,
+    terrain_frames: Vec<Vec<Option<bridges::Frame>>>,
     walls: walls::Sheets,
     /// Shared ore/gem body frame ids; cells store an index into this table.
     ore_sheets: Vec<Vec<usize>>,
@@ -330,7 +335,7 @@ impl Decor {
         let unit_pal_name = resolve_unit_palette_name(lib, theater);
         let mut palettes: HashMap<String, Palette> = HashMap::new();
 
-        let overlay_names = build_overlay_names(&rules);
+        let overlay_names = build_overlay_names(&rules, ini);
         let mut items: Vec<DrawItem> = Vec::new();
         let mut frame_index: HashMap<String, usize> = HashMap::new();
         let mut frames: Vec<Image> = Vec::new();
@@ -367,22 +372,25 @@ impl Decor {
         // acquire its first deposit mid-match without touching the archive.
         let mut minerals = Minerals::default();
         let mut needed = [false; 256];
-        let mut wall_ids = [false; 256];
+        if let Some(base) = session.and_then(BattleSession::terrain_mineral_image) {
+            needed[usize::from(base)] = true;
+        }
+        let mut overlay_ids = [false; 256];
         for id in session
             .into_iter()
             .flat_map(BattleSession::construction_wall_ids)
         {
-            wall_ids[usize::from(id)] = true;
+            overlay_ids[usize::from(id)] = true;
         }
         for overlay in &land.map.overlays {
-            wall_ids[usize::from(overlay.id)] = true;
+            overlay_ids[usize::from(overlay.id)] = true;
             if let Some(base) = mineral_base_for_id(overlay.id) {
                 needed[usize::from(base)] = true;
             }
         }
         let walls = walls::Sheets::load(
             lib,
-            &wall_ids,
+            &overlay_ids,
             &overlay_names,
             &rules,
             ini,
@@ -486,7 +494,7 @@ impl Decor {
             &gaps,
             ini,
             &overlay_names,
-            &wall_ids,
+            &overlay_ids,
             crate_inks,
             |name| tints(&rules_for_placed_type(&rules, ini, name), name),
         );
@@ -592,6 +600,13 @@ impl Decor {
         let mut alphas = Alphas::default();
         let mut alpha_recipes: HashMap<String, AlphaRecipe> = HashMap::new();
 
+        let terrain_slots: HashMap<_, _> = session
+            .into_iter()
+            .flat_map(BattleSession::terrain_animations)
+            .enumerate()
+            .map(|(slot, (x, y, count))| ((x, y), (slot, count)))
+            .collect();
+        let mut terrain_frames = vec![Vec::new(); terrain_slots.len()];
         if let Some(entries) = ini.section("Terrain") {
             let faces = crate::terrain::occlusion::Faces::new(land);
             for (key, value) in entries {
@@ -627,31 +642,56 @@ impl Decor {
                     continue;
                 };
                 let shadow_hint: i32 = if art.has_shadow { -1 } else { 0 };
-                let (body, shadow, shadow_start) = warm_item(
-                    lib,
-                    &shp,
-                    0,
-                    shadow_hint,
-                    art.has_shadow,
-                    &pal_name,
-                    pal,
-                    &mut shp_cache,
-                    &mut frame_index,
-                    &mut frames,
-                );
-                if body == usize::MAX {
-                    continue;
-                }
                 let anchor = Anchor::terrain(spawns_ore);
                 let (wx, wy) = land.world(rx, ry);
-                let image = &frames[body];
-                let origin = (wx - image.w as i32 / 2, anchor.top(wy, image.h as i32));
-                let body = faces.place(&mut frames, body, rx + ry, origin, wy);
-                // Cache only the visible canopy. Cliff-cut variants have
-                // different masks, even if they share the same source frame.
-                frames[body].cache_upright();
+                let mut prepare = |number: usize| {
+                    let (body, shadow, shadow_start) = warm_item(
+                        lib,
+                        &shp,
+                        number,
+                        shadow_hint,
+                        art.has_shadow,
+                        &pal_name,
+                        pal,
+                        &mut shp_cache,
+                        &mut frame_index,
+                        &mut frames,
+                    );
+                    let image = frames.get(body)?;
+                    let origin = (wx - image.w as i32 / 2, anchor.top(wy, image.h as i32));
+                    let body = faces.place(&mut frames, body, rx + ry, origin, wy);
+                    // The cliff cut and its cached canopy are placement specific.
+                    frames[body].cache_upright();
+                    Some(bridges::Frame {
+                        body,
+                        shadow,
+                        shadow_start,
+                    })
+                };
+                let Some(first) = prepare(0) else {
+                    continue;
+                };
+                let overlay = if let Some(&(slot, count)) = terrain_slots.get(&(rx, ry)) {
+                    let sequence = &mut terrain_frames[slot];
+                    if !sequence.is_empty() {
+                        continue;
+                    }
+                    sequence.reserve(usize::from(count));
+                    sequence.push(Some(first));
+                    for i in 1..count {
+                        sequence.push(prepare(usize::from(i)));
+                    }
+                    OverlayState::AnimatedTerrain(slot as u32)
+                } else {
+                    OverlayState::Terrain
+                };
+                let bridges::Frame {
+                    body,
+                    shadow,
+                    shadow_start,
+                } = first;
                 items.push(DrawItem {
-                    overlay: OverlayState::Terrain,
+                    overlay,
                     rx: f64::from(rx),
                     ry: f64::from(ry),
                     cell_rx: rx,
@@ -887,6 +927,7 @@ impl Decor {
             buckets,
             frames,
             bridges,
+            terrain_frames,
             walls,
             ore_sheets,
             minerals,
@@ -1040,8 +1081,19 @@ impl Decor {
     ) -> Option<bridges::Frame> {
         let (x, y) = (item.cell_rx, item.cell_ry);
         match (item.overlay, session) {
-            (OverlayState::Terrain, Some(session)) if !session.scenery_visible(x, y) => {
+            (OverlayState::Terrain | OverlayState::AnimatedTerrain(_), Some(session))
+                if !session.scenery_visible(x, y) =>
+            {
                 return None;
+            }
+            (OverlayState::AnimatedTerrain(slot), Some(session)) => {
+                let index = session.terrain_animation_frame(slot as usize)?;
+                return self
+                    .terrain_frames
+                    .get(slot as usize)?
+                    .get(usize::from(index))
+                    .copied()
+                    .flatten();
             }
             (OverlayState::Bridge { authored }, session) => {
                 if let Some((id, data, alive)) = session.and_then(|s| s.bridge_overlay(x, y)) {
@@ -1050,6 +1102,9 @@ impl Decor {
                 if !authored {
                     return None;
                 }
+            }
+            (OverlayState::Obstacle(id), Some(session)) if !session.overlay_visible(x, y, id) => {
+                return None;
             }
             (OverlayState::Wall(id), Some(session)) => match session.wall_overlay(x, y, id) {
                 Some(false) => return None,
@@ -1203,26 +1258,42 @@ impl Decor {
                 // Decks and structures still register depth. Animated layers
                 // have independent extents and may cross a visible edge.
             } else {
-                if frame.shadow_start > 0 && frame.shadow < self.frames.len() {
+                let shadow = (frame.shadow_start > 0)
+                    .then(|| self.frames.get(frame.shadow))
+                    .flatten();
+                if item.anchor != Anchor::Foundation
+                    && let Some(shadow) = shadow
+                {
                     let bank = if item.deck_elev != 0 {
                         self.bridges.bank(item.cell_rx, item.cell_ry)
                     } else {
                         None
                     };
-                    let tree = (item.overlay == OverlayState::Terrain).then(|| {
+                    let tree = matches!(
+                        item.overlay,
+                        OverlayState::Terrain | OverlayState::AnimatedTerrain(_)
+                    )
+                    .then(|| {
                         let lift = i32::from(land.z_at(item.cell_rx, item.cell_ry));
                         TreeShadow {
                             shade: &mut decks.scenery.shade,
                             lift: lift * crate::terrain::HALF_H,
                         }
                     });
-                    blit_shadow(c, &self.frames[frame.shadow], dx, dy, bank, tree);
+                    blit_shadow(c, shadow, dx, dy, bank, tree);
                 }
                 if item.deck_elev != 0 {
                     decks.push(body, dx, dy, sy, item_light_z(land, item), gain);
                 } else if item.anchor == Anchor::Foundation {
                     let lift =
                         i32::from(land.z_at(item.cell_rx, item.cell_ry)) * crate::terrain::HALF_H;
+                    // The map stores the cast apart from the building.
+                    // Test it against the same terrain and registered bodies.
+                    if let Some(shadow) = shadow {
+                        decks
+                            .scenery
+                            .blit_structure(c, shadow, (dx, dy), lift, gain, 255);
+                    }
                     decks
                         .scenery
                         .blit_structure(c, body, (dx, dy), lift, gain, 255);
@@ -1272,7 +1343,16 @@ impl Decor {
                 if let Some(&shadow_id) = layer.shadows.get(rel)
                     && shadow_id < self.frames.len()
                 {
-                    blit_shadow(c, &self.frames[shadow_id], ldx, ldy, None, None);
+                    let lift =
+                        i32::from(land.z_at(item.cell_rx, item.cell_ry)) * crate::terrain::HALF_H;
+                    decks.scenery.blit_structure(
+                        c,
+                        &self.frames[shadow_id],
+                        (ldx, ldy),
+                        lift,
+                        gain,
+                        255,
+                    );
                 }
                 if layer.normal_light {
                     c.blit(frame, ldx, ldy);
@@ -1512,15 +1592,15 @@ fn resolve_unit_palette_name(lib: &Library, theater: &TheaterSpec) -> String {
     preferred.to_string()
 }
 
-fn build_overlay_names(rules: &Ini) -> HashMap<i32, String> {
+fn build_overlay_names(rules: &Ini, scenario: &Ini) -> HashMap<i32, String> {
     let mut map = HashMap::new();
     let mut seen = HashSet::new();
     let mut next = 0i32;
-    let Some(entries) = rules.section("OverlayTypes") else {
-        return map;
-    };
-    for (key, value) in entries {
-        if key.trim().parse::<i32>().is_err() {
+    // The scenario appends new types without moving existing map slots.
+    let entries = rules.section("OverlayTypes").unwrap_or_default();
+    let extra = scenario.section("OverlayTypes").unwrap_or_default();
+    for (idx, (key, value)) in entries.iter().chain(extra).enumerate() {
+        if idx < entries.len() && key.trim().parse::<i32>().is_err() {
             continue;
         }
         let name = value.trim();
@@ -2176,8 +2256,8 @@ fn light_mode_for(
         .unwrap_or_default();
     let hints = LightHints {
         anim_palette: art.anim_palette,
-        no_use_tile_land: flag_yes(rules.get("NoUseTileLandType"))
-            || flag_yes(rules.get("noUseTileLandType")),
+        no_use_tile_land: flag_yes(lighting::rules_get(rules, "NoUseTileLandType"))
+            || flag_yes(lighting::rules_get(rules, "IsARock")),
         wall: flag_yes(rules.get("Wall")) || flag_yes(rules.get("wall")),
         spawns_tiberium: flag_yes(rules.get("SpawnsTiberium"))
             || flag_yes(rules.get("spawnsTiberium")),
@@ -2220,7 +2300,8 @@ fn resolve_palette_name(
     let mut choice: Option<Choice> = None;
 
     if matches!(kind, Kind::Overlay)
-        && (flag_yes(rules.get("NoUseTileLandType")) || flag_yes(rules.get("noUseTileLandType")))
+        && (flag_yes(lighting::rules_get(rules, "NoUseTileLandType"))
+            || flag_yes(lighting::rules_get(rules, "IsARock")))
     {
         choice = Some(Choice::Iso);
     }

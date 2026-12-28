@@ -15,7 +15,7 @@ fn terrain_with_map(
 }
 
 #[test]
-fn ore_spread_static_surface_respects_land_tileset_and_overlays() {
+fn ore_spread_static_surface_leaves_live_land_and_overlays_to_the_simulation() {
     use rera21_match::battle::MineralSurface::{Blocked, Source, Spread};
     let mut land = terrain_with_cells((41..50).map(|x| (x, 50, 0, 1)).collect());
     for cell in &mut land.cells {
@@ -44,12 +44,11 @@ fn ore_spread_static_surface_respects_land_tileset_and_overlays() {
     });
     let mut mask = vec![true; 100 * 100];
     mask[5047] = false;
-    let rules = rera21_assets::ini::Ini::parse(b"[Clear]\nBuildable=yes\n").unwrap();
-    let cells = land.mineral_surface(100, 100, &rules, &mask);
+    let cells = land.mineral_surface(100, 100, &mask);
     assert_eq!(
         cells[5040..5050],
         [
-            Blocked, Spread, Source, Blocked, Source, Source, Source, Source, Spread, Spread,
+            Blocked, Spread, Source, Blocked, Spread, Source, Spread, Source, Spread, Spread,
         ]
     );
 }

@@ -12,6 +12,7 @@
 mod attachments;
 pub(super) mod depth;
 pub(super) mod mount;
+mod rubble;
 
 pub(super) use attachments::Attachments;
 pub(crate) use attachments::{Playback, SavedAttachments};
@@ -232,8 +233,8 @@ impl LayerCel<'_> {
 pub struct StructurePose<'a> {
     /// Age and length of the construction, from `BattleSession::buildup`.
     pub buildup: Option<(u32, u32)>,
-    pub damaged: bool,
-    /// A garrison selects body frame 2 and the `*Garrisoned` layers.
+    pub damage: BuildingDamage,
+    /// A garrison selects the occupied body and the `*Garrisoned` layers.
     pub occupied: bool,
     /// Ticks since a construction yard began to deliver. The delivery replaces
     /// the idle animation until it ends.
@@ -648,9 +649,8 @@ impl Art {
         let plan = self.building_plan(lib, tid)?;
         let at = clock.into();
         let tick = at.tick;
-        let StructurePose {
-            buildup, damaged, ..
-        } = pose;
+        let buildup = pose.buildup;
+        let damaged = pose.damage.layers;
 
         let head = pose.head.filter(|phase| {
             buildup.is_none()
@@ -854,9 +854,19 @@ impl Art {
         Some((&entry.image, entry.ox, entry.oy))
     }
 
-    /// Damaged overlay substitution when hp/max ≤ AudioVisual ConditionYellow (default 0.5).
-    pub fn building_damaged(&self, hp: i32, max_hp: i32) -> bool {
-        is_damaged(&self.rules, hp, max_hp)
+    pub(crate) fn building_damage(
+        &self,
+        session: Option<&rera21_match::battle::BattleSession>,
+        type_id: &str,
+        hp: i32,
+        max_hp: i32,
+    ) -> BuildingDamage {
+        let bands = self.pips.damage_thresholds();
+        BuildingDamage::resolve(hp, max_hp, bands, || match session {
+            Some(s) => s.occupiable_level(type_id),
+            None => flag_yes(self.rules.get(type_id, "CanBeOccupied"))
+                .then(|| parse_optional_i32(self.rules.get(type_id, "TechLevel")).unwrap_or(0)),
+        })
     }
 
     /// The active exit selects a single rear/front layer pair for the entire delivery.
@@ -944,7 +954,14 @@ impl Art {
         }
         let key = self.attachments.housing_layer(unit.id)?;
         let plan = self.building_plan(lib, unit.type_id.as_deref()?)?;
-        let damaged = self.building_damaged(unit.hp, unit.max_hp.unwrap_or(unit.hp));
+        let damaged = self
+            .building_damage(
+                Some(session),
+                unit.type_id.as_deref()?,
+                unit.hp,
+                unit.max_hp.unwrap_or(unit.hp),
+            )
+            .layers;
         let layer = plan.overlays.iter().find(|l| l.key == key)?;
         Some((key, damaged && layer.damaged.is_some()))
     }
@@ -994,9 +1011,8 @@ fn composite_key(
     pose: &StructurePose<'_>,
     plan: &BuildingPlan,
 ) -> String {
-    let &StructurePose {
-        damaged, occupied, ..
-    } = pose;
+    let occupied = pose.occupied;
+    let damaged = pose.damage.layers;
     let mut key = format!(
         "b|{}|{}|{}|{}",
         normalize_id(type_id),
@@ -1025,7 +1041,7 @@ fn composite_key(
         if let Some(frame) = prod_frame {
             key.push_str(&format!("|ProductionAnim:{frame}"));
         }
-        let body_frame = building_body_frame(plan, damaged, occupied);
+        let body_frame = pose.damage.frame(plan.body_frames, occupied);
         key.push_str(&format!("|body:{body_frame}"));
     }
     key
@@ -1055,9 +1071,8 @@ fn render_building(
     pose: &StructurePose<'_>,
     moving: MovingParts<'_>,
 ) -> Option<CachedSprite> {
-    let &StructurePose {
-        damaged, occupied, ..
-    } = pose;
+    let occupied = pose.occupied;
+    let damaged = pose.damage.layers;
     let body_paint = plan.palette.paint(team);
     // Buildup in progress: only buildup layer; missing art falls back to ready body.
     if let Some((elapsed, total)) = pose.buildup {
@@ -1077,7 +1092,7 @@ fn render_building(
     // Ground factory doors are drawn via `factory_door`, not this composite.
     // Roof factory doors are not drawn here.
     let mut parts: Vec<LayerBlit> = Vec::new();
-    let frame = building_body_frame(plan, damaged, occupied);
+    let frame = pose.damage.frame(plan.body_frames, occupied);
     let body = cached_layer_blit(
         art,
         lib,
@@ -1168,14 +1183,51 @@ fn service_layer(
     Some(layer.cel(variant, head_frame(timing_of(variant), age)))
 }
 
-/// Occupied shelters use body frame 2 when the sheet has it; else NORMAL (0).
-fn building_body_frame(plan: &BuildingPlan, damaged: bool, occupied: bool) -> usize {
-    if occupied {
-        if plan.body_frames > 2 { 2 } else { 0 }
-    } else if damaged && plan.body_frames > 1 {
-        1
-    } else {
-        0
+/// The building body, attached animations and health bar have separate
+/// transitions. In particular a buildable shelter can change body before
+/// its attachments enter the red band.
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
+pub struct BuildingDamage {
+    pub layers: bool,
+    body: bool,
+    /// Civilian shelters reuse their empty damaged cel when occupied.
+    civilian: bool,
+}
+
+impl BuildingDamage {
+    fn resolve(
+        hp: i32,
+        maximum: i32,
+        (yellow, red): (f64, f64),
+        level: impl FnOnce() -> Option<i32>,
+    ) -> Self {
+        if hp <= 0 || maximum <= 0 {
+            return Self::default();
+        }
+        let fraction = f64::from(hp) / f64::from(maximum);
+        let worn = fraction <= yellow;
+        let critical = fraction <= red;
+        if !worn && !critical {
+            return Self::default();
+        }
+        match level() {
+            Some(tech) => Self {
+                layers: critical,
+                body: critical || tech > 0 && worn,
+                civilian: tech == -1,
+            },
+            None => Self {
+                body: worn,
+                layers: worn,
+                civilian: false,
+            },
+        }
+    }
+
+    fn frame(self, frames: usize, occupied: bool) -> usize {
+        let garrison = occupied && !(self.body && self.civilian);
+        let index = usize::from(self.body) + 2 * usize::from(garrison);
+        if index < frames { index } else { 0 }
     }
 }
 
@@ -2453,23 +2505,6 @@ fn buildup_frame(frame_count: usize, elapsed: u32, total: u32) -> usize {
     (elapsed as usize / ticks_per_frame).min(frames - 1)
 }
 
-fn is_damaged(rules: &Ini, hp: i32, max_hp: i32) -> bool {
-    is_damaged_at(condition_yellow(rules), hp, max_hp)
-}
-
-fn condition_yellow(rules: &Ini) -> f64 {
-    parse_ratio(
-        rules
-            .get("AudioVisual", "ConditionYellow")
-            .or_else(|| rules.get("AudioVisual", "conditionYellow")),
-        0.5,
-    )
-}
-
-fn is_damaged_at(yellow: f64, hp: i32, max_hp: i32) -> bool {
-    hp > 0 && max_hp > 0 && f64::from(hp) / f64::from(max_hp) <= yellow
-}
-
 /// Neutral side-3 tint from rules `[Colors] LightGrey` HSV (0..255). Falls back to 0,0,240.
 pub(super) fn light_grey_rgb(rules: &Ini) -> [u8; 3] {
     let raw = rules
@@ -2556,16 +2591,6 @@ fn parse_optional_i32(raw: Option<&str>) -> Option<i32> {
         return None;
     }
     s.parse::<f64>().ok().map(|n| n.trunc() as i32)
-}
-
-fn parse_ratio(raw: Option<&str>, fallback: f64) -> f64 {
-    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return fallback;
-    };
-    match s.parse::<f64>() {
-        Ok(n) if n.is_finite() && (0.0..=1.0).contains(&n) => n,
-        _ => fallback,
-    }
 }
 
 /// Expose timing constructor for tests.

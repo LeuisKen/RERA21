@@ -1,6 +1,6 @@
 //! Directional burning infantry art consists of eight run banks and a
 //! one-shot collapse. Plan the route once, independent of paint frequency.
-use super::{Canvas, Clip, CombatVisual, Drawn, Ini, Rc, Terrain, View, flag_yes, paint_at};
+use super::{Canvas, Clip, Drawn, Ini, Rc, Terrain, View, flag_yes, paint_at};
 use crate::terrain::{SURFACE_LAND, SURFACE_WATER};
 
 const CELL: i32 = 256;
@@ -134,16 +134,17 @@ pub(super) struct Runner {
 impl Runner {
     pub(super) fn new(
         clip: Rc<Clip>,
-        event: CombatVisual,
+        start: u32,
+        id: u32,
         position: [i32; 3],
         land: &Terrain,
     ) -> Self {
         let [x, y, _] = position;
-        let seed = event.tick.rotate_left(13) ^ event.target;
+        let seed = start.rotate_left(13) ^ id;
         Self {
             clip,
-            id: event.target,
-            start: event.tick,
+            id,
+            start,
             position,
             route: Route::plan(land, [x, y], seed.max(1)),
         }

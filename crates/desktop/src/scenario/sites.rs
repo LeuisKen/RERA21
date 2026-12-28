@@ -260,6 +260,28 @@ fn bind_site_meta(out: &mut SiteOut<'_>, id: u32, row: &SiteCand, known_tags: &H
     }
 }
 
+/// A destroyed structure is a ground overlay, independent of the house that
+/// once owned it. Leave the type and footprint checks to the merged catalog.
+pub(super) fn initial_rubble(map: &Ini) -> Vec<(i32, i32, String)> {
+    map.section("Structures")
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|(_, value)| {
+            let mut fields = value.split(',').map(str::trim);
+            let owner = fields.next()?;
+            let ty = fields.next()?;
+            if owner.is_empty() || ty.is_empty() || fields.next()?.parse::<i32>().ok()? != 0 {
+                return None;
+            }
+            Some((
+                fields.next()?.parse().ok()?,
+                fields.next()?.parse().ok()?,
+                ty.to_owned(),
+            ))
+        })
+        .collect()
+}
+
 fn collect_structure_rows(map: &Ini) -> Vec<SiteCand> {
     let mut out = Vec::new();
     let Some(entries) = map.section("Structures") else {

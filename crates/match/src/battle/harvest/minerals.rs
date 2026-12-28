@@ -1,5 +1,7 @@
 //! Per-species growth and dispersal. Map overlays carry both a variant
 //! and a density. A newly planted patch is immediately available to miners.
+mod terrain;
+
 use super::super::mineral_image_range;
 use super::super::{BattleSession, MineralSurface, MissionSections, section_entry};
 use super::{Battle, Harvest, OreField};
@@ -221,28 +223,34 @@ impl Harvest {
     }
 
     pub(crate) fn advance_minerals(&mut self, b: &mut Battle) {
-        if !self.field.tiberium_growth {
-            return;
-        }
         let Some(mut state) = self.field.minerals.take() else {
             return;
         };
+        if self.field.tiberium_growth {
+            state.advance_growth(b, &mut self.field);
+        }
+        state.advance_terrain(b, &mut self.field);
+        self.field.minerals = Some(state);
+    }
+}
+
+impl Field {
+    fn advance_growth(&mut self, b: &mut Battle, field: &mut OreField) {
         let now = b.tick_count();
         for k in 0..4 {
-            let q = &mut state.queues[k];
+            let q = &mut self.queues[k];
             if now >= q.grow_at {
-                q.grow_at = now.saturating_add(state.settings.rates[k].growth.interval);
-                state.grow(b, &mut self.field, k);
+                q.grow_at = now.saturating_add(self.settings.rates[k].growth.interval);
+                self.grow(b, field, k);
             }
         }
         for k in 0..4 {
-            let q = &mut state.queues[k];
+            let q = &mut self.queues[k];
             if now >= q.spread_at {
-                q.spread_at = now.saturating_add(state.settings.rates[k].spread.interval);
-                state.spread(b, &mut self.field, k);
+                q.spread_at = now.saturating_add(self.settings.rates[k].spread.interval);
+                self.spread(b, field, k);
             }
         }
-        self.field.minerals = Some(state);
     }
 }
 
@@ -286,6 +294,8 @@ impl BattleSession {
             settings,
             queues: Default::default(),
             twinkles: Vec::new(),
+            motions: Vec::new(),
+            first_price: None,
         });
         let mut cells: Vec<_> = state.ids.keys().copied().collect();
         // Diamond rows top to bottom, left to right within each row.
@@ -401,6 +411,8 @@ pub(super) struct Field {
     settings: Settings,
     queues: [Queues; 4],
     twinkles: Vec<Cell>,
+    motions: Vec<terrain::Motion>,
+    first_price: Option<u32>,
 }
 impl Field {
     fn kind(&self, p: Cell) -> Option<usize> {
@@ -470,11 +482,7 @@ impl Field {
             let q = &mut self.queues[k];
             let Some(p) = q.spread.pop() else { break };
             let around = neighbors(p);
-            let targets = around.map(|c| {
-                self.surface(b, c) == MineralSurface::Spread
-                    && !field.ore.contains_key(&c)
-                    && b.mineral_occupant(c.0, c.1) != Some(2)
-            });
+            let targets = around.map(|c| self.accepts_seed(b, field, c));
             let count = targets.iter().filter(|&&valid| valid).count();
             if count == 0 {
                 self.queues[k].registered.remove(&p);
@@ -486,7 +494,8 @@ impl Field {
                 while !targets[dir] {
                     dir = (dir + 1) % 8;
                 }
-                self.plant(b, field, source, p, around[dir]);
+                let price = field.map_prices[&p];
+                self.plant(b, field, source, price, around[dir]);
             }
             if count > 1 {
                 self.queues[k].spread.push(0, p);
@@ -494,7 +503,22 @@ impl Field {
         }
     }
 
-    fn plant(&mut self, b: &mut Battle, field: &mut OreField, k: usize, source: Cell, p: Cell) {
+    fn accepts_seed(&self, b: &Battle, field: &OreField, p: Cell) -> bool {
+        self.surface(b, p) == MineralSurface::Spread
+            && !field.ore.contains_key(&p)
+            && b.mineral_land_open(p.0, p.1)
+            // The map index also retains authored mineral images after
+            // harvest. Their current presence is determined by the stock.
+            && b.field_overlay_at(p.0, p.1).is_none_or(|row| {
+                u8::try_from(row.overlay_id)
+                    .ok()
+                    .and_then(super::super::mineral_base_for_id)
+                    .is_some()
+            })
+            && b.mineral_occupant(p.0, p.1) != Some(rera21_sim::battle::KIND_BASE)
+    }
+
+    fn plant(&mut self, b: &mut Battle, field: &mut OreField, k: usize, price: u32, p: Cell) {
         let rate = self.settings.rates[k];
         let id = rate.base + b.mineral_choice(11) as u8;
         // Germination evaluates the neighbors before committing the spread
@@ -503,7 +527,6 @@ impl Field {
         if !neighbors(p).into_iter().all(|n| self.kind(n) == Some(k)) {
             self.queues[k].growth.push(b.mineral_priority(false), p);
         }
-        let price = field.map_prices[&source];
         self.ids.insert(p, id);
         field.ore.insert(p, 4);
         b.set_mineral_present(p.0, p.1, true);
@@ -816,5 +839,226 @@ mod tests {
         let mut changes = Vec::new();
         s.drain_ore_updates(|x, y, data| changes.push((x, y, data)));
         assert_eq!(changes, [(4, 6, Some(11))]);
+    }
+
+    fn drill() -> crate::battle::TerrainAnimation {
+        crate::battle::TerrainAnimation {
+            x: 8,
+            y: 8,
+            frames: 3,
+            rate: 2,
+            probability: 1.0,
+            spawns_tiberium: true,
+        }
+    }
+
+    fn bind_drill(s: &mut BattleSession, clip: crate::battle::TerrainAnimation, cells: &[Cell]) {
+        let mut tiles = vec![MineralSurface::Blocked; SIZE * SIZE];
+        for &(x, y) in cells {
+            tiles[y as usize * SIZE + x as usize] = MineralSurface::Spread;
+        }
+        let prices = {
+            let mut prices = [None; 256];
+            prices[102] = Some(34);
+            prices
+        };
+        let variants = s
+            .harvest
+            .field
+            .map_prices
+            .keys()
+            .map(|&(x, y)| (x, y, 27))
+            .collect::<Vec<_>>();
+        s.harvest.mineral_rules.enabled = false;
+        s.harvest.mineral_rules.spreads = false;
+        assert!(s.configure_minerals(&variants, tiles));
+        assert!(s.configure_terrain_animations(&[clip], &prices));
+    }
+
+    #[test]
+    fn animation_finishes_before_first_deposit_even_with_growth_and_spread_off() {
+        let mut s = session(&[], 0);
+        bind_drill(&mut s, drill(), &[(8, 7)]);
+        assert_eq!(s.terrain_mineral_image(), Some(102));
+        for frame in [0, 0, 1, 1, 2, 2] {
+            advance(&mut s);
+            assert_eq!(s.terrain_animation_frame(0), Some(frame));
+            assert!(s.harvest.field.ore.is_empty());
+        }
+        advance(&mut s);
+        assert_eq!(s.terrain_animation_frame(0), Some(0));
+        let p = (8, 7);
+        assert_eq!(s.harvest.field.stock(p), 4);
+        assert_eq!(s.harvest.field.map_prices[&p], 34);
+        assert!(!s.battle.as_ref().unwrap().can_build(8, 7, 1, 1));
+        let mut updates = Vec::new();
+        s.drain_mineral_updates(|x, y, kind, data| updates.push((x, y, kind, data)));
+        assert!(matches!(
+            updates.as_slice(),
+            [(8, 7, Some(102..=113), Some(3))]
+        ));
+        for _ in 0..7 {
+            advance(&mut s);
+        }
+        assert_eq!(s.harvest.field.stock(p), 4, "not a growth pulse");
+        assert!(s.harvest.field.dirty.is_empty());
+        let b = s.battle.as_mut().unwrap();
+        for i in (0..4).rev() {
+            assert_eq!(s.harvest.field.take_map_action(b, p), Some((i != 0, i)));
+        }
+        assert!(b.can_build(8, 7, 1, 1));
+        assert!(s.harvest.field.depleted.contains(&p));
+        for _ in 0..7 {
+            advance(&mut s);
+        }
+        assert_eq!(s.harvest.field.stock(p), 4);
+        assert!(!s.harvest.field.depleted.contains(&p));
+    }
+
+    #[test]
+    fn animation_copies_mineral_type_and_price_from_its_own_cell() {
+        let mut s = session(&[[8, 8, 2, 73]], 1);
+        bind_drill(&mut s, drill(), &neighbors((8, 8)));
+        for _ in 0..7 * 10 {
+            advance(&mut s);
+        }
+        for p in neighbors((8, 8)) {
+            assert_eq!(s.harvest.field.stock(p), 4);
+            assert_eq!(s.harvest.field.map_prices[&p], 73);
+            assert!(s.harvest.field.gems.contains(&p));
+            assert!(matches!(s.harvest.field.variant(p), Some(27..=38)));
+        }
+        assert_eq!(s.harvest.field.stock((8, 8)), 3);
+        assert_eq!(s.harvest.field.dirty.len(), 8);
+    }
+
+    #[test]
+    fn building_and_terrain_block_germination_but_a_ground_vehicle_does_not() {
+        use rera21_sim::battle::{KIND_BASE, KIND_TANK, Unit};
+        use rera21_sim::map::terrain::{Grid, TerrainObject};
+        let mut s = session(&[], 1);
+        let unit = |id, x, y, kind| Unit {
+            id,
+            side: 0,
+            x,
+            y,
+            hp: 100,
+            kind,
+        };
+        let mut b = Battle::new(
+            16,
+            16,
+            vec![unit(1, 7, 7, KIND_TANK), unit(2, 9, 9, KIND_BASE)],
+            vec![false; SIZE * SIZE],
+        );
+        let mut grid = Grid::default();
+        grid.resize(16, 16);
+        for (x, y) in [(8, 8), (7, 9)] {
+            assert!(grid.place_object(TerrainObject {
+                x,
+                y,
+                width: 1,
+                height: 1,
+                mask: 7,
+                hp: -1,
+                armor: 0,
+                immune: true,
+                legal_target: false
+            }));
+        }
+        assert!(b.bind_terrain(grid));
+        s.battle = Some(b);
+        bind_drill(&mut s, drill(), &[(7, 7), (9, 9), (7, 9)]);
+        for _ in 0..14 {
+            advance(&mut s);
+        }
+        assert_eq!(s.harvest.field.ore.len(), 1);
+        assert_eq!(s.harvest.field.stock((7, 7)), 4);
+    }
+
+    #[test]
+    fn drill_rechecks_live_overlays_and_land_after_each_cycle() {
+        use rera21_sim::battle::FieldOverlay;
+        use rera21_sim::map::terrain::{Grid, LandKind};
+
+        let mut s = session(&[], 0);
+        let target = (8, 7);
+        bind_drill(&mut s, drill(), &[target]);
+        let mut grid = Grid::default();
+        grid.resize(16, 16);
+        let b = s.battle.as_mut().unwrap();
+        assert!(b.bind_terrain(grid));
+        let overlay = FieldOverlay {
+            x: 8,
+            y: 7,
+            overlay_id: 1,
+            value: 0,
+            wall_hp: 0,
+        };
+        assert!(b.field_add_overlay(overlay));
+        let cycle = |s: &mut BattleSession| {
+            for _ in 0..7 {
+                advance(s);
+            }
+            s.harvest.field.stock(target)
+        };
+        assert_eq!(cycle(&mut s), 0);
+        let b = s.battle.as_mut().unwrap();
+        assert!(b.field_clear_overlay(8, 7));
+        b.terrain_grid_mut().unwrap().get_mut(8, 7).unwrap().land = LandKind::Rock;
+        assert_eq!(cycle(&mut s), 0);
+        let b = s.battle.as_mut().unwrap();
+        b.terrain_grid_mut().unwrap().get_mut(8, 7).unwrap().land = LandKind::Clear;
+        assert!(b.field_add_overlay(FieldOverlay {
+            overlay_id: 102,
+            ..overlay
+        }));
+        // An exhausted authored deposit can be seeded again.
+        assert_eq!(cycle(&mut s), 4);
+    }
+
+    #[test]
+    fn repeated_draw_queries_do_not_shift_terrain_timing_or_random_choices() {
+        let mut a = session(&[], 0);
+        let mut b = session(&[], 0);
+        let mut clip = drill();
+        clip.probability = 0.17;
+        for s in [&mut a, &mut b] {
+            bind_drill(s, clip, &neighbors((8, 8)));
+        }
+        for _ in 0..150 {
+            advance(&mut a);
+            for _ in 0..3 {
+                let _ = a.terrain_animation_frame(0);
+                let _ = a.terrain_animations().count();
+            }
+            advance(&mut b);
+            assert_eq!(a.sync_stamp(), b.sync_stamp());
+        }
+        assert_eq!(a.harvest.field.dirty.len(), 8);
+        assert_eq!(a.harvest.field.dirty, b.harvest.field.dirty);
+    }
+
+    #[test]
+    fn zero_rate_zero_probability_and_visual_only_clips_cannot_plant() {
+        let clip = drill();
+        for clip in [
+            crate::battle::TerrainAnimation { rate: 0, ..clip },
+            crate::battle::TerrainAnimation {
+                probability: 0.0,
+                ..clip
+            },
+            crate::battle::TerrainAnimation {
+                spawns_tiberium: false,
+                ..clip
+            },
+        ] {
+            let mut s = session(&[], 0);
+            bind_drill(&mut s, clip, &neighbors((8, 8)));
+            for _ in 0..40 {
+                advance(&mut s);
+            }
+            assert!(s.harvest.field.ore.is_empty());
+        }
     }
 }

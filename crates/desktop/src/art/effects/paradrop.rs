@@ -83,6 +83,7 @@ impl Art {
             Rc::new(Clip::load(
                 lib,
                 &self.art_ini,
+                &self.theater,
                 &name,
                 self.house_palettes.get(team)?.clone(),
                 None,
@@ -164,6 +165,7 @@ impl Art {
         Clip::load(
             lib,
             &self.art_ini,
+            &self.theater,
             &format!("{tid}:Paradrop"),
             self.house_palettes.get(team)?.clone(),
             Some((&file, seq.start, seq.frames)),

@@ -126,6 +126,20 @@ impl SmokeEmitter {
     pub fn particles(&self) -> &[Puff] {
         &self.puffs
     }
+
+    /// Stop at the actual outlet, not the footprint anchor or a drifting puff.
+    /// Mobile and free-standing emitters already use absolute coordinates.
+    pub fn stop_in_cell(&mut self, anchor: (i32, i32), cell: (i32, i32)) -> bool {
+        let [ox, oy, _] = self.origin;
+        if self.remaining == 0
+            || anchor.0 + ox.saturating_add(128).div_euclid(256) != cell.0
+            || anchor.1 + oy.saturating_add(128).div_euclid(256) != cell.1
+        {
+            return false;
+        }
+        self.remaining = 0;
+        true
+    }
     /// Called once per simulation frame, after object missions, before
     /// house decisions. A birth does not visit its own motion until next frame.
     pub fn step(&mut self, b: &mut Battle, p: &SmokeProfile, serial: &mut u32) -> bool {
@@ -185,14 +199,16 @@ pub struct DamageSample<'a> {
 
 struct Outlet {
     slot: u64,
-    owner: u32,
-    kind: u16,
+    attachment: Option<(u32, u16)>,
     source: Arc<DamageSource>,
     emitter: SmokeEmitter,
 }
 
 #[derive(Default)]
 pub(super) struct DamageSmoke {
+    // Includes empty entries for types such as sparks. A particle system
+    // index always addresses the complete list, never just its smoke subset.
+    scenario: Vec<Option<Arc<DamageSource>>>,
     vents: BTreeMap<u16, DamageVent>,
     active: Vec<Outlet>,
     attached: BTreeSet<u32>,
@@ -237,6 +253,53 @@ impl Battle {
         }
     }
 
+    /// Bind map emitters once, before opening triggers can fire.
+    pub fn bind_scenario_smoke(&mut self, sources: Vec<Option<Arc<DamageSource>>>) {
+        self.damage_smoke.scenario = sources;
+    }
+
+    /// A stationary system shares the particle clock and random stream with
+    /// mobile sources. Its lifetime does not depend on a unit or a viewport.
+    pub fn start_scenario_smoke(&mut self, system: u32, x: i32, y: i32) {
+        let Some(Some(source)) = self.damage_smoke.scenario.get(system as usize) else {
+            return;
+        };
+        let Some(cell) = self.cell_index(x, y) else {
+            return;
+        };
+        let z = self
+            .terrain_grid()
+            .and_then(|g| g.get(x, y))
+            .map(|tile| tile.surface_z(false, 0, 0))
+            .unwrap_or_else(|| {
+                i32::from(self.ground_levels.get(cell).copied().unwrap_or_default())
+                    * super::LEVEL_HEIGHT as i32
+            });
+        let source = Arc::clone(source);
+        let origin = [x * 256, y * 256, z];
+        let emitter = SmokeEmitter::new(origin, &source.profile);
+        let slot = self.admit_animation(u32::MAX);
+        self.damage_smoke.active.push(Outlet {
+            slot,
+            attachment: None,
+            source,
+            emitter,
+        });
+    }
+
+    /// End emission at the system origin. Puffs already in flight survive
+    /// even if they have drifted into a different cell.
+    pub fn stop_cell_smoke(&mut self, x: i32, y: i32) {
+        let smoke = &mut self.damage_smoke;
+        for outlet in &mut smoke.active {
+            if outlet.emitter.stop_in_cell((0, 0), (x, y))
+                && let Some((id, _)) = outlet.attachment
+            {
+                smoke.attached.remove(&id);
+            }
+        }
+    }
+
     /// A hit may cross both thresholds, but each owner has one smoke slot.
     /// Spark bursts have their own independent trigger.
     pub(super) fn observe_damage_smoke(&mut self, ui: usize, before: i32, after: i32) {
@@ -270,8 +333,7 @@ impl Battle {
         self.damage_smoke.attached.insert(unit.id);
         self.damage_smoke.active.push(Outlet {
             slot,
-            owner: unit.id,
-            kind,
+            attachment: Some((unit.id, kind)),
             source,
             emitter,
         });
@@ -289,9 +351,9 @@ impl Battle {
         let frame = self.tick_count().saturating_sub(1);
         let outlet = &self.damage_smoke.active[index];
         let was_emitting = outlet.emitter.remaining != 0;
-        if was_emitting {
-            let vent = &self.damage_smoke.vents[&outlet.kind];
-            let owner = self.index_of(outlet.owner).filter(|&ui| {
+        if was_emitting && let Some((id, kind)) = outlet.attachment {
+            let vent = &self.damage_smoke.vents[&kind];
+            let owner = self.index_of(id).filter(|&ui| {
                 let unit = self.units[ui];
                 unit.hp > 0
                     && matches!(unit.kind, KIND_TANK | KIND_BASE)
@@ -301,7 +363,7 @@ impl Battle {
                         .abilities
                         .rows
                         .get(ui)
-                        .is_some_and(|r| r.type_key == outlet.kind)
+                        .is_some_and(|r| r.type_key == kind)
                     && !self.is_submerged(unit.id)
             });
             if let Some(ui) = owner {
@@ -321,8 +383,11 @@ impl Battle {
         );
         // Release the owner when emission stops. Older puffs may still drift
         // after a new hit starts another emitter for the same owner.
-        if was_emitting && outlet.emitter.remaining == 0 {
-            smoke.attached.remove(&outlet.owner);
+        if was_emitting
+            && outlet.emitter.remaining == 0
+            && let Some((id, _)) = outlet.attachment
+        {
+            smoke.attached.remove(&id);
         }
         !alive
     }
@@ -330,7 +395,7 @@ impl Battle {
     pub fn damage_smoke(&self) -> impl Iterator<Item = DamageSample<'_>> {
         self.damage_smoke.active.iter().flat_map(|o| {
             o.emitter.particles().iter().map(move |p| DamageSample {
-                owner: o.owner,
+                owner: o.attachment.map_or(0, |(id, _)| id),
                 image: &o.source.image,
                 damaging: o.source.damaging,
                 position: p.offset,

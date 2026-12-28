@@ -76,6 +76,7 @@ impl Settings {
 /// both an authored sound and a location without owning each other's voices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum AnimationKey {
+    Mission(u32),
     Placement(u32),
     Attachment(u32, u8),
     Fire(u64),

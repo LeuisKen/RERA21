@@ -127,7 +127,14 @@ pub(super) fn plan_factory_door(
         skip_vehicles.insert(vehicle_id);
         return;
     };
-    let damaged = art.building_damaged(ctx.unit.hp, unit_hp_max(ctx.unit));
+    let damaged = art
+        .building_damage(
+            Some(ctx.session),
+            ctx.type_id,
+            ctx.unit.hp,
+            unit_hp_max(ctx.unit),
+        )
+        .layers;
     let clock = Playback::of(ctx.tick, ctx.unit.id);
     let door = DoorPose {
         elapsed,
@@ -205,7 +212,14 @@ pub(super) fn blit_factory_door_sandwich(
         light,
         ..
     } = *ctx.view;
-    let damaged = art.building_damaged(ctx.factory.hp, unit_hp_max(ctx.factory));
+    let damaged = art
+        .building_damage(
+            session,
+            unit_type_id_ref(ctx.factory),
+            ctx.factory.hp,
+            unit_hp_max(ctx.factory),
+        )
+        .layers;
     let clock = Playback::of(tick, ctx.factory.id);
     let owner = art.unit_owner(session, ctx.factory);
     let roof = session.is_some_and(|s| s.factory_roof_open(ctx.factory.id));

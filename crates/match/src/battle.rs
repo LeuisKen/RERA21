@@ -30,6 +30,7 @@ mod environment;
 mod radiation_light;
 pub use radiation_light::{LocalLight, RadiationField};
 mod radial;
+mod rubble;
 mod sidebar_balance;
 mod smudges;
 pub use environment::SceneLight;
@@ -248,6 +249,18 @@ pub enum MineralSurface {
     Blocked,
     Source,
     Spread,
+}
+
+/// Resolved map terrain clock. The SHP contributes its body frame count
+/// once, at map load. The renderer never advances these clocks.
+#[derive(Clone, Copy, Debug)]
+pub struct TerrainAnimation {
+    pub x: i32,
+    pub y: i32,
+    pub frames: u16,
+    pub rate: u32,
+    pub probability: f32,
+    pub spawns_tiberium: bool,
 }
 
 /// First overlay and total variant count (flat plus slope) for a mineral image.
@@ -606,6 +619,9 @@ pub struct StartRequest {
     /// type Strength is resolved. Omitted for legacy baseline-HP requests.
     #[serde(skip)]
     pub map_health: HashMap<u32, u16>,
+    /// Structures authored at zero health do not create live objects.
+    #[serde(skip)]
+    pub map_rubble: Vec<(i32, i32, String)>,
     /// Preplaced structures whose map row disallows computer repairs.
     #[serde(
         default,
@@ -706,6 +722,7 @@ impl Default for StartRequest {
             infantry_spots: Vec::new(),
             bridge_units: Vec::new(),
             map_health: HashMap::new(),
+            map_rubble: Vec::new(),
             map_repair_disabled: Vec::new(),
             map_veterancy: Vec::new(),
             map_recruitment: Vec::new(),
@@ -3249,6 +3266,7 @@ impl BattleSession {
                 .flat_map(|r| r.iter())
                 .filter(|unit| matches!(unit.kind, rera21_sim::battle::KIND_TANK | KIND_BASE))
                 .map(|unit| unit.id.as_str()),
+            req.campaign.then_some(&mut prepared),
         );
 
         let player_house = if req.campaign {
@@ -3580,6 +3598,9 @@ impl BattleSession {
                 return BattleResponse::error("invalid_layout");
             }
         }
+        if let Some(catalog) = rules.as_ref() {
+            rubble::bind(&mut prepared, catalog, &req.map_rubble);
+        }
         session_bindings.rebind_roster(&mut prepared, rules.as_ref(), &unit_meta);
 
         if let Some(rules) = rules.as_ref()
@@ -3698,6 +3719,7 @@ impl BattleSession {
             }
             effects::ActionPass {
                 sales: &mut sales,
+                harvest: &mut harvest,
                 battle: &mut prepared,
                 rules: rules.as_mut(),
                 meta: &mut unit_meta,
@@ -3879,7 +3901,7 @@ impl BattleSession {
             }
         }
         // Bind tick-zero arrivals before revealing. Mission effects override live sight.
-        if self.vision.is_some() {
+        if self.vision.is_some() || !self.bindings.broadcasts.is_empty() {
             self.paint_local_vision();
         }
         if let (Some(screen), Some(mission), Some(battle)) =
@@ -3945,6 +3967,7 @@ impl BattleSession {
             return false;
         };
         self.advance_batch(ticks, selected, || true, false);
+        drop(self.drain_structure_announcements());
         drop(self.drain_bridge_repairs());
         drop(self.drain_sale_cues());
         self.finish_feedback_frame();
@@ -3970,6 +3993,7 @@ impl BattleSession {
         self.wings.stamp(&mut state, battle);
         self.factory.stamp_production(&mut state);
         self.facilities.stamp_income(&mut state);
+        self.harvest.stamp_terrain(&mut state);
         Some(state.finish())
     }
 
@@ -3995,6 +4019,7 @@ impl BattleSession {
     ) -> (u32, Vec<ShotDto>, Vec<ShotDto>) {
         // Bound presentation events even when the host does not consume them.
         drop(self.drain_doorway_births());
+        drop(self.drain_structure_announcements());
         self.sensor_cues.clear();
         drop(self.drain_bridge_repairs());
         drop(self.drain_sale_cues());
@@ -5066,6 +5091,7 @@ impl BattleSession {
         (
             effects::ActionPass {
                 sales: &mut self.sales,
+                harvest: &mut self.harvest,
                 battle: self.battle.as_mut().expect("active campaign"),
                 rules: self.rules.as_mut(),
                 meta: &mut self.unit_meta,
@@ -7281,6 +7307,15 @@ impl BattleSession {
             self.screen_sight.as_mut(),
             order.as_mut(),
         );
+        self.bindings.broadcasts.observe(
+            battle,
+            self.observer_rings,
+            &mut self.sight_scratch,
+            self.screen_sight.as_mut(),
+            order.as_mut(),
+        );
+        self.bindings
+            .refresh_broadcast_sight(battle.tick_count() == 0);
         // Leaving a transport activates the passenger in midair. Its initial
         // look uses the release height. Falling in place does not sweep a
         // column of cells; landing resumes ordinary unit observation.

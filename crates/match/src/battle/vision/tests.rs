@@ -883,3 +883,155 @@ fn shared_merge_and_hide_still_match_cellwise_seed() {
     );
     assert_eq!(fast.explored.bytes, slow.explored.bytes);
 }
+
+fn broadcast_map(profile: &str, value: &str) -> BattleSession {
+    let start = json!({
+        "op":"start", "profileId":profile, "width":48, "height":40, "blocked":[], "shroud":true,
+        "rules":{
+            "BuildingTypes":[["0","Beacon"],["1","Hidden"]],
+            "Beacon":[["Strength","850"],["Sight","4"],["RevealToAll",value]],
+            "Hidden":[["Strength","500"],["Sight","6"]],
+            "VehicleTypes":[["0","Truck"]],
+            "Truck":[["Strength","120"],["Sight","5"],["RevealToAll","yes"]]
+        },
+        "types":{"2":"Beacon","3":"Hidden","4":"Truck"},
+        "units":[
+            {"id":1,"side":0,"kind":0,"x":2,"y":2,"hp":100,"sight":1},
+            {"id":2,"side":1,"kind":2,"x":16,"y":12,"hp":850},
+            {"id":3,"side":1,"kind":2,"x":32,"y":24,"hp":500},
+            {"id":4,"side":1,"kind":1,"x":20,"y":28,"hp":120}
+        ]
+    });
+    let mut session = BattleSession::new();
+    let state = handle(&mut session, &start);
+    let BattleResponse::State { units, .. } = state else {
+        panic!("{state:?}")
+    };
+    assert_eq!(units.iter().any(|u| u.id == 2), value == "yes");
+    assert!(!units.iter().any(|u| matches!(u.id, 3 | 4)));
+    session
+}
+
+#[test]
+fn reveal_to_all_shares_one_observer_and_one_radar_announcement() {
+    for profile in ["ra2", "yuri"] {
+        let mut s = broadcast_map(profile, "yes");
+        assert_eq!(
+            s.drain_structure_announcements().collect::<Vec<_>>(),
+            [(16, 12, 0)]
+        );
+        let b = s.battle.as_mut().unwrap();
+        s.bindings.rebind_roster(b, s.rules.as_ref(), &s.unit_meta);
+        s.refresh_session_vision();
+        assert_eq!(s.drain_structure_announcements().count(), 0);
+        let bank = s.bindings.vision_bank().unwrap();
+        for layer in [
+            s.vision.as_ref().unwrap(),
+            &s.screen_sight.as_ref().unwrap().plane,
+            bank.get(0).unwrap(),
+            bank.get(1).unwrap(),
+        ] {
+            assert!(layer.is_explored(16, 12) && layer.is_explored(20, 12));
+            assert!(!layer.is_explored(21, 12));
+            assert!(!layer.is_explored(32, 24));
+            assert!(!layer.is_explored(20, 28));
+        }
+        let mut hidden = broadcast_map(profile, "no");
+        assert_eq!(hidden.drain_structure_announcements().count(), 0);
+        assert!(!hidden.explored_cell(16, 12));
+    }
+}
+
+#[test]
+fn additional_campaign_control_does_not_grant_sight_or_post_an_alert() {
+    let mut s = broadcast_map("yuri", "yes");
+    drop(s.drain_structure_announcements());
+    let b = s.battle.as_mut().unwrap();
+    b.set_campaign(true);
+    b.configure_mission_houses(Some(10), []);
+    b.set_mission_controlled_houses([20]);
+    b.assign_mission_house(2, 20);
+    assert!(b.player_controls(2));
+    s.vision.as_mut().unwrap().apply_effect(SightEffect::Reset);
+    s.screen_sight
+        .as_mut()
+        .unwrap()
+        .plane
+        .apply_effect(SightEffect::Reset);
+    s.bindings.apply_side_sight(0, false);
+    s.refresh_session_vision();
+    assert!(!s.explored_cell(16, 12));
+    assert!(!s.screen_sight.as_ref().unwrap().plane.is_explored(16, 12));
+    assert!(
+        !s.bindings
+            .vision_bank()
+            .unwrap()
+            .get(0)
+            .unwrap()
+            .is_explored(16, 12)
+    );
+    assert_eq!(s.drain_structure_announcements().count(), 0);
+    s.battle.as_mut().unwrap().assign_mission_house(2, 30);
+    s.refresh_session_vision();
+    assert!(s.explored_cell(16, 12));
+    assert_eq!(s.drain_structure_announcements().count(), 1);
+}
+
+#[test]
+fn reveal_to_all_waits_for_completion_and_retires_without_erasing_exploration() {
+    let mut s = broadcast_map("yuri", "yes");
+    drop(s.drain_structure_announcements());
+    assert!(s.battle.as_mut().unwrap().begin_buildup_for(2, 2));
+    let clear = |s: &mut BattleSession| {
+        s.vision.as_mut().unwrap().apply_effect(SightEffect::Reset);
+        s.screen_sight
+            .as_mut()
+            .unwrap()
+            .plane
+            .apply_effect(SightEffect::Reset);
+        s.bindings.apply_side_sight(1, false);
+    };
+    clear(&mut s);
+    for age in 0..=2 {
+        if age != 0 {
+            s.battle.as_mut().unwrap().tick();
+        }
+        s.refresh_session_vision();
+        assert_eq!(s.explored_cell(16, 12), age == 2);
+        assert_eq!(
+            s.screen_sight.as_ref().unwrap().plane.is_explored(16, 12),
+            age == 2
+        );
+    }
+    assert_eq!(
+        s.drain_structure_announcements().collect::<Vec<_>>(),
+        [(16, 12, 2)]
+    );
+    clear(&mut s);
+    s.refresh_session_vision();
+    assert!(s.explored_cell(16, 12));
+    assert!(
+        s.bindings
+            .vision_bank()
+            .unwrap()
+            .get(1)
+            .unwrap()
+            .is_explored(16, 12)
+    );
+    assert_eq!(s.drain_structure_announcements().count(), 0);
+
+    s.battle.as_mut().unwrap().set_campaign(true);
+    assert_eq!(s.battle.as_mut().unwrap().scenario_transfer(&[2], 0), [2]);
+    s.refresh_session_vision();
+    assert_eq!(s.drain_structure_announcements().count(), 0);
+    assert_eq!(s.battle.as_mut().unwrap().scenario_transfer(&[2], 1), [2]);
+    s.refresh_session_vision();
+    assert_eq!(s.drain_structure_announcements().count(), 1);
+    assert!(s.battle.as_mut().unwrap().power_destroy(2, 0));
+    s.refresh_session_vision();
+    assert!(s.explored_cell(16, 12));
+    clear(&mut s);
+    s.refresh_session_vision();
+    assert!(!s.explored_cell(16, 12));
+    assert!(!s.screen_sight.as_ref().unwrap().plane.is_explored(16, 12));
+}

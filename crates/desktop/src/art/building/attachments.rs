@@ -12,8 +12,7 @@ use rera21_match::battle::{BattleResponse, BattleSession, FacilityPose, PrismHea
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Art, BuildingPlan, KIND_BUILDING, Library, Outage, OverlayLayer, is_damaged_at,
-    overlay_draw_variant,
+    Art, BuildingPlan, KIND_BUILDING, Library, Outage, OverlayLayer, overlay_draw_variant,
 };
 use superweapon::{Housing, Readiness, Setting};
 
@@ -532,7 +531,6 @@ impl Art {
         };
         let (now, speed) = (*tick, self.animation_speed);
         let cargo = cargo.as_deref().unwrap_or_default();
-        let yellow = super::condition_yellow(&self.rules);
         let visited = self.attachments.visited;
         let rows = core::mem::take(&mut self.attachments.rows);
         let mut next = core::mem::take(&mut self.attachments.next);
@@ -545,7 +543,14 @@ impl Art {
             while known.next_if(|row| row.id < unit.id).is_some() {}
             let previous = known.next_if(|row| row.id == unit.id).copied();
             let type_id = unit.type_id.as_deref().unwrap_or("");
-            let damaged = is_damaged_at(yellow, unit.hp, unit.max_hp.unwrap_or(unit.hp));
+            let damaged = self
+                .building_damage(
+                    Some(session),
+                    type_id,
+                    unit.hp,
+                    unit.max_hp.unwrap_or(unit.hp),
+                )
+                .layers;
             let look = |garrison: bool| match damaged {
                 true => Look::Damaged,
                 false

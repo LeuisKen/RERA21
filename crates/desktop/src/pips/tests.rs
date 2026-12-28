@@ -240,6 +240,9 @@ fn building_brackets_draw_white_short_corners() {
 #[test]
 fn parse_ratio_accepts_percent_and_fraction() {
     assert!((parse_ratio(Some("50"), 0.5) - 0.5).abs() < 1e-9);
+    assert_eq!(parse_ratio(Some("1%"), 0.5), 0.01);
+    assert_eq!(parse_ratio(Some("1"), 0.5), 1.0);
+    assert_eq!(parse_ratio(Some("105%"), 0.5), 0.5);
     assert!((parse_ratio(Some("25%"), 0.5) - 0.25).abs() < 1e-9);
     assert!((parse_ratio(Some("0.4"), 0.5) - 0.4).abs() < 1e-9);
     assert!((parse_ratio(None, 0.5) - 0.5).abs() < 1e-9);

@@ -2646,3 +2646,156 @@ fn maritime_zero_health_structure_has_neither_scenery_nor_lamp() {
     assert!(decor.items.iter().any(|i| (i.cell_rx, i.cell_ry) == (6, 6)));
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn animated_terrain_shares_its_clock_with_the_first_mineral_on_a_bare_map() {
+    use rera21_match::battle::{MineralSurface, NativeOpening, TerrainObject};
+    let root = temp_root("terrain-clock");
+    write_ra2_mixes(&root);
+    let mut rules = String::from("[OverlayTypes]\n");
+    for id in 0..114 {
+        rules.push_str(&format!("{id}=O{id}\n"));
+    }
+    for id in 102..114 {
+        rules.push_str(&format!("[O{id}]\nImage=ORE\nTiberium=yes\n"));
+    }
+    rules.push_str("[TerrainTypes]\n0=SOURCE\n[SOURCE]\nIsAnimated=yes\nSpawnsTiberium=yes\nAnimationRate=2\nAnimationProbability=100%\n");
+    let art = b"[SOURCE]\nTheater=yes\nImage=ROTOR\n[ORE]\nTheater=yes\n";
+    write_bytes(&root.join("rules.ini"), rules.as_bytes());
+    write_bytes(&root.join("art.ini"), art);
+    write_bytes(&root.join("unittem.pal"), &solid_pal());
+    write_bytes(&root.join("temperat.pal"), &solid_pal());
+    write_bytes(&root.join("isotem.pal"), &solid_pal());
+    let px = [1; 16];
+    let mut alt = px;
+    alt[2] = 0;
+    write_bytes(
+        &root.join("rotor.tem"),
+        &raw_shp(4, 4, &[&px, &alt, &alt, &px]),
+    );
+    write_bytes(&root.join("ore.tem"), &raw_shp(4, 4, &[&px[..]; 4]));
+    let lib = Library::open(std::slice::from_ref(&root), "ra2").unwrap();
+    let map = Ini::parse(b"[Terrain]\n3003=SOURCE\n").unwrap();
+    let clips = terrain_animations(
+        &lib,
+        "ra2",
+        "TEMPERATE",
+        &map,
+        &Ini::parse(rules.as_bytes()).unwrap(),
+        Some(&Ini::parse(art).unwrap()),
+    );
+    assert_eq!(clips.len(), 1);
+    assert_eq!(
+        (clips[0].frames, clips[0].rate, clips[0].probability),
+        (2, 2, 1.0)
+    );
+    let mut session = BattleSession::new();
+    let req = serde_json::from_value(serde_json::json!({
+        "profileId":"ra2","width":8,"height":8,"blocked":[],
+        "units":[{"id":1,"side":0,"kind":1,"x":0,"y":0,"hp":100},
+                 {"id":2,"side":1,"kind":1,"x":7,"y":7,"hp":100}]
+    }))
+    .unwrap();
+    let response = session.start_native(
+        req,
+        NativeOpening {
+            playable: vec![true; 64],
+            ground_levels: vec![0; 64],
+            facings: &HashMap::new(),
+            terrain: vec![],
+            ramps: vec![],
+            overlays: vec![],
+            smudges: vec![],
+            bridges: vec![],
+            terrain_objects: vec![TerrainObject {
+                x: 3,
+                y: 3,
+                width: 1,
+                height: 1,
+                mask: 7,
+                hp: 50,
+                armor: 0,
+                immune: true,
+                legal_target: false,
+            }],
+        },
+    );
+    assert!(
+        matches!(response, BattleResponse::State { .. }),
+        "{response:?}"
+    );
+    assert!(session.configure_minerals(&[], vec![MineralSurface::Spread; 64]));
+    let mut prices = [None; 256];
+    prices[102] = Some(34);
+    assert!(session.configure_terrain_animations(&clips, &prices));
+    let land = bare_land("TEMPERATE", vec![]);
+    let mut decor = Decor::load_with_session(&lib, "ra2", &land, &map, Some(&session));
+    assert_eq!(decor.items.len(), 1);
+    let first = decor.live_frame(&decor.items[0], Some(&session)).unwrap();
+    assert!(session.advance_saved(3, &[]));
+    let next = decor.live_frame(&decor.items[0], Some(&session)).unwrap();
+    assert_ne!(first.body, next.body);
+    assert_ne!(first.shadow, next.shadow);
+    assert!(session.advance_saved(2, &[]));
+    session.drain_mineral_updates(|x, y, id, data| decor.apply_mineral_update(x, y, id, data));
+    assert_eq!(decor.items.len(), 2);
+    assert!(decor.items[1].ore);
+    assert_eq!(
+        decor
+            .live_frame(&decor.items[0], Some(&session))
+            .unwrap()
+            .body,
+        first.body
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn map_building_shadow_reaches_open_ground_but_not_a_neighboring_facade() {
+    let (root, _) = fixture_lib();
+    let mut body = [0; 80 * 40];
+    let mut shadow = [0; 80 * 40];
+    body[20 * 80 + 40] = 1;
+    // One cell towards the back, spanning a body pixel and bare ground.
+    shadow[5 * 80 + 10..5 * 80 + 12].fill(1);
+    write_bytes(
+        &root.join("cabhut.shp"),
+        &raw_shp(80, 40, &[&body, &shadow]),
+    );
+    // The asset index stores byte ranges. Reopen after changing the sheet size.
+    let lib = Library::open(std::slice::from_ref(&root), "ra2").unwrap();
+    let land = bare_land("TEMPERATE", vec![]);
+    let map = Ini::parse(b"[Structures]\n0=Neutral,CABHUT,256,3,3,0\n1=Neutral,CABHUT,256,4,3,0\n")
+        .unwrap();
+    let decor = Decor::load(&lib, "ra2", &land, &map);
+    assert_eq!(decor.items.len(), 2);
+    assert_eq!(decor.frames[decor.items[0].body].w, 80);
+    let mut c = Canvas::new();
+    let ground = [200, 200, 200, 255];
+    c.clear(ground);
+    decor.draw(&mut c, &land, land.world(3, 3), &state_depleted(vec![]));
+    let i = (ORIGIN_Y - BUILDING_TOP_DY) as usize * c.w + ORIGIN_X as usize;
+    let pixels = as_pixels(&c.pixels);
+    assert_ne!(pixels[i], ground);
+    assert_eq!(pixels[i], pixels[i + c.w * 15 + 30]);
+    assert!(pixels[i + 1][0] < ground[0]);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn rock_art_uses_scenario_slots_and_theater_colors_independently_of_speed() {
+    let base = Ini::parse(b"[OverlayTypes]\n12=HILL\n15=hill\n17=Post\n").unwrap();
+    let map = Ini::parse(
+        b"[OverlayTypes]\n12=post\n15=Slab\n[Slab]\nisaRock=yes\nNoUseTileLandType=no\n",
+    )
+    .unwrap();
+    let names = build_overlay_names(&base, &map);
+    assert_eq!(names.len(), 3);
+    assert_eq!(names[&2], "Slab");
+    let fields = rules_for_placed_type(&base, &map, &names[&2]);
+    let spec = resolve_theater("snow", "yuri").unwrap();
+    assert_eq!(
+        resolve_palette_name(&spec, spec.unit, &bare_art(), &fields, Kind::Overlay),
+        spec.iso
+    );
+}

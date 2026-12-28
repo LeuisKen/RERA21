@@ -1982,6 +1982,7 @@ impl Battle {
                 // The foundation and type row still exist here. Selling,
                 // capturing and packing up never enter the lethal-hit path.
                 self.admit_combat_loss(ui);
+                self.leave_rubble(ui);
                 if cause != LossCause::Forced {
                     self.record_crew_site(ui, cause == LossCause::Demolition);
                 }

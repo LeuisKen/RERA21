@@ -156,6 +156,7 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
         mission_globals: if cfg.campaign { cfg.mission_globals } else { 0 },
         rules: Some(rules),
         infantry_deploy_timing,
+        map_rubble: sites::initial_rubble(&map_ini),
         faction,
         // Skirmish + campaign: shroud on; large maps follow match::vision capacity.
         shroud: true,
@@ -209,7 +210,8 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
 
     // Keep mineral identity separate from prices, which map rules may override.
     // Generic JSON StartRequest::ore stays the traditional credit-amount ABI elsewhere.
-    let (ore, gems, variants) = collect_ore_list(&land.map, width, height, req.rules.as_ref());
+    let prices = resolve_ore_unit_prices(req.rules.as_ref());
+    let (ore, gems, variants) = collect_ore_list(&land.map, width, height, &prices);
 
     let (blocked_bits, water_bits, void_bits, has_water, has_void) =
         encode_surface_masks(width, height, &land);
@@ -247,8 +249,16 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
     // Degree remap of authored map bytes is owned elsewhere — pass facings as-is.
     let levels = collect_ground_levels(&land.map, width, height);
     let playable = collect_playable_mask(&land, width, height);
-    let mineral_surface =
-        (!ore.is_empty()).then(|| land.mineral_surface(width, height, &hud_rules, &playable));
+    let terrain_animations = crate::decor::terrain_animations(
+        lib,
+        profile,
+        &land.map.theater,
+        &map_ini,
+        &hud_rules,
+        art_ini.as_ref(),
+    );
+    let mineral_surface = (!ore.is_empty() || !terrain_animations.is_empty())
+        .then(|| land.mineral_surface(width, height, &playable));
     let terrain = collect_terrain_bytes(&land, width, height);
     let overlays = collect_overlay_seed(&land.map, width, height);
     let smudges = smudges::authored(&map_ini, &hud_rules, width, height);
@@ -406,7 +416,8 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
         return Err("map ore rejected".into());
     }
     if let Some(surface) = mineral_surface
-        && !session.configure_minerals(&variants, surface)
+        && (!session.configure_minerals(&variants, surface)
+            || !session.configure_terrain_animations(&terrain_animations, &prices))
     {
         return Err("map mineral surfaces rejected".into());
     }
@@ -1821,8 +1832,12 @@ type MapMinerals = (Vec<[i32; 4]>, Vec<[i32; 2]>, Vec<(i32, i32, u8)>);
 /// Bounded, deduped, y-then-x ore cells as `[rx, ry, raw data, unit price]`.
 ///
 /// Includes `data == 0` cells (raw frame is the live stock; zero is still a cell).
-fn collect_ore_list(map: &Map, width: i32, height: i32, rules: Option<&Sections>) -> MapMinerals {
-    let prices = resolve_ore_unit_prices(rules);
+fn collect_ore_list(
+    map: &Map,
+    width: i32,
+    height: i32,
+    prices: &[Option<u32>; 256],
+) -> MapMinerals {
     let mut gems = Vec::new();
     let mut variants = Vec::new();
     // Dedup by cell (first overlay wins); order later by y then x.

@@ -184,6 +184,7 @@ impl Art {
             let clip = Rc::new(Clip::load(
                 lib,
                 &self.art_ini,
+                &self.theater,
                 &key,
                 self.house_palettes.get(team.0)?.clone(),
                 Some((&file, 0, count)),

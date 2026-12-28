@@ -156,6 +156,7 @@ pub(crate) enum BattleAlert {
     UnitRepaired = 8,
     Infiltration = 9,
     BuildingCaptured = 10,
+    ConstructionComplete = 12,
     StructureAbandoned = 15,
 }
 
@@ -2263,6 +2264,15 @@ impl Hud {
 
     pub(crate) fn battle_alert(&mut self, kind: BattleAlert, x: i32, y: i32, tick: u32) -> bool {
         self.radar_events.notify(kind as u8, x, y, tick)
+    }
+
+    pub(crate) fn show_structure_announcements(
+        &mut self,
+        session: &mut rera21_match::battle::BattleSession,
+    ) {
+        for (x, y, tick) in session.drain_structure_announcements() {
+            self.battle_alert(BattleAlert::ConstructionComplete, x, y, tick);
+        }
     }
 
     pub(crate) fn bridge_repair_alert(&mut self, cue: BridgeRepairCue) -> bool {

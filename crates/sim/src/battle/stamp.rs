@@ -50,6 +50,7 @@ impl Battle {
             state.optional(armed.and_then(|a| a.charge_attacker));
             state.optional(armed.and_then(|a| a.charge_owner).map(u32::from));
         }
+        self.stamp_rubble(&mut state);
         self.stamp_mission_visits(&mut state);
         self.stamp_arrival_contacts(&mut state);
         self.stamp_service_visits(&mut state);

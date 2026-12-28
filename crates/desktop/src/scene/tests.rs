@@ -1861,7 +1861,7 @@ fn bib_selects_normal_or_damaged_flag_for_art() {
     healthy.max_hp = Some(800);
     let mut hurt = healthy.clone();
     hurt.hp = 400;
-    // Scene forwards Art::building_damaged into building_bib — verify both paths.
+    // Scene forwards the resolved layer condition into building_bib — verify both paths.
     assert_eq!(
         building_bib_args(&healthy, "GAPOWR", true, None, false),
         Some(("GAPOWR", SIDE_PLAYER, false))
