@@ -718,6 +718,38 @@ fn raw_shp(w: i16, h: i16, frame_count: usize) -> Vec<u8> {
     bytes
 }
 
+#[test]
+fn mission_replay_draws_the_neutral_popup_with_the_profile_palette() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let base = td_mix(&[("unused.bin", b"x")]);
+    for name in ["ra2.mix", "language.mix", "multi.mix"] {
+        write_bytes(&root.join(name), &base);
+    }
+    write_bytes(&root.join("pudlgbgn.shp"), &raw_shp(32, 32, 1));
+    let mut palette = solid_pal();
+    write_bytes(&root.join("dialog.pal"), &palette);
+    for (profile, expected) in [("ra2", [252, 224, 80, 255]), ("yuri", [80, 224, 252, 255])] {
+        let lib = if profile == "ra2" {
+            Library::open(&[root.to_owned()], profile).unwrap()
+        } else {
+            // Keep the base palette mounted to catch accidental cross-profile use.
+            palette.swap(3, 5);
+            write_bytes(&root.join("dialogn.pal"), &palette);
+            open_yuri_lib(root)
+        };
+        let mut cfg = base_cfg(root);
+        cfg.profile = profile.into();
+        let mut replay = debrief::Replay::new(&lib, &cfg);
+        let mut canvas = Canvas::new();
+        replay.draw(&mut canvas, (-1, -1), std::time::Instant::now());
+        assert!(
+            canvas.pixels.chunks_exact(4).any(|px| px == expected),
+            "missing or incorrectly colored {profile} dialog"
+        );
+    }
+}
+
 fn install_nav_sheets(root: &Path) {
     let pal = solid_pal();
     write_bytes(&root.join("shell.pal"), &pal);
