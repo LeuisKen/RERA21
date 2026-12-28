@@ -220,6 +220,9 @@ fn full_trigger_pass_keeps_every_action_and_reinforcement() {
     let many_actions = format!("260{}", ",7,0,tm,0,0,0,0,A".repeat(260));
     for i in 0..130 {
         let key = format!("trig{i}");
+        secs.entry("Tags".into())
+            .or_default()
+            .push((format!("tag{i}"), format!("0,n,{key}")));
         secs.entry("Triggers".into())
             .or_default()
             .push((key.clone(), "Greece,<none>,n,0,1,1,1,0".into()));
@@ -246,13 +249,16 @@ fn force_chain_unwinds_in_order_and_a_cycle_runs_once_per_tick() {
     let mut secs = Sections::new();
     for i in 0..130 {
         let key = format!("t{i}");
-        let disabled = u8::from(i != 0);
+        secs.entry("Tags".into())
+            .or_default()
+            .push((format!("tag{i}"), format!("0,n,{key}")));
         secs.entry("Triggers".into())
             .or_default()
-            .push((key.clone(), format!("Greece,<none>,n,{disabled},1,1,1,0")));
-        secs.entry("Events".into())
-            .or_default()
-            .push((key.clone(), "1,8,0,0".into()));
+            .push((key.clone(), "Greece,<none>,n,0,1,1,1,0".into()));
+        secs.entry("Events".into()).or_default().push((
+            key.clone(),
+            if i == 0 { "1,8,0,0" } else { "1,0,0,0" }.into(),
+        ));
         let child = (i + 1) % 130;
         // A post-force action must resume at the caller, even through a cycle.
         let actions = format!("2,22,0,t{child},0,0,0,0,A,11,0,n{i},0,0,0,0,A");
@@ -397,6 +403,16 @@ fn enabled_triggers_observe_their_turn_in_the_current_pass() {
     let secs = sections(&[
         ("Basic", &[("Player", "Greece")]),
         ("Houses", &[("0", "Greece")]),
+        (
+            "Tags",
+            &[
+                ("tagearly", "0,n,early"),
+                ("tagstart", "2,n,start"),
+                ("tagrelay", "2,n,relay"),
+                ("taglate", "0,n,late"),
+                ("tagcancel", "0,n,cancel"),
+            ],
+        ),
         (
             "Triggers",
             &[
@@ -805,6 +821,72 @@ fn player_side_zero_and_transport_waypoint_fallback() {
 }
 
 #[test]
+fn force_requires_a_live_enabled_instance_including_linked_triggers() {
+    let mut mission = Mission::new(&sections(&[
+        (
+            "Tags",
+            &[("a", "2,n,first"), ("b", "0,n,second"), ("c", "0,n,anchor")],
+        ),
+        (
+            "Triggers",
+            &[
+                ("orphan", "A,<none>,n,0,1,1,1,0"),
+                ("anchor", "A,linked,n,0,1,1,1,0"),
+                ("linked", "A,<none>,n,1,1,1,1,0"),
+                ("first", "A,<none>,n,0,1,1,1,0"),
+                ("second", "A,<none>,n,0,1,1,1,0"),
+            ],
+        ),
+        (
+            "Events",
+            &[
+                ("orphan", "1,47,0,1"),
+                ("anchor", "1,0,0,0"),
+                ("linked", "1,0,0,0"),
+                ("first", "1,13,0,2"),
+                ("second", "1,47,0,3"),
+            ],
+        ),
+        (
+            "Actions",
+            &[
+                ("orphan", "1,11,0,UNBOUND,0,0,0,0,A"),
+                ("linked", "1,11,0,LINKED,0,0,0,0,A"),
+                (
+                    "first",
+                    "3,53,0,orphan,0,0,0,0,A,22,0,orphan,0,0,0,0,A,22,0,linked,0,0,0,0,A",
+                ),
+                ("second", "2,53,0,linked,0,0,0,0,A,22,0,linked,0,0,0,0,A"),
+            ],
+        ),
+    ]));
+    mission.advance(15);
+    mission.advance(30);
+    assert!(mission.texts.is_empty());
+    mission.advance(45);
+    assert_eq!(mission.texts, ["LINKED"]);
+    mission.advance(60);
+    assert_eq!(
+        mission.triggers[2].execution_count, 2,
+        "force keeps the tag alive"
+    );
+    assert_eq!(mission.triggers[0].execution_count, 0);
+}
+
+#[test]
+fn unregistered_timer_never_arms_or_runs_without_a_tags_section() {
+    let m = sections(&[
+        ("Triggers", &[("unused", "A,<none>,n,0,1,1,1,0")]),
+        ("Events", &[("unused", "1,51,0,1")]),
+        ("Actions", &[("unused", "1,46,0,0,0,0,0,0,A")]),
+    ]);
+    let mut mission = Mission::new(&m);
+    assert!(!mission.delays.needs_draw());
+    mission.advance(100);
+    assert!(!mission.input_locked());
+}
+
+#[test]
 fn enable_disable_force_and_local_variable_gate() {
     let secs = sections(&[
         ("Basic", &[("Player", "Greece")]),
@@ -1201,6 +1283,7 @@ fn waypoint_radius_obeys_scenario_overrides_and_zero() {
         let map = sections(&[
             ("General", &[("revealtriggerradius", value)]),
             ("Waypoints", &[("5", "7008")]),
+            ("Tags", &[("tag", "0,n,start")]),
             ("Triggers", &[("start", "Greece,<none>,n,0,1,1,1,0")]),
             ("Events", &[("start", "1,8,0,0")]),
             ("Actions", &[("start", "1,17,0,5,0,0,0,0,A")]),
@@ -1439,6 +1522,82 @@ fn text_trigger_keeps_last_six_keys_and_bumps_revision() {
 }
 
 #[test]
+fn factory_handoffs_precede_house_notifications_and_run_once_per_step() {
+    let mut mission = Mission::new(&sections(&[
+        ("Basic", &[("Player", "Greece")]),
+        ("Houses", &[("0", "Greece")]),
+        ("Greece", &[("Country", "Greeks")]),
+        ("Tags", &[("watch", "0,Check,air")]),
+        ("Triggers", &[("air", "Greece,<none>,Air,0,1,1,1,0")]),
+        ("Events", &[("air", "1,22,0,0")]),
+    ]));
+    let rules = sections(&[("AircraftTypes", &[("1", "JET")])]);
+    mission.configure_world(Some(&rules), &BTreeMap::new());
+    let slot = mission.house_slot("Greece").unwrap() as usize;
+    let mut steps = Vec::new();
+    for tick in [7, 8, 8, 9] {
+        mission.advance_with(
+            tick,
+            &mut steps,
+            |_, _, _| {},
+            |seen, m| {
+                seen.push(tick);
+                if tick == 8 {
+                    m.world
+                        .record_product(slot, rera21_sim::battle::KIND_TANK, "JET");
+                }
+            },
+        );
+        if tick == 8 {
+            assert_eq!(
+                mission.triggers[mission.by_id["AIR"]].last_executed_tick,
+                Some(8)
+            );
+        }
+    }
+    assert_eq!(steps, [7, 8, 9]);
+
+    let mut empty = Mission::new(&sections(&[]));
+    let mut visits = 0;
+    empty.advance_with(1, &mut visits, |_, _, _| {}, |n, _| *n += 1);
+    assert_eq!(visits, 1);
+}
+
+#[test]
+fn a_production_condition_does_not_hide_countdown_expiry_between_house_visits() {
+    let mut m = Mission::new(&sections(&[
+        ("Basic", &[("Player", "Greece")]),
+        ("Houses", &[("0", "Greece")]),
+        ("Greece", &[("Country", "Greeks")]),
+        ("Tags", &[("a", "0,Arm,arm"), ("b", "2,Check,check")]),
+        (
+            "Triggers",
+            &[
+                ("arm", "Greece,<none>,Arm,0,1,1,1,0"),
+                ("check", "Greece,<none>,Check,0,1,1,1,0"),
+            ],
+        ),
+        (
+            "Events",
+            &[("arm", "1,8,0,0"), ("check", "2,19,0,0,14,0,0")],
+        ),
+        ("Actions", &[("arm", "1,27,0,1,0,0,0,0,A")]),
+    ]));
+    let rules = sections(&[("BuildingTypes", &[("0", "POST")])]);
+    m.configure_world(Some(&rules), &BTreeMap::new());
+    let owner = m.house_slot("Greece").unwrap() as usize;
+    m.advance(0);
+    m.world.record_product(owner, KIND_BASE, "POST");
+    m.advance(8);
+    m.advance(TICKS_PER_SECOND);
+    m.advance(16);
+    assert_eq!(
+        m.triggers[m.by_id["CHECK"]].last_executed_tick,
+        Some(TICKS_PER_SECOND)
+    );
+}
+
+#[test]
 fn mission_timer_set_stop_extend_and_event14() {
     let secs = sections(&[
         ("Basic", &[("Player", "Greece")]),
@@ -1608,7 +1767,7 @@ fn houses_vs_countries_sections(events: &str, actions: &str) -> Sections {
             "tm",
             &[("House", "Soviets"), ("TaskForce", "tf"), ("Waypoint", "A")],
         ),
-        ("Tags", &[("t", "1,n,trig")]), // OnceAll — AND all events
+        ("Tags", &[("t", "0,n,trig")]), // Global conditions have no object attachment.
         ("Triggers", &[("trig", "Player,<none>,n,0,1,1,1,0")]),
         ("Events", &[("trig", events)]),
         ("Actions", &[("trig", actions)]),
@@ -1812,7 +1971,7 @@ fn destroy_then_timed_reinforce_still_spawns() {
             "tm",
             &[("House", "Soviets"), ("TaskForce", "tf"), ("Waypoint", "A")],
         ),
-        ("Tags", &[("t", "1,n,trig")]),
+        ("Tags", &[("t", "0,n,trig")]),
         ("Triggers", &[("trig", "Greece,<none>,n,0,1,1,1,0")]),
         // DestroyedAllUnits(Soviets) AND 1s timer → reinforce.
         ("Events", &[("trig", "2,9,0,1,13,0,1")]),
@@ -2583,6 +2742,66 @@ fn difficulty_blocks_force_and_enable_trigger() {
 }
 
 #[test]
+fn independent_repeat_visits_can_force_again_but_not_reenter_an_active_caller() {
+    let mut m = Mission::new(&sections(&[
+        ("Tags", &[("a", "2,Any,caller"), ("b", "2,Later,relay")]),
+        (
+            "Triggers",
+            &[
+                ("caller", "A,<none>,Caller,0,1,1,1,0"),
+                ("relay", "A,<none>,Relay,0,1,1,1,0"),
+            ],
+        ),
+        ("Events", &[("caller", "1,8,0,0"), ("relay", "1,47,0,60")]),
+        (
+            "Actions",
+            &[
+                ("caller", "2,22,2,relay,0,0,0,0,A,22,2,relay,0,0,0,0,A"),
+                ("relay", "2,22,2,caller,0,0,0,0,A,22,2,relay,0,0,0,0,A"),
+            ],
+        ),
+    ]));
+    for (tick, visits) in [(7, 1), (8, 3), (8, 3), (9, 4)] {
+        m.advance(tick);
+        assert_eq!(m.triggers[m.by_id["CALLER"]].execution_count, visits);
+        assert_eq!(m.triggers[m.by_id["RELAY"]].execution_count, visits * 2);
+    }
+}
+
+#[test]
+fn force_reaches_a_child_attached_through_a_dormant_parent() {
+    let mut mission = Mission::new(&sections(&[
+        (
+            "Tags",
+            &[("t", "0,Chain,parent"), ("c", "0,Control,control")],
+        ),
+        (
+            "Triggers",
+            &[
+                ("parent", "A,child,Parent,0,0,0,0,0"),
+                ("child", "A,<none>,Child,0,1,1,1,0"),
+                ("control", "A,<none>,Control,0,1,1,1,0"),
+            ],
+        ),
+        (
+            "Events",
+            &[
+                ("parent", "1,8,0,0"),
+                ("child", "1,47,0,30"),
+                ("control", "1,8,0,0"),
+            ],
+        ),
+        (
+            "Actions",
+            &[("control", "2,22,2,parent,0,0,0,0,A,22,2,child,0,0,0,0,A")],
+        ),
+    ]));
+    mission.advance(0);
+    assert_eq!(mission.triggers[mission.by_id["PARENT"]].execution_count, 0);
+    assert_eq!(mission.triggers[mission.by_id["CHILD"]].execution_count, 1);
+}
+
+#[test]
 fn difficulty_keeps_attached_tag_chain_across_levels() {
     // Tag points at easy-only parent; attached child is normal-only and must
     // still inherit the tag through by_id even though the parent cannot fire.
@@ -3159,7 +3378,7 @@ fn produce_events_fire_mission_actions_without_cross_swallow() {
     mission.observe_world(&seed, |_| Some(("E1", false)));
     assert!(mission.advance(0).is_empty());
 
-    // Same tick: new APC + E2 + BEAG; all three conditions must fire.
+    // The on-field roster alone cannot establish production.
     mission.register_owner(2, "Greece");
     mission.register_owner(3, "Greece");
     mission.register_owner(4, "Greece");
@@ -3209,7 +3428,21 @@ fn produce_events_fire_mission_actions_without_cross_swallow() {
         4 => Some(("BEAG", true)),
         _ => None,
     });
-    let got = mission.advance(1);
+    mission.advance(8);
+    assert!(mission.status().texts.is_empty());
+    let slot = mission.production_house_slot("GREECE").unwrap();
+    mission
+        .world
+        .record_product(slot, rera21_sim::battle::KIND_TANK, "APC");
+    mission
+        .world
+        .record_product(slot, rera21_sim::battle::KIND_INFANTRY, "E2");
+    mission
+        .world
+        .record_product(slot, rera21_sim::battle::KIND_TANK, "BEAG");
+    mission.advance(15);
+    assert!(mission.status().texts.is_empty());
+    let got = mission.advance(16);
     assert!(got.is_empty(), "produce fires texts, not arrivals");
     let status = mission.status();
     assert!(status.texts.iter().any(|t| t == "VEHICLE_OK"));
@@ -3724,6 +3957,7 @@ fn ambient_actions_drive_field_globals_targets_and_cues() {
         ("Basic", &[("Player", "Greece")]),
         ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
         ("Houses", &[("0", "Greece")]),
+        ("Tags", &[("tag", "0,n,light")]),
         ("Triggers", &[("light", "Greece,<none>,Light,0,1,1,1,0")]),
         ("Events", &[("light", "1,8,0,0")]),
         (
@@ -3796,6 +4030,7 @@ fn ion_storm_snap_and_expire_restore_map_lighting() {
         ("Basic", &[("Player", "Greece")]),
         ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
         ("Houses", &[("0", "Greece")]),
+        ("Tags", &[("tag", "0,n,storm")]),
         ("Triggers", &[("storm", "Greece,<none>,Storm,0,1,1,1,0")]),
         ("Events", &[("storm", "1,8,0,0")]),
         ("Actions", &[("storm", "1,44,0,3,0,0,0,0,A")]),
@@ -3832,6 +4067,10 @@ fn ambient_edge_detects_brightening_above_daylight() {
         ("Basic", &[("Player", "Greece")]),
         ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
         ("Houses", &[("0", "Greece")]),
+        (
+            "Tags",
+            &[("tagbrighten", "0,n,brighten"), ("tagedge", "0,n,edge")],
+        ),
         (
             "Triggers",
             &[
@@ -3879,6 +4118,7 @@ fn ambient_edge_uses_live_field_sample() {
         ("Basic", &[("Player", "Greece")]),
         ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
         ("Houses", &[("0", "Greece")]),
+        ("Tags", &[("tagdim", "0,n,dim"), ("tagedge", "0,n,edge")]),
         (
             "Triggers",
             &[
@@ -3949,7 +4189,10 @@ fn repeating_state_runs_each_tick_and_rechecks_after_a_gap() {
 #[test]
 fn once_tag_completes_after_simultaneous_peers_and_stays_closed() {
     let mut m = Mission::new(&sections(&[
-        ("Tags", &[("one", "0,One,first")]),
+        (
+            "Tags",
+            &[("one", "0,One,first"), ("again", "0,Other,reopen")],
+        ),
         (
             "Triggers",
             &[
@@ -3989,6 +4232,18 @@ fn once_tag_completes_after_simultaneous_peers_and_stays_closed() {
 fn only_a_changed_watched_variable_restarts_relative_time() {
     for (event, set, clear) in [(36, 56, 57), (37, 57, 56), (27, 28, 29), (28, 29, 28)] {
         let mut m = Mission::new(&sections(&[
+            (
+                "Tags",
+                &[
+                    ("taginit", "0,n,init"),
+                    ("tagset", "0,n,set"),
+                    ("tagsame", "0,n,same"),
+                    ("tagwait", "0,n,wait"),
+                    ("tagclock", "0,n,clock"),
+                    ("tagother", "0,n,other"),
+                    ("tagabsolute", "0,n,absolute"),
+                ],
+            ),
             (
                 "Triggers",
                 &[
@@ -4038,6 +4293,7 @@ fn only_a_changed_watched_variable_restarts_relative_time() {
 #[test]
 fn script_local_set_and_clear_rearm_only_on_changes() {
     let mut m = Mission::new(&sections(&[
+        ("Tags", &[("tag", "0,n,wait")]),
         ("Triggers", &[("wait", "A,<none>,Wait,0,1,1,1,0")]),
         ("Events", &[("wait", "2,13,0,1,37,0,3")]),
         ("TeamTypes", &[("0", "team")]),

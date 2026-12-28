@@ -656,6 +656,7 @@ impl SessionAbilities {
             radar_invisible: profile.radar_invisible,
             organic: profile.organic,
             explodes: profile.explodes,
+            eligible_for_delay_kill: profile.eligible_for_delay_kill,
             no_retaliation: !profile.can_retaliate,
             fearless: profile.fearless,
             crusher: profile.crusher || profile.omni_crusher,

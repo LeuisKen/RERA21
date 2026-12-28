@@ -508,6 +508,38 @@ fn profile_radar_ini_priority_ignores_mixed_loose_files() {
 }
 
 #[test]
+fn unqualified_sprites_follow_the_map_and_preserve_layer_priority() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("base");
+    let addon = tmp.path().join("addon");
+    write_ra2_base(&root);
+    write_bytes(
+        &root.join("ra2.mix"),
+        &td_mix(&[
+            ("tem.mix", &td_mix(&[("object.shp", b"temperate")])),
+            ("sno.mix", &td_mix(&[("object.shp", b"snow")])),
+        ]),
+    );
+    write_bytes(&addon.join("tem.mix"), &td_mix(&[("object.shp", b"addon")]));
+    let roots = std::slice::from_ref(&root);
+    let mut base = Library::open(roots, "ra2").unwrap();
+    base.select_theater("Temperate").unwrap();
+    assert_eq!(base.read("object.shp").unwrap(), b"temperate");
+    let mut lib = Library::open_with_mod(roots, "ra2", &addon).unwrap();
+    assert!(!lib.has("object.shp"));
+    for (theater, bytes) in [
+        ("SNOW", b"snow".as_slice()),
+        ("temperate", b"addon"),
+        ("snow", b"snow"),
+    ] {
+        lib.select_theater(theater).unwrap();
+        assert_eq!(lib.read("object.shp").unwrap(), bytes);
+    }
+    lib.select_theater("urban").unwrap();
+    assert!(!lib.has("object.shp"));
+}
+
+#[test]
 fn select_side_switches_chrome_and_reuses_mounts() {
     let root = temp_root("select-side-ra2");
     write_ra2_base(&root);

@@ -74,7 +74,7 @@ pub struct Health {
     pub maximum: u32,
 }
 
-/// Baseline floor for projected HP while shots are still in flight.
+/// Floor applied at the start of projected health recovery.
 pub const PROJECTED_FLOOR: i32 = -30;
 
 impl Health {
@@ -203,11 +203,56 @@ impl Health {
     }
 }
 
-/// Committed HP plus projected in-flight damage (HealthTrait analogue).
+/// A unit with no outstanding prediction follows its actual health.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EstimatedHealth(i32);
+
+impl Default for EstimatedHealth {
+    fn default() -> Self {
+        Self(i32::MAX)
+    }
+}
+
+impl EstimatedHealth {
+    pub(crate) fn value(self, hp: i32) -> Option<i32> {
+        (self.0 < hp).then_some(self.0)
+    }
+
+    pub(crate) fn reserve(&mut self, hp: i32, amount: i32) {
+        if amount > 0 {
+            self.0 = self.0.min(hp).saturating_sub(amount);
+        }
+    }
+
+    pub(crate) fn heal(&mut self, restored: i32, hp: i32) {
+        if self.0 != i32::MAX {
+            self.0 = self.0.saturating_add(restored);
+            if self.0 >= hp {
+                *self = Self::default();
+            }
+        }
+    }
+
+    pub(crate) fn visit(&mut self, hp: i32, tick: u32) {
+        if self.0 == i32::MAX {
+            return;
+        }
+        // Recovery runs during the upper half of each eight-step cycle.
+        // Even a large overestimate cannot suppress a target indefinitely.
+        if tick & 4 != 0 && self.0 < hp {
+            self.0 = self.0.max(PROJECTED_FLOOR) + 1;
+        }
+        if self.0 >= hp || hp <= 0 {
+            *self = Self::default();
+        }
+    }
+}
+
+/// Committed health and the outstanding prediction for this object.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HealthState {
     pub health: Health,
-    /// Predicted HP after queued damage (may drop to [`PROJECTED_FLOOR`]).
+    /// Predicted HP after queued damage. May be negative until it recovers.
     pub projected: i32,
 }
 
@@ -245,7 +290,8 @@ impl HealthState {
     pub fn heal_by(&mut self, amount: u32, source: DamageSource) -> HealthChange {
         let change = self.health.heal_by(amount, source);
         if change.healed > 0 {
-            self.projected = i32::try_from(self.health.current).unwrap_or(i32::MAX);
+            let restored = i32::try_from(change.healed).unwrap_or(i32::MAX);
+            self.update_estimate(|estimate, hp| estimate.heal(restored, hp));
         }
         change
     }
@@ -260,21 +306,39 @@ impl HealthState {
 
     /// Queue predicted damage without mutating committed HP.
     pub fn project_damage(&mut self, damage: u32) {
-        if damage == 0 {
-            return;
-        }
-        let d = i32::try_from(damage).unwrap_or(i32::MAX);
-        self.projected = self.projected.saturating_sub(d).max(PROJECTED_FLOOR);
+        let amount = i32::try_from(damage).unwrap_or(i32::MAX);
+        self.update_estimate(|estimate, hp| estimate.reserve(hp, amount));
     }
 
-    /// Recover one projected point every 4 ticks toward committed HP.
+    /// Advance the estimate on the same object clock as passive targeting.
     pub fn tick_projected(&mut self, tick: u32) {
-        if tick % 4 != 0 {
-            return;
+        self.update_estimate(|estimate, hp| estimate.visit(hp, tick));
+    }
+
+    fn update_estimate(&mut self, update: impl FnOnce(&mut EstimatedHealth, i32)) {
+        let hp = i32::try_from(self.health.current).unwrap_or(i32::MAX);
+        let mut estimate = EstimatedHealth(self.projected);
+        update(&mut estimate, hp);
+        self.projected = estimate.value(hp).unwrap_or(hp);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projection_recovers_in_visits_and_partial_repairs_preserve_outstanding_damage() {
+        let mut state = HealthState::full(100);
+        state.project_damage(150);
+        state.tick_projected(3);
+        assert_eq!(state.projected, -50);
+        for tick in 4..=8 {
+            state.tick_projected(tick);
         }
-        let cur_i = i32::try_from(self.health.current).unwrap_or(i32::MAX);
-        if self.projected < cur_i {
-            self.projected = self.projected.saturating_add(1).min(cur_i);
-        }
+        assert_eq!(state.projected, -26);
+        state.inflict(20, DamageSource::None);
+        state.heal_by(5, DamageSource::None);
+        assert_eq!((state.health.current, state.projected), (85, -21));
     }
 }

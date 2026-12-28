@@ -77,7 +77,7 @@ pub struct WarheadProfile {
     pub prone_damage_1000: u16,
     pub paralyzes: u16,
     pub delay_kill_frames: u16,
-    /// DelayKillAtMax as millipercent; default 0.
+    /// DelayKillAtMax in thousandths, defaulting to a uniform delay.
     pub delay_kill_at_max_1000: u16,
 }
 
@@ -616,9 +616,9 @@ fn parse_warhead(lookup: &SectionIndex<'_>, id: &str) -> WarheadProfile {
         prone_damage_1000: prone,
         paralyzes: parse_u16_clamped(lookup.value(id, "Paralyzes").unwrap_or("")).unwrap_or(0),
         delay_kill_frames: parse_u16_clamped(lookup.value(id, "DelayKillFrames").unwrap_or(""))
-            .unwrap_or(0),
+            .unwrap_or(5),
         delay_kill_at_max_1000: parse_millipercent(lookup.value(id, "DelayKillAtMax").unwrap_or(""))
-            .unwrap_or(0)
+            .unwrap_or(1000)
             .clamp(0, i32::from(u16::MAX)) as u16,
     }
 }
@@ -1090,9 +1090,15 @@ pub(crate) fn parse_ballistics(
             .and_then(parse_i32_floor);
         ballistics.sonic_damage = Some(ambient.unwrap_or_default());
     }
-    ballistics.particle_stream = ["UseSparkParticles", "UseFireParticles", "IsRailgun"]
-        .iter()
-        .any(|key| parse_bool(lookup.value(weapon, key).unwrap_or(""), false));
+    let flame = parse_bool(
+        lookup.value(weapon, "UseFireParticles").unwrap_or(""),
+        false,
+    );
+    ballistics.uncertain_hit = flame;
+    ballistics.particle_stream = flame
+        || ["UseSparkParticles", "IsRailgun"]
+            .iter()
+            .any(|key| parse_bool(lookup.value(weapon, key).unwrap_or(""), false));
     ballistics.designate = parse_bool(lookup.value(warhead, "Airstrike").unwrap_or(""), false);
     ballistics.disguise_flash_ticks = lookup
         .value(weapon, "DisguiseFakeBlinkTime")
@@ -1127,6 +1133,8 @@ pub(crate) fn parse_ballistics(
             );
         }
         let inaccurate = parse_bool(lookup.value(proj, "Inaccurate").unwrap_or(""), false);
+        // Even a guided projectile can be unsuitable for damage prediction.
+        ballistics.uncertain_hit |= inaccurate;
         let enabled = |key| parse_bool(lookup.value(proj, key).unwrap_or(""), false);
         ballistics.subject_to_elevation = enabled("SubjectToElevation");
         ballistics.subject_to_cliffs = enabled("SubjectToCliffs");

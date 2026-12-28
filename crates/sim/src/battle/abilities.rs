@@ -247,6 +247,7 @@ pub struct UnitAbilityBind {
     pub radar_invisible: bool,
     pub organic: bool,
     pub explodes: bool,
+    pub eligible_for_delay_kill: bool,
     pub no_retaliation: bool,
     pub fearless: bool,
     pub crusher: bool,
@@ -316,6 +317,7 @@ pub struct UnitAbility {
     pub powers_key: u16,
     pub organic: bool,
     pub explodes: bool,
+    pub eligible_for_delay_kill: bool,
     pub no_retaliation: bool,
     pub fearless: bool,
     pub crusher: bool,
@@ -384,6 +386,7 @@ impl Default for UnitAbility {
             powers_key: 0,
             organic: false,
             explodes: false,
+            eligible_for_delay_kill: false,
             no_retaliation: false,
             fearless: false,
             crusher: false,
@@ -639,6 +642,7 @@ impl Battle {
         row.powers_key = bind.powers_key;
         row.organic = bind.organic;
         row.explodes = bind.explodes;
+        row.eligible_for_delay_kill = bind.eligible_for_delay_kill;
         row.no_retaliation = bind.no_retaliation;
         row.fearless = bind.fearless;
         row.crusher = bind.crusher;
@@ -2124,6 +2128,7 @@ impl Battle {
                 return false;
             }
             self.units[ui].hp = next;
+            self.agents[ui].estimate.heal(next - before, next);
             if next == max && self.units[ui].kind == KIND_BASE {
                 self.set_auto_repair(id, false);
             }

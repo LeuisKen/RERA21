@@ -707,7 +707,7 @@ impl Battle {
             if self.units[ui].kind == super::KIND_INFANTRY {
                 self.visit_infantry_posture(ui);
             }
-            if self.agents[ui].opportunity_fire {
+            if self.agents[ui].opportunity_fire || self.agents[ui].scan.has_move_search() {
                 self.visit_opportunity(ui);
             }
             let pending = !self.campaign

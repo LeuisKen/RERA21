@@ -123,12 +123,8 @@ const fn slopes() -> [i32; 4097] {
 }
 static ANGLES: [i32; 4097] = slopes();
 
-// Bearings run clockwise from north in a 16-bit turn. For elevation north
-// denotes straight up, and a quarter turn denotes the horizontal plane.
-pub(in crate::battle) fn bearing(y: i64, x: i64) -> i16 {
-    if x == 0 && y == 0 {
-        return (QUARTER - 1) as i16;
-    }
+/// Signed angle from the horizontal in Q16 phase bins (8192 per turn).
+pub(super) fn phase_angle(y: i64, x: i64) -> i64 {
     let mut angle = if x == 0 {
         RIGHT
     } else {
@@ -145,11 +141,27 @@ pub(in crate::battle) fn bearing(y: i64, x: i64) -> i16 {
     if y < 0 {
         angle = -angle;
     }
+    angle
+}
+
+// Bearings run clockwise from north in a 16-bit turn. For elevation north
+// denotes straight up, and a quarter turn denotes the horizontal plane.
+pub(in crate::battle) fn bearing(y: i64, x: i64) -> i16 {
+    if x == 0 && y == 0 {
+        return (QUARTER - 1) as i16;
+    }
+    let angle = phase_angle(y, x);
     ((RIGHT - angle) * 65_534 / (4 * RIGHT)) as i16
 }
 
 pub(in crate::battle) fn wave(bearing: i16) -> (i64, i64) {
     let phase = (QUARTER - 1 - i32::from(bearing)) * QUARTER / 65_534;
+    half_bin_wave(phase)
+}
+
+/// Quantize a signed phase in half-bin units. The signed quotient
+/// truncates toward zero before the low bit advances the sample.
+pub(super) fn half_bin_wave(phase: i32) -> (i64, i64) {
     let i = ((phase / 2).rem_euclid(8192) + (phase & 1)).min(8191) as usize;
     phase_wave(i)
 }

@@ -18,9 +18,6 @@ use rera21_sim::battle::{
 
 const MAX_SCRIPT_SLOTS: usize = 50;
 const MAX_STEPS_PER_TICK: u32 = 16;
-const MOVE_TIMEOUT_TICKS: u32 = TICKS_PER_SECOND.saturating_mul(120);
-/// LoadOntoTransport wait budget; matches boarding reservation lifetime.
-const LOAD_TIMEOUT_TICKS: u32 = TICKS_PER_SECOND.saturating_mul(30);
 /// Deploy (9) refusal wait for the non-aiTriggerDifficulty campaign path.
 /// TODO(compat): when house aiTriggerDifficulty is visible here, lobby native uses 1 tick.
 const DEPLOY_RETRY_TICKS: u32 = 15;
@@ -218,11 +215,10 @@ enum Phase {
         cell: (i32, i32),
         issued: bool,
     },
-    /// Move orders are issued once and advance when idle or timed out.
+    /// Movement completes on arrival, independent of journey time.
     Moving {
         x: i32,
         y: i32,
-        waited: u32,
         issued: bool,
     },
     /// Guard until `battle.tick_count() >= end_tick` (start + secs×15).
@@ -253,11 +249,8 @@ enum Phase {
         policy: u8,
         issued: bool,
     },
-    /// LoadOntoTransport (14): board until done or timed out.
-    Loading {
-        waited: u32,
-        issued: bool,
-    },
+    /// LoadOntoTransport (14) holds while a passenger can still board.
+    Loading,
     /// WaitUntilFullyLoaded (43): hold while any bound member still has vacancies.
     WaitingFull,
     /// ForceFacing (42): turn already issued in Ready; advance when all bound idle.
@@ -308,6 +301,9 @@ struct Group {
     index: usize,
     phase: Phase,
     members: Vec<u32>,
+    /// Oldest to newest, only allocated when joining out of ID order.
+    /// Orders, tags and command batches always use the sorted roster above.
+    join_order: Vec<u32>,
     done: bool,
     /// Full reinforcement: one-shot instant `script_load` before the first step.
     preload: bool,
@@ -333,6 +329,34 @@ struct Group {
 }
 
 impl Group {
+    fn arrivals(&self) -> &[u32] {
+        if self.join_order.is_empty() {
+            &self.members
+        } else {
+            &self.join_order
+        }
+    }
+
+    fn add_member(&mut self, id: u32) {
+        let Err(pos) = self.members.binary_search(&id) else {
+            return;
+        };
+        if self.join_order.is_empty() && pos != self.members.len() {
+            self.join_order.clone_from(&self.members);
+        }
+        if !self.join_order.is_empty() {
+            self.join_order.push(id);
+        }
+        self.members.insert(pos, id);
+    }
+
+    fn remove_member(&mut self, id: u32) {
+        self.lost_member = true;
+        self.members.retain(|&m| m != id);
+        self.join_order.retain(|&m| m != id);
+        self.deploy_retry.retain(|&m| m != id);
+    }
+
     fn alive(&self) -> bool {
         !self.done && (self.in_transit || !self.members.is_empty())
     }
@@ -604,6 +628,7 @@ impl Teams {
                 index: 0,
                 phase: Phase::Ready,
                 members: Vec::new(),
+                join_order: Vec::new(),
                 done: false,
                 preload: false,
                 in_transit: false,
@@ -1080,19 +1105,14 @@ impl Teams {
                 return;
             }
             if let Some(old) = self.groups.get_mut(&prev) {
-                old.lost_member = true;
-                old.members.retain(|&m| m != id);
-                old.deploy_retry.retain(|&m| m != id);
+                old.remove_member(id);
             }
         }
         if let Some(idx) = tag_idx {
             self.pending_tags.push((group, id, idx));
         }
-        if let Some(g) = self.groups.get_mut(&group)
-            && !g.members.contains(&id)
-        {
-            g.members.push(id);
-            g.members.sort_unstable();
+        if let Some(g) = self.groups.get_mut(&group) {
+            g.add_member(id);
         }
     }
 
@@ -1111,9 +1131,7 @@ impl Teams {
                 continue;
             };
             if let Some(g) = self.groups.get_mut(&group) {
-                g.lost_member = true;
-                g.members.retain(|&m| m != id);
-                g.deploy_retry.retain(|&m| m != id);
+                g.remove_member(id);
             }
         }
     }
@@ -1200,6 +1218,12 @@ impl Teams {
         for (&gid, g) in &self.groups {
             if !g.alive() {
                 self.scratch_ids.push(gid);
+            } else if self
+                .teams
+                .get(&g.team)
+                .is_some_and(|t| t.aggressive && !t.suicide)
+            {
+                battle.script_move_search(g.side, &g.members);
             }
         }
         let doomed = std::mem::take(&mut self.scratch_ids);
@@ -1256,9 +1280,7 @@ impl Teams {
             if let Some(gid) = self.unit_group.remove(&id)
                 && let Some(g) = self.groups.get_mut(&gid)
             {
-                g.lost_member = true;
-                g.members.retain(|&m| m != id);
-                g.deploy_retry.retain(|&m| m != id);
+                g.remove_member(id);
             }
         }
         self.scratch_ids = drop_units;
@@ -1426,10 +1448,21 @@ impl Teams {
 
         match phase {
             Phase::Placed => {
-                if let Some(g) = self.groups.get_mut(&group_id) {
-                    g.phase = Phase::Ready;
-                }
-                return false;
+                let Some(g) = self.groups.get_mut(&group_id) else {
+                    return false;
+                };
+                g.phase = Phase::Ready;
+                // Direct entry claims a facility before the first stride.
+                // In particular, an exterior spot reserved by a doorway
+                // delivery would prevent the entrant from stepping inward.
+                return !in_transit
+                    && matches!(
+                        self.scripts[script_idx].actions[index].kind,
+                        ACT_ENTER_GRINDER
+                            | ACT_ENTER_TANK_BUNKER
+                            | ACT_ENTER_BIO_REACTOR
+                            | ACT_ENTER_BATTLE_BUNKER
+                    );
             }
             Phase::JumpPending { index: jump_to } => {
                 if let Some(g) = self.groups.get_mut(&group_id) {
@@ -1451,25 +1484,56 @@ impl Teams {
                 let current = if battle.tick_count().is_multiple_of(self.patrol_scan) {
                     battle.script_patrol_target(
                         side,
-                        members,
+                        group.arrivals(),
                         &self.leadership,
                         &mut self.patrol_cell,
                     )
                 } else {
                     contact.filter(|&id| target_alive(battle, id))
                 };
+                if contact != current
+                    && let Some(previous) = contact
+                {
+                    battle.script_release_patrol_contact(side, members, previous);
+                }
                 if let Some(target) = current {
                     if contact != current || team_all_idle(battle, members) {
                         battle.script_attack(side, members, target);
                     }
-                } else if !issued || contact.is_some() {
-                    battle.script_move(side, members, x, y);
-                } else if !in_transit && team_arrived(battle, members, (x, y), self.stray) {
-                    group.index = index.saturating_add(1);
-                    group.phase = Phase::Ready;
-                    return true;
                 } else {
-                    send_fighters_back(battle, side, members, (x, y), self.stray);
+                    // Releasing a contact restores the waypoint. Test the same
+                    // arrival radius as a move before issuing any new orders.
+                    let dispatch = !issued || contact.is_some();
+                    let members = if self.teams.get(&group.team).is_some_and(|t| t.aggressive) {
+                        self.scratch_members.clear();
+                        self.scratch_members.extend(
+                            members
+                                .iter()
+                                .copied()
+                                .filter(|&id| !battle.script_waypoint_contact(side, id, dispatch)),
+                        );
+                        &self.scratch_members
+                    } else {
+                        members
+                    };
+                    let arrived = if members.is_empty() {
+                        true
+                    } else if dispatch {
+                        if battle.cell_playable(x, y) {
+                            !battle.script_gather(side, members, (x, y), self.stray, false, true)
+                        } else {
+                            battle.script_move(side, members, x, y);
+                            false
+                        }
+                    } else {
+                        send_fighters_back(battle, side, members, (x, y), self.stray);
+                        team_arrived(battle, members, (x, y), self.stray)
+                    };
+                    if arrived && !in_transit {
+                        group.index = index.saturating_add(1);
+                        group.phase = Phase::Ready;
+                        return false;
+                    }
                 }
                 group.phase = Phase::Patrolling {
                     x,
@@ -1500,12 +1564,7 @@ impl Teams {
                 };
                 return false;
             }
-            Phase::Moving {
-                x,
-                y,
-                waited,
-                issued,
-            } => {
+            Phase::Moving { x, y, issued } => {
                 if !self.load_members(group_id) {
                     if let Some(g) = self.groups.get_mut(&group_id) {
                         g.done = true;
@@ -1596,12 +1655,7 @@ impl Teams {
                         true
                     };
                     g.phase = if moving {
-                        Phase::Moving {
-                            x,
-                            y,
-                            waited: 0,
-                            issued: true,
-                        }
+                        Phase::Moving { x, y, issued: true }
                     } else {
                         Phase::JumpPending { index: index + 1 }
                     };
@@ -1621,19 +1675,13 @@ impl Teams {
                     } else {
                         team_all_idle(battle, members)
                     };
-                if arrived || waited >= MOVE_TIMEOUT_TICKS {
+                if arrived {
                     g.index = index.saturating_add(1);
                     g.phase = Phase::Ready;
                     // Completing a waypoint consumes this visit. Fetch the
                     // successor on the next visit, even for a passive action.
                     return !waypoint;
                 }
-                g.phase = Phase::Moving {
-                    x,
-                    y,
-                    waited: waited.saturating_add(1),
-                    issued: true,
-                };
                 return false;
             }
             Phase::Guarding { end_tick } => {
@@ -1813,34 +1861,21 @@ impl Teams {
                 }
                 return false;
             }
-            Phase::Loading { waited, issued } => {
+            Phase::Loading => {
                 if !self.load_bound_members(group_id) {
                     if let Some(g) = self.groups.get_mut(&group_id) {
                         g.done = true;
                     }
                     return false;
                 }
-                let members = std::mem::take(&mut self.scratch_members);
-                let done = battle.script_load(side, &members, false);
-                let timed_out = waited >= LOAD_TIMEOUT_TICKS;
-                if timed_out {
-                    battle.cancel_boarding(&members);
-                }
-                self.scratch_members = members;
-                if done || timed_out {
-                    if let Some(g) = self.groups.get_mut(&group_id) {
-                        g.index = index.saturating_add(1);
-                        g.phase = Phase::Ready;
-                    }
-                    return true;
+                if !battle.script_load(side, &self.scratch_members, false) {
+                    return false;
                 }
                 if let Some(g) = self.groups.get_mut(&group_id) {
-                    g.phase = Phase::Loading {
-                        waited: if issued { waited.saturating_add(1) } else { 0 },
-                        issued: true,
-                    };
+                    g.index = index.saturating_add(1);
+                    g.phase = Phase::Ready;
                 }
-                return false;
+                return true;
             }
             Phase::WaitingFull => {
                 // Member disappearance ends the team (no empty spin on a hollow roster).
@@ -1998,7 +2033,6 @@ impl Teams {
                         Phase::Moving {
                             x,
                             y,
-                            waited: 0,
                             issued: false,
                         }
                     };
@@ -2162,10 +2196,7 @@ impl Teams {
             ACT_DEPLOY => self.dispatch_deploy(group_id, battle, side, index, fx),
             ACT_LOAD => {
                 if let Some(g) = self.groups.get_mut(&group_id) {
-                    g.phase = Phase::Loading {
-                        waited: 0,
-                        issued: false,
-                    };
+                    g.phase = Phase::Loading;
                 }
                 true
             }
@@ -2220,6 +2251,7 @@ impl Teams {
                 }
                 if let Some(g) = self.groups.get_mut(&group_id) {
                     g.members.clear();
+                    g.join_order.clear();
                     g.done = true;
                 }
                 false
@@ -2362,7 +2394,6 @@ impl Teams {
                         g.phase = Phase::Moving {
                             x: anchor.0,
                             y: anchor.1,
-                            waited: 0,
                             issued: true,
                         };
                     }
@@ -2420,7 +2451,6 @@ impl Teams {
                             g.phase = Phase::Moving {
                                 x,
                                 y,
-                                waited: 0,
                                 issued: false,
                             };
                         }
@@ -2484,7 +2514,6 @@ impl Teams {
                         g.phase = Phase::Moving {
                             x: anchor.0,
                             y: anchor.1,
-                            waited: 0,
                             issued: true,
                         };
                     }
@@ -3087,7 +3116,9 @@ impl Teams {
         for &uid in &members {
             self.unit_group.remove(&uid);
         }
+        let mut join_order = Vec::new();
         if let Some(g) = self.groups.get_mut(&group_id) {
+            join_order = std::mem::take(&mut g.join_order);
             if !g.done
                 && let Some(c) = self.active_by_team.get_mut(g.team_idx as usize)
             {
@@ -3109,6 +3140,7 @@ impl Teams {
         // Restore forward member order for stable flash / bind lists.
         members.reverse();
         members.sort_unstable();
+        join_order.retain(|id| members.binary_search(id).is_ok());
         for &uid in &members {
             self.unit_group.insert(uid, new_id);
             team_ref.assign(&mut self.recruitment, uid);
@@ -3130,6 +3162,7 @@ impl Teams {
                 index: 0,
                 phase: Phase::ResumePending,
                 members,
+                join_order,
                 done: false,
                 preload: false,
                 in_transit: false,

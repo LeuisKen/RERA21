@@ -149,6 +149,7 @@ impl Layer {
             return Err("No compatible mod data found".into());
         }
         layer.mount_mod_archives()?;
+        layer.set_sprite_archive(None)?;
         layer.load_campaign_maps()?;
         layer.supplies_audio_bank = layer.resolve("audio.bag", &OnceCell::new()).is_some();
         layer.select_mod_side(0)?;

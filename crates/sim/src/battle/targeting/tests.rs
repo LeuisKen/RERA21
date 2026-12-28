@@ -968,6 +968,123 @@ fn equal_air_contacts_use_insertion_order_in_both_searches() {
 }
 
 #[test]
+fn airborne_guard_tracks_sector_arrival_in_both_searches() {
+    let mut b = Battle::new(
+        120,
+        120,
+        vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 66, 62),
+            u(2, SIDE_ENEMY, KIND_TANK, 58, 63),
+            u(3, SIDE_ENEMY, KIND_TANK, 58, 61),
+        ],
+        open_map(120, 120),
+    );
+    assert!(b.configure(1, range_spec(12)));
+    assert!(b.set_mobility(2, MOBILITY_FLY));
+    assert!(b.set_mobility(3, MOBILITY_FLY));
+    let check = |b: &mut Battle, id| {
+        b.prepare_targeting_index();
+        assert_eq!(
+            b.nearest_living_in_weapon_range_scan(0, SIDE_ENEMY),
+            Some(id)
+        );
+        assert_eq!(
+            b.try_nearest_living_in_weapon_range_spatial(0, SIDE_ENEMY),
+            Some(Some(id))
+        );
+    };
+    check(&mut b, 2);
+    // Move within a sector and rebuild the same occupancy. Neither changes priority.
+    let shift = |b: &mut Battle, x| {
+        let old = b.cell_index(b.units[1].x, b.units[1].y).unwrap();
+        b.release_air_mark(old, 2);
+        b.units[1].x = x;
+        b.claim_air_mark(b.cell_index(x, b.units[1].y).unwrap(), 2);
+    };
+    b.tick = 1;
+    shift(&mut b, 55);
+    shift(&mut b, 58);
+    b.rebuild_occupancy();
+    assert_eq!(b.agents[1].air_membership.entered, 0);
+    check(&mut b, 2);
+    b.tick = 2;
+    let before = b.save_stamp();
+    shift(&mut b, 54);
+    shift(&mut b, 58);
+    assert_eq!(b.agents[1].air_membership.entered, 2);
+    assert_ne!(b.save_stamp(), before);
+    check(&mut b, 3);
+    // An explicit order is independent of automatic search order.
+    b.attack(&[1], 2);
+    assert!(matches!(
+        b.agents[0].order,
+        super::super::Order::Attack { target: 2 }
+    ));
+}
+
+#[test]
+fn sector_precedence_visits_center_axes_then_quadrants() {
+    let rank = |p| super::super::air_traffic::sector_order((8, 8), p);
+    let sequence = [
+        (8, 8),
+        (10, 8),
+        (9, 8),
+        (8, 6),
+        (8, 7),
+        (8, 10),
+        (8, 9),
+        (6, 8),
+        (7, 8),
+        (7, 7),
+        (6, 6),
+        (6, 7),
+        (7, 6),
+        (7, 9),
+        (9, 7),
+        (9, 9),
+        (10, 9),
+        (9, 10),
+        (11, 10),
+    ];
+    assert!(sequence.windows(2).all(|p| rank(p[0]) < rank(p[1])));
+    let mut keys = alloc::collections::BTreeSet::new();
+    for y in 0..20 {
+        for x in 0..20 {
+            assert!(keys.insert(rank((x, y))));
+        }
+    }
+}
+
+#[test]
+fn patrol_guard_can_designate_a_contact_beyond_the_guns_without_extending_weapon_reach() {
+    for (guard, expected) in [(0, None), (1, None), (9, None), (14, Some(2))] {
+        let mut b = Battle::new(
+            24,
+            8,
+            vec![
+                u(1, SIDE_ENEMY, KIND_TANK, 3, 4),
+                u(2, SIDE_PLAYER, KIND_TANK, 12, 4),
+            ],
+            open_map(24, 8),
+        );
+        b.set_campaign(true);
+        assert!(b.configure(1, range_spec(1)));
+        assert!(b.configure_guard(1, guard, false));
+        b.prepare_targeting_index();
+        assert_eq!(
+            b.script_patrol_target(SIDE_ENEMY, &[1], &[], &mut vec![]),
+            expected
+        );
+        assert!(!b.in_attack_range(0, 1, 9));
+        assert_eq!(b.nearest_living_in_weapon_range_scan(0, SIDE_PLAYER), None);
+        assert_eq!(
+            b.try_nearest_living_in_weapon_range_spatial(0, SIDE_PLAYER),
+            Some(None)
+        );
+    }
+}
+
+#[test]
 fn unlimited_launcher_obeys_local_patrol_search_but_can_engage_a_designated_submarine() {
     use crate::battle::{MOBILITY_WATER, NavalProfile};
 
@@ -1128,6 +1245,39 @@ fn guard_zero_keeps_full_weapon_auto_both_paths() {
     let scan = b.nearest_living_in_weapon_range_scan(pi, SIDE_ENEMY);
     assert_eq!(spatial, Some(2));
     assert_eq!(spatial, scan);
+}
+
+#[test]
+fn a_scripted_patrol_can_designate_with_an_active_only_weapon_but_requires_a_live_leader() {
+    let mut b = Battle::new(
+        12,
+        4,
+        vec![
+            u(1, SIDE_ENEMY, KIND_TANK, 1, 1),
+            u(2, SIDE_PLAYER, KIND_TANK, 2, 1),
+        ],
+        open_map(12, 4),
+    );
+    b.set_campaign(true);
+    assert!(b.configure(1, range_spec(5)));
+    assert!(b.configure_guard(1, 0, true));
+    b.prepare_targeting_index();
+    assert_eq!(b.nearest_living_in_weapon_range_scan(0, SIDE_PLAYER), None);
+    assert_eq!(
+        b.try_nearest_living_in_weapon_range_spatial(0, SIDE_PLAYER),
+        Some(None)
+    );
+    let mut cell = vec![];
+    assert_eq!(
+        b.script_patrol_target(SIDE_ENEMY, &[1], &[], &mut cell),
+        Some(2)
+    );
+    b.start_boarding(0, 2);
+    assert!(b.units[0].in_parasite_limbo());
+    assert_eq!(
+        b.script_patrol_target(SIDE_ENEMY, &[1], &[], &mut cell),
+        None
+    );
 }
 
 #[test]

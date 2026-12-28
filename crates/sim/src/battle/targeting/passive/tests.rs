@@ -1100,3 +1100,33 @@ fn map_tower_needs_a_house_and_obeys_its_own_treaties() {
         );
     }
 }
+
+#[test]
+fn computer_team_search_uses_the_weapon_clock_and_expires_after_one_visit() {
+    let mut b = scene(None);
+    b.set_campaign(true);
+    let route = Order::Move { x: 6, y: 1 };
+    b.agents[1].order = route;
+    b.agents[1].scan = PassiveScan::new(10);
+    b.tick = b.agents[1].scan.next - 1;
+    b.script_move_search(SIDE_ENEMY, &[2]);
+    b.visit_opportunity(1);
+    assert_eq!(b.weapon_order(1), route);
+    b.tick += 1;
+    b.script_move_search(SIDE_ENEMY, &[2]);
+    b.visit_opportunity(1);
+    assert_eq!(b.weapon_order(1), Order::Guard { target: 1 });
+    assert_eq!(b.agents[1].order, route);
+    b.tick = b.agents[1].scan.next;
+    let rng = b.scenario_rng.clone();
+    b.script_move_search(SIDE_ENEMY, &[2]);
+    b.visit_opportunity(1);
+    assert_eq!(b.scenario_rng, rng);
+    assert_eq!(b.weapon_order(1), Order::Guard { target: 1 });
+    b.tick += 1;
+    b.visit_opportunity(1);
+    assert_eq!(b.weapon_order(1), route);
+    b.agents[0].order = route;
+    b.script_move_search(SIDE_PLAYER, &[1]);
+    assert!(!b.agents[0].scan.team_search);
+}

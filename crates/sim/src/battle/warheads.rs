@@ -51,11 +51,25 @@ pub struct WarheadEffects {
     pub paralyzes: u16,
     /// `DelayKillFrames=` when [`Self::causes_delay_kill`].
     pub delay_kill_frames: u16,
-    /// `DelayKillAtMax` millipercent (0..=1000+); scales delay by splash distance later.
+    /// Multiplier at the edge of the blast, in thousandths.
     pub delay_kill_at_max_1000: u16,
 }
 
 impl WarheadEffects {
+    /// Linear fuse time, evaluated at the same contact as damage. The
+    /// interpolation span is the whole-cell part of the warhead radius.
+    pub(in crate::battle) fn delay_at(self, distance: u32, spread: u16) -> u32 {
+        let frames = u32::from(self.delay_kill_frames);
+        let span = u32::from(spread / 256) * 256;
+        if span == 0 || distance == 0 {
+            return frames;
+        }
+        let offset = i64::from(self.delay_kill_at_max_1000) - 1000;
+        let scale = i64::from(span) * 1000;
+        let scaled = scale + offset * i64::from(distance);
+        (i64::from(frames) * scaled / scale).max(0) as u32
+    }
+
     /// True when impact must not run ordinary splash/HP detonation.
     pub fn consumes_detonation(self) -> bool {
         self.mind_control
@@ -413,17 +427,6 @@ impl Battle {
             result.detonate_normally = false;
             let _ = self.status_sonic_hit(ai, ti);
             return result;
-        }
-
-        // Overlay effects that still allow (or modify) ordinary damage.
-        if effects.causes_delay_kill && self.units[ti].kind == KIND_BASE {
-            result.applied_special = true;
-            let hp = self.units[ti].hp;
-            if damage >= hp && hp > 1 {
-                let frames = effects.delay_kill_frames.max(1);
-                let _ = self.status_delay_kill(ti, frames, firer_id);
-                // Parent should leave 1 HP; we clamp here when we also deal damage.
-            }
         }
 
         if effects.poison {

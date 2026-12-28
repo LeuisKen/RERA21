@@ -163,6 +163,7 @@ impl WorldEvents {
                 t.destroyed = false;
                 t.finished = false;
                 t.last_executed_tick = None;
+                t.delivery = crate::mission::Delivery::Complete;
                 t.execution_count = 0;
                 let authored = self.binds[source].as_ref().expect("authored tag");
                 let (repeat, polled) = (authored.repeat, authored.polled);

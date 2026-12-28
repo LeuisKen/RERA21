@@ -199,7 +199,7 @@ impl Battle {
         round.contact_point = Some(end);
         self.ensure_occupancy();
         // Direct area damage has no projectile impact animation or debris.
-        self.resolve_blast(&round, (round.aim_x, round.aim_y), false, false, None);
+        self.resolve_blast(&round, (round.aim_x, round.aim_y), false, None);
         false
     }
 }

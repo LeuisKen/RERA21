@@ -196,7 +196,6 @@ impl Battle {
                     &visit.round,
                     &mut visit.receivers,
                     visit.effects,
-                    false,
                     Some(visit.impact),
                 );
                 continue;

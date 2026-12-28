@@ -6268,6 +6268,7 @@ fn war_factory_under_construction_keeps_head_no_fallback() {
     factory.advance_tab(
         &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next_id),
         Q_LAND,
+        &mut |_| panic!("blocked exit must not report a delivery"),
     );
     assert!(
         factory.tabs[Q_LAND].head().is_some(),
@@ -6282,6 +6283,7 @@ fn war_factory_under_construction_keeps_head_no_fallback() {
         factory.advance_tab(
             &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next_id),
             Q_LAND,
+            &mut |_| panic!("blocked exit must not report a delivery"),
         );
     }
     assert_eq!(b.credits(), credits_blocked, "retry must not charge again");
@@ -6681,6 +6683,7 @@ fn free_unit_failed_after_capture_prices_only_completed_plants_of_current_house(
         factory.tick_with_side_income(
             &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next),
             Some(FreeCredit::sides(&mut income, &abilities)),
+            |_| panic!("a free unit is not a factory product"),
         );
         assert_eq!(income[1], 918);
         assert_eq!(b.credits(), before);

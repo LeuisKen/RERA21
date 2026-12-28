@@ -1480,6 +1480,79 @@ fn changing_tabs_between_paints_rebinds_controls_before_mouse_capture() {
 }
 
 #[test]
+fn full_queue_rejection_uses_live_orders_and_skips_other_gates_and_resume() {
+    let start = serde_json::json!({
+        "op": "start", "profileId": "ra2", "width": 12, "height": 10, "blocked": [],
+        "rules": {
+            "General": [["MaximumQueuedObjects", "1"]],
+            "BuildingTypes": [["0", "DEPOT"]],
+            "InfantryTypes": [["0", "GI"], ["1", "HERO"], ["2", "SCOUT"], ["3", "COSTLY"]],
+            "DEPOT": [["Strength", "500"], ["Factory", "InfantryType"]],
+            "GI": [["Strength", "100"], ["TechLevel", "1"], ["Cost", "100"]],
+            "HERO": [["Strength", "100"], ["TechLevel", "1"], ["Cost", "100"], ["BuildLimit", "1"]],
+            "SCOUT": [["Strength", "100"], ["TechLevel", "1"], ["Cost", "100"]],
+            "COSTLY": [["Strength", "100"], ["TechLevel", "1"], ["Cost", "20000"]]
+        },
+        "types": {"1": "DEPOT", "2": "GI"},
+        "units": [
+            {"id": 1, "side": 0, "kind": 2, "x": 2, "y": 2, "hp": 500},
+            {"id": 2, "side": 1, "kind": 0, "x": 9, "y": 8, "hp": 100}
+        ]
+    });
+    let mut session = rera21_match::battle::BattleSession::new();
+    let mut state = session.handle(&serde_json::to_vec(&start).unwrap());
+    let (root, lib) = test_lib();
+    let land = empty_land(&lib);
+    let mut hud = Hud {
+        active_tab: TAB_INFANTRY,
+        tabs: tabs::Tabs::showing(TAB_INFANTRY),
+        ..Hud::default()
+    };
+    let mut input = Input::default();
+    hud.draw(&mut Canvas::new(), &lib, &state, &input, 4, &land, (0, 0));
+    // All clicks use the first paint. A queued type can hit BuildLimit while
+    // another unit in the same factory is still orderable.
+    let click = |hud: &mut Hud, input: &mut Input, state: &BattleResponse, id: &str| {
+        let h = find_build_hit(hud, id);
+        let (x, y) = (h.x + h.w / 2, h.y + h.h / 2);
+        hud.click(x, y, state, input, &mut 4, &land, &mut (0, 0))
+    };
+    for id in ["GI", "HERO"] {
+        let req = click(&mut hud, &mut input, &state, id).unwrap();
+        assert!(!hud.take_queue_rejection(Some(&session)));
+        state = session.dispatch(req);
+    }
+    for (id, rejected) in [
+        ("GI", true),
+        ("SCOUT", true),
+        ("HERO", false),
+        ("COSTLY", false),
+    ] {
+        assert!(click(&mut hud, &mut input, &state, id).is_none());
+        assert_eq!(hud.take_queue_rejection(Some(&session)), rejected, "{id}");
+        assert!(!hud.take_queue_rejection(Some(&session)));
+    }
+    let h = find_build_hit(&hud, "GI");
+    let pause = hud
+        .right_click(h.x + h.w / 2, h.y + h.h / 2, &state, false, &mut input)
+        .unwrap();
+    state = session.dispatch(pause);
+    assert!(!hud.take_queue_rejection(Some(&session)));
+    let resume = click(&mut hud, &mut input, &state, "GI").unwrap();
+    assert!(!hud.take_queue_rejection(Some(&session)));
+    let BattleResponse::State {
+        queues: Some(queues),
+        ..
+    } = session.dispatch(resume)
+    else {
+        panic!("expected a resumed queue");
+    };
+    assert!(!queues[0].paused);
+    assert_eq!(queues[0].items, ["GI", "HERO"]);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn production_pause_resume_cancel_and_empty_consume() {
     let (root, lib) = test_lib();
     let land = empty_land(&lib);

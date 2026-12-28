@@ -1605,6 +1605,11 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
     // A folded vehicle on a single cell counts as one, not as a building.
     let folded_vehicle = !undeploys_into.is_empty() && foundation == Some((1, 1));
     let search = rera21_sim::battle::SearchTraits {
+        vhp_scan: match lookup.value(section, "VHPScan").map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("strong") => rera21_sim::battle::VhpScan::Strong,
+            Some(v) if v.eq_ignore_ascii_case("normal") => rera21_sim::battle::VhpScan::Normal,
+            _ => rera21_sim::battle::VhpScan::None,
+        },
         barred: is_explicit_no(lookup.value(section, "LegalTarget"))
             || (kind == 2
                 && (wall || marquee.is_none() || is_explicit_yes(lookup.value(section, "Immune")))),

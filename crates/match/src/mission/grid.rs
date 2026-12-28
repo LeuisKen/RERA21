@@ -12,6 +12,8 @@ use crate::rules::Techno;
 struct HouseGrid {
     /// Net power after health and admitted passengers. Negative means a deficit.
     power: i32,
+    /// The map clock runs before houses publish their current balance.
+    settled_low: Option<bool>,
     /// Living buildings whose rules `Factory` field is non-empty.
     factories: u32,
 }
@@ -20,6 +22,7 @@ struct HouseGrid {
 #[derive(Default)]
 pub(super) struct Grid {
     houses: Vec<HouseGrid>,
+    pub(super) reading_clock: bool,
     /// True after a scan while any trigger still needs 17 / 30 / 58.
     observed: bool,
     /// False when owned bases existed but no techno resolved (missing rules / types).
@@ -45,10 +48,13 @@ impl Mission {
         let n = self.house_pops.len();
         if self.grid.houses.len() != n {
             self.grid.houses.resize_with(n, HouseGrid::default);
-        } else {
-            for slot in &mut self.grid.houses {
-                *slot = HouseGrid::default();
-            }
+        }
+        let settled = self.grid.observed && self.grid.complete;
+        for slot in &mut self.grid.houses {
+            *slot = HouseGrid {
+                settled_low: settled.then_some(slot.power < 0),
+                ..Default::default()
+            };
         }
 
         let mut bases = 0u32;
@@ -95,17 +101,18 @@ impl Mission {
                 };
                 self.grid.houses.get(slot).is_some_and(|h| h.factories == 0)
             }
-            30 => {
+            30 | 58 => {
                 let Some(slot) = self.grid_house_slot(param) else {
                     return false;
                 };
-                self.grid.houses.get(slot).is_some_and(|h| h.power < 0)
-            }
-            58 => {
-                let Some(slot) = self.grid_house_slot(param) else {
-                    return false;
-                };
-                self.grid.houses.get(slot).is_some_and(|h| h.power >= 0)
+                self.grid.houses.get(slot).is_some_and(|h| {
+                    let low = if self.grid.reading_clock {
+                        h.settled_low.unwrap_or(h.power < 0)
+                    } else {
+                        h.power < 0
+                    };
+                    low == (kind == 30)
+                })
             }
             _ => false,
         }

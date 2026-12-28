@@ -328,3 +328,87 @@ fn house_vec_reused_across_observes() {
     assert_eq!(mission.grid.houses.len(), mission.house_pops.len());
     assert!(mission.grid_matches(0, 58, 0));
 }
+
+#[test]
+fn power_listeners_share_the_clock_of_linked_variable_conditions() {
+    let mut m = Mission::new(&sections(&[
+        ("Basic", &[("Player", "Greece")]),
+        ("Greece", &[("Country", "Greeks")]),
+        ("Houses", &[("0", "Greece")]),
+        (
+            "Triggers",
+            &[
+                ("single", "Greece,<none>,Single,0,1,1,1,0"),
+                ("linked", "Greece,clock,Linked,0,1,1,1,0"),
+                ("clock", "Greece,<none>,Clock,0,1,1,1,0"),
+            ],
+        ),
+        (
+            "Tags",
+            &[("alone", "2,Single,single"), ("both", "2,Linked,linked")],
+        ),
+        (
+            "Events",
+            &[
+                ("single", "1,58,0,0"),
+                ("linked", "1,58,0,0"),
+                ("clock", "1,36,0,4"),
+            ],
+        ),
+    ]));
+    let b = battle(vec![unit(1, SIDE_PLAYER, KIND_BASE, 2, 2)]);
+    m.register_owner(1, "Greece");
+    let supply = techno("GEN", 100, "");
+    let load = techno("LOAD", -50, "");
+    let single = m.by_id["SINGLE"];
+    let linked = m.by_id["LINKED"];
+    // An off-cycle restart is first seen at the following clock visit.
+    // A restart during a house visit reaches both listeners immediately.
+    for (tick, kind, expected) in [
+        (0, &load, (0, 0)),
+        (1, &supply, (0, 0)),
+        (2, &supply, (0, 1)),
+        (7, &load, (0, 2)),
+        (8, &supply, (1, 3)),
+    ] {
+        m.observe_grid(&b, |_| Some(kind));
+        m.advance(tick);
+        assert_eq!(
+            (
+                m.triggers[single].execution_count,
+                m.triggers[linked].execution_count
+            ),
+            expected,
+            "step {tick}"
+        );
+    }
+}
+
+#[test]
+fn a_second_power_visit_requires_a_live_repeating_listener() {
+    for (tag, action, expected) in [
+        ("0,Slot,power", "1,11,0,ARMED,0,0,0,0,A", 1),
+        ("2,Slot,power", "1,11,0,ARMED,0,0,0,0,A", 2),
+        ("2,Slot,power", "1,54,2,power,0,0,0,0,A", 1),
+    ] {
+        let mut m = Mission::new(&sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Greece", &[("Country", "Greeks")]),
+            ("Tags", &[("both", tag)]),
+            (
+                "Triggers",
+                &[
+                    ("power", "Greece,clock,Power,0,1,1,1,0"),
+                    ("clock", "Greece,<none>,Clock,0,1,1,1,0"),
+                ],
+            ),
+            ("Events", &[("power", "1,58,0,0"), ("clock", "1,36,0,5")]),
+            ("Actions", &[("power", action)]),
+        ]));
+        m.observe_grid(&battle(vec![]), |_| None);
+        m.advance(8);
+        m.advance(8);
+        assert_eq!(m.triggers[m.by_id["POWER"]].execution_count, expected);
+    }
+}

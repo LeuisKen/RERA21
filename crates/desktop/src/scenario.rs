@@ -98,6 +98,7 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
         lib.select_side(side)?;
         cfg.faction = side;
     }
+    lib.select_theater(&map.theater)?;
     let mut land = Terrain::load(lib, profile, map)?;
     land.scenario_title = title;
     let cliff_back = section_field(Some(&rules), "General", "CliffBackImpassability")
@@ -1120,17 +1121,24 @@ fn merge_type_list_entries(target: &mut Vec<(String, String)>, overlay: &[(Strin
     }
 }
 
+const AI_GATE_LISTS: [&str; 2] = ["NSGates", "EWGates"];
+const GATE_POINTERS: [&str; 4] = ["GDIGateOne", "GDIGateTwo", "NodGateOne", "NodGateTwo"];
+
 fn merge_section_entries(target: &mut Vec<(String, String)>, overlay: &[(String, String)]) {
     let mut index: HashMap<String, usize> = HashMap::new();
     for (i, (key, _)) in target.iter().enumerate() {
         index.insert(key.to_ascii_lowercase(), i);
     }
     for (key, value) in overlay {
-        // A blank animation override keeps the previous rules value.
+        // An empty read keeps the previous animation or gate value.
         if value.trim().is_empty()
             && (key.eq_ignore_ascii_case("DamageFireTypes")
                 || key.eq_ignore_ascii_case("OreTwinkle")
-                || key.eq_ignore_ascii_case("OreTwinkleChance"))
+                || key.eq_ignore_ascii_case("OreTwinkleChance")
+                || AI_GATE_LISTS
+                    .iter()
+                    .chain(&GATE_POINTERS)
+                    .any(|name| key.eq_ignore_ascii_case(name)))
         {
             continue;
         }
@@ -1200,6 +1208,22 @@ fn selection_front_types(base: &Sections, map: &Sections) -> Vec<String> {
     front
 }
 
+/// A gate reference looks up a building type, creating it if needed. Each
+/// rules layer reads the AI lists before the four individual gate pointers.
+/// Overriding a pointer later does not unregister the original building.
+fn gate_references(layer: &Sections) -> impl Iterator<Item = &str> {
+    let lists = AI_GATE_LISTS
+        .into_iter()
+        .filter_map(move |key| section_field(Some(layer), "AI", key))
+        .flat_map(|list| list.split(','));
+    let pointers = GATE_POINTERS
+        .into_iter()
+        .filter_map(move |key| section_field(Some(layer), "General", key));
+    lists.chain(pointers).map(str::trim).filter(|id| {
+        !id.is_empty() && !id.eq_ignore_ascii_case("none") && !id.eq_ignore_ascii_case("<none>")
+    })
+}
+
 /// Merge map INI onto base rules without pulling bulky script sections in.
 fn apply_map_rules_overlay(base: Sections, map: &Sections) -> Sections {
     let mut out = base;
@@ -1214,6 +1238,22 @@ fn apply_map_rules_overlay(base: Sections, map: &Sections) -> Sections {
         .map(|entries| type_names_from_entries(entries))
         .unwrap_or_default();
     let mut new_type_ids: HashSet<String> = HashSet::new();
+    // Keep map-only definitions through the section filter below. Unresolved
+    // references in the stock rules have no building data to import.
+    let mut gates = Vec::new();
+    for id in gate_references(&out).chain(gate_references(map)) {
+        let lower = id.to_ascii_lowercase();
+        if !base_index.contains_key(&lower) && find_section_key(map, id).is_none() {
+            continue;
+        }
+        if new_type_ids.insert(lower) {
+            gates.push((String::new(), id.to_owned()));
+        }
+    }
+    if !gates.is_empty() && !base_index.contains_key("buildingtypes") {
+        out.insert("BuildingTypes".into(), Vec::new());
+        base_index.insert("buildingtypes".into(), "BuildingTypes".into());
+    }
 
     for (map_key, map_entries) in map {
         let lower = map_key.to_ascii_lowercase();
@@ -1249,6 +1289,14 @@ fn apply_map_rules_overlay(base: Sections, map: &Sections) -> Sections {
             }
             merge_section_entries(target, map_entries);
         }
+    }
+
+    // Reserve explicit map slots first. An empty key asks the list merger
+    // for the next free number and preserves an already registered type.
+    if !gates.is_empty()
+        && let Some(buildings) = base_index.get("buildingtypes").and_then(|k| out.get_mut(k))
+    {
+        merge_type_list_entries(buildings, &gates);
     }
 
     for (map_key, map_entries) in map {

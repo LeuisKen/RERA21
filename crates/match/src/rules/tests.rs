@@ -3402,6 +3402,21 @@ fn naval_profile_parses_land_sea_flags_and_promotion() {
 }
 
 #[test]
+fn projected_health_search_mode_is_per_type_and_opt_in() {
+    use rera21_sim::battle::VhpScan;
+    let ini = sections(&[
+        ("BuildingTypes", &[("0", "A"), ("1", "B"), ("2", "C")]),
+        ("A", &[("vhpscan", "sTrOnG")]),
+        ("B", &[("VHPScan", "Normal")]),
+        ("C", &[("Sight", "4")]),
+    ]);
+    let rules = Rules::new(&ini);
+    assert_eq!(rules.get("A").unwrap().search.vhp_scan, VhpScan::Strong);
+    assert_eq!(rules.get("B").unwrap().search.vhp_scan, VhpScan::Normal);
+    assert_eq!(rules.get("C").unwrap().search.vhp_scan, VhpScan::None);
+}
+
+#[test]
 fn search_traits_and_unsellable_from_ini_flags() {
     let ini = sections(&[
         (
@@ -4955,5 +4970,47 @@ fn elevation_model_binds_independently_of_the_projectile_switch() {
             .unwrap()
             .ballistics
             .subject_to_elevation
+    );
+}
+
+#[test]
+fn a_delayed_warhead_and_its_receiving_building_opt_in_independently() {
+    let rules = Rules::new(&sections(&[
+        ("BuildingTypes", &[("0", "Store"), ("1", "Depot")]),
+        (
+            "Store",
+            &[("Strength", "1"), ("EligibleForDelayKill", "yes")],
+        ),
+        ("Depot", &[("Strength", "10"), ("Explodes", "yes")]),
+        ("Warheads", &[("0", "Delayed"), ("1", "Plain")]),
+        (
+            "Delayed",
+            &[
+                ("CausesDelayKill", "yes"),
+                ("DelayKillAtMax", "7.0"),
+                ("DelayKillFrames", "12"),
+            ],
+        ),
+        ("Plain", &[("CellSpread", "3")]),
+    ]));
+    let eligible = |name: &str| {
+        rules
+            .abilities(rules.get(name).unwrap().index)
+            .unwrap()
+            .eligible_for_delay_kill
+    };
+    assert!(eligible("Store"));
+    assert!(!eligible("Depot"));
+    let custom = rules.warhead("Delayed").unwrap();
+    assert!(custom.causes_delay_kill);
+    assert_eq!(
+        (custom.delay_kill_frames, custom.delay_kill_at_max_1000),
+        (12, 7000)
+    );
+    let default = rules.warhead("Plain").unwrap();
+    assert!(!default.causes_delay_kill);
+    assert_eq!(
+        (default.delay_kill_frames, default.delay_kill_at_max_1000),
+        (5, 1000)
     );
 }

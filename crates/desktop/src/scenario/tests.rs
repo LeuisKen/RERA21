@@ -510,6 +510,137 @@ fn map_rules_overlay_merges_existing_and_new_types() {
 }
 
 #[test]
+fn gate_references_bind_building_rules_and_art_without_promoting_other_overlays() {
+    let sections = |b: &[u8]| ini_to_sections(&Ini::parse(b).unwrap());
+    let base = sections(
+        b"[BuildingTypes]\n7=YARD\n[OverlayTypes]\n1=ROCK\n206=BORDER\n\
+          [General]\nGDIGateOne=BORDER\nGDIGateTwo=MISSING\n\
+          [AI]\nEWGates=MISSING,BORDER\n\
+          [ROCK]\nStrength=50\n[BORDER]\nStrength=100\nArmor=wood\n\
+          Insignificant=yes\nGate=yes\nImage=ARCH\n",
+    );
+    let art = sections(b"[ARCH]\nFoundation=3x1\n");
+    let merged = apply_map_rules_overlay(base.clone(), &Sections::new());
+    assert_eq!(merged["OverlayTypes"], base["OverlayTypes"]);
+    assert_eq!(merged["BuildingTypes"][1], ("8".into(), "BORDER".into()));
+    assert_eq!(merged["BuildingTypes"].len(), 2);
+    let loaded = merge_art_foundations(merged, &art, |_, _| None);
+    let rules = Rules::new(&loaded);
+    let gate = rules.get("border").unwrap();
+    assert_eq!(
+        (gate.kind, gate.strength, gate.tech_level),
+        (KIND_BASE, 100, -1)
+    );
+    assert_eq!(gate.armor, "wood");
+    assert_eq!(gate.foundation, Some((3, 1)));
+    assert!(gate.insignificant);
+    assert!(rules.get("ROCK").is_none());
+    assert!(rules.get("MISSING").is_none());
+}
+
+#[test]
+fn gate_references_keep_prior_types_and_explicit_slots_across_map_overrides() {
+    let sections = |b: &[u8]| ini_to_sections(&Ini::parse(b).unwrap());
+    let base = sections(
+        b"[buildingtypes]\n2=OLD\n[General]\nNodGateTwo=D\nGDIGateOne=C\n\
+          GDIGateTwo=OLD\nNodGateOne=none\n[AI]\nEWGates=B,a\nNSGates=A, <none>,old\n\
+          [A]\nStrength=10\n[B]\nStrength=20\n[C]\nStrength=30\n[D]\nStrength=40\n",
+    );
+    let map = sections(
+        b"[BuildingTypes]\n11=SITE\n[general]\nGDIGateOne=NONE\nGDIGateTwo= \n\
+          NodGateOne=F\n[ai]\nNSGates=E, e, NONE\nEWGates=\n\
+          [a]\nStrength=111\n[e]\nStrength=222\n[F]\nStrength=333\nTechLevel=4\n",
+    );
+    let merged = apply_map_rules_overlay(base, &map);
+    let list: Vec<_> = merged["buildingtypes"]
+        .iter()
+        .map(|(key, id)| (key.as_str(), id.as_str()))
+        .collect();
+    assert_eq!(
+        list,
+        [
+            ("2", "OLD"),
+            ("11", "SITE"),
+            ("12", "A"),
+            ("13", "B"),
+            ("14", "C"),
+            ("15", "D"),
+            ("16", "E"),
+            ("17", "F"),
+        ]
+    );
+    assert_eq!(
+        section_field(Some(&merged), "General", "GDIGateOne"),
+        Some("NONE")
+    );
+    assert_eq!(
+        section_field(Some(&merged), "General", "GDIGateTwo"),
+        Some("OLD")
+    );
+    assert_eq!(section_field(Some(&merged), "AI", "EWGates"), Some("B,a"));
+    let rules = Rules::new(&merged);
+    assert_eq!(rules.get("A").unwrap().strength, 111);
+    assert_eq!(rules.get("E").unwrap().strength, 222);
+    assert_eq!(rules.get("F").unwrap().tech_level, 4);
+}
+
+#[test]
+fn gate_references_respect_map_significance_when_checking_the_last_building() {
+    let sections = |b: &[u8]| ini_to_sections(&Ini::parse(b).unwrap());
+    let base = sections(
+        b"[General]\nNodGateTwo=FENCE\n[InfantryTypes]\n0=SCOUT\n[SCOUT]\nStrength=50\n\
+          [FENCE]\nStrength=100\nInsignificant=yes\n",
+    );
+    let scenario = sections(
+        b"[Basic]\nPlayer=West\n[Houses]\n0=West\n1=East\n[West]\nCountry=Home\n\
+          [East]\nCountry=Away\n[Tags]\nt=0,Clear,empty\n\
+          [Triggers]\nempty=West,<none>,Clear,0,1,1,1,0\n[Events]\nempty=1,11,0,1\n\
+          [Actions]\nempty=1,11,0,CLEAR,0,0,0,0,A\n",
+    );
+    for (map, cleared) in [
+        (Sections::new(), true),
+        (sections(b"[Fence]\nInsignificant=no\n"), false),
+    ] {
+        let request = serde_json::json!({
+            "op": "start", "profileId": "ra2", "campaign": true,
+            "width": 12, "height": 10, "blocked": [],
+            "scenario": scenario, "rules": apply_map_rules_overlay(base.clone(), &map),
+            "types": {"1": "SCOUT", "2": "FENCE"}, "owners": {"1": "West", "2": "East"},
+            "units": [
+                unit_dto(1, 0, KIND_INFANTRY, 1, 1),
+                unit_dto(2, 1, KIND_BASE, 8, 6)
+            ]
+        });
+        let mut session = BattleSession::new();
+        let start = session.handle(&serde_json::to_vec(&request).unwrap());
+        assert!(matches!(start, BattleResponse::State { .. }), "{start:?}");
+        let BattleResponse::State {
+            mission: Some(mission),
+            units,
+            ..
+        } = session.handle(br#"{"op":"step","ticks":2}"#)
+        else {
+            panic!("expected campaign status");
+        };
+        assert!(units.iter().any(|unit| unit.id == 2 && unit.hp == 100));
+        assert_eq!(mission.texts.iter().any(|text| text == "CLEAR"), cleared);
+    }
+}
+
+#[test]
+fn gate_references_do_not_infer_types_from_gate_flags_or_duplicate_listed_names() {
+    let raw = b"[BuildingTypes]\n3=POST\n9=DUMMY\n[General]\nGDIGateOne=dummy\n\
+                NodGateOne=Dummy\n[AI]\nNSGates=DUMMY\nEWGates=DUMMY\n\
+                [DUMMY]\nStrength=5\n[POST]\nStrength=45\n[UNBOUND]\nGate=yes\n";
+    let base = ini_to_sections(&Ini::parse(raw).unwrap());
+    let merged = apply_map_rules_overlay(base.clone(), &Sections::new());
+    assert_eq!(merged["BuildingTypes"], base["BuildingTypes"]);
+    assert!(
+        !apply_map_rules_overlay(Sections::new(), &Sections::new()).contains_key("BuildingTypes")
+    );
+}
+
+#[test]
 fn airport_slots_resolve_image_offsets_and_aircraft_use_the_authored_flight_rules() {
     let mut rules = Sections::new();
     rules.insert(

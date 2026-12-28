@@ -419,8 +419,16 @@ struct TriggerAction {
 enum TriggerPhase {
     Direct,
     TagClock,
-    AnyEvent,
+    TagAndHouse,
+    HouseState,
     ObservedState,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    Complete,
+    Running,
+    AwaitingHouse,
 }
 
 #[derive(Clone)]
@@ -442,19 +450,26 @@ struct TriggerInst {
     /// Tick at which the relative timer (event 13 or 51) last started.
     timer_origin: u32,
     random_ticks: u64,
-    /// Blocks ForceTrigger / candidate re-entry from running the same id twice in one tick.
+    /// The map clock and the subsequent house notification are distinct visits.
     last_executed_tick: Option<u32>,
+    delivery: Delivery,
     execution_count: u32,
     /// INI difficulty allow bits: `DIFF_EASY` / `DIFF_NORMAL` / `DIFF_HARD` (fields 4/5/6).
     difficulty_bits: u8,
+}
+
+impl TriggerInst {
+    fn already_delivered(&self, tick: u32, on_clock: bool) -> bool {
+        self.last_executed_tick == Some(tick)
+            && (on_clock || self.delivery != Delivery::AwaitingHouse)
+    }
 }
 
 /// Discrete transaction events: resolve before state predicates such as BuildingNotExists.
 fn is_discrete_event(kind: u32) -> bool {
     matches!(
         kind,
-        1 | 2 | 6 | 7 | 19 | 20 | 21 | 22 | 25 | 26 | 29 | 31 | 34 | 38
-            ..=44 | 48 | 49 | 50 | 53 | 54 | 59
+        1 | 2 | 6 | 7 | 25 | 26 | 29 | 31 | 34 | 38..=44 | 48 | 49 | 50 | 53 | 54 | 59
     )
 }
 
@@ -646,8 +661,8 @@ impl Mission {
                     continue;
                 }
                 let disabled = parse_bool_flag(fields[3]);
-                // Fields 4/5/6 = easy/normal/hard. All-off rows are omitted.
-                // Wrong-difficulty rows stay in `by_id` so Tags can walk attached chains.
+                // Difficulty gates execution, not registration. Even a parent
+                // with all three flags off can connect a tag to an active child.
                 let mut difficulty_bits = 0u8;
                 if parse_bool_flag(fields[4]) {
                     difficulty_bits |= DIFF_EASY;
@@ -657,9 +672,6 @@ impl Mission {
                 }
                 if parse_bool_flag(fields[6]) {
                     difficulty_bits |= DIFF_HARD;
-                }
-                if difficulty_bits == 0 {
-                    continue;
                 }
                 // Tags=repeat,name,TRIGGER_ID — match the third field, not the trigger name.
                 let repeat = tags_by_id
@@ -691,40 +703,75 @@ impl Mission {
                     timer_origin: 0,
                     random_ticks: 0,
                     last_executed_tick: None,
+                    delivery: Delivery::Complete,
                     execution_count: 0,
                     difficulty_bits,
                 });
             }
         }
 
+        let mut world = world::WorldEvents::new(sections, &by_id);
+        // [Triggers] defines types. Only a tag or a link from a tagged
+        // definition creates an instance that can receive events or actions.
+        by_id.retain(|_, idx| world.bind(*idx).is_some());
+        for (idx, trigger) in triggers.iter_mut().enumerate() {
+            if world.bind(idx).is_none() {
+                trigger.destroyed = true;
+            }
+        }
+
         // Stable order once: discrete pulses before state polls; preserve INI order in each group.
         let mut run_order = Vec::with_capacity(triggers.len());
         for (i, t) in triggers.iter().enumerate() {
-            if t.event_driven {
+            if !t.destroyed && t.event_driven {
                 run_order.push(i);
             }
         }
         for (i, t) in triggers.iter().enumerate() {
-            if !t.event_driven {
+            if !t.destroyed && !t.event_driven {
                 run_order.push(i);
             }
         }
 
-        let mut world = world::WorldEvents::new(sections, &by_id);
-        for (idx, trigger) in triggers.iter_mut().enumerate() {
-            if trigger.event_driven || world.bind(idx).is_none() {
+        for trigger in &mut triggers {
+            if trigger.event_driven || trigger.destroyed {
                 continue;
             }
             if !trigger.events.is_empty() && trigger.events.iter().all(|e| e.kind == 8) {
-                trigger.phase = TriggerPhase::AnyEvent;
+                trigger.phase = TriggerPhase::TagAndHouse;
             } else if trigger
                 .events
                 .iter()
                 .any(|e| matches!(e.kind, 13 | 14 | 27 | 28 | 36 | 37 | 45..=47 | 51))
             {
                 trigger.phase = TriggerPhase::TagClock;
+            } else if trigger
+                .events
+                .iter()
+                .any(|e| matches!(e.kind, 19..=22 | 30 | 58))
+            {
+                trigger.phase = TriggerPhase::HouseState;
             } else {
                 trigger.phase = TriggerPhase::ObservedState;
+            }
+        }
+        // A timer or variable subscribes its entire tag to the map clock.
+        // Unlinked house conditions are otherwise sampled at house visits.
+        for &tail in &world.live_tags {
+            let mut listener = Some(tail);
+            let mut clocked = false;
+            while let Some(idx) = listener {
+                clocked |= triggers[idx].phase == TriggerPhase::TagClock;
+                listener = world.bind(idx).and_then(|b| b.next);
+            }
+            if clocked {
+                let mut listener = Some(tail);
+                while let Some(idx) = listener {
+                    if triggers[idx].phase == TriggerPhase::HouseState {
+                        triggers[idx].phase = TriggerPhase::TagAndHouse;
+                    }
+                    listener = world.bind(idx).and_then(|b| b.next);
+                }
             }
         }
         world.index_team_tags(&triggers);
@@ -1644,30 +1691,39 @@ impl Mission {
     pub fn advance(&mut self, tick: u32) -> Vec<Arrival> {
         // A standalone mission has no battle stream. It uses the seeded script
         // source for its ordered draws; the live host uses the scenario stream.
-        self.advance_with(tick, &mut |mission, _| {
-            mission
-                .delays
-                .roll(&mut mission.triggers, |n| mission.scripted.draw(n));
-        })
+        self.advance_with(
+            tick,
+            &mut (),
+            |_, mission, _| {
+                mission
+                    .delays
+                    .roll(&mut mission.triggers, |n| mission.scripted.draw(n));
+            },
+            |_, _| {},
+        )
     }
 
     /// The live host commits actions in their authored order. A later trigger
     /// must see only successful changes, including those in forced chains.
-    pub(crate) fn advance_with(
+    pub(crate) fn advance_with<C>(
         &mut self,
         tick: u32,
-        apply: &mut impl FnMut(&mut Self, &mut Vec<Arrival>),
+        host: &mut C,
+        mut commit: impl FnMut(&mut C, &mut Self, &mut Vec<Arrival>),
+        deliver: impl FnOnce(&mut C, &mut Self),
     ) -> Vec<Arrival> {
         if self.last_tick.is_some_and(|last| tick < last) {
             return Vec::new();
         }
         // Tactical composition precedes trigger execution. Multiple passes
         // within one step must share the same view, even without a renderer.
-        if self.last_tick != Some(tick) {
+        let first_visit = self.last_tick != Some(tick);
+        if first_visit {
             self.draw_revision = self.text_revision;
         }
         self.last_tick = Some(tick);
         self.expire_timed_effects(tick);
+        let apply = &mut |m: &mut Self, a: &mut Vec<Arrival>| commit(host, m, a);
 
         // EnterObject-only triggers fire immediately after observe (capture path:
         // Enter → actions → OwnerChanged) before the ordinary candidate walk.
@@ -1676,14 +1732,21 @@ impl Mission {
         }
         let mut arrivals = self.deliver_immediate_entries(tick, apply);
 
-        // Object pulses and stand-alone triggers have no shared clock cursor.
+        // Object pulses have no shared clock cursor.
         for slot in 0..self.run_order.len() {
             let idx = self.run_order[slot];
             if self.triggers[idx].phase == TriggerPhase::Direct {
                 self.try_trigger(idx, tick, &mut arrivals, apply);
             }
         }
-        self.poll_tags(tick, &mut arrivals, apply);
+        self.poll_tag_clock(tick, &mut arrivals, apply);
+        // Factory exits run after map-clock actions. A delivery on a house
+        // visit is already part of that visit's production history.
+        if first_visit {
+            deliver(host, self);
+        }
+        let apply = &mut |m: &mut Self, a: &mut Vec<Arrival>| commit(host, m, a);
+        self.poll_houses(tick, &mut arrivals, apply);
         // House and object state observe reinforcements, transfers and losses
         // committed by the clock actions in this step.
         for slot in 0..self.run_order.len() {
@@ -1715,7 +1778,7 @@ impl Mission {
         }
     }
 
-    fn poll_tags(
+    fn poll_tag_clock(
         &mut self,
         tick: u32,
         arrivals: &mut Vec<Arrival>,
@@ -1724,6 +1787,7 @@ impl Mission {
         // The cursor advances over live slots. Retiring a tag shifts the next
         // one into the slot just visited. Compact in one pass without removing
         // from the middle of the vector or touching the trigger-family index.
+        self.grid.reading_clock = true;
         let mut cursor = 0;
         let mut kept = 0;
         let mut read = 0;
@@ -1742,7 +1806,7 @@ impl Mission {
                     if kept == cursor
                         && matches!(
                             self.triggers[idx].phase,
-                            TriggerPhase::TagClock | TriggerPhase::AnyEvent
+                            TriggerPhase::TagClock | TriggerPhase::TagAndHouse
                         )
                     {
                         self.try_trigger(idx, tick, arrivals, apply);
@@ -1761,16 +1825,28 @@ impl Mission {
             }
         }
         self.world.live_tags.truncate(kept);
+        self.grid.reading_clock = false;
+    }
 
-        // House updates also deliver AnyEvent, in reverse registration order.
+    fn poll_houses(
+        &mut self,
+        tick: u32,
+        arrivals: &mut Vec<Arrival>,
+        apply: &mut impl FnMut(&mut Self, &mut Vec<Arrival>),
+    ) {
+        // House updates poll factory deliveries and power and deliver
+        // event 8, in reverse registration order.
         // They use the same execution latch as clock and object notifications.
         const HOUSE_EVENT_PERIOD: u32 = 8;
         if tick.is_multiple_of(HOUSE_EVENT_PERIOD) {
-            for pos in (0..kept).rev() {
+            for pos in (0..self.world.live_tags.len()).rev() {
                 let mut listener = Some(self.world.live_tags[pos]);
                 while let Some(idx) = listener {
                     listener = self.world.bind(idx).and_then(|b| b.next);
-                    if self.triggers[idx].phase == TriggerPhase::AnyEvent {
+                    if matches!(
+                        self.triggers[idx].phase,
+                        TriggerPhase::TagAndHouse | TriggerPhase::HouseState
+                    ) {
                         self.try_trigger(idx, tick, arrivals, apply);
                     }
                 }
@@ -1794,7 +1870,7 @@ impl Mission {
                 || t.disabled
                 || t.destroyed
                 || (t.difficulty_bits & self.difficulty_mask) == 0
-                || t.last_executed_tick == Some(tick)
+                || t.already_delivered(tick, self.grid.reading_clock)
             {
                 return;
             }
@@ -1802,11 +1878,10 @@ impl Mission {
 
         self.triggers[idx].execution_count = self.triggers[idx].execution_count.saturating_add(1);
         self.triggers[idx].last_executed_tick = Some(tick);
+        self.triggers[idx].delivery = Delivery::Running;
         // Attached-trigger chains may inherit the parent's tag repeat mode.
         let repeat = self.world.repeat(idx).unwrap_or(self.triggers[idx].repeat);
         if repeat == RepeatMode::Repeat {
-            // Poll states again on the next step. Discrete pulses are retired
-            // after delivery and the per-tick guard still prevents recursion.
             self.restart_timer(idx, tick);
             if self.delays.needs_draw() {
                 apply(self, arrivals);
@@ -1818,11 +1893,22 @@ impl Mission {
         if repeat != RepeatMode::Repeat {
             self.triggers[idx].finished = true;
             self.world.finish_tag(idx, tick);
+        } else if self.grid.reading_clock
+            && self.triggers[idx].phase == TriggerPhase::TagAndHouse
+            && self.triggers[idx]
+                .events
+                .iter()
+                .all(|event| matches!(event.kind, 8 | 30 | 58))
+        {
+            // A repeat listener may qualify again when the house publishes
+            // power. Recheck its conditions and enabled state at that visit.
+            self.triggers[idx].delivery = Delivery::AwaitingHouse;
         }
     }
 
-    /// Execute nested force actions depth first. The same-tick latch bounds
-    /// this walk by the authored triggers, including self and mutual cycles.
+    /// Execute nested force actions depth first. A listener already on the
+    /// call stack cannot be forced recursively. Independent repeat deliveries
+    /// can visit it again after it returns.
     fn run_trigger_actions(
         &mut self,
         root: usize,
@@ -1834,13 +1920,43 @@ impl Mission {
         let mut idx = root;
         let mut actions = mem::take(&mut self.triggers[idx].actions);
         let mut next = 0;
+        let mut family = 0..0;
         loop {
+            // Force skips conditions only. Like enable and disable, it
+            // addresses the live instances of the named trigger. The tag
+            // delivering this event remains the caller for loss notifications.
+            if let Some(position) = family.next() {
+                let child = self.run_order[position];
+                if !self.difficulty_allows(child) || self.world.tag_expired(child, tick) {
+                    continue;
+                }
+                let t = &mut self.triggers[child];
+                if t.disabled
+                    || t.destroyed
+                    || t.finished
+                    || t.delivery == Delivery::Running
+                    || (t.last_executed_tick == Some(tick)
+                        && self.world.repeat(child).unwrap_or(t.repeat) != RepeatMode::Repeat)
+                {
+                    continue;
+                }
+                t.delivery = Delivery::Running;
+                t.last_executed_tick = Some(tick);
+                t.execution_count = t.execution_count.saturating_add(1);
+                parents.push((idx, actions, next, family));
+                idx = child;
+                actions = mem::take(&mut t.actions);
+                next = 0;
+                family = 0..0;
+                continue;
+            }
             let Some(action) = actions.get(next) else {
                 self.triggers[idx].actions = actions;
+                self.triggers[idx].delivery = Delivery::Complete;
                 let Some(parent) = parents.pop() else {
                     break;
                 };
-                (idx, actions, next) = parent;
+                (idx, actions, next, family) = parent;
                 continue;
             };
             next += 1;
@@ -1851,28 +1967,9 @@ impl Mission {
                 }
                 continue;
             }
-            // ForceTrigger bypasses normal conditions and the disabled flag,
-            // but still respects permanent deletion and scenario difficulty.
-            let Some(child) = self.find_trigger(&action.params[1]) else {
-                continue;
-            };
-            if !self.difficulty_allows(child) {
-                continue;
+            if let Some(child) = self.find_trigger(&action.params[1]) {
+                family = self.trigger_family(child);
             }
-            let t = &mut self.triggers[child];
-            if t.destroyed
-                || t.finished
-                || self.world.tag_expired(child, tick)
-                || t.last_executed_tick == Some(tick)
-            {
-                continue;
-            }
-            t.last_executed_tick = Some(tick);
-            t.execution_count = t.execution_count.saturating_add(1);
-            parents.push((idx, actions, next));
-            idx = child;
-            actions = mem::take(&mut t.actions);
-            next = 0;
         }
     }
 

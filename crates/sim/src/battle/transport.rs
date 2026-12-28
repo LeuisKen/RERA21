@@ -1066,13 +1066,57 @@ impl Battle {
         )
     }
 
+    /// Only the final stride of a scripted walk onto a stationary carrier
+    /// can remove a passenger from the active visit list.
+    pub(super) fn has_boarding_contact(&self) -> bool {
+        self.transport.pending.iter().any(|p| {
+            !p.player
+                && self.index_of(p.passenger_id).is_some_and(|ui| {
+                    self.agents[ui].move_cooldown == 1
+                        && self.index_of(p.carrier_id).is_some_and(|ti| {
+                            (self.units[ui].x, self.units[ui].y)
+                                == (self.units[ti].x, self.units[ti].y)
+                        })
+                })
+        })
+    }
+
+    pub(super) fn finish_boarding_contact(&mut self, ui: usize) -> bool {
+        let Some(i) = self
+            .transport
+            .pending
+            .iter()
+            .position(|p| !p.player && p.passenger_id == self.units[ui].id)
+        else {
+            return false;
+        };
+        let pending = self.transport.pending[i];
+        let Some(ti) = self.index_of(pending.carrier_id) else {
+            return false;
+        };
+        if self.agents[ui].move_cooldown != 0
+            || !self.transport_carrier_idle(ti)
+            || (self.units[ui].x, self.units[ui].y) != (self.units[ti].x, self.units[ti].y)
+            || !self.walk_onto_carrier(ui, ti)
+            || !self.board_reservation_valid(i, ui, ti)
+            || self.transport.pending[..i]
+                .iter()
+                .any(|p| p.carrier_id == pending.carrier_id)
+            || !self.visit_ingress(ui)
+        {
+            return false;
+        }
+        self.transport.pending.remove(i);
+        self.embark_at(ui, pending.size, pending.carrier_id, true);
+        true
+    }
+
     /// Advance pending boarders, dropping invalid or ended approaches.
     /// Player reservations revoke when the host leaves idle or its origin cell.
-    /// Script reservations keep following a moving host. Also ticks limbo cooldowns
-    /// and dying-carrier escape
+    /// Script reservations keep following a moving host. Also checks dying-carrier escape
     /// (before [`Battle::cull_dead`] removes the hull). O(1) when idle.
     pub(super) fn tick_boarding(&mut self) {
-        self.tick_cargo_cooldowns();
+        self.refresh_cargo_positions();
         self.eject_dying_carriers();
         self.tick_landed_unloads();
         if self.transport.pending.is_empty() {
@@ -1452,12 +1496,20 @@ impl Battle {
             let y = host.y + (u.y - host.y).signum() * i32::from((u.y - host.y).abs() == distance);
             return Some(BoardingStep::Approach(x, y));
         }
-        // Team orders can follow a moving carrier but may not step
-        // onto its occupied cell until it is stationary.
+        // Scripted passengers can start their last strides in succession
+        // once the riders ahead have claimed spots on the host. The normal
+        // spot allocator and FIFO admission still govern entry. Player
+        // reservations wait for a clear entrance.
+        let player = self.transport.pending[index].player;
         if !self.transport_carrier_idle(ti)
-            || self.transport.pending[..index]
-                .iter()
-                .any(|p| p.carrier_id == target)
+            || self.transport.pending[..index].iter().any(|p| {
+                p.carrier_id == target
+                    && (player
+                        || p.player
+                        || self
+                            .index_of(p.passenger_id)
+                            .is_none_or(|i| (self.units[i].x, self.units[i].y) != goal))
+            })
         {
             return Some(BoardingStep::Wait);
         }
@@ -1924,14 +1976,17 @@ impl Battle {
         }
     }
 
-    /// Decrement limbo passenger fire cooldowns (roster tick_cooldowns skips cargo).
-    /// Also refreshes last-known carrier cell for post-cull escape.
-    fn tick_cargo_cooldowns(&mut self) {
+    /// Run before arrivals. Each passenger spends its clock either aboard
+    /// or on foot, never both in the same simulation step.
+    pub(super) fn tick_cargo_cooldowns(&mut self) {
         for e in &mut self.transport.cargo {
             if e.agent.cooldown > 0 {
                 e.agent.cooldown -= 1;
             }
         }
+    }
+
+    fn refresh_cargo_positions(&mut self) {
         // Snapshot living carrier cells so same-tick combat kills can still eject.
         let mut i = 0;
         while i < self.transport.cargo.len() {

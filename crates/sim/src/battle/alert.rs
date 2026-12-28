@@ -1,6 +1,6 @@
 //! Map sleep / wake and campaign hunt missions.
 
-use super::{Battle, KIND_BASE, Order, SIDE_ENEMY, SIDE_PLAYER, chebyshev, maneuvers::Maneuver};
+use super::{Battle, KIND_BASE, Order, SIDE_ENEMY, SIDE_PLAYER, maneuvers::Maneuver};
 use alloc::vec::Vec;
 
 mod approach;
@@ -354,9 +354,10 @@ impl Battle {
         if self.is_berserk(self.units[ui].id) {
             return self.berserk_hunt_target(ui);
         }
-        let ux = self.units[ui].x;
-        let uy = self.units[ui].y;
-        let mut best: Option<(i32, u32)> = None;
+        // A global search measures between object centers in world units.
+        // Using cell rings here collapses entire rows of distinct targets.
+        let origin = self.object_center_256(ui);
+        let mut best = None;
         for (ti, u) in self.units.iter().enumerate() {
             if u.hp <= 0 || !self.combat_may_target(ui, ti) {
                 continue;
@@ -370,13 +371,9 @@ impl Battle {
             if !self.auto_target_visible(ui, ti) {
                 continue;
             }
-            let d = chebyshev(ux, uy, u.x, u.y);
-            let better = match best {
-                None => true,
-                Some((bd, bid)) => d < bd || (d == bd && u.id < bid),
-            };
-            if better {
-                best = Some((d, u.id));
+            let key = (self.threat_distance(origin, ti), u.id);
+            if best.is_none_or(|old| key < old) {
+                best = Some(key);
             }
         }
         best.map(|(_, id)| id)

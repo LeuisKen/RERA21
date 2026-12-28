@@ -260,6 +260,22 @@ impl Battle {
         }
     }
 
+    /// Retire the previous shared contact when a patrol changes destination.
+    /// An individual member may already have chosen a different target.
+    pub fn script_release_patrol_contact(&mut self, side: u8, members: &[u32], previous: u32) {
+        if !self.campaign || self.winner.is_some() {
+            return;
+        }
+        for &id in members {
+            let Some(i) = self.index_of(id) else { continue };
+            if self.units[i].side == side
+                && matches!(self.weapon_order(i), Order::Guard { target } | Order::Attack { target } if target == previous)
+            {
+                self.release_weapon_contact(i);
+            }
+        }
+    }
+
     /// A team reads the contact already acquired by the weapon. Checking a
     /// waypoint must not run a second search or consume another random draw.
     /// A new destination cancels the old route, even when this member is

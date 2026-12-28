@@ -336,6 +336,39 @@ fn mind_control_and_its_end_take_the_object_from_its_house() {
 }
 
 #[test]
+fn state_polls_only_complete_once_all_with_one_attachment() {
+    let map = sections(&[
+        (
+            "Tags",
+            &[
+                ("all", "1,All,watch"),
+                ("single", "0,Single,any"),
+                ("repeat", "2,Repeat,again"),
+            ],
+        ),
+        (
+            "Triggers",
+            &[
+                ("watch", "Owner,<none>,Watch,0,1,1,1,0"),
+                ("any", "Owner,<none>,Any,0,1,1,1,0"),
+                ("again", "Owner,<none>,Again,0,1,1,1,0"),
+            ],
+        ),
+    ]);
+    let ids = by_id(&[("watch", 0), ("any", 1), ("again", 2)]);
+    for count in 0..=2 {
+        let mut world = WorldEvents::new(&map, &ids);
+        let attached = (1..=count).map(|i| (i.to_string(), "all".into())).collect();
+        world.configure(None, &attached);
+        assert_eq!(world.consume(0, &[ev(58)]), count == 1);
+        assert_eq!(world.consume(0, &[ev(47)]), count == 1);
+        assert_eq!(world.consume(0, &[ev(32), ev(32), ev(37)]), count == 1);
+        assert!(world.consume(1, &[ev(58)]));
+        assert!(world.consume(2, &[ev(58)]));
+    }
+}
+
+#[test]
 fn once_all_objects_accumulate_across_frames() {
     let secs = sections(&[
         ("Tags", &[("obj", "1,KillAll,trig")]),
@@ -1095,7 +1128,7 @@ fn selected_once_all_consume_debits_units() {
 }
 
 #[test]
-fn build_object_type_pulses_new_not_seed_or_transfer() {
+fn only_successful_placements_update_the_last_building() {
     let secs = sections(&[
         ("Tags", &[("t", "0,Build,trig")]),
         ("Triggers", &[("trig", "Greece,<none>,Build,0,1,1,1,0")]),
@@ -1147,6 +1180,11 @@ fn build_object_type_pulses_new_not_seed_or_transfer() {
         },
         &owners,
     );
+    assert!(
+        !world.matches(0, 19, 2, Some(3)),
+        "spawn is not a placement"
+    );
+    world.record_product(3, KIND_BASE, "pill");
     assert!(world.matches(0, 19, 2, Some(3)));
     assert!(
         !world.matches(0, 19, 1, Some(3)),
@@ -1156,11 +1194,18 @@ fn build_object_type_pulses_new_not_seed_or_transfer() {
     assert!(!world.matches(0, 19, 2, None), "unresolved house");
     assert!(!world.matches(0, 19, 99, Some(3)), "invalid index");
     world.clear();
-    assert!(!world.matches(0, 19, 2, Some(3)), "clear drops build pulse");
+    assert!(
+        world.matches(0, 19, 2, Some(3)),
+        "survives the observation pass"
+    );
+    world.record_product(3, KIND_BASE, "GAREFN");
+    assert!(!world.matches(0, 19, 2, Some(3)));
+    assert!(world.matches(0, 19, 0, Some(3)));
+    assert!(!world.matches(0, 19, -1, Some(3)));
 }
 
 #[test]
-fn build_object_type_counts_mcv_transform_not_owner_transfer() {
+fn neither_mcv_deployment_nor_owner_transfer_is_a_factory_build() {
     let secs = sections(&[
         ("Tags", &[("t", "0,Build,trig")]),
         ("Triggers", &[("trig", "Greece,<none>,Build,0,1,1,1,0")]),
@@ -1186,7 +1231,7 @@ fn build_object_type_counts_mcv_transform_not_owner_transfer() {
         },
         &owners,
     );
-    assert!(world.matches(0, 19, 0, Some(1)), "MCV→building pulses");
+    assert!(!world.matches(0, 19, 0, Some(1)), "MCV unpacked");
     world.clear();
 
     // Owner transfer of the same building id must not pulse again.
@@ -1676,7 +1721,7 @@ fn multi_unit_same_axis_and_multi_tag_cells() {
 }
 
 #[test]
-fn produce_pulses_by_type_table_not_seed_transfer_or_cargo() {
+fn production_history_follows_deliveries_not_lifecycle_or_ownership() {
     let secs = sections(&[
         ("Tags", &[("t", "0,Build,trig")]),
         ("Triggers", &[("trig", "Greece,<none>,Build,0,1,1,1,0")]),
@@ -1742,36 +1787,23 @@ fn produce_pulses_by_type_table_not_seed_transfer_or_cargo() {
         },
         &owners,
     );
-    assert!(world.matches(0, 20, 1, Some(3)), "new APC");
-    assert!(world.matches(0, 21, 1, Some(3)), "new E2");
-    assert!(world.matches(0, 22, 1, Some(3)), "new BEAG as aircraft");
-    assert!(!world.matches(0, 20, 0, Some(3)), "existing HTK is not new");
-    assert!(
-        !world.matches(0, 20, 1, Some(0)),
-        "wrong house must not match"
-    );
-    assert!(!world.matches(0, 20, 99, Some(3)), "sparse/out-of-range");
-    // BEAG is KIND_TANK but AircraftTypes-only → event 22, never a vehicle pulse.
-    assert_eq!(
-        world
-            .produces
-            .iter()
-            .filter(|p| p.kind == 20 && p.tidx == 1)
-            .count(),
-        1,
-        "only APC is vehicle index 1"
-    );
-    assert_eq!(
-        world
-            .produces
-            .iter()
-            .filter(|p| p.kind == 22 && p.tidx == 1)
-            .count(),
-        1,
-        "only BEAG is aircraft index 1"
-    );
+    for kind in 20..=22 {
+        assert!(!world.matches(0, kind, 1, Some(3)), "reinforcement");
+    }
+    world.record_product(3, KIND_TANK, "APC");
+    world.record_product(3, KIND_INFANTRY, "E2");
+    world.record_product(3, KIND_TANK, "BEAG");
     world.clear();
-    assert!(!world.matches(0, 20, 1, Some(3)), "clear drops produce");
+    for kind in 20..=22 {
+        assert!(world.matches(0, kind, 1, Some(3)));
+        assert!(!world.matches(0, kind, 0, Some(3)));
+        assert!(!world.matches(0, kind, 1, Some(0)));
+        assert!(!world.matches(0, kind, 99, Some(3)));
+    }
+    world.record_product(3, KIND_TANK, "MTNK");
+    assert!(!world.matches(0, 20, 1, Some(3)));
+    assert!(world.matches(0, 20, 2, Some(3)));
+    assert!(world.matches(0, 22, 1, Some(3)));
 
     // Owner transfer of existing vehicle id must not pulse.
     owners.insert(12, 7);
@@ -2603,7 +2635,10 @@ fn team_tag_named_actions_affect_only_existing_instances_of_the_named_trigger() 
     let data = sections(&[
         ("TeamTypes", &[("0", "wave")]),
         ("wave", &[("Tag", "visitors")]),
-        ("Tags", &[("visitors", "1,Visitors,watch")]),
+        (
+            "Tags",
+            &[("visitors", "1,Visitors,watch"), ("clock", "0,Clock,timer")],
+        ),
         (
             "Triggers",
             &[

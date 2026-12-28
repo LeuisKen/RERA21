@@ -36,6 +36,7 @@ fn air_defense_uses_the_spawned_aircraft_profile() {
                 ("CMislDamage", "180"),
                 ("CMislAltitude", "768"),
                 ("CMislTurnRate", "0.1"),
+                ("CMislAcceleration", "0.4"),
             ],
         ),
         ("CombatDamage", &[("CMislWarhead", "Blast")]),
@@ -77,6 +78,13 @@ fn air_defense_uses_the_spawned_aircraft_profile() {
     let rules = Rules::new(&ini);
     let battery = rules.get("Ship").unwrap().secondary.as_ref().unwrap();
     let rocket = battery.ballistics.rocket.unwrap();
+    assert_eq!(
+        (
+            battery.ballistics.acceleration_q8,
+            rocket.acceleration_fraction
+        ),
+        (102, 400)
+    );
     assert_eq!(rocket.type_key, rules.get("Round").unwrap().index + 1);
     assert_eq!((rocket.strength, rocket.armor, rocket.sight), (50, 10, 1));
     assert_eq!(

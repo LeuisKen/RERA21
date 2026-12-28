@@ -675,3 +675,130 @@ fn a_row_of_bombers_goes_off_in_one_step_in_the_same_order_every_time() {
     assert_eq!(order.len(), 9);
     assert_eq!(run(), (order, stamp));
 }
+
+fn fuse_line(count: u32, spacing: i32) -> Battle {
+    let width = (count as i32 - 1) * spacing + 1;
+    let buildings = (1..=count)
+        .map(|id| Unit {
+            kind: KIND_BASE,
+            hp: 1,
+            ..unit(id, (id as i32 - 1) * spacing, 0)
+        })
+        .collect();
+    let mut b = Battle::new(width, 1, buildings, vec![false; width as usize]);
+    b.set_campaign(true);
+    let mut p = payload(150, 4);
+    p.effects = WarheadEffects {
+        causes_delay_kill: true,
+        delay_kill_frames: 5,
+        delay_kill_at_max_1000: 7000,
+        ..Default::default()
+    };
+    for id in 1..=count {
+        assert!(b.reserve_structure(id, 1, 1));
+        assert!(b.configure_abilities(
+            id,
+            UnitAbilityBind {
+                type_key: 1,
+                explodes: true,
+                eligible_for_delay_kill: true,
+                ..Default::default()
+            }
+        ));
+    }
+    b.bind_death_payloads(1, 0, [Some(p); 2]);
+    b
+}
+
+#[test]
+fn one_hp_buildings_detonate_in_waves_without_extending_an_existing_fuse() {
+    let mut b = fuse_line(6, 2);
+    b.detonate_power(
+        SIDE_ENEMY,
+        0,
+        (0, 0),
+        payload(10, 1).blast,
+        WarheadEffects::default(),
+    );
+    for tick in 0..=90 {
+        b.tick = tick;
+        b.tick_status();
+        let expected = [0, 20, 35, 55, 70, 90]
+            .iter()
+            .filter(|&&t| t <= tick)
+            .count();
+        assert_eq!(
+            b.units.iter().filter(|u| u.hp <= 0).count(),
+            expected,
+            "step {tick}"
+        );
+        assert_eq!(b.impacts().len(), expected);
+    }
+}
+
+#[test]
+fn delayed_death_requires_a_lethal_hit_and_an_eligible_receiver() {
+    let mut b = fuse_line(3, 1);
+    b.abilities.rows[1].eligible_for_delay_kill = false;
+    for row in &mut b.abilities.rows {
+        row.explodes = false;
+    }
+    b.units[2].hp = 200;
+    let effects = WarheadEffects {
+        causes_delay_kill: true,
+        delay_kill_frames: 8,
+        delay_kill_at_max_1000: 2000,
+        ..Default::default()
+    };
+    b.detonate_power(SIDE_ENEMY, 0, (0, 0), payload(100, 2).blast, effects);
+    assert_eq!(b.units[0].hp, 1);
+    assert!(b.units[1].hp <= 0);
+    assert_eq!(b.units[2].hp, 100);
+    let stamp = b.sync_stamp();
+    b.status_delay_kill(1, 50, 0, SIDE_ENEMY);
+    assert_eq!(b.sync_stamp(), stamp);
+    b.status_delay_kill(1, 3, 0, SIDE_ENEMY);
+    assert_ne!(b.sync_stamp(), stamp);
+    b.tick = 3;
+    b.tick_status();
+    assert_eq!(b.units[0].hp, 0);
+    b.tick = 64;
+    b.tick_status();
+    assert_eq!(b.units[2].hp, 100);
+}
+
+#[test]
+fn fuse_interpolation_uses_whole_cell_span_and_truncates_once() {
+    let e = WarheadEffects {
+        causes_delay_kill: true,
+        delay_kill_frames: 5,
+        delay_kill_at_max_1000: 7000,
+        ..Default::default()
+    };
+    assert_eq!(e.delay_at(0, 0), 5);
+    assert_eq!(e.delay_at(256, 4 * 256), 12);
+    assert_eq!(e.delay_at(768, 4 * 256), 27);
+    assert_eq!(e.delay_at(512, 4 * 256 + 64), 20);
+}
+
+#[test]
+fn retiring_building_displaces_only_its_actual_active_successor() {
+    for (order, missed) in [([2, 1, 3], true), ([2, 3, 1], false), ([1, 2, 3], false)] {
+        let mut b = fuse_line(3, 1);
+        b.start_object_visits(&order.map(|id| (id, 0)));
+        for row in &mut b.abilities.rows {
+            row.explodes = false;
+        }
+        b.status_delay_kill(2, 3, 0, SIDE_ENEMY);
+        b.status_delay_kill(1, 4, 0, SIDE_ENEMY);
+        b.tick = 3;
+        b.tick_status();
+        assert_eq!(b.units[1].hp, 0);
+        b.tick = 4;
+        b.tick_status();
+        assert_eq!(b.units[0].hp > 0, missed, "{order:?}");
+        b.tick = 5;
+        b.tick_status();
+        assert_eq!(b.units[0].hp, 0);
+    }
+}

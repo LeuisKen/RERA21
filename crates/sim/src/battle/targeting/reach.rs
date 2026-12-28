@@ -91,7 +91,7 @@ impl VehicleReach {
         gun: &Ballistics,
         elevation: &ElevationModel,
     ) -> bool {
-        let arc = gun.style == 1;
+        let arc = gun.arcing_range();
         let extra = if gun.subject_to_elevation && range > 0 {
             elevation.bonus(self.floor[0], self.floor[1], arc)
         } else {
@@ -239,6 +239,24 @@ mod tests {
         assert!(level.allows(1280, 1280, false));
         assert!(!level.allows(1279, 0, true));
         assert!(level.allows(i32::MAX, u32::MAX, false));
+    }
+
+    #[test]
+    fn spawned_rockets_use_foundation_reach_without_extending_shells_or_ignoring_minimum() {
+        let plant = |dx| VehicleReach::between([0; 3], [dx, 0, 0], Some((2, 2)));
+        let elevation = ElevationModel::default();
+        let range = 18 * 256;
+        let mut shot = Ballistics {
+            style: 1,
+            minimum_256: 5 * 256,
+            ..Default::default()
+        };
+        assert!(!plant(range).allows_gun(range, &shot, &elevation));
+        shot.rocket = Some(Default::default());
+        assert!(plant(range).allows_gun(range, &shot, &elevation));
+        assert!(!plant(range + 256).allows_gun(range, &shot, &elevation));
+        assert!(!plant(4 * 256).allows_gun(range, &shot, &elevation));
+        assert!(plant(5 * 256).allows_gun(range, &shot, &elevation));
     }
 
     #[test]

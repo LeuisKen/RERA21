@@ -2,6 +2,8 @@ use super::*;
 use rera21_sim::battle::SIDE_NEUTRAL;
 use rera21_sim::battle::{Unit, default_hp};
 
+const TEST_STEP_BUDGET: u32 = TICKS_PER_SECOND * 120;
+
 /// Test-only stand-in for independent script start after ChangeScript Reset.
 /// Baseline uses a separate runScript / Advance path; that upper layer is not
 /// wired into this interpreter (`start_arrival` / `attach` are not resume signals).
@@ -119,7 +121,7 @@ fn retained_rider_steps_clear_before_the_next_guard_order() {
     assert!(b.is_carried(1));
 
     let mut locals = HashMap::new();
-    for _ in 0..MOVE_TIMEOUT_TICKS {
+    for _ in 0..TEST_STEP_BUDGET {
         teams.tick(&mut b, &mut locals);
         if !b.is_carried(1) {
             assert!(!b.order_idle(1), "the exit order must reach the mover");
@@ -191,7 +193,7 @@ fn script_transport_lands_unloads_detaches_and_flies_back() {
     let mut first_exit = None;
     let mut landed = None;
     let mut returning = false;
-    for _ in 0..MOVE_TIMEOUT_TICKS {
+    for _ in 0..TEST_STEP_BUDGET {
         teams.tick(&mut b, &mut locals);
         if b.campaign_events().is_empty() {
             if b.air_height(3) != 0 && b.order_idle(3) {
@@ -346,7 +348,7 @@ fn naval_waypoint_stays_pending_until_the_waterway_opens() {
     let group = teams.start("fleet", SIDE_PLAYER);
     teams.attach(group, 1);
     let mut locals = HashMap::new();
-    for _ in 0..MOVE_TIMEOUT_TICKS + 10 {
+    for _ in 0..TEST_STEP_BUDGET + 10 {
         teams.tick(&mut b, &mut locals);
         b.tick();
     }
@@ -359,6 +361,69 @@ fn naval_waypoint_stays_pending_until_the_waterway_opens() {
     }
     assert_eq!(b.units()[0].x, 24);
     assert!(locals.contains_key(&2));
+}
+
+#[test]
+fn a_slow_walk_does_not_release_the_arrival_order_in_transit() {
+    let mut teams = Teams::new(&sections(&[
+        ("Waypoints", &[("0", "3028")]),
+        ("ScriptTypes", &[("0", "route")]),
+        ("route", &[("0", "3,0"), ("1", "39,7")]),
+        ("TeamTypes", &[("0", "squad")]),
+        ("squad", &[("Script", "route")]),
+    ]));
+    let group = teams.start("squad", SIDE_ENEMY);
+    teams.attach(group, 1);
+    let mut battle = campaign_battle(vec![unit(1, SIDE_ENEMY, KIND_INFANTRY, 1, 3)]);
+    assert!(battle.configure(1, mobile_spec(1)));
+    assert!(battle.configure_motion(1, 100));
+    let mut locals = HashMap::new();
+    for _ in 0..TEST_STEP_BUDGET + 10 {
+        teams.tick(&mut battle, &mut locals);
+        battle.tick();
+    }
+    assert!((2..26).contains(&battle.units()[0].x));
+    assert!(!locals.contains_key(&7));
+    assert!(matches!(teams.groups[&group].phase, Phase::Moving { .. }));
+    wait_local(&mut teams, &mut battle, &mut locals, 7);
+    assert_eq!(battle.units()[0].x, 28);
+}
+
+#[test]
+fn a_long_boarding_approach_waits_for_entry_or_loss_of_the_carrier() {
+    for lose_carrier in [false, true] {
+        let mut teams = Teams::new(&sections(&[
+            ("ScriptTypes", &[("0", "route")]),
+            ("route", &[("0", "14,0"), ("1", "39,7")]),
+            ("TeamTypes", &[("0", "lift")]),
+            ("lift", &[("Script", "route")]),
+        ]));
+        let group = teams.start("lift", SIDE_PLAYER);
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 1, 3),
+            unit(2, SIDE_PLAYER, KIND_TANK, 12, 3),
+        ]);
+        for id in [1, 2] {
+            teams.attach(group, id);
+            assert!(battle.configure_lift(id, u8::from(id == 2), 1, 1));
+        }
+        assert!(battle.configure(1, mobile_spec(1)));
+        assert!(battle.configure_motion(1, 100));
+        let mut locals = HashMap::new();
+        for _ in 0..TICKS_PER_SECOND * 31 {
+            teams.tick(&mut battle, &mut locals);
+            battle.tick();
+        }
+        assert!(!locals.contains_key(&7));
+        assert!(matches!(teams.groups[&group].phase, Phase::Loading));
+        assert!(!battle.order_idle(1));
+        if lose_carrier {
+            battle.scenario_destroy(&[2]);
+        }
+        wait_local(&mut teams, &mut battle, &mut locals, 7);
+        assert_eq!(battle.is_carried(1), !lose_carrier);
+        assert_eq!(battle.cargo_count(2), usize::from(!lose_carrier));
+    }
 }
 
 #[test]
@@ -378,7 +443,7 @@ fn move_large_waypoint_issues_once_then_advances_when_idle() {
     teams.tick(&mut battle, &mut locals);
     assert!(!battle.order_idle(1));
     // Completing a waypoint and issuing its successor are separate visits.
-    for _ in 0..MOVE_TIMEOUT_TICKS {
+    for _ in 0..TEST_STEP_BUDGET {
         battle.tick();
         let u = battle.units().iter().find(|u| u.id == 1).unwrap();
         if (u.x, u.y) == (8, 5) {
@@ -747,7 +812,7 @@ fn attack_quarry_has_no_movement_timeout() {
     ]);
     teams.attach(group, 1);
     let mut locals = HashMap::new();
-    for _ in 0..MOVE_TIMEOUT_TICKS + 3 {
+    for _ in 0..TEST_STEP_BUDGET + 3 {
         teams.tick(&mut b, &mut locals);
     }
     assert!(locals.is_empty());
@@ -878,7 +943,8 @@ fn patrol_chooses_the_ranked_leader_and_uses_global_scan_ticks() {
         verses: [1000; 11],
         secondary: None,
     };
-    for (id, name) in [(1, "Scout"), (2, "Leader")] {
+    // The older member outranks the most recent arrival.
+    for (id, name) in [(2, "Leader"), (1, "Scout")] {
         teams.attach(group, id);
         let index = rules.get(name).unwrap().index;
         assert!(battle.configure_catalog_unit(id, Some(index), gun));
@@ -908,6 +974,213 @@ fn patrol_chooses_the_ranked_leader_and_uses_global_scan_ticks() {
 }
 
 #[test]
+fn patrol_rating_ties_use_attachment_order_without_reordering_commands() {
+    for (arrivals, near_leads) in [([1, 2], false), ([2, 1], true)] {
+        let mut teams = Teams::new(&sections(&[
+            ("Waypoints", &[("0", "8020")]),
+            ("ScriptTypes", &[("0", "route")]),
+            ("route", &[("0", "16,0"), ("1", "39,3")]),
+            ("TeamTypes", &[("0", "squad")]),
+            ("squad", &[("Script", "route")]),
+        ]));
+        let group = teams.start("squad", SIDE_ENEMY);
+        for id in arrivals {
+            teams.attach(group, id);
+        }
+        teams.attach(group, arrivals[0]);
+        assert_eq!(teams.groups[&group].arrivals(), arrivals);
+        assert_eq!(teams.groups[&group].members, [1, 2]);
+        let mut b = campaign_battle(vec![
+            unit(1, SIDE_ENEMY, KIND_TANK, 3, 8),
+            unit(2, SIDE_ENEMY, KIND_TANK, 3, 24),
+            unit(3, SIDE_ALLY, KIND_BASE, 3, 7),
+        ]);
+        b.configure_mission_houses(Some(0), []);
+        for (id, house) in [(1, 1), (2, 1), (3, 2)] {
+            b.assign_mission_house(id, house);
+        }
+        teams.tick(&mut b, &mut HashMap::new());
+        let Phase::Patrolling { contact, .. } = teams.groups[&group].phase else {
+            panic!("patrol ended before reaching the waypoint");
+        };
+        assert_eq!(contact, near_leads.then_some(3));
+        teams.detach(&[arrivals[0]]);
+        assert_eq!(teams.groups[&group].arrivals(), &[arrivals[1]]);
+        teams.attach(group, arrivals[0]);
+        assert_eq!(teams.groups[&group].arrivals(), [arrivals[1], arrivals[0]]);
+        assert_eq!(teams.groups[&group].members, [1, 2]);
+    }
+}
+
+#[test]
+fn patrol_releases_a_lost_contact_at_the_waypoint_before_the_next_scan() {
+    for (stray, x, arrived) in [("2", 18, true), ("1.5", 18, false), ("3", 17, true)] {
+        let secs = sections(&[
+            ("General", &[("Stray", stray)]),
+            ("Waypoints", &[("0", "8020")]),
+            ("ScriptTypes", &[("0", "route")]),
+            ("route", &[("0", "16,0"), ("1", "39,3")]),
+            ("TeamTypes", &[("0", "squad")]),
+            ("squad", &[("Script", "route")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        teams.bind_patrol(&secs, &crate::rules::Rules::new(&secs));
+        let group = teams.start("squad", SIDE_ENEMY);
+        teams.attach(group, 1);
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_ENEMY, KIND_TANK, x, 8),
+            unit(2, SIDE_ALLY, KIND_BASE, x, 9),
+            unit(3, SIDE_ALLY, KIND_BASE, x, 11),
+        ]);
+        battle.configure_mission_houses(Some(0), []);
+        battle.assign_mission_house(1, 1);
+        battle.assign_mission_house(2, 2);
+        battle.assign_mission_house(3, 2);
+        let mut locals = HashMap::new();
+        teams.tick(&mut battle, &mut locals);
+        let Phase::Patrolling {
+            contact: Some(target),
+            ..
+        } = teams.groups[&group].phase
+        else {
+            panic!("the leader must acquire a contact on the initial scan");
+        };
+        battle.scenario_destroy(&[target]);
+        battle.tick();
+        teams.tick(&mut battle, &mut locals);
+        assert_eq!(teams.groups[&group].index, usize::from(arrived));
+        assert!(
+            !locals.contains_key(&3),
+            "the successor needs its own visit"
+        );
+        battle.tick();
+        teams.tick(&mut battle, &mut locals);
+        assert_eq!(locals.contains_key(&3), arrived);
+        if !arrived {
+            assert!(!battle.order_idle(1));
+        }
+    }
+}
+
+#[test]
+fn patrol_members_acquire_their_own_contacts_after_losing_the_shared_target() {
+    for (aggressive, suicide, both, first) in [
+        ("yes", "no", true, true),
+        ("yes", "no", false, true),
+        ("no", "no", true, false),
+        ("yes", "yes", true, false),
+    ] {
+        let secs = sections(&[
+            ("Waypoints", &[("0", "8020")]),
+            ("ScriptTypes", &[("0", "route")]),
+            ("route", &[("0", "16,0"), ("1", "39,3")]),
+            ("TeamTypes", &[("0", "squad")]),
+            (
+                "squad",
+                &[
+                    ("Script", "route"),
+                    ("Aggressive", aggressive),
+                    ("Suicide", suicide),
+                ],
+            ),
+        ]);
+        let mut teams = Teams::new(&secs);
+        teams.bind_patrol(&secs, &crate::rules::Rules::new(&secs));
+        let group = teams.start("squad", SIDE_ENEMY);
+        // The near member leads even when the other one cannot see either base.
+        teams.attach(group, 2);
+        teams.attach(group, 1);
+        let mut b = campaign_battle(vec![
+            unit(1, SIDE_ENEMY, KIND_TANK, 3, 8),
+            unit(2, SIDE_ENEMY, KIND_TANK, 3, if both { 9 } else { 24 }),
+            unit(3, SIDE_ALLY, KIND_BASE, 3, 7),
+            unit(4, SIDE_ALLY, KIND_BASE, 4, 7),
+        ]);
+        b.configure_mission_houses(Some(0), []);
+        for (id, house) in [(1, 1), (2, 1), (3, 2), (4, 3)] {
+            b.assign_mission_house(id, house);
+        }
+        // Keep both targets friendly while the initial deadline elapses.
+        // Only the first one is hostile when the leader scans.
+        b.set_house_alliance(1, 2, true);
+        b.set_house_alliance(1, 3, true);
+        for _ in 0..teams.patrol_scan * 5 {
+            b.tick();
+        }
+        b.set_house_alliance(1, 2, false);
+        let mut locals = HashMap::new();
+        teams.tick(&mut b, &mut locals);
+        let Phase::Patrolling {
+            contact: Some(target),
+            ..
+        } = teams.groups[&group].phase
+        else {
+            panic!("the patrol leader never acquired a shared target");
+        };
+        b.scenario_destroy(&[target]);
+        b.tick();
+        teams.tick(&mut b, &mut locals);
+        assert!(matches!(
+            teams.groups[&group].phase,
+            Phase::Patrolling { contact: None, .. }
+        ));
+        for id in [1, 2] {
+            assert!(!b.order_idle(id));
+            assert!(!b.script_waypoint_contact(SIDE_ENEMY, id, false));
+        }
+        // Expose the second contact only after both moves have been issued.
+        b.set_house_alliance(1, 3, false);
+        b.tick();
+        assert_eq!(b.script_waypoint_contact(SIDE_ENEMY, 1, false), first);
+        assert_eq!(
+            b.script_waypoint_contact(SIDE_ENEMY, 2, false),
+            both && first
+        );
+        teams.tick(&mut b, &mut locals);
+        assert_eq!(teams.groups[&group].index, usize::from(both && first));
+        assert!(!locals.contains_key(&3));
+        b.tick();
+        teams.tick(&mut b, &mut locals);
+        assert_eq!(locals.contains_key(&3), both && first);
+    }
+}
+
+#[test]
+fn a_patrol_rescan_releases_only_the_former_shared_contact() {
+    for independent in [false, true] {
+        let mut teams = Teams::new(&sections(&[
+            ("Waypoints", &[("0", "6006")]),
+            ("ScriptTypes", &[("0", "route")]),
+            ("route", &[("0", "16,0"), ("1", "39,3")]),
+            ("TeamTypes", &[("0", "squad")]),
+            ("squad", &[("Script", "route"), ("Aggressive", "yes")]),
+        ]));
+        let group = teams.start("squad", SIDE_ENEMY);
+        teams.attach(group, 2);
+        teams.attach(group, 1);
+        let mut b = campaign_battle(vec![
+            unit(1, SIDE_ENEMY, KIND_TANK, 6, 6),
+            unit(2, SIDE_ENEMY, KIND_TANK, 26, 6),
+            unit(3, SIDE_PLAYER, KIND_BASE, 26, 7),
+            unit(4, SIDE_PLAYER, KIND_BASE, 27, 7),
+        ]);
+        // The new leader is at the waypoint and cannot acquire either
+        // target. Its wingman still sees both of them.
+        b.script_attack(SIDE_ENEMY, &[2], if independent { 4 } else { 3 });
+        assert!(b.script_waypoint_contact(SIDE_ENEMY, 2, false));
+        teams.groups.get_mut(&group).unwrap().phase = Phase::Patrolling {
+            x: 6,
+            y: 6,
+            issued: true,
+            contact: Some(3),
+        };
+        teams.tick(&mut b, &mut HashMap::new());
+        assert_eq!(teams.groups[&group].index, usize::from(independent));
+        assert_eq!(b.script_waypoint_contact(SIDE_ENEMY, 2, false), independent);
+    }
+}
+
+#[test]
 fn patrol_interrupts_for_combat_then_rejoins_the_waypoint_before_advancing() {
     let mut teams = Teams::new(&sections(&[
         ("Waypoints", &[("0", "8020")]),
@@ -931,7 +1204,7 @@ fn patrol_interrupts_for_combat_then_rejoins_the_waypoint_before_advancing() {
     let mut locals = HashMap::new();
     let mut interrupted = false;
     let mut fired = false;
-    for _ in 0..MOVE_TIMEOUT_TICKS {
+    for _ in 0..TEST_STEP_BUDGET {
         teams.tick(&mut battle, &mut locals);
         if locals.get(&3) == Some(&true) {
             assert!(interrupted && fired);
@@ -1708,8 +1981,8 @@ fn change_team_sparse_index_transfers_members_and_defers_start() {
         unit(2, SIDE_ENEMY, KIND_INFANTRY, 2, 2),
         unit(3, SIDE_PLAYER, KIND_INFANTRY, 3, 3), // wrong side — excluded
     ]);
-    teams.attach(old, 1);
     teams.attach(old, 2);
+    teams.attach(old, 1);
     teams.attach(old, 3);
     let mut locals = HashMap::new();
     teams.tick(&mut battle, &mut locals);
@@ -1728,6 +2001,7 @@ fn change_team_sparse_index_transfers_members_and_defers_start() {
     assert_eq!(g.recruit_owner, Some(7));
     assert_eq!(g.phase, Phase::ResumePending);
     assert_eq!(g.members, vec![1, 2]);
+    assert_eq!(g.arrivals(), &[2, 1]);
 
     // Resume sets the local. Guard begins on the following visit.
     teams.tick(&mut battle, &mut locals);
@@ -1838,7 +2112,7 @@ fn change_script_clears_pending_orders_while_held() {
     teams.tick(&mut battle, &mut locals);
     assert!(!battle.order_idle(1));
     // Drive to waypoint then ChangeScript.
-    for _ in 0..MOVE_TIMEOUT_TICKS {
+    for _ in 0..TEST_STEP_BUDGET {
         battle.tick();
         teams.tick(&mut battle, &mut locals);
         if teams.groups.get(&group).map(|g| g.phase) == Some(Phase::ScriptHold) {
@@ -3415,7 +3689,7 @@ fn force_facing_zero_step_infantry_then_move_not_blocked() {
         !battle.order_idle(1),
         "move must issue after zero-ROT facing"
     );
-    for _ in 0..MOVE_TIMEOUT_TICKS {
+    for _ in 0..TEST_STEP_BUDGET {
         battle.tick();
         teams.tick(&mut battle, &mut locals);
         if locals.get(&1) == Some(&true) {
@@ -3592,7 +3866,7 @@ fn mobile_spec(speed: u16) -> rera21_sim::battle::UnitSpec {
 }
 
 fn wait_local(teams: &mut Teams, battle: &mut Battle, locals: &mut HashMap<u32, bool>, key: u32) {
-    for _ in 0..MOVE_TIMEOUT_TICKS {
+    for _ in 0..TEST_STEP_BUDGET {
         battle.tick();
         teams.tick(battle, locals);
         if locals.get(&key) == Some(&true) {
@@ -3847,7 +4121,7 @@ fn same_script_seed_replays_scatter_trajectory() {
                 .unwrap(),
         );
         teams.tick(&mut battle, &mut locals);
-        for _ in 0..MOVE_TIMEOUT_TICKS {
+        for _ in 0..TEST_STEP_BUDGET {
             battle.tick();
             let pos = battle
                 .units()
@@ -4818,6 +5092,97 @@ fn tank_bunker_line_reserves_a_live_berth_without_passengers() {
 }
 
 #[test]
+fn ground_arrivals_reserve_entry_before_the_first_walk_only_for_facility_orders() {
+    use rera21_sim::battle::{BarracksExit, LocomotorKind, MOBILITY_LAND, Quarters, UnitSpec};
+
+    for (line, doorway, first) in [
+        ("62,0", true, (11, 11)),
+        ("62,0", false, (10, 11)),
+        ("39,1", true, (9, 11)),
+    ] {
+        let enter = line == "62,0";
+        let mut teams = Teams::new(&sections(&[
+            ("ScriptTypes", &[("0", "entry")]),
+            ("entry", &[("0", line)]),
+            ("TeamTypes", &[("0", "detail")]),
+            ("detail", &[("Script", "entry")]),
+        ]));
+        let mut b = campaign_battle(vec![
+            unit(1, SIDE_PLAYER, KIND_BASE, 2, 2),
+            unit(2, SIDE_ENEMY, KIND_BASE, 10, 10),
+        ]);
+        assert!(b.reserve_structure(2, 2, 2));
+        assert!(b.configure_quarters(
+            2,
+            Quarters {
+                infantry_absorb: true,
+                ..Default::default()
+            }
+        ));
+        assert!(b.configure_lift(2, 2, 1, 1));
+        teams.mark_facility(
+            2,
+            orders::FacilityMark {
+                infantry_absorb: true,
+                ..Default::default()
+            },
+        );
+        let way = BarracksExit {
+            doorway: (10, 11),
+            outside: (9, 11),
+            spot: 0,
+        };
+        b.start_object_visits(&[(1, 0), (2, 0)]);
+        let recruit = unit(3, SIDE_ENEMY, KIND_INFANTRY, 9, 11);
+        if doorway {
+            assert!(b.spawn_reinforcement_infantry(recruit, MOBILITY_LAND, 2, way));
+        } else {
+            assert!(b.reinforce_as(recruit, MOBILITY_LAND));
+        }
+        assert!(b.configure(
+            3,
+            UnitSpec {
+                max_hp: recruit.hp,
+                targets: 0,
+                range_256: 0,
+                damage: 0,
+                rof: 0,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            }
+        ));
+        assert!(b.configure_locomotor(3, LocomotorKind::Foot));
+        assert!(b.configure_motion(3, 100));
+        if doorway {
+            b.send_recruit(3, 2, Some(way.outside));
+        }
+        let group = teams.start_arrival("detail", SIDE_ENEMY);
+        teams.attach(group, 3);
+        let mut locals = HashMap::new();
+        teams.tick(&mut b, &mut locals);
+        assert!(locals.is_empty());
+        assert_eq!(b.entry_pending_unit(3), enter);
+        b.tick();
+        let walker = b.units().iter().find(|u| u.id == 3).unwrap();
+        assert_eq!((walker.x, walker.y), first, "{line}, doorway={doorway}");
+        teams.tick(&mut b, &mut locals);
+        assert_eq!(locals.contains_key(&1), !enter);
+        for _ in 0..TICKS_PER_SECOND * 4 {
+            b.tick();
+        }
+        assert_eq!(
+            b.is_carried(3),
+            enter,
+            "{line}, doorway={doorway}, pending={}, roster={:?}",
+            b.entry_pending_unit(3),
+            b.units()
+        );
+    }
+}
+
+#[test]
 fn enter_grinder_via_script_line_consumes_adjacent() {
     let secs = sections(&[
         ("ScriptTypes", &[("0", "sc")]),
@@ -4992,7 +5357,13 @@ fn gather_uses_the_leaders_own_house_and_keeps_a_shared_destination() {
 #[test]
 fn aggressive_waypoint_counts_contacts_without_retargeting_the_squad() {
     use rera21_sim::battle::UnitAbilityBind;
-    for (flag, expected) in [("yes", true), ("no", false)] {
+    for (flag, suicide, opportunity, expected) in [
+        ("yes", "yes", true, true),
+        ("no", "yes", true, false),
+        ("yes", "no", false, true),
+        ("yes", "yes", false, false),
+        ("no", "no", false, false),
+    ] {
         let mut teams = Teams::new(&sections(&[
             ("Waypoints", &[("0", "5018"), ("1", "5025")]),
             ("ScriptTypes", &[("0", "route")]),
@@ -5003,7 +5374,7 @@ fn aggressive_waypoint_counts_contacts_without_retargeting_the_squad() {
                 &[
                     ("Script", "route"),
                     ("Aggressive", flag),
-                    ("Suicide", "yes"),
+                    ("Suicide", suicide),
                 ],
             ),
         ]));
@@ -5016,17 +5387,25 @@ fn aggressive_waypoint_counts_contacts_without_retargeting_the_squad() {
         assert!(b.configure_abilities(
             1,
             UnitAbilityBind {
-                opportunity_fire: true,
+                opportunity_fire: opportunity,
                 ..Default::default()
             }
         ));
-        // Let the initial passive-search deadline elapse before dispatch.
+        // An idle guard can lock a target even without a moving weapon.
+        // Expose the enemy only after dispatch to isolate moving searches.
+        b.configure_mission_houses(Some(0), []);
+        b.assign_mission_house(1, 1);
+        b.assign_mission_house(2, 0);
+        b.set_house_alliance(1, 0, true);
         for _ in 0..60 {
             b.tick();
         }
         let mut locals = HashMap::new();
-        // The weapon may already have a contact on the first dispatch.
-        // Observe each script visit, including the dispatch itself.
+        teams.tick(&mut b, &mut locals);
+        assert_eq!(teams.groups[&group].index, 0);
+        assert!(!b.script_waypoint_contact(SIDE_ENEMY, 1, false));
+        b.set_house_alliance(1, 0, false);
+        b.tick();
         for _ in 0..10 {
             teams.tick(&mut b, &mut locals);
             if teams.groups[&group].index > 0 {
@@ -5034,7 +5413,11 @@ fn aggressive_waypoint_counts_contacts_without_retargeting_the_squad() {
             }
             b.tick();
         }
-        assert_eq!(teams.groups[&group].index, usize::from(expected));
+        assert_eq!(
+            teams.groups[&group].index,
+            usize::from(expected),
+            "aggressive={flag} suicide={suicide} opportunity={opportunity}"
+        );
         if expected {
             assert!(!b.order_idle(1));
             b.tick();

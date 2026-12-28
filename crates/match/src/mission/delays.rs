@@ -26,7 +26,7 @@ impl Delays {
     ) -> Self {
         let mut delays = Self::default();
         for (slot, t) in triggers.iter().enumerate() {
-            if !t.events.iter().any(|e| matches!(e.kind, 13 | 51)) {
+            if t.destroyed || !t.events.iter().any(|e| matches!(e.kind, 13 | 51)) {
                 continue;
             }
             delays.arm_random(slot, t);
@@ -46,7 +46,7 @@ impl Delays {
             }
         }
         // At map load tags construct their triggers in [Tags] order, including
-        // disabled ones. Keep ties and unbound timers in authored order. Later
+        // disabled ones. Keep ties in authored order. Later
         // re-arms follow the order of the actions that caused them.
         if delays.pending.len() > 1 && !tags.is_empty() {
             let order: HashMap<_, _> = tags
@@ -164,6 +164,7 @@ mod tests {
     fn random_delay_is_armed_once_per_change_and_includes_both_whole_second_bounds() {
         let mut m = Mission::new(&sections(&[
             ("Triggers", &[("wait", "A,<none>,Wait,0,1,1,1,0")]),
+            ("Tags", &[("t", "0,Timer,wait")]),
             ("Events", &[("wait", "2,36,0,2,51,0,21")]),
         ]));
         m.delays.roll(&mut m.triggers, |upper| {

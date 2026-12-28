@@ -6,6 +6,7 @@ use crate::battle::{
 use alloc::vec;
 
 const HARMLESS: SearchTraits = SearchTraits {
+    vhp_scan: crate::battle::VhpScan::None,
     barred: false,
     insignificant: false,
     harmless: true,
@@ -57,6 +58,119 @@ fn pair(actor: u8, victim: u8, kind: u8) -> Battle {
 fn found(b: &mut Battle) -> bool {
     b.prepare_targeting_index();
     b.nearest_hostile_in_weapon_range(0) == Some(2)
+}
+
+#[test]
+fn projected_health_reserves_the_selected_weapons_hit_without_excluding_orders() {
+    use crate::battle::VhpScan;
+
+    for (hp, expected) in [(74, false), (75, false), (76, true)] {
+        let mut b = pair(SIDE_PLAYER, SIDE_ENEMY, KIND_TANK);
+        b.units[1].hp = hp;
+        b.units[3].x = 5;
+        let mut shooter = gun(1000);
+        shooter.damage = 75;
+        assert!(b.configure(1, shooter));
+        assert!(b.configure(8, shooter));
+        b.agents[3].search.vhp_scan = VhpScan::Strong;
+        b.prepare_targeting_index();
+        assert_eq!(b.acquire_contact(0), Some(2));
+        assert_eq!(b.units[1].hp, hp);
+        assert_eq!(b.nearest_hostile_in_weapon_range(3).is_some(), expected);
+        b.attack(&[8], 2);
+        assert_eq!(b.agents[3].order, Order::Attack { target: 2 });
+        assert_eq!(b.agents[1].estimate.value(hp), Some(hp - 75));
+        b.stop(&[8]);
+        assert_eq!(b.nearest_hostile_in_weapon_range(3).is_some(), expected);
+        b.agents[3].search.vhp_scan = VhpScan::None;
+        assert_eq!(b.nearest_hostile_in_weapon_range(3), Some(2));
+    }
+}
+
+#[test]
+fn allied_guards_share_a_forecast_and_accepting_a_pending_lock_is_not_a_new_scan() {
+    use crate::battle::VhpScan;
+
+    let mut b = pair(SIDE_PLAYER, SIDE_ENEMY, KIND_TANK);
+    b.units[3].x = 5;
+    b.units[3].side = 4;
+    assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 1), (4, 1), (SIDE_ENEMY, 2)]));
+    let mut shooter = gun(1000);
+    shooter.damage = 100;
+    for i in [0, 3] {
+        b.units[i].kind = KIND_BASE;
+        assert!(b.configure(b.units[i].id, shooter));
+        b.agents[i].search.vhp_scan = VhpScan::Strong;
+    }
+    b.prepare_targeting_index();
+    b.set_passive_search(27, Some(5));
+    b.tick = 60;
+    assert_eq!(b.passive_target(0), None);
+    assert_eq!(b.agents[1].estimate.value(100), Some(0));
+    assert_eq!(b.nearest_hostile_in_weapon_range(3), None);
+    b.tick = b.agents[0].scan.visit;
+    assert_eq!(b.passive_target(0), Some(2));
+    assert_eq!(b.agents[1].estimate.value(100), Some(0));
+}
+
+#[test]
+fn projected_health_recovers_on_the_objects_clock_and_tracks_live_health() {
+    use crate::battle::VhpScan;
+
+    let mut b = pair(SIDE_PLAYER, SIDE_ENEMY, KIND_TANK);
+    b.agents[0].search.vhp_scan = VhpScan::Strong;
+    assert!(b.configure(2, gun(1000)));
+    let stamp = b.save_stamp();
+    b.account_incoming(1, 200, &[500; 11]);
+    assert_ne!(stamp, b.save_stamp());
+    assert!(!found(&mut b));
+    b.tick = 3;
+    b.tick_agent_clock(1);
+    assert!(!found(&mut b));
+    b.tick = 4;
+    b.tick_agent_clock(1);
+    assert!(found(&mut b));
+    b.units[1].hp = 65;
+    assert!(b.heal_hitpoints(2, 10));
+    assert_eq!(b.agents[1].estimate.value(75), Some(11));
+    b.account_incoming(1, 500, &[1000; 11]);
+    b.tick_agent_clock(1);
+    assert_eq!(b.agents[1].estimate.value(75), Some(-29));
+    b.units[1].hp = 0;
+    b.tick_agent_clock(1);
+    assert!(!found(&mut b));
+    assert_eq!(b.agents[1].estimate.value(75), None);
+}
+
+#[test]
+fn ordinary_scan_prefers_a_wounded_contact_and_deprioritizes_a_lethal_forecast() {
+    use crate::battle::VhpScan;
+
+    let mut b = pair(SIDE_PLAYER, SIDE_ENEMY, KIND_TANK);
+    assert!(b.configure(2, gun(1000)));
+    b.agents[0].search.vhp_scan = VhpScan::Normal;
+    assert_eq!(b.scan_score(0, 1, 100), Some(100));
+    b.account_incoming(1, 50, &[1000; 11]);
+    assert_eq!(b.scan_score(0, 1, 100), Some(400));
+    b.account_incoming(1, 50, &[1000; 11]);
+    assert_eq!(b.scan_score(0, 1, 100), Some(50));
+    assert!(found(&mut b));
+}
+
+#[test]
+fn scatter_fire_makes_no_aim_prediction() {
+    let mut b = pair(SIDE_PLAYER, SIDE_ENEMY, KIND_TANK);
+    assert!(b.configure_impact(
+        1,
+        0,
+        crate::combat::ImpactProfile {
+            inaccurate: true,
+            ..Default::default()
+        }
+    ));
+    b.prepare_targeting_index();
+    assert_eq!(b.acquire_contact(0), Some(2));
+    assert_eq!(b.agents[1].estimate.value(100), None);
 }
 
 #[test]

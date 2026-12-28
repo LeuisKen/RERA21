@@ -60,6 +60,8 @@ pub(in crate::battle) struct PassiveScan {
     pub(in crate::battle) flight: FlightContact,
     /// A weapon contact never takes the place of a navigation order.
     opportunity: u32,
+    /// A computer-led Move may search on its next visit, independently of the unit flag.
+    team_search: bool,
     /// A committed foot Attack owns the visit timer even after losing its target.
     foot_attack: FootAttack,
     /// A sentry answering a hit inherits Guard's pending mission visit.
@@ -83,6 +85,7 @@ impl PassiveScan {
             pending: 0,
             flight: FlightContact::None,
             opportunity: 0,
+            team_search: false,
             foot_attack: FootAttack::Inactive,
             drive_response: false,
             fire_at: 0,
@@ -101,6 +104,10 @@ impl PassiveScan {
         self.visit = now;
     }
 
+    pub(in crate::battle) fn has_move_search(&self) -> bool {
+        self.team_search || self.opportunity != 0
+    }
+
     pub(in crate::battle) fn clear_opportunity(&mut self) {
         self.opportunity = 0;
     }
@@ -112,6 +119,7 @@ impl PassiveScan {
         self.pending = 0;
         self.flight = FlightContact::None;
         self.opportunity = 0;
+        self.team_search = false;
         self.drive_response = false;
         self.fire_at = 0;
         self.firing_at_id = 0;
@@ -169,7 +177,7 @@ impl Battle {
             }
             state.word(scan.opportunity);
             state.word(scan.foot_attack as u32);
-            state.word(u32::from(scan.drive_response));
+            state.word(u32::from(scan.drive_response) | u32::from(scan.team_search) << 1);
             if a.wing_slots != 0 {
                 state.word(a.wing_command as u32);
             }
@@ -830,11 +838,29 @@ impl Battle {
                 || self.in_attack_range(ui, ti, chebyshev(a.x, a.y, t.x, t.y)))
     }
 
+    /// The script renews this permission only while an aggressive, non-suicide
+    /// team owns the move. A player's house never inherits that permission.
+    pub fn script_move_search(&mut self, side: u8, members: &[u32]) {
+        if !self.campaign || self.winner.is_some() {
+            return;
+        }
+        for &id in members {
+            let Some(i) = self.index_of(id) else { continue };
+            if self.units[i].side == side
+                && matches!(self.agents[i].order, Order::Move { .. })
+                && !self.player_controls_at(i)
+            {
+                self.agents[i].scan.team_search = true;
+            }
+        }
+    }
+
     /// Workers keep their harvest job, and a moving gun keeps its destination.
     /// The weapon uses the normal search deadline, detection and reload gates.
     pub(in crate::battle) fn visit_opportunity(&mut self, ui: usize) {
+        let team = core::mem::take(&mut self.agents[ui].scan.team_search);
         let agent = &self.agents[ui];
-        let eligible = agent.opportunity_fire
+        let eligible = (agent.opportunity_fire || (team && matches!(agent.order, Order::Move { .. })))
             && !agent.sleeping
             && !agent.hunting
             // The area mission owns this search deadline, including the
@@ -854,6 +880,11 @@ impl Battle {
         }
         let old = agent.scan.opportunity;
         let keep = old != 0 && self.passive_contact_valid(ui, old);
+        // A team permits a new search only while the member lacks a target.
+        // A weapon with its own moving-fire policy still visits on schedule.
+        if keep && !agent.opportunity_fire {
+            return;
+        }
         let due = self.tick >= agent.scan.next;
         if !keep && old != 0 {
             self.agents[ui].scan.opportunity = 0;
@@ -865,7 +896,7 @@ impl Battle {
             .scan
             .schedule(self.tick, self.targeting_delay, &mut self.scenario_rng);
         if !keep {
-            let id = self.nearest_hostile_in_weapon_range(ui).unwrap_or(0);
+            let id = self.acquire_contact(ui).unwrap_or(0);
             self.agents[ui].scan.opportunity = id;
         }
     }
@@ -876,11 +907,9 @@ impl Battle {
             return Order::Guard { target };
         }
         match a.order {
-            Order::Idle | Order::Move { .. } if a.opportunity_fire && a.scan.opportunity != 0 => {
-                Order::Guard {
-                    target: a.scan.opportunity,
-                }
-            }
+            Order::Idle | Order::Move { .. } if a.scan.opportunity != 0 => Order::Guard {
+                target: a.scan.opportunity,
+            },
             order => order,
         }
     }
@@ -1074,7 +1103,7 @@ impl Battle {
             return None;
         }
         if self.targeting_delay == 0 && !self.agents[ui].motion.parked_guard {
-            return self.nearest_hostile_in_weapon_range(ui);
+            return self.acquire_contact(ui);
         }
         let guard = self
             .guard_aa_ticks
@@ -1108,7 +1137,7 @@ impl Battle {
             return None;
         }
         scan.schedule(tick, self.targeting_delay, &mut self.scenario_rng);
-        let id = self.nearest_hostile_in_weapon_range(ui)?;
+        let id = self.acquire_contact(ui)?;
         // The building's Guard mission runs before its passive search. Even
         // when both timers expire together, this visit has already finished.
         if guard.is_some() {
