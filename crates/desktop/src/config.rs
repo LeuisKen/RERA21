@@ -11,6 +11,8 @@ const DEFAULT_PROFILE: &str = "yuri";
 const DEFAULT_MAP_YURI: &str = "XMP29U2.map";
 const DEFAULT_MAP_RA2: &str = "MP29U2.map";
 pub(crate) const DEFAULT_SPEED: u32 = 6;
+/// Two 16 ms clock intervals per simulation step for a new campaign.
+pub(crate) const DEFAULT_CAMPAIGN_SPEED: u32 = 4;
 const DEFAULT_FACTION: u8 = 0;
 pub(crate) const MAX_SPEED: u32 = 9;
 pub(crate) const SPEED_SIX_HZ: u32 = 80;
@@ -334,7 +336,9 @@ pub struct Config {
     pub faction: u8,
     /// Explicit start options and restored games take priority over campaign metadata.
     pub faction_pinned: bool,
+    /// Skirmish and campaign keep independent local preferences.
     pub speed: u32,
+    pub campaign_speed: u32,
     pub direct: bool,
     pub offscreen: bool,
     pub frames: Option<u32>,
@@ -344,6 +348,22 @@ pub struct Config {
 }
 
 impl Config {
+    pub(crate) fn local_speed(&self) -> u32 {
+        if self.campaign {
+            self.campaign_speed
+        } else {
+            self.speed
+        }
+    }
+
+    pub(crate) fn set_local_speed(&mut self, value: u32) {
+        if self.campaign {
+            self.campaign_speed = value;
+        } else {
+            self.speed = value;
+        }
+    }
+
     pub(crate) fn interactive(&self) -> bool {
         !self.offscreen && self.frames.is_none() && self.script.is_none()
     }
@@ -407,7 +427,7 @@ fn parse_with_profile(
     let mut campaign = false;
     let mut difficulty = Difficulty::default();
     let mut requested_faction = None;
-    let mut speed = DEFAULT_SPEED;
+    let mut speed = None;
     let mut direct = false;
     let mut offscreen = false;
     let mut frames = None;
@@ -486,10 +506,10 @@ fn parse_with_profile(
                 let value = args
                     .get(i)
                     .ok_or_else(|| "missing --speed value".to_string())?;
-                speed = parse_speed(value)?;
+                speed = Some(parse_speed(value)?);
             }
             flag if flag.starts_with("--speed=") => {
-                speed = parse_speed(&flag["--speed=".len()..])?;
+                speed = Some(parse_speed(&flag["--speed=".len()..])?);
             }
             "--faction" => {
                 i += 1;
@@ -625,7 +645,8 @@ fn parse_with_profile(
         mission_globals: 0,
         faction,
         faction_pinned: requested_faction.is_some(),
-        speed,
+        speed: speed.unwrap_or(DEFAULT_SPEED),
+        campaign_speed: speed.unwrap_or(DEFAULT_CAMPAIGN_SPEED),
         direct,
         offscreen,
         frames,
@@ -784,7 +805,7 @@ Options:
   --campaign            Treat map as a campaign mission
   --difficulty LEVEL    Campaign difficulty (easy, normal or hard, default normal)
   --direct              Skip the menu and start immediately
-  --speed N             Playback gear 0..{MAX_SPEED} (default {DEFAULT_SPEED} at {SPEED_SIX_HZ} Hz, {MAX_SPEED} unlimited)
+  --speed N             Playback gear 0..{MAX_SPEED} (campaign {DEFAULT_CAMPAIGN_SPEED}, skirmish {DEFAULT_SPEED}, {MAX_SPEED} unlimited)
   --faction N           Player side 0..1 (ra2) or 0..2 (yuri). Defaults to the campaign side or {DEFAULT_FACTION}
   --frames N            Exit after N presented frames
   --offscreen           Draw without a window (requires --frames). One step per frame by default.

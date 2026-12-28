@@ -1600,3 +1600,22 @@ fn script_toggle_stance_player_cannot_operate_enemy() {
     assert!(!b.is_deployed(1));
     assert_eq!(primary_damage(&b, 1), 10);
 }
+
+#[test]
+fn mission_control_allows_manual_deploy_only_for_the_granted_house() {
+    let mut b = campaign_sentry(SIDE_ALLY, 1);
+    assert!(b.can_toggle_stance(1));
+    assert!(!b.script_toggle_stance(SIDE_PLAYER, 1));
+    assert!(b.toggle_stance(1));
+    assert!(b.is_deployed(1));
+    assert_eq!(b.units[0].side, SIDE_ALLY);
+
+    let mut other = campaign_sentry(SIDE_ALLY, 2);
+    assert!(!other.can_toggle_stance(1));
+    assert!(!other.toggle_stance(1));
+    other.set_mission_controlled_houses([2]);
+    assert!(other.can_toggle_stance(1));
+    other.set_mission_controlled_houses([]);
+    assert!(!other.toggle_stance(1));
+    assert!(other.script_toggle_stance(SIDE_ALLY, 1));
+}

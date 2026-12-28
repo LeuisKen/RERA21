@@ -8,7 +8,7 @@
 //! only shrink until the player names another cell. Once one of them is used
 //! up, hostile structures are walls for the rest of the order. If no way is
 //! open then, the unit stays in the queue.
-use super::{Battle, CELL_COST, Cell, Order, QUEUE_STEPS};
+use super::{Battle, BreachResume, CELL_COST, Cell, Maneuver, Order, QUEUE_STEPS};
 use alloc::vec::Vec;
 
 /// Steps of an order while nobody attacks the structure.
@@ -200,6 +200,34 @@ impl Battle {
     /// hostile structure has concerned so far adds nothing.
     pub(in crate::battle) fn stamp_allowances(&self, mix: &mut impl FnMut(u32)) {
         for (unit, agent) in self.units.iter().zip(&self.agents) {
+            if let Maneuver::Breach {
+                target,
+                x,
+                y,
+                resume,
+            } = agent.maneuver
+            {
+                mix(unit.id);
+                mix(target);
+                mix(x as u32);
+                mix(y as u32);
+                match resume {
+                    BreachResume::Move { advance } => mix(u32::from(advance)),
+                    BreachResume::Ground { x, y, scenery } => {
+                        mix(2 + u32::from(scenery));
+                        mix(x as u32);
+                        mix(y as u32);
+                    }
+                    BreachResume::Attack {
+                        objective,
+                        designation,
+                    } => {
+                        mix(4);
+                        mix(objective);
+                        mix(designation.stamp());
+                    }
+                }
+            }
             let used = &agent.way.allowance;
             let Some((x, y)) = used.ordered else {
                 continue;

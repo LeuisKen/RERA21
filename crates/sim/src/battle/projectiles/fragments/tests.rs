@@ -505,7 +505,12 @@ fn ground_contact_uses_the_subcell_ramp_height_at_the_landing_point() {
 fn contact_damage_uses_physical_distance_armor_and_warhead_spread_without_an_extra_shot() {
     use crate::battle::UnitSpec;
     use crate::combat::debris::Blast;
-    for (dx, dy, damage) in [(-114, -5, 3), (18, 88, 4), (129, 0, 0)] {
+    for (dx, dy, water, damage) in [
+        (-114, -5, false, 3),
+        (18, 88, false, 4),
+        (129, 0, false, 0),
+        (18, 88, true, 0),
+    ] {
         let mut b = flat(
             4,
             4,
@@ -542,8 +547,14 @@ fn contact_damage_uses_physical_distance_armor_and_warhead_spread_without_an_ext
                 ..Blast::default()
             }),
             expire: effect(b"Contact", 17),
+            splash: effect(b"Splash", 17),
             ..Material::default()
         };
+        if water {
+            let mut surface = vec![false; 16];
+            surface[5] = true;
+            b.set_surfaces(surface, vec![]);
+        }
         launch(&mut b, 256 + dx, 1, 0, -2, material);
         b.projectiles.fragments[0].flight = Flight::new(
             Motion {
@@ -559,6 +570,12 @@ fn contact_damage_uses_physical_distance_armor_and_warhead_spread_without_an_ext
         assert_eq!(b.hits().len(), usize::from(damage != 0));
         assert!(b.impacts().is_empty());
         assert_eq!(b.fragment_effects().len(), 1);
+        let effect = if water {
+            material.splash
+        } else {
+            material.expire
+        };
+        assert_eq!(b.fragment_effects()[0].name, effect.name);
         visit(&mut b, 132);
         assert_eq!(b.units[0].hp, 400 - damage);
         assert!(b.hits().is_empty());

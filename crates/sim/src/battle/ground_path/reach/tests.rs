@@ -1424,3 +1424,78 @@ fn quarry_skips_an_unreachable_foundation_but_a_named_order_may_fire() {
     b.units[1].x = 7;
     assert_eq!(search(&mut b), Some(2));
 }
+
+fn blocked_attack(obstacle: u8, objective: u8) -> Battle {
+    let mut b = sea(
+        vec![
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 2, 1),
+            unit(2, obstacle, KIND_BASE, 8, 0),
+            unit(3, objective, KIND_BASE, 18, 0),
+        ],
+        |_, y| y >= 3,
+    );
+    assert!(b.reserve_starting_site(2, 2, 3));
+    assert!(b.reserve_starting_site(3, 2, 3));
+    disarm(&mut b, &[2, 3]);
+    arm(&mut b, 1);
+    b
+}
+
+#[test]
+fn ground_attack_clears_a_hostile_blocker_and_resumes_its_original_target() {
+    for forced in [false, true] {
+        let mut b = blocked_attack(SIDE_ENEMY, if forced { SIDE_NEUTRAL } else { SIDE_ENEMY });
+        let count = if forced {
+            b.order_force_attack(&[1], 3, false)
+        } else {
+            b.order_attack(&[1], 3, false)
+        };
+        assert_eq!(count, 1);
+        run(&mut b, 40);
+        assert!(hp(&b, 2) < 100);
+        assert_eq!(hp(&b, 3), 100);
+        run(&mut b, 220);
+        assert!(at(&b, 1).0 > 9);
+        assert!(hp(&b, 3) < 100);
+    }
+}
+
+#[test]
+fn a_forced_order_does_not_authorize_attacking_allied_obstacles_or_survive_stop() {
+    let mut b = blocked_attack(SIDE_PLAYER, SIDE_NEUTRAL);
+    assert_eq!(b.order_force_attack(&[1], 3, false), 1);
+    run(&mut b, 120);
+    assert_eq!(hp(&b, 2), 100);
+    assert_eq!(hp(&b, 3), 100);
+    let mut b = blocked_attack(SIDE_ENEMY, SIDE_NEUTRAL);
+    assert_eq!(b.order_force_attack(&[1], 3, false), 1);
+    run(&mut b, 40);
+    assert!(b.breaches(0));
+    assert_eq!(b.order_stop(&[1]), 1);
+    run(&mut b, 220);
+    assert!(at(&b, 1).0 < 8);
+    assert_eq!(hp(&b, 3), 100);
+}
+
+#[test]
+fn bombardment_retains_the_clicked_cell_after_clearing_a_path() {
+    let mut b = blocked_attack(SIDE_ENEMY, SIDE_NEUTRAL);
+    assert!(b.order_ground_one(1, 16, 1));
+    let player_stamp = b.sync_stamp();
+    run(&mut b, 240);
+    assert_eq!(hp(&b, 2), 0);
+    assert!(at(&b, 1).0 > 9);
+    assert!(matches!(
+        b.agents[0].order,
+        Order::AttackGround {
+            x: 16,
+            y: 1,
+            scenery: false
+        }
+    ));
+    let mut script = blocked_attack(SIDE_ENEMY, SIDE_NEUTRAL);
+    assert!(script.script_attack_ground(SIDE_PLAYER, &[1], 16, 1));
+    assert_ne!(player_stamp, script.sync_stamp());
+    run(&mut script, 120);
+    assert_eq!(hp(&script, 2), 100);
+}

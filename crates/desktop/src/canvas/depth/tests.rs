@@ -349,3 +349,25 @@ fn infantry_occlusion_is_stable_across_elevation_and_camera_offsets() {
         walls.clip(&mut shown, (1, top), top, || panic!("disjoint"));
     }
 }
+
+#[test]
+fn adjacent_buildings_compare_relief_per_pixel_in_both_paint_orders() {
+    let mut wide = Image::new(4, 1, WALL.repeat(4));
+    wide.pixels[11] = 0;
+    wide.cache_relief(0, None, |x, _| [-15, -5, -15, -15][x as usize]);
+    let mut small = Image::new(4, 1, BODY.repeat(4));
+    small.cache_relief(0, None, |_, _| -10);
+    for pair in [[&wide, &small], [&small, &wide]] {
+        let mut c = Canvas::new();
+        let mut walls = Walls::default();
+        for img in pair {
+            walls.begin_structure();
+            walls.blit_structure(&mut c, img, (126, 10), 0, [4096; 3], 255);
+            walls.register(img, (126, 10), 0);
+        }
+        assert_eq!(
+            [126, 127, 128, 129].map(|x| pixel(&c, x, 10)),
+            [WALL, BODY, BODY, WALL]
+        );
+    }
+}

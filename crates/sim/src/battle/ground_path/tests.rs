@@ -1566,3 +1566,111 @@ fn infantry_share_by_current_house_and_its_directed_alliances() {
     assert!(can_enter(&b));
     assert!(!b.walk_cell_open(cell(8, 4, 4), false, 0, SIDE_ALLY));
 }
+
+fn high_span_attack() -> (Battle, (i32, i32), (i32, i32), usize) {
+    use crate::map::terrain::Grid;
+    let w = 64;
+    let h = 24;
+    let start = (2, 15);
+    let goal = (58, 18);
+    let mut b = Battle::new(
+        w,
+        h,
+        vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, start.0, start.1),
+            u(2, SIDE_ENEMY, KIND_BASE, 61, 18),
+        ],
+        open_map(w, h),
+    );
+    let mut levels = levels_flat(w, h, 0);
+    for y in 9..=11 {
+        for z in 1..=4 {
+            levels[cell(w, 3 + z, y)] = z as u8;
+            levels[cell(w, 56 - z, y)] = z as u8;
+        }
+    }
+    let grid = Grid::from_surface(w as u16, h as u16, &vec![0; b.cell_count()], &levels).unwrap();
+    assert!(b.bind_terrain(grid));
+    let overlays: Vec<_> = (8..52).map(|x| (x, 10, 24, 0)).collect();
+    b.field_seed_bridges(&overlays, 1000);
+    b.agents[0].order = Order::Attack { target: 2 };
+    b.rebuild_occupancy();
+    (b, start, goal, overlays.len())
+}
+
+#[test]
+fn long_attack_uses_a_high_span_and_rechecks_the_two_banks_after_a_gap() {
+    use crate::map::terrain::unpack_deck;
+    let (mut b, start, goal, length) = high_span_attack();
+    let crosses = |b: &mut Battle| {
+        b.ground_step(start, goal, 1)
+            .expect("a route across or around");
+        let mut node = b.ground_path.route.unwrap().0;
+        let mut deck = 0;
+        loop {
+            deck += usize::from(unpack_deck(node).1);
+            let parent = b.ground_path.parent[node];
+            if parent < 0 {
+                break;
+            }
+            node = parent as usize;
+        }
+        deck
+    };
+    // A region shortcut never skips the physical traversal.
+    assert_eq!(crosses(&mut b), length);
+    assert!(b.field_destroy_bridge_at(30, 10));
+    assert_eq!(crosses(&mut b), 0);
+    assert_eq!(b.field_repair_bridge(7, 10, 1000), 1);
+    assert_eq!(crosses(&mut b), length);
+    // Traffic crossing below the same structure must not be sent up the ramp.
+    assert_eq!(b.ground_step((29, 8), (29, 14), 1), Some((29, 9)));
+    assert!(!b.last_path_on_bridge());
+}
+
+#[test]
+fn walking_attack_keeps_its_crossing_until_a_local_blockage_or_bridge_loss() {
+    use crate::battle::{ExplicitFire, LocomotorKind, UnitSpec};
+    let (mut b, start, goal, _) = high_span_attack();
+    assert!(b.configure(
+        1,
+        UnitSpec {
+            max_hp: 100,
+            targets: 0,
+            range_256: 0,
+            damage: 0,
+            rof: 0,
+            speed: 4,
+            armor: 0,
+            verses: [1000; 11],
+            secondary: None,
+        }
+    ));
+    assert!(b.configure_locomotor(1, LocomotorKind::Foot));
+    assert!(b.configure_motion(1, 65));
+    b.agents[0].order = Order::Attack { target: 2 };
+    b.agents[0].explicit_fire = Some(ExplicitFire::Player);
+    b.rebuild_occupancy();
+    let mover = b.ground_mover_facts(1, super::MOBILITY_LAND);
+    let stamps = (b.save_stamp(), b.sync_stamp());
+    let first = b.ground_route_search(start, goal, mover).unwrap();
+    let searches = b.ground_path.stamp;
+    assert!(b.ground_path.detours.contains_key(&1));
+    assert_ne!(stamps.0, b.save_stamp());
+    assert_ne!(stamps.1, b.sync_stamp());
+    let distant = b.cell_index(52, 10).unwrap();
+    b.occ[distant] = 2;
+    assert_eq!(b.ground_route_search(start, goal, mover), Some(first));
+    assert_eq!(b.ground_path.stamp, searches);
+    b.occ[distant] = 0;
+    let local = b.cell_index(first.0, first.1).unwrap();
+    b.occ[local] = 2;
+    assert_ne!(b.ground_route_search(start, goal, mover), Some(first));
+    assert_ne!(b.ground_path.stamp, searches);
+    b.occ[local] = 0;
+    b.ground_path.discard_route(1);
+    assert_eq!(b.ground_route_search(start, goal, mover), Some(first));
+    assert!(b.ground_path.detours.contains_key(&1));
+    assert!(b.field_destroy_bridge_at(30, 10));
+    assert!(!b.ground_path.detours.contains_key(&1));
+}

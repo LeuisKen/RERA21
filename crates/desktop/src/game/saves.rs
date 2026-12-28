@@ -109,17 +109,18 @@ impl Header {
 
     fn config(&self, host: &Config) -> Config {
         // Assets and automation options are always taken from the live host.
-        Config {
+        let mut cfg = Config {
             map: self.map.clone(),
             faction: self.faction,
             faction_pinned: true,
             campaign: self.campaign,
             difficulty: self.difficulty,
             setup: self.setup.clone(),
-            speed: self.speed,
             mission_globals: self.mission_globals,
             ..host.clone()
-        }
+        };
+        cfg.set_local_speed(self.speed);
+        cfg
     }
 }
 

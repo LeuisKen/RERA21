@@ -185,6 +185,7 @@ fn mounted_saved_game_rebuilds_and_continues_then_rejects_asset_drift() {
             difficulty: Default::default(),
             mission_globals: 0,
             faction_pinned: false,
+            campaign_speed: crate::config::DEFAULT_CAMPAIGN_SPEED,
             faction: 0,
             speed: 6,
             direct: true,
@@ -286,4 +287,22 @@ fn mounted_saved_game_rebuilds_and_continues_then_rejects_asset_drift() {
         game.leave_battle();
         assert!(game.cfg.setup.assists.disabled());
     }
+}
+
+#[test]
+fn loading_a_save_restores_only_its_own_speed() {
+    let root = Directory::new();
+    let host =
+        crate::config::parse_from(Vec::new(), Some(root.0.clone().into_os_string())).unwrap();
+    let (mut header, _) = fixture();
+    header.campaign = true;
+    header.speed = 8;
+    let campaign = header.config(&host);
+    assert_eq!(campaign.local_speed(), 8);
+    assert_eq!(campaign.speed, host.speed);
+    header.campaign = false;
+    header.speed = 3;
+    let skirmish = header.config(&campaign);
+    assert_eq!(skirmish.local_speed(), 3);
+    assert_eq!(skirmish.campaign_speed, 8);
 }

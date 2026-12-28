@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use super::catalog::{
-    P_AIR, P_BUILDING, P_INFANTRY, P_SHIP, P_WAR, PrimaryState, is_aircraft_factory,
-    is_pad_aircraft,
+    P_AIR, P_BUILDING, P_INFANTRY, P_SHIP, P_WAR, PrimaryState, compatible_owners,
+    is_aircraft_factory, is_pad_aircraft,
 };
 use super::{
     Battle, FACTORY_BUILDING, FACTORY_INFANTRY, FACTORY_UNIT, KIND_BUILDING, KIND_INFANTRY,
@@ -86,7 +86,7 @@ pub(super) fn shipyard_anchor(
         rules,
         SIDE_PLAYER,
         primary.get(P_SHIP),
-        is_shipyard,
+        |t| is_shipyard(t) && compatible_owners(rules, t, product),
         |u, tid, _| {
             let (w, h) = live_foundation(b, u.id, Some(tid));
             b.shipyard_exit_for(
@@ -134,7 +134,7 @@ pub(super) fn find_factory_anchor(
             rules,
             SIDE_PLAYER,
             primary.get(P_INFANTRY),
-            |t| eq_id(&t.factory, FACTORY_INFANTRY),
+            |t| eq_id(&t.factory, FACTORY_INFANTRY) && compatible_owners(rules, t, product),
             |u, _, _| Some((u.x, u.y)),
         ),
         KIND_VEHICLE if is_pad_aircraft(rules, product) => find_preferred_anchor(
@@ -143,7 +143,7 @@ pub(super) fn find_factory_anchor(
             rules,
             SIDE_PLAYER,
             primary.get(P_AIR),
-            is_aircraft_factory,
+            |t| is_aircraft_factory(t) && compatible_owners(rules, t, product),
             |u, _, _| Some((u.x, u.y)),
         ),
         KIND_VEHICLE if needs_shipyard(product) => {
@@ -155,7 +155,7 @@ pub(super) fn find_factory_anchor(
             rules,
             SIDE_PLAYER,
             primary.get(P_WAR),
-            is_war_factory,
+            |t| is_war_factory(t) && compatible_owners(rules, t, product),
             |u, _, _| Some((u.x, u.y)),
         ),
         KIND_BUILDING => find_preferred_anchor(
@@ -164,7 +164,7 @@ pub(super) fn find_factory_anchor(
             rules,
             SIDE_PLAYER,
             primary.get(P_BUILDING),
-            |t| eq_id(&t.factory, FACTORY_BUILDING),
+            |t| eq_id(&t.factory, FACTORY_BUILDING) && compatible_owners(rules, t, product),
             |u, _, _| Some((u.x, u.y)),
         ),
         _ => None,

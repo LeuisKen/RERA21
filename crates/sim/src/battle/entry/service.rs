@@ -151,7 +151,7 @@ impl Battle {
                 || self.agents[ui].naval.naval == self.agents[ti].naval.naval)
     }
 
-    fn service_pad(&self, ti: usize) -> (i32, i32) {
+    pub(in crate::battle) fn service_pad(&self, ti: usize) -> (i32, i32) {
         let base = self.units[ti];
         let (w, h) = self.footprint(base.id).map_or((1, 1), |f| (f.w, f.h));
         let offset = self.abilities.rows[ti].dock.offset;
@@ -224,7 +224,11 @@ impl Battle {
         });
     }
 
-    fn service_perimeter(&self, unit: u32, pad: Unit) -> impl Iterator<Item = (i32, i32)> + '_ {
+    pub(in crate::battle) fn service_perimeter(
+        &self,
+        unit: u32,
+        pad: Unit,
+    ) -> impl Iterator<Item = (i32, i32)> + '_ {
         let (w, h) = self.footprint(pad.id).map_or((1, 1), |f| (f.w, f.h));
         exit_ring(w, h)
             .map(move |(dx, dy)| (pad.x + dx, pad.y + dy))

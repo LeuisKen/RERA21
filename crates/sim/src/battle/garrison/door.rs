@@ -2,9 +2,10 @@
 //!
 //! Ring order matches south-first RadialTileFinder (bottom → right → top → left).
 
-use super::super::{Battle, MOBILITY_LAND};
+use super::super::{Battle, KIND_BASE, MOBILITY_LAND};
 
-/// Preferred common door: first terrain-passable Chebyshev-1 ring cell (occupancy ignored).
+/// Fixed footprints cannot serve as exits. A mobile blocker, in contrast,
+/// keeps the same door reserved while the evacuation waits for it to clear.
 pub(super) fn preferred_door(
     battle: &Battle,
     bx: i32,
@@ -14,11 +15,20 @@ pub(super) fn preferred_door(
     mode: u8,
 ) -> Option<(i32, i32)> {
     each_ring_cell(bx, by, w, h, |x, y| {
-        if battle.terrain_passable(x, y, mode) {
-            Some((x, y))
-        } else {
-            None
+        let cell = battle.cell_index(x, y)?;
+        if !battle.terrain_passable_at(cell, mode) {
+            return None;
         }
+        let mark = battle.layer_mark(cell, mode);
+        if mark != 0
+            && battle
+                .units
+                .get(mark as usize - 1)
+                .is_some_and(|u| u.kind == KIND_BASE && u.hp > 0)
+        {
+            return None;
+        }
+        Some((x, y))
     })
 }
 

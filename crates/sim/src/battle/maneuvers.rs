@@ -18,6 +18,24 @@ pub(super) enum C4Leg {
     Move,
 }
 
+/// Keep the intended victim separate from a temporary obstacle. A forced
+/// designation belongs to that victim and must not transfer to the obstacle.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum BreachResume {
+    Move {
+        advance: bool,
+    },
+    Attack {
+        objective: u32,
+        designation: super::ExplicitFire,
+    },
+    Ground {
+        x: i32,
+        y: i32,
+        scenery: bool,
+    },
+}
+
 /// Persistent route / stance layered on top of [`Order`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Maneuver {
@@ -40,13 +58,12 @@ pub(super) enum Maneuver {
     Hold,
     /// Temporary repositioning under Guard. No player line or change of mission.
     GuardMove,
-    /// Destroying a structure that closes the way to this cell. The move, or
-    /// the attack-move, goes on afterwards.
+    /// Destroying a structure blocking a move or an approach to firing range.
     Breach {
         target: u32,
         x: i32,
         y: i32,
-        advance: bool,
+        resume: BreachResume,
     },
     /// Contact weapon walking to a building. A fresh attack may fire from
     /// rest without first receiving a destination.
@@ -761,8 +778,8 @@ impl Battle {
                     target,
                     x,
                     y,
-                    advance,
-                } => self.update_breach(ui, target, (x, y), advance),
+                    resume,
+                } => self.update_breach(ui, target, (x, y), resume),
                 Maneuver::Hold => self.update_hold(ui),
             }
         }

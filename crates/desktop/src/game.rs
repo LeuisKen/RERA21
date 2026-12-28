@@ -314,7 +314,7 @@ impl Game {
             Some(Menu::new(&lib, &cfg))
         };
         let mut clock = LocalPace::default();
-        clock.set_local_speed(cfg.speed);
+        clock.set_local_speed(cfg.local_speed());
         let mut game = Self {
             display: crate::display::DisplayState::load(),
             viewport: viewport::Viewport::default(),
@@ -963,7 +963,7 @@ impl Game {
     pub fn report(&self) -> String {
         let tick = self.tick();
         let speed = if self.in_shell() || self.is_loading() {
-            self.cfg.speed
+            self.cfg.local_speed()
         } else {
             self.clock.speed()
         };
@@ -1433,7 +1433,7 @@ impl Game {
             .unwrap_or_default();
         let cam = clamp_cam(lim, field_centered_camera(focus));
         decor.set_depth_origin(cam);
-        self.clock.set_local_speed(self.cfg.speed);
+        self.clock.set_local_speed(self.cfg.local_speed());
         self.clock.reset();
         self.match_time = MatchTime::default();
         self.pending_order_tick = None;
@@ -1561,7 +1561,7 @@ impl Game {
         self.bar = None;
         self.cam = (0_i32, 0_i32);
         self.cam_lim = ((0_i32, 0_i32), (0_i32, 0_i32));
-        self.clock.set_local_speed(self.cfg.speed);
+        self.clock.set_local_speed(self.cfg.local_speed());
         self.clock.reset();
         self.match_time = MatchTime::default();
         self.pending_order_tick = None;
@@ -1716,7 +1716,7 @@ impl Game {
         let cur = self.clock.speed() as i32;
         let next = (cur + delta).clamp(0, MAX_SPEED as i32) as u32;
         self.clock.set_local_speed(next);
-        self.cfg.speed = next;
+        self.cfg.set_local_speed(next);
     }
 
     fn camera_locked(&self) -> bool {
@@ -1961,7 +1961,7 @@ impl Game {
         }
         if speed != self.clock.speed() {
             self.clock.set_local_speed(speed);
-            self.cfg.speed = speed;
+            self.cfg.set_local_speed(speed);
         }
         if let Some(req) = req {
             self.dispatch(req);

@@ -216,7 +216,7 @@ impl Battle {
             && self.route_floor((x, y), i, mover) == Some((lane.floor, lane.speed))
     }
 
-    fn near_corridor_object(&self, at: Point, mover: &MoverFacts) -> bool {
+    pub(super) fn near_corridor_object(&self, at: Point, mover: &MoverFacts) -> bool {
         let (x, y) = at;
         for &(dx, dy) in &NEIGH8 {
             let (u, v) = (x + dx, y + dy);

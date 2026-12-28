@@ -741,3 +741,173 @@ fn gunner_and_rider_configure_then_fire() {
     let after = b.units[b.index_of(9).unwrap()].hp;
     assert_eq!(before - after, inflicted);
 }
+
+fn electric_pair() -> Battle {
+    use crate::battle::WarheadEffects;
+    let mut b = Battle::new(
+        10,
+        10,
+        vec![
+            Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                hp: 100,
+                kind: KIND_INFANTRY,
+                x: 4,
+                y: 4,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                hp: 200,
+                kind: KIND_BASE,
+                x: 3,
+                y: 3,
+            },
+            Unit {
+                id: 3,
+                side: SIDE_ENEMY,
+                hp: 200,
+                kind: KIND_TANK,
+                x: 9,
+                y: 9,
+            },
+        ],
+        open_map(10, 10),
+    );
+    b.set_campaign(true);
+    b.configure_mission_houses(Some(4), []);
+    b.assign_mission_house(1, 4);
+    b.assign_mission_house(2, 4);
+    b.assign_mission_house(3, 5);
+    assert!(b.reserve_structure(2, 1, 1));
+    let mut loadout = gun(7, 1, 11);
+    loadout.secondary = Some(WeaponSpec {
+        targets: TARGETS_ALL,
+        range_256: 470,
+        damage: 12,
+        rof: 25,
+        verses: [1000; 11],
+    });
+    assert!(b.configure(1, loadout));
+    assert!(b.configure(2, loadout));
+    assert!(b.configure_warhead(
+        1,
+        1,
+        WarheadEffects {
+            electric_assault: true,
+            ..Default::default()
+        }
+    ));
+    assert!(b.configure_abilities(
+        2,
+        UnitAbilityBind {
+            overpower: true,
+            ..Default::default()
+        }
+    ));
+    b.scenario_ground_guard(1, 26);
+    b.set_control_power(true);
+    // Placement precedes the first mission visit. A sentry must stay idle
+    // until that visit, even with a compatible neighbour already present.
+    b.visit_ground_guard(0);
+    assert_eq!(b.agents[0].order, Order::Idle);
+    b.tick = b.agents[0].scan.visit;
+    b
+}
+
+#[test]
+fn electric_guard_supplies_the_tower_and_restores_primary_on_departure() {
+    let mut b = electric_pair();
+    assert_eq!(b.select_engage_weapon(1, 2).unwrap().0, 0);
+    assert_eq!(b.select_engage_weapon(0, 2).unwrap().0, 0);
+    b.visit_ground_guard(0);
+    assert!(matches!(b.agents[0].order, Order::Guard { target: 2 }));
+    assert_eq!(b.select_engage_weapon(0, 1).unwrap().0, 1);
+    for _ in 0..2 {
+        let hit = b.warhead_hit(0, 1, 12, 1, None);
+        assert!(hit.applied_special && !hit.detonate_normally);
+    }
+    assert_eq!(b.units[1].hp, 200);
+    assert_eq!(b.abilities.rows[1].overpower.charger_count(), 1);
+    assert!(b.is_overpowered(2));
+    assert_eq!(b.select_engage_weapon(1, 2).unwrap().0, 1);
+    b.agents[0].order = Order::Move { x: 6, y: 6 };
+    b.tick_overpower();
+    assert!(!b.is_overpowered(2));
+    assert_eq!(b.select_engage_weapon(1, 2).unwrap().0, 0);
+    assert_eq!(b.adjacent_receiver(0), None);
+}
+
+#[test]
+fn electric_guard_requires_an_enabled_adjacent_receiver_of_its_house() {
+    let mut b = electric_pair();
+    assert_eq!(b.adjacent_receiver(0), Some(2));
+    b.assign_mission_house(2, 7);
+    assert_eq!(b.adjacent_receiver(0), None);
+    b.assign_mission_house(2, 4);
+    b.units[0].x = 5;
+    assert_eq!(b.adjacent_receiver(0), None);
+    b.units[0].x = 4;
+    assert!(b.configure_abilities(2, UnitAbilityBind::default()));
+    assert_eq!(b.adjacent_receiver(0), None);
+    assert!(!b.overpower_charge(2, 1));
+    assert!(!b.abilities.rows[1].overpower.enabled);
+}
+
+#[test]
+fn electric_links_do_not_survive_stop_transfer_death_or_loss_of_reach() {
+    for interruption in 0..4 {
+        let mut b = electric_pair();
+        b.visit_ground_guard(0);
+        assert!(b.overpower_charge(2, 1));
+        b.tick_overpower();
+        assert!(b.is_overpowered(2));
+        match interruption {
+            0 => b.script_stop(SIDE_PLAYER, &[1]),
+            1 => b.assign_mission_house(2, 7),
+            2 => b.units[0].hp = 0,
+            _ => {
+                // Rebinding the weapon can shorten its reach without changing
+                // the current contact id.
+                let mut spec = b.agents[0].spec.unwrap();
+                spec.secondary.as_mut().unwrap().range_256 = 1;
+                assert!(b.configure(1, spec));
+            }
+        }
+        b.tick_overpower();
+        assert!(!b.is_overpowered(2));
+        assert!(b.abilities.electric_links.is_empty());
+    }
+}
+
+#[test]
+fn restoring_grid_supply_reactivates_a_live_contact_without_another_bolt() {
+    use crate::battle::Special;
+    let mut b = electric_pair();
+    assert!(b.configure_special(
+        2,
+        Special {
+            powered: true,
+            ..Default::default()
+        }
+    ));
+    b.visit_ground_guard(0);
+    let off = b.sync_stamp();
+    assert!(b.overpower_charge(2, 1));
+    let on = b.sync_stamp();
+    assert_ne!(off, on);
+    assert!(!b.overpower_charge(2, 1));
+    assert_eq!(on, b.sync_stamp());
+    assert!(b.is_overpowered(2));
+    b.set_control_power(false);
+    b.tick_overpower();
+    assert!(!b.is_overpowered(2));
+    assert!(!b.weapon_powered(1));
+    assert_eq!(b.abilities.rows[1].overpower.charger_count(), 1);
+    b.set_control_power(true);
+    b.tick_overpower();
+    assert!(b.weapon_powered(1));
+    assert!(b.is_overpowered(2));
+    assert_eq!(b.abilities.rows[1].overpower.charger_count(), 1);
+}

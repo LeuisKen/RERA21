@@ -812,6 +812,9 @@ impl Battle {
                 self.visit_area_watch(i, post, rate, explored);
                 return;
             }
+            if let Some(target) = self.adjacent_receiver(i) {
+                self.agents[i].order = Order::Guard { target };
+            }
             // A foot sentry makes its idle decision before the Guard timer
             // is rearmed. Parked jumpjets have a separate mission dispatcher.
             if self.foot_sentry(i) {
@@ -951,6 +954,10 @@ impl Battle {
         let (a, t) = (self.units[ui], self.units[ti]);
         if self.mends(ui) {
             return self.mends_from_here(ui, ti);
+        }
+        if self.charging_contact(ui, ti) {
+            return self.can_engage_target(ui, ti)
+                && self.in_attack_range(ui, ti, chebyshev(a.x, a.y, t.x, t.y));
         }
         t.hp > 0
             && (self.answers_fire(ui, ti)

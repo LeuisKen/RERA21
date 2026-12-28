@@ -1216,6 +1216,7 @@ impl Battle {
         self.agents[i].garrison_target = None;
         self.assign_explicit_attack(i, target);
         self.agents[i].explicit_fire = Some(super::ExplicitFire::Forced(self.units[ti].side));
+        self.mark_way(i, (self.units[ti].x, self.units[ti].y));
         self.agents[i].sleeping = false;
         self.agents[i].hunting = false;
     }

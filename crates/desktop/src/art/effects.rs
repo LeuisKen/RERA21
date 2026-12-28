@@ -952,7 +952,7 @@ impl Art {
                 .flatten()
                 .or_else(|| self.art_ini.get(seq_section, dry))?,
         );
-        let stem = resolve_image_stem(&self.art_ini, &self.rules, &art_name, tid);
+        let stem = resolve_image_stem(&self.art_ini, &self.rules, &art_name, tid, &self.theater);
         let file = resolve_shp(lib, &stem, false, &self.theater)?;
         let clip = Clip::load(
             lib,

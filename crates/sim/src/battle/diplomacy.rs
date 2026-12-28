@@ -776,7 +776,7 @@ impl Battle {
         let Some(ti) = self.index_of(target) else {
             return 0;
         };
-        self.issue_team_attack(side, ids, target, ti);
+        self.issue_team_attack(side, ids, super::ScriptTarget::Contact(target), ti);
         self.order_ids.len()
     }
 

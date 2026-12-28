@@ -56,7 +56,7 @@ impl Game {
         }
         if speed != self.clock.speed() {
             self.clock.set_local_speed(speed);
-            self.cfg.speed = speed;
+            self.cfg.set_local_speed(speed);
         }
         self.panel_action(command);
     }

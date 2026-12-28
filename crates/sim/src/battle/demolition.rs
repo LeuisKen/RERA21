@@ -158,7 +158,7 @@ impl Battle {
     }
 
     /// The first footprint landing plants the charge. The mission may
-    /// subsequently resume toward the center and land on an armed cell.
+    /// subsequently resume toward the entrance and land on an armed cell.
     pub(super) fn c4_goal(&mut self, ui: usize, ti: usize) -> Option<(i32, i32)> {
         if !self.c4_pair(ui, ti) {
             return None;
@@ -178,6 +178,27 @@ impl Battle {
                 return self.start_c4_retreat(ui, ti, false);
             }
             self.schedule_sabotage_visit(ui);
+            // The planting stride has ended. Reaching an exposed berth
+            // from another part of the foundation now requires a normal
+            // path around the occupied building, not another ingress stride.
+            if self.interior_dock(ti).is_some() {
+                self.ensure_occupancy();
+                let u = self.units[ui];
+                let pad = self.units[ti];
+                let approach = self
+                    .service_perimeter(u.id, pad)
+                    .filter(|&(x, y)| super::chebyshev(x, y, goal.0, goal.1) == 1)
+                    .min_by_key(|&(x, y)| (x - u.x).abs() + (y - u.y).abs());
+                if let Some((x, y)) = approach {
+                    self.agents[ui].order = Order::Move { x, y };
+                    self.agents[ui].maneuver = Maneuver::C4Retreat {
+                        target: pad.id,
+                        origin: goal,
+                        leg: C4Leg::Resume,
+                    };
+                    return Some((x, y));
+                }
+            }
         }
         // A different occupant can temporarily seal the entrance. Never
         // path around a blocked interior as though it were a ground goal.
@@ -278,6 +299,16 @@ impl Battle {
         Some((x, y))
     }
 
+    pub(super) fn resumes_sabotage(&self, ui: usize) -> bool {
+        matches!(
+            self.agents[ui].maneuver,
+            Maneuver::C4Retreat {
+                leg: C4Leg::Resume,
+                ..
+            }
+        )
+    }
+
     pub(super) fn finish_c4_retreat(
         &mut self,
         ui: usize,
@@ -297,14 +328,20 @@ impl Battle {
         }
         let u = self.units[ui];
         let arrived = (x, y) == (u.x, u.y);
+        let building = self.index_of(target);
+        if leg == C4Leg::Resume && building.is_some_and(|ti| self.units[ti].hp <= 0) {
+            // A charge that expired before this visit cannot assign a new
+            // approach from a landing that has already finished.
+            if arrived {
+                self.clear_maneuver(ui);
+                self.agents[ui].order = Order::Idle;
+            }
+            return;
+        }
         // Record a new navigation target on landing. The normal walk gate
         // prevents reserving the next spot until the following update.
         let landing = self.agents[ui].motion.walk_arrival == self.tick;
         if landing && !(arrived && leg == C4Leg::Sabotage) {
-            return;
-        }
-        let building = self.index_of(target);
-        if leg == C4Leg::Resume && building.is_some_and(|ti| self.units[ti].hp <= 0) {
             return;
         }
         self.ensure_occupancy();

@@ -390,6 +390,26 @@ impl Battle {
         );
     }
 
+    /// A docked aircraft follows its airport on a permanent change of owner.
+    /// A reserved slot in a return route is not a physical attachment.
+    pub(super) fn parked_aircraft(&self, depot: usize) -> impl Iterator<Item = u32> + '_ {
+        self.airfield
+            .airports
+            .get(&self.units[depot].id)
+            .into_iter()
+            .flat_map(|pad| &pad.slots)
+            .filter_map(move |berth| {
+                let i = self.air_occ.get(&berth.cell)?.checked_sub(1)? as usize;
+                let unit = self.units.get(i)?;
+                let craft = self.airfield.aircraft.get(&unit.id)?;
+                (unit.hp > 0
+                    && self.same_owner(i, depot)
+                    && craft.state.leg == Leg::Parked
+                    && craft.state.home == Some(*berth))
+                .then_some(unit.id)
+            })
+    }
+
     /// A Guard visit starts service. The aircraft owns its subsequent reload timer.
     pub(super) fn inspect_airport(&mut self, ui: usize) {
         let depot = self.units[ui];

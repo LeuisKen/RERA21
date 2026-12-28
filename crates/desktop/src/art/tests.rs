@@ -2268,7 +2268,10 @@ fn voxel_kit_and_metadata_share_the_rules_image() {
         ("FOOT", "SPRITE"),
     ] {
         let section = resolve_art_section(&art, &resolve_rules_image(&rules, id), id);
-        assert_eq!(resolve_image_stem(&art, &rules, &section, id), expected);
+        assert_eq!(
+            resolve_image_stem(&art, &rules, &section, id, &theater_info("temperate")),
+            expected
+        );
     }
 }
 
@@ -2398,4 +2401,19 @@ fn parse_building_foundation_and_height_bounds() {
     assert_eq!(parse_building_height(Some("invalid")), 2);
     assert_eq!(parse_building_height(Some("-3")), 0);
     assert_eq!(parse_building_height(Some("999")), HEIGHT_MAX);
+}
+
+#[test]
+fn cold_weather_sheet_uses_type_flag_and_resolved_sprite_name() {
+    let rules = Ini::parse(b"[SCOUT]\nImage=MAN\nAlternateArcticArt=yes\n[GUARD]\nImage=MAN\n[DRIVER]\nAlternateArcticArt=no\n").unwrap();
+    let art = Ini::parse(b"[MAN]\nImage=SUIT.SHP\n[DRIVER]\nImage=BOOT\n").unwrap();
+    let sheet = |id: &str, terrain: &str| {
+        let art_id = resolve_art_section(&art, &resolve_rules_image(&rules, id), id);
+        resolve_image_stem(&art, &rules, &art_id, id, &theater_info(terrain))
+    };
+    assert_eq!(sheet("SCOUT", "SNOW"), "SUITA");
+    assert_eq!(sheet("SCOUT", "temperate"), "SUIT");
+    assert_eq!(sheet("SCOUT", "urban"), "SUIT");
+    assert_eq!(sheet("GUARD", "snow"), "SUIT");
+    assert_eq!(sheet("DRIVER", "snow"), "BOOT");
 }

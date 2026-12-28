@@ -164,7 +164,7 @@ impl PadBook {
         });
     }
 
-    /// Reserved + occupied dock count across every pad (FIFO air capacity source).
+    /// Occupied docks for rule sets without an aircraft roster.
     pub(super) fn used_total(&self) -> u32 {
         self.slots.len() as u32
     }
@@ -195,6 +195,24 @@ impl PadBook {
     /// First free dock index on `pad` given `capacity`, or `None`.
     pub(super) fn first_free(&self, pad: u32, capacity: u8) -> Option<u8> {
         (0..capacity).find(|&dock| !self.is_taken(pad, dock))
+    }
+
+    /// Only compatible producers can start a waiting order or release its aircraft.
+    pub(super) fn production_dock(
+        &self,
+        rules: &Rules,
+        pad: u32,
+        factory: &Techno,
+        ability: &crate::rules::AbilityProfile,
+        product: &Techno,
+    ) -> Option<u8> {
+        if !ability.helipad
+            || !is_aircraft_factory(factory)
+            || !compatible_owners(rules, factory, product)
+        {
+            return None;
+        }
+        self.first_free(pad, ability.number_of_docks.max(1))
     }
 
     /// Release docks whose craft left the pad cell (takeoff) or died.
@@ -463,13 +481,15 @@ pub(super) fn prod_queue_for(rules: &Rules, techno: &Techno) -> u8 {
 /// Factory / ordinary prereq gates still apply separately at enable time.
 pub(super) fn catalog_admits(
     rules: &Rules,
-    faction: u8,
+    (faction, owned): (u8, &[String]),
     techno: &Techno,
     max_tech: i32,
     country: Option<&str>,
     stolen: u8,
 ) -> bool {
-    if !rules.faction_owns(faction, techno) {
+    // Keep the native catalog even before its factory is placed. Captured
+    // production lines can supply additional products while they are held.
+    if !rules.faction_owns(faction, techno) && !has_factory_for(owned, rules, techno) {
         return false;
     }
     if !rules.available_to_country(techno, country) {
@@ -512,7 +532,7 @@ pub(super) fn limit_needs_roster_tally(limit: i32) -> bool {
 
 /// Build sorted catalog cards + parallel queue indices from every indexed techno.
 pub(super) fn rebuild_cards(
-    faction: u8,
+    production: (u8, &[String]),
     rules: &Rules,
     max_tech: i32,
     country: Option<&str>,
@@ -522,7 +542,7 @@ pub(super) fn rebuild_cards(
 ) -> (Vec<Card>, Vec<u8>) {
     let mut paired: Vec<(Card, u8)> = Vec::new();
     for techno in rules.iter() {
-        if !catalog_admits(rules, faction, techno, max_tech, country, stolen) {
+        if !catalog_admits(rules, production, techno, max_tech, country, stolen) {
             continue;
         }
         let (w, h) = techno_foundation(techno);
@@ -551,40 +571,28 @@ pub(super) fn rebuild_cards(
     (catalog, queues)
 }
 
-pub(super) fn has_factory_for(owned: &[String], rules: &Rules, techno: &Techno) -> bool {
-    match techno.kind {
-        KIND_BUILDING => owned.iter().any(|id| {
-            rules
-                .get(id)
-                .map(|t| eq_id(&t.factory, FACTORY_BUILDING))
-                .unwrap_or(false)
-        }),
-        KIND_INFANTRY => owned.iter().any(|id| {
-            rules
-                .get(id)
-                .map(|t| eq_id(&t.factory, FACTORY_INFANTRY))
-                .unwrap_or(false)
-        }),
-        KIND_VEHICLE if is_pad_aircraft(rules, techno) => owned
-            .iter()
-            .any(|id| rules.get(id).map(is_aircraft_factory).unwrap_or(false)),
-        KIND_VEHICLE => {
-            let want_yard = needs_shipyard(techno);
-            owned.iter().any(|id| {
-                rules
-                    .get(id)
-                    .map(|t| {
-                        if want_yard {
-                            is_shipyard(t)
-                        } else {
-                            is_war_factory(t)
-                        }
-                    })
-                    .unwrap_or(false)
-            })
-        }
-        _ => false,
+/// Owner lists identify the production lines that can make a type. Country
+/// exclusivity belongs to RequiredHouses and ForbiddenHouses separately.
+pub(super) fn compatible_owners(rules: &Rules, factory: &Techno, product: &Techno) -> bool {
+    let anonymous = rules.countries().next().is_none();
+    if factory.owner.is_empty() || product.owner.is_empty() {
+        return anonymous;
     }
+    product.owner.iter().any(|name| {
+        factory.owner.iter().any(|other| eq_id(name, other))
+            && (anonymous || rules.country(name).is_some())
+    })
+}
+
+pub(super) fn has_factory_for(owned: &[String], rules: &Rules, techno: &Techno) -> bool {
+    let Some(slot) = product_primary_slot(rules, techno) else {
+        return false;
+    };
+    owned.iter().any(|id| {
+        rules.get(id).is_some_and(|factory| {
+            producer_slot(factory) == Some(slot) && compatible_owners(rules, factory, techno)
+        })
+    })
 }
 
 pub(super) fn meets_prerequisites_with_proc(
@@ -635,37 +643,6 @@ fn prereq_satisfied(owned: &[String], rules: &Rules, req: &str, proc_alt: bool) 
 
 fn owned_intersects(owned: &[String], names: &[&str]) -> bool {
     names.iter().any(|n| owned.iter().any(|id| eq_id(id, n)))
-}
-
-/// Free aircraft pad slots: sum(Helipad docks) − PadBook reserved/occupied docks.
-/// Takeoff releases a book row so the FIFO can accept another craft; living flyers
-/// that have left the pad no longer consume capacity.
-pub(super) fn air_slot_capacity(
-    b: &Battle,
-    rules: &Rules,
-    meta: &std::collections::HashMap<u32, UnitMeta>,
-    pads: &PadBook,
-) -> usize {
-    let mut docks: u32 = 0;
-    for unit in b.units() {
-        if unit.side != SIDE_PLAYER || unit.hp <= 0 || unit.kind != KIND_BUILDING {
-            continue;
-        }
-        // Order slots are available on placement. Actual docking and
-        // delivery still require a finished pad in find_air_pad.
-        let Some(tid) = meta.get(&unit.id).and_then(|m| m.type_id.as_deref()) else {
-            continue;
-        };
-        let Some(techno) = rules.get(tid) else {
-            continue;
-        };
-        if let Some(ab) = rules.abilities(techno.index)
-            && ab.helipad
-        {
-            docks = docks.saturating_add(u32::from(ab.number_of_docks.max(1)));
-        }
-    }
-    docks.saturating_sub(pads.used_total()) as usize
 }
 
 /// Default rally cell just outside the producer footprint (east of door / south edge).
@@ -727,6 +704,7 @@ pub(super) fn find_air_pad(
     meta: &std::collections::HashMap<u32, UnitMeta>,
     primary: &PrimaryState,
     pads: &PadBook,
+    product: &Techno,
 ) -> Option<(u32, u8, i32, i32)> {
     let prefer = primary.get(P_AIR);
     let n = b.units().len();
@@ -752,17 +730,10 @@ pub(super) fn find_air_pad(
             let Some(techno) = rules.get(tid) else {
                 continue;
             };
-            if !is_aircraft_factory(techno) {
-                continue;
-            }
             let Some(ab) = rules.abilities(techno.index) else {
                 continue;
             };
-            if !ab.helipad {
-                continue;
-            }
-            let cap = ab.number_of_docks.max(1);
-            let Some(dock) = pads.first_free(u.id, cap) else {
+            let Some(dock) = pads.production_dock(rules, u.id, techno, ab, product) else {
                 continue;
             };
             let (w, h) = match b.structure_size(u.id) {

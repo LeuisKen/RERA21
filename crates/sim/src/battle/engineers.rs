@@ -272,7 +272,7 @@ impl Battle {
         }
     }
 
-    /// Follow the bearing toward the building's center to the first edge cell.
+    /// Follow the bearing toward the building entrance to the first edge cell.
     /// The final stride enters the footprint separately. A blocked direct route
     /// still uses the reachable perimeter search, and bridge huts keep their deck.
     pub(super) fn ingress_approach_cell(&mut self, ui: usize, ti: usize) -> Option<(i32, i32)> {
@@ -292,9 +292,23 @@ impl Battle {
         self.capture_approach_cell(ui, ti)
     }
 
+    /// Keep perimeter approach and interior strides aimed at the same cell.
+    /// A repair facility's docking point is relative to its foundation centre.
+    /// An exterior pad cannot be used as an interior landing.
     pub(super) fn entry_goal(&self, ti: usize) -> (i32, i32) {
-        let (x, y, w, h) = self.capture_footprint(ti);
-        (x + w / 2, y + h / 2)
+        self.interior_dock(ti).unwrap_or_else(|| {
+            let (x, y, w, h) = self.capture_footprint(ti);
+            (x + w / 2, y + h / 2)
+        })
+    }
+
+    pub(super) fn interior_dock(&self, ti: usize) -> Option<(i32, i32)> {
+        let dock = &self.abilities.rows.get(ti)?.dock;
+        if !dock.enabled || dock.offset.is_none() {
+            return None;
+        }
+        let (x, y) = self.service_pad(ti);
+        self.cell_on_shelter(ti, x, y).then_some((x, y))
     }
 
     fn commit_engineer_approach(&mut self, id: u32, target: u32, ui: usize, ti: usize) -> bool {
@@ -897,6 +911,7 @@ impl Battle {
         let house = self.mission_house(eng_id);
         // Flip ownership; keep hp / id / footprint.
         self.detach_scenario_control(&[building_id]);
+        let parked: alloc::vec::Vec<_> = self.parked_aircraft(building_ui).collect();
         self.clear_entries_for_building(building_id);
         if let Some(i) = self
             .entries
@@ -931,6 +946,16 @@ impl Battle {
         self.record_campaign_event(super::CampaignEvent::Consumed { id: eng_id });
         if prior_side != new_side || prior_house != self.controlling_house(building_ui) {
             self.record_campaign_event(super::CampaignEvent::OwnerChanged { id: building_id });
+            if !parked.is_empty() {
+                self.detach_scenario_control(&parked);
+                for id in parked {
+                    if let Some(i) = self.index_of(id) {
+                        self.clear_scenario_orders(i);
+                        self.transfer_owner(i, new_side, house.map(|slot| (slot, new_side)));
+                        self.record_campaign_event(super::CampaignEvent::OwnerChanged { id });
+                    }
+                }
+            }
         }
 
         // Other engineers targeting this building lose the order (now friendly).

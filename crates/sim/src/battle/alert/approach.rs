@@ -88,6 +88,7 @@ impl Battle {
         let sentry = matches!(self.agents[ai].order, Order::Guard { .. }) && self.is_area_watch(ai);
         let walking = self.is_walking_infantry(ai)
             && (sentry
+                || (t.kind == KIND_BASE && self.pursuing_order(ai))
                 || self.tracked_weapon(ai, ti).is_some_and(|(slot, _)| {
                     self.agents[ai].ballistics[usize::from(slot)].cell_rangefinding
                 }));

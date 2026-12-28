@@ -42,21 +42,30 @@ impl Battle {
         if !self.campaign || self.winner.is_some() || !transfer_side_ok(side) || ids.is_empty() {
             return Vec::new();
         }
-        self.order_ids.clear();
+        let mut batch = core::mem::take(&mut self.order_ids);
+        batch.clear();
+        let mut includes_parked = false;
         for &id in ids {
             let Some(i) = self.index_of(id) else {
                 continue;
             };
             if self.units[i].hp > 0 {
-                self.order_ids.push(id);
+                batch.push(id);
+                if self.units[i].kind == KIND_BASE {
+                    let prior = batch.len();
+                    batch.extend(self.parked_aircraft(i));
+                    includes_parked |= batch.len() != prior;
+                }
             }
         }
-        self.order_ids.sort_unstable();
-        self.order_ids.dedup();
-        let batch = core::mem::take(&mut self.order_ids);
+        batch.sort_unstable();
+        batch.dedup();
 
         // After gate checks: always detach control and update cargo, including cargo-only input.
         self.detach_scenario_control(ids);
+        if includes_parked {
+            self.detach_scenario_control(&batch);
+        }
         let cargo_hit = self.scenario_cargo(ids, Some(side));
         if batch.is_empty() && cargo_hit.is_empty() {
             return Vec::new();

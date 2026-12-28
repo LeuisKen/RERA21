@@ -525,3 +525,60 @@ fn hover_group_keeps_slots_on_the_clicked_level_and_respects_closed_decks() {
     assert_eq!(b.ground_step((2, 6), (10, 6), 1), Some((3, 6)));
     assert!(!b.last_path_on_bridge());
 }
+
+#[test]
+fn land_group_at_a_bridge_edge_never_spills_onto_the_connected_lower_road() {
+    // Both roads are reachable through the ramp. A lower cell one step off
+    // the side of the deck is not a slot in the formation on top.
+    for kind in [KIND_INFANTRY, KIND_TANK] {
+        let members = (1..=5)
+            .map(|id| Unit {
+                y: id as i32 + 3,
+                ..unit(id, 2, kind)
+            })
+            .collect();
+        let mut b = Battle::new(14, 12, members, vec![false; 168]);
+        b.set_campaign(true);
+        let mut g = Grid::default();
+        g.resize(14, 12);
+        for x in 1..=8 {
+            g.get_mut(x, 1).unwrap().z = x.min(4) as u8;
+        }
+        for y in 2..=9 {
+            for x in 5..=7 {
+                assert!(g.set_bridge(x, y, BridgeDeck::High, 4, Some(LandKind::Road)));
+            }
+        }
+        assert!(b.bind_terrain(g));
+        let ids = [1, 2, 3, 4, 5];
+        assert_eq!(b.order_move(&ids, 7, 6, false), 5);
+        assert_eq!(b.dests.len(), ids.len());
+        for (n, &(x, y)) in b.dests.iter().enumerate() {
+            assert!(!b.dests[..n].contains(&(x, y)));
+            assert!(
+                b.terrain_grid()
+                    .unwrap()
+                    .get(x, y)
+                    .unwrap()
+                    .is_high_bridge()
+            );
+        }
+    }
+}
+
+#[test]
+fn disconnected_road_rejects_a_click_but_leaves_the_underpass_open() {
+    let mut b = Battle::new(5, 1, vec![unit(1, 0, KIND_TANK)], vec![false; 5]);
+    b.set_campaign(true);
+    let mut g = Grid::default();
+    g.resize(5, 1);
+    assert!(g.set_bridge(2, 0, BridgeDeck::High, 4, Some(LandKind::Road)));
+    assert!(b.bind_terrain(g));
+    assert_eq!(b.order_move(&[1], 4, 0, false), 1);
+    assert_eq!(b.order_move(&[1], 2, 0, false), 0);
+    for _ in 0..64 {
+        b.tick();
+        assert!(!b.unit_on_bridge(1));
+    }
+    assert_eq!((b.units[0].x, b.units[0].y), (4, 0));
+}

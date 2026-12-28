@@ -9,10 +9,7 @@ pub use infantry::InfantryDeploy;
 
 use alloc::boxed::Box;
 
-use super::{
-    Ballistics, Battle, KIND_INFANTRY, Order, SIDE_PLAYER, UnitSpec, WeaponSpec,
-    maneuvers::Maneuver,
-};
+use super::{Ballistics, Battle, KIND_INFANTRY, Order, UnitSpec, WeaponSpec, maneuvers::Maneuver};
 
 /// A stance swap keeps its type. Conversion uses the outgoing type and
 /// position, including when a yard packs up into a mobile unit.
@@ -203,7 +200,10 @@ impl Battle {
     /// cooldown, swaps primary with the stashed profile. Area-fire rad deploy:
     /// same cancel path, then starts / stops radiation site pulses. Atomic on failure.
     pub fn toggle_stance(&mut self, id: u32) -> bool {
-        self.toggle_stance_for(SIDE_PLAYER, id)
+        let Some(i) = self.index_of(id).filter(|&i| self.player_controls_at(i)) else {
+            return false;
+        };
+        self.toggle_stance_at(self.units[i].side, i)
     }
 
     /// Scenario / team-script toggle for the real owning `side`.
@@ -216,7 +216,7 @@ impl Battle {
         if matches!(self.agents[i].order, Order::Move { .. }) {
             return false;
         }
-        self.toggle_stance_for(side, id)
+        self.toggle_stance_at(side, i)
     }
 
     pub fn configure_area_deploy(&mut self, id: u32, slot: Option<u8>) {
@@ -339,13 +339,11 @@ impl Battle {
     }
 
     /// Shared side-aware toggle: brace weapon swap or area-fire rad deploy.
-    fn toggle_stance_for(&mut self, side: u8, id: u32) -> bool {
+    fn toggle_stance_at(&mut self, side: u8, i: usize) -> bool {
         if self.winner.is_some() {
             return false;
         }
-        let Some(i) = self.index_of(id) else {
-            return false;
-        };
+        let id = self.units[i].id;
         if self.leaving_producer(id) {
             return false;
         }
@@ -613,10 +611,11 @@ impl Battle {
     /// Used to classify DeploySelected toggle candidates from shared pre-exec state.
     pub fn can_toggle_stance(&self, id: u32) -> bool {
         match self.index_of(id) {
-            Some(i) if !self.leaving_producer(id) => {
-                self.area_ready(SIDE_PLAYER, i)
-                    || self.can_toggle_rad_deploy_for(SIDE_PLAYER, i)
-                    || self.toggle_stance_eligible_for(SIDE_PLAYER, i)
+            Some(i) if self.player_controls_at(i) && !self.leaving_producer(id) => {
+                let side = self.units[i].side;
+                self.area_ready(side, i)
+                    || self.can_toggle_rad_deploy_for(side, i)
+                    || self.toggle_stance_eligible_for(side, i)
             }
             _ => false,
         }

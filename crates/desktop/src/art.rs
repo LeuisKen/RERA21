@@ -1022,7 +1022,8 @@ impl Art {
         }
         let rules_name = resolve_rules_image(&self.rules, raw);
         let art_name = resolve_art_section(&self.art_ini, &rules_name, raw);
-        let image_stem = resolve_image_stem(&self.art_ini, &self.rules, &art_name, raw);
+        let image_stem =
+            resolve_image_stem(&self.art_ini, &self.rules, &art_name, raw, &self.theater);
         if image_stem.is_empty() || eq_ignore(&image_stem, "none") || eq_ignore(&image_stem, "null")
         {
             return None;
@@ -3046,7 +3047,13 @@ fn resolve_art_section(art: &Ini, rules_name: &str, type_id: &str) -> String {
     chosen
 }
 
-fn resolve_image_stem(art: &Ini, rules: &Ini, art_name: &str, type_id: &str) -> String {
+fn resolve_image_stem(
+    art: &Ini,
+    rules: &Ini,
+    art_name: &str,
+    type_id: &str,
+    theater: &TheaterInfo,
+) -> String {
     if flag_yes(art.get(art_name, "Voxel")) {
         return art_name.to_owned();
     }
@@ -3064,10 +3071,17 @@ fn resolve_image_stem(art: &Ini, rules: &Ini, art_name: &str, type_id: &str) -> 
         .trim_end_matches(".vxl")
         .trim_end_matches(".VXL")
         .trim();
-    if stem.is_empty() {
-        type_id.to_string()
+    let stem = if stem.is_empty() { type_id } else { stem };
+    // The alternate sheet uses the base sequence and the theater unit palette.
+    // Resolve the sprite name only after applying both Image redirects.
+    if theater.new_theater == 'a'
+        && flag_yes(rules.get(type_id, "AlternateArcticArt"))
+        && !eq_ignore(stem, "none")
+        && !eq_ignore(stem, "null")
+    {
+        format!("{stem}A")
     } else {
-        stem.to_string()
+        stem.to_owned()
     }
 }
 
