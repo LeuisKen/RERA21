@@ -571,6 +571,7 @@ fn iq_starts_ordered_base_and_delivers_the_refinery_vehicle_to_its_house() {
         "{log:?}"
     );
     log.retain(|(_, name)| name != "MINER");
+    // IQ takes the first house visit, then 54 installments and a delivery visit.
     let expected = [
         (1244, "DEPOT"),
         (1736, "POWER"),
@@ -866,6 +867,85 @@ fn an_action_refreshing_the_roster_does_not_discard_sampled_capacity() {
     assert_eq!(duration(mission), Some(54));
     crate::battle::houses::sample_capacity(mission, battle, rules, &session.unit_meta);
     assert_eq!(duration(mission), Some(108));
+}
+
+#[test]
+fn campaign_power_plan_starts_on_activation_then_returns_to_house_visits() {
+    for delay in [1u32, 2, 3, 5] {
+        let session = production_session(json!({
+            "Remote":[["Credits","100"],["IQ","1"],["NodeCount","2"],
+                      ["000","POST,15,17"],["001","POST,17,17"]],
+            "Triggers":[["start","Remote,<none>,start,0,1,1,1,0"]],
+            "Events":[["start",format!("1,47,0,{delay}")]],
+            "Actions":[["start","1,3,0,1,0,0,0,0,A"]]
+        }));
+        let (log, credits) = production_log(session, 700);
+        let first = 15 * delay + 54 * 5 + 1;
+        let next_visit = first.div_ceil(8) * 8 + 1;
+        assert_eq!(
+            log,
+            [
+                (first, "POST".to_string()),
+                (next_visit + 54 * 5 + 1, "POST".to_string())
+            ]
+        );
+        assert_eq!(credits, 9000);
+    }
+}
+
+#[test]
+fn campaign_power_changes_only_the_remaining_installments_in_both_directions() {
+    let run = |base: &str, next: &str| {
+        let mut session = production_with(training_requests(1, 0), &[], &[], |request| {
+            request["rules"]["BARRACKS"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(["Power", "-1000"]));
+            request["rules"]["POWER"][2][1] = json!("500");
+            add_factory(request, "POWER", base, 20, 20);
+            for unit in request["units"].as_array_mut().unwrap() {
+                unit["hp"] = json!(default_hp(KIND_BASE));
+            }
+        });
+        assert!(session.advance_saved(110, &[]));
+        let mission = session.mission.as_mut().unwrap();
+        assert_eq!(mission.recruit_jobs.len(), 1);
+        if next != base {
+            mission.bind_battle_owner(session.battle.as_mut().unwrap(), 5, next);
+        }
+        let (log, credits) = production_log(session, 350);
+        assert_eq!(credits, 9800);
+        assert_eq!(log.len(), 1);
+        log[0].0 + 110
+    };
+    let powered = run("Remote", "Remote");
+    let recovered = run("Local", "Remote");
+    let dropped = run("Remote", "Local");
+    let unpowered = run("Local", "Local");
+    assert_eq!((powered, unpowered), (190, 298));
+    assert!(powered < recovered && recovered < dropped && dropped < unpowered);
+}
+
+#[test]
+fn campaign_power_connects_during_construction_without_opening_the_factory() {
+    let mut session = production_with(training_requests(1, 0), &[], &[], |request| {
+        request["rules"]["BARRACKS"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(["Power", "-700"]));
+        request["rules"]["POWER"][2][1] = json!("900");
+        add_factory(request, "POWER", "Remote", 20, 20);
+        add_factory(request, "BARRACKS", "Remote", 20, 25);
+        for unit in request["units"].as_array_mut().unwrap() {
+            unit["hp"] = json!(default_hp(KIND_BASE));
+        }
+    });
+    let battle = session.battle.as_mut().unwrap();
+    assert!(battle.begin_buildup_for(5, 300));
+    assert!(battle.begin_buildup_for(6, 300));
+    let (log, credits) = production_log(session, 300);
+    assert_eq!(log, [(190, "SOLDIER".to_string())]);
+    assert_eq!(credits, 9800);
 }
 
 #[test]

@@ -308,6 +308,53 @@ fn script_facility_board_into_absorb_building() {
 }
 
 #[test]
+fn script_absorber_walkers_reserve_then_enter_without_a_second_script_order() {
+    let mut b = Battle::new(
+        10,
+        10,
+        vec![
+            u(1, SIDE_ENEMY, KIND_INFANTRY, 3, 4),
+            u(2, SIDE_ENEMY, KIND_INFANTRY, 4, 3),
+            u(3, SIDE_ENEMY, KIND_BASE, 4, 4),
+            u(4, SIDE_PLAYER, KIND_BASE, 9, 9),
+        ],
+        open_map(10, 10),
+    );
+    b.set_campaign(true);
+    for id in [1, 2] {
+        assert!(b.configure(id, gun(1, 0)));
+        assert!(b.configure_locomotor(id, crate::battle::LocomotorKind::Foot));
+        assert!(b.configure_motion(id, 100));
+        b.assign_mission_house(id, 5);
+    }
+    b.seed_infantry_spots(&[(1, 2), (2, 2)]);
+    assert!(b.reserve_structure(3, 2, 2));
+    assert!(b.configure_quarters(
+        3,
+        Quarters {
+            infantry_absorb: true,
+            ..Default::default()
+        }
+    ));
+    assert!(b.configure_lift(3, 1, 1, 1));
+    b.assign_mission_house(3, 6);
+    assert!(!b.script_facility_ok(1, 3, FACILITY_BIO_REACTOR, 4));
+    b.assign_mission_house(3, 5);
+    assert!(b.script_facility_enter(SIDE_ENEMY, 1, 3, FACILITY_BIO_REACTOR, 4));
+    assert!(b.entry_pending_unit(1));
+    assert!(!b.is_carried(1));
+    assert!(!b.script_facility_ok(2, 3, FACILITY_BIO_REACTOR, 4));
+    for _ in 0..100 {
+        b.tick();
+        if b.is_carried(1) {
+            break;
+        }
+    }
+    assert!(b.is_carried(1));
+    assert!(!b.entry_pending_unit(1));
+}
+
+#[test]
 fn script_iron_pulse_arms_invulnerability_without_heal() {
     let mut b = Battle::new(
         6,

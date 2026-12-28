@@ -321,6 +321,7 @@ fn scenario_timer_reinforces_via_action7_and_alpha_waypoint() {
             count: 3,
             heading: 0,
             at_waypoint: false,
+            ground_team_lines: 2,
             group: 0,
             veteran_percent: None,
             airlift: None,
@@ -1216,8 +1217,7 @@ fn waypoint_radius_obeys_scenario_overrides_and_zero() {
 }
 
 #[test]
-fn reveal_around_and_zone_use_waypoint_p2_and_default_radius() {
-    // Only action 17 uses the elevated waypoint projection.
+fn reveal_around_and_zone_use_waypoint_p2_but_only_around_uses_trigger_radius() {
     let mut mission = sight_mission("2,17,0,5,0,0,0,0,A,18,0,26,0,0,0,0,A");
     assert!(mission.advance(0).is_empty());
     assert_eq!(
@@ -1228,11 +1228,7 @@ fn reveal_around_and_zone_use_waypoint_p2_and_default_radius() {
                 y: 7,
                 radius: 5
             },
-            SightEffect::Reveal {
-                x: 30,
-                y: 20,
-                radius: 5
-            },
+            SightEffect::Zone { x: 30, y: 20 },
         ]
     );
 }

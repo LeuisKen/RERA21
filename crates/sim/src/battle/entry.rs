@@ -414,16 +414,7 @@ impl Battle {
             if best.is_some_and(|prior| key >= prior) {
                 continue;
             }
-            if kind == BuildingUse::BattleBunker {
-                if !self.script_garrison_ok(id, target) {
-                    continue;
-                }
-            } else if !self.can_request_entry(ui, ti, kind, true)
-                || self
-                    .facility_room(ti, kind)
-                    .is_some_and(|room| room < u32::from(self.entry_cost(ui, kind)))
-                || (kind == BuildingUse::TankBunker && !self.bunker_lane_open(ui, ti))
-            {
+            if !self.team_facility_accepts(ui, ti, kind) {
                 continue;
             }
             best = Some(key);
@@ -436,6 +427,19 @@ impl Battle {
         } else {
             self.commit_enter_batch(&[id], target, kind, side, true)
         }
+    }
+
+    /// A team reserves the same berth and approach as an individual vehicle.
+    /// A later member must see that reservation even before the lift starts.
+    pub(super) fn team_facility_accepts(&self, ui: usize, ti: usize, kind: BuildingUse) -> bool {
+        if kind == BuildingUse::BattleBunker {
+            return self.script_garrison_ok(self.units[ui].id, self.units[ti].id);
+        }
+        self.can_request_entry(ui, ti, kind, true)
+            && self
+                .facility_room(ti, kind)
+                .is_none_or(|room| room >= u32::from(self.entry_cost(ui, kind)))
+            && (kind != BuildingUse::TankBunker || self.bunker_lane_open(ui, ti))
     }
 
     fn enter_admission(
@@ -510,7 +514,7 @@ impl Battle {
                     && self.locomotor_of(self.units[ui].id) != super::LocomotorKind::Chrono))
     }
 
-    fn facility_structure_ok(&self, ti: usize, kind: BuildingUse) -> bool {
+    pub(super) fn facility_structure_ok(&self, ti: usize, kind: BuildingUse) -> bool {
         if ti >= self.units.len() {
             return false;
         }
@@ -587,7 +591,10 @@ impl Battle {
         match kind {
             BuildingUse::Service => self.service_vehicle(ui, ti),
             BuildingUse::TankBunker => {
+                // A mission can transfer the pad without changing its
+                // tactical side while the vehicle is still driving in.
                 u.kind == KIND_TANK
+                    && self.same_owner(ui, ti)
                     && uq.is_some_and(|q| q.bunkerable)
                     && !self.parasite_attached(u.id)
             }
@@ -634,7 +641,8 @@ impl Battle {
             .map(|p| p.building)
     }
 
-    pub(super) fn entry_pending_unit(&self, id: u32) -> bool {
+    /// Any active entry, including a team reservation that has no player order line.
+    pub fn entry_pending_unit(&self, id: u32) -> bool {
         self.entries.pending.iter().any(|p| p.unit == id)
     }
 
@@ -685,7 +693,7 @@ impl Battle {
             .is_some_and(|cell| self.vehicle_lane(ti, cell, self.units[ui].id))
     }
 
-    fn commit_enter_batch(
+    pub(super) fn commit_enter_batch(
         &mut self,
         batch: &[u32],
         target: u32,

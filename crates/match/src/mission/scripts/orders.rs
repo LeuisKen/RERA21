@@ -142,11 +142,9 @@ impl Teams {
                     if battle.script_facility_enter(side, uid, target, kind_u8, marks) {
                         self.scratch_ids.push(uid);
                         // Grinder / absorb may still need cross-tick completion.
-                        if matches!(
-                            kind,
-                            ACT_ENTER_GRINDER | ACT_ENTER_BIO_REACTOR | ACT_ENTER_TANK_BUNKER
-                        ) && !battle.is_carried(uid)
-                            && battle.entry_destination(uid) != Some(target)
+                        if matches!(kind, ACT_ENTER_GRINDER | ACT_ENTER_BIO_REACTOR)
+                            && !battle.is_carried(uid)
+                            && !battle.entry_pending_unit(uid)
                         {
                             self.facility_seeks.push(FacilitySeek {
                                 unit: uid,
@@ -256,7 +254,7 @@ impl Teams {
                         self.facility_seeks.push(seek);
                     }
                 }
-                k if (k == ACT_ENTER_BIO_REACTOR as u8 || k == ACT_ENTER_TANK_BUNKER as u8)
+                k if k == ACT_ENTER_BIO_REACTOR as u8
                     && battle.script_facility_ok(
                         seek.unit,
                         seek.building,
@@ -297,20 +295,10 @@ fn find_facility_target(
     let own_garrison = kind == ACT_ENTER_BATTLE_BUNKER as u8;
     let mut best_id: Option<u32> = None;
     let mut best_dist = u32::MAX;
-    // Collect candidate buildings; battle bunker walks reverse encounter order.
-    let mut buildings: Vec<(u32, usize)> = Vec::new();
-    for (i, b) in units.iter().enumerate() {
-        if b.hp <= 0 || b.kind != KIND_BASE || b.id == unit_id {
-            continue;
-        }
-        buildings.push((b.id, i));
-    }
-    if own_garrison {
-        buildings.reverse();
-    } else {
-        buildings.sort_unstable_by_key(|&(id, _)| std::cmp::Reverse(id));
-    }
-    for &(bid, bi) in &buildings {
+    // Only the infantry bunker can be unmarked. For the other facilities
+    // visit the sparse marks directly. The distance and id fully break ties.
+    let mut consider = |bi: usize| {
+        let bid = units[bi].id;
         let marks = teams
             .facility_marks
             .get(&bid)
@@ -319,13 +307,13 @@ fn find_facility_target(
             .pack();
         if own_garrison {
             if !facility_owner_ok(battle, fx, unit_id, bid, units[bi].side) {
-                continue;
+                return;
             }
         } else if units[bi].side != units[ui].side {
-            continue;
+            return;
         }
         if !battle.script_facility_ok(unit_id, bid, kind, marks) {
-            continue;
+            return;
         }
         let dist = super::native_team_distance(origin, super::rescue_center(battle, &units[bi]));
         let take = match best_id {
@@ -335,6 +323,19 @@ fn find_facility_target(
         if take {
             best_id = Some(bid);
             best_dist = dist;
+        }
+    };
+    if own_garrison {
+        for (bi, b) in units.iter().enumerate() {
+            if b.kind == KIND_BASE && b.hp > 0 {
+                consider(bi);
+            }
+        }
+    } else {
+        for &bid in teams.facility_marks.keys() {
+            if let Ok(bi) = units.binary_search_by_key(&bid, |u| u.id) {
+                consider(bi);
+            }
         }
     }
     best_id

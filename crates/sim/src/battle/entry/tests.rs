@@ -170,6 +170,31 @@ fn tank_starting_lift() -> Battle {
 }
 
 #[test]
+fn allied_takeover_during_lift_releases_the_pad_and_vehicle() {
+    let mut b = tank_starting_lift();
+    b.set_campaign(true);
+    b.configure_mission_houses(Some(5), [(5, 6), (6, 5)]);
+    b.assign_mission_house(1, 5);
+    b.assign_mission_house(2, 5);
+    b.tick();
+    assert!(b.entry_pending_unit(2));
+    assert!(b.vehicle_between_walls(2));
+
+    b.assign_mission_house(1, 6);
+    b.tick();
+    assert!(!b.entry_pending_unit(2));
+    assert!(!b.vehicle_between_walls(2));
+    assert!(b.bunker_wall_pose(1).is_none());
+    assert_eq!(b.quarters(1).unwrap().facility_start, None);
+    assert_eq!(b.quarters(2).unwrap().facility_start, None);
+    assert!(!b.can_enter(&[2], 1, BuildingUse::TankBunker));
+
+    b.assign_mission_house(1, 5);
+    assert!(b.enter(&[2], 1, BuildingUse::TankBunker));
+    assert!(b.entry_pending_unit(2));
+}
+
+#[test]
 fn move_during_lift_cancels_both_sides_of_the_pending_berth() {
     let mut b = tank_starting_lift();
     b.move_to(&[2], 7, 1);

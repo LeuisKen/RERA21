@@ -36,6 +36,7 @@ impl Mission {
             count: first.count,
             heading: 0,
             at_waypoint: false,
+            ground_team_lines: 0,
             group: 0,
             veteran_percent: team.veteran_percent,
             airlift: Some(Box::new(AirInsertion {

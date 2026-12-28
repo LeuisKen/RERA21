@@ -70,6 +70,10 @@ impl Transport {
             .map(|(slot, _)| slot)
     }
 
+    pub(super) fn rider_side(&self, slot: usize) -> u8 {
+        self.cargo[slot].unit.side
+    }
+
     pub(super) fn rider_combat_mut(&mut self, slot: usize) -> (&mut UnitAbility, &mut Agent) {
         let entry = &mut self.cargo[slot];
         (&mut entry.ability, &mut entry.agent)

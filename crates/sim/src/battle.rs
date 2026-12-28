@@ -2803,10 +2803,10 @@ impl Battle {
                 continue;
             }
             let side = self.units[ui].side;
-            // A campaign house can operate its own defenses while sharing
-            // the allied display side. Unowned scenery stays passive.
+            // An authored defense follows its house's treaties even if
+            // the map groups it under an allied or neutral display side.
             let house_defense = self.campaign
-                && side == SIDE_ALLY
+                && matches!(side, SIDE_ALLY | SIDE_NEUTRAL)
                 && self.units[ui].kind == KIND_BASE
                 && self.controlling_house(ui).is_some();
             if !self.is_combatant(side) && !house_defense {
@@ -3642,6 +3642,16 @@ impl Battle {
                 let u = self.units[ui];
                 self.collect_shot(ui, u.id, u.x, u.y);
             }
+            return;
+        }
+        // A walker answering a hit on a scripted march still has to plant
+        // its feet. Weapons capable of firing on the move are unaffected.
+        let a = &self.agents[ui];
+        if a.move_cooldown != 0
+            && !a.opportunity_fire
+            && matches!(a.maneuver, maneuvers::Maneuver::WaypointReply { .. })
+            && self.is_walking_infantry(ui)
+        {
             return;
         }
         let target = match self.weapon_order(ui) {

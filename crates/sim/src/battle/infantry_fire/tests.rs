@@ -313,3 +313,39 @@ fn switching_weapon_on_the_same_object_restarts_the_ground_action() {
     assert!(b.shots().is_empty());
     assert_eq!(b.infantry_fire_pose(1), Some((0, 1, false)));
 }
+
+#[test]
+fn changing_posture_keeps_the_spot_and_retimes_only_the_remaining_walk() {
+    let mut b = sentry();
+    let ticks = b.walk_from_door(0, (0, 1));
+    b.agents[0].move_cooldown = ticks;
+    let before = b.walk_samples(0);
+    b.agents[0].motion.posture.prone = true;
+    b.refresh_walk_pace(0);
+    let after = b.walk_samples(0);
+    assert_eq!(before[0], after[0]);
+    assert!(after[1].0 < before[1].0);
+    assert!(b.agents[0].move_cooldown > ticks);
+    b.agents[0].motion.posture.prone = false;
+    b.refresh_walk_pace(0);
+    assert_eq!(b.agents[0].move_cooldown, ticks);
+    assert_eq!(b.walk_samples(0), before);
+}
+
+#[test]
+fn a_waypoint_responder_releases_once_at_the_footfall() {
+    use crate::battle::{Order, maneuvers::Maneuver};
+    let mut b = sentry();
+    b.attack(&[1], 2);
+    b.agents[0].maneuver = Maneuver::WaypointReply { x: 6, y: 1 };
+    b.agents[0].motion.posture.prone = true;
+    b.agents[0].move_cooldown = 1;
+    b.resolve_combat();
+    assert!(b.shots().is_empty());
+    b.agents[0].move_cooldown = 0;
+    b.update_waypoint_reply(0, 6, 1);
+    assert!(matches!(b.agents[0].order, Order::Move { x: 6, y: 1 }));
+    assert_eq!(b.shots().len(), 1);
+    b.resolve_combat();
+    assert_eq!(b.shots().len(), 1);
+}

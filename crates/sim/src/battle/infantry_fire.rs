@@ -115,7 +115,11 @@ impl Battle {
         {
             walk.restart_action(self.tick);
         }
+        let posture_changed = m.posture.prone != p.prone;
         m.posture = p;
+        if posture_changed {
+            self.refresh_walk_pace(i);
+        }
     }
 
     /// Current ground posture and ticks since the last Down/Up action.

@@ -7,7 +7,48 @@ use crate::rules::Techno;
 use rera21_sim::battle::houses::{CampaignHouse, FactoryClass, Need, ProductionCadence};
 use std::collections::{BTreeMap, HashMap};
 
-/// Only active sites in the producing house contribute to a timer reload.
+/// Index the admitted cargo once per observation. Multiple reactors, production
+/// lanes and power events can then share the same passenger counts.
+#[derive(Default)]
+pub(crate) struct Supply {
+    // Extra power per passenger and current total.
+    absorbed: HashMap<u32, (i32, i32)>,
+}
+
+impl Supply {
+    pub(super) fn observe(
+        &mut self,
+        battle: &Battle,
+        rules: &Rules,
+        meta: &HashMap<u32, UnitMeta>,
+    ) {
+        self.absorbed.clear();
+        for (id, passenger) in battle.passengers() {
+            if passenger.hp <= 0 {
+                continue;
+            }
+            let (rate, total) = self.absorbed.entry(id).or_insert_with(|| {
+                let bonus = super::techno_for(meta, rules, id)
+                    .and_then(|site| rules.abilities(site.index))
+                    .filter(|a| a.infantry_absorb || a.unit_absorb)
+                    .map_or(0, |a| a.extra_power.max(0));
+                (bonus, 0)
+            });
+            *total = total.saturating_add(*rate);
+        }
+    }
+
+    pub(crate) fn net(&self, unit: &Unit, site: &Techno) -> i32 {
+        if site.power < 0 {
+            return site.power;
+        }
+        let extra = self.absorbed.get(&unit.id).map_or(0, |&(_, total)| total);
+        super::facilities::facility_scaled_power(site.power, extra, unit.hp, site.strength)
+    }
+}
+
+/// The house owns the power connection as soon as a structure is placed.
+/// Production and factory bonuses require a completed facility.
 #[derive(Default, Clone, Copy)]
 pub(super) struct Capacity {
     counts: [u32; PRIMARY_SLOTS],
@@ -16,13 +57,26 @@ pub(super) struct Capacity {
 }
 
 impl Capacity {
-    pub(super) fn include(&mut self, site: &Techno) -> Option<usize> {
-        if site.power > 0 {
-            self.output = self.output.saturating_add(site.power);
+    pub(super) fn include(
+        &mut self,
+        supply: &Supply,
+        battle: &Battle,
+        unit: &Unit,
+        site: &Techno,
+    ) -> Option<usize> {
+        if !battle.is_building_turned_on(unit.id) {
+            return None;
+        }
+        let net = supply.net(unit, site);
+        if net > 0 {
+            self.output = self.output.saturating_add(net);
         } else {
-            self.drain = self.drain.saturating_sub(site.power);
+            self.drain = self.drain.saturating_sub(net);
         }
         let slot = producer_slot(site)?;
+        if battle.buildup(unit.id).is_some() {
+            return None;
+        }
         self.counts[slot] += 1;
         Some(slot)
     }
@@ -143,11 +197,10 @@ pub(super) fn sample_capacity(
         house.capacity.get_or_insert_with(|| {
             let mut capacity = Capacity::default();
             for &id in &house.buildings {
-                if battle.buildup(id).is_none()
-                    && battle.is_building_turned_on(id)
+                if let Some(unit) = super::factory::live_unit(battle, id)
                     && let Some(site) = super::techno_for(meta, rules, id)
                 {
-                    capacity.include(site);
+                    capacity.include(&mission.houses.supply, battle, &unit, site);
                 }
             }
             capacity
@@ -180,6 +233,7 @@ impl House {
 
 #[derive(Default)]
 pub(crate) struct Houses {
+    pub(crate) supply: Supply,
     cadence: ProductionCadence,
     ore_types: Vec<String>,
     ore_candidates: Vec<u32>,
@@ -382,6 +436,18 @@ impl Houses {
         self.rows
             .iter()
             .any(|house| house.name == owner && house.state.next_strategy_frame().is_some())
+    }
+
+    /// Empty city buildings belong to the first house of the civilian side.
+    /// A passive country need not be civilian, and its house name is map data.
+    pub(super) fn civilian_slot(&self, mission: &Mission, rules: &Rules) -> Option<u32> {
+        self.countries()
+            .find(|&(_, country)| {
+                rules
+                    .country(country)
+                    .is_some_and(|c| c.side == crate::rules::CountrySide::Civilian)
+            })
+            .and_then(|(house, _)| mission.house_slot(house))
     }
 
     pub(super) fn passive_slots<'a>(
@@ -715,6 +781,90 @@ mod tests {
         battle.set_campaign(true);
         battle.seed_scenario(3);
         battle
+    }
+
+    #[test]
+    fn city_owner_is_the_first_civilian_side_in_house_order() {
+        let map = serde_json::from_value(json!({
+            "Basic": [["Player", "Local"]],
+            "Houses": [["0", "Local"], ["1", "Relief"], ["2", "Town"], ["3", "Village"]],
+            "Local": [["Country", "Blue"]],
+            "Relief": [["Country", "Observer"]],
+            "Town": [["Country", "County"]],
+            "Village": [["Country", "City"]]
+        }))
+        .unwrap();
+        let defs = serde_json::from_value(json!({
+            "Countries": [["0","Blue"], ["1","City"], ["2","County"], ["3","Observer"]],
+            "Blue": [["Side", "GDI"]],
+            "Observer": [["Side", "Nod"], ["MultiplayPassive", "yes"]],
+            "City": [["Side", "Civilian"]],
+            "County": [["Side", "Civilian"], ["ParentCountry", "Blue"]]
+        }))
+        .unwrap();
+        let mission = Mission::with_rules(&map, Some(&defs), "normal");
+        let rules = Rules::new(&defs);
+        let req = StartRequest {
+            campaign: true,
+            scenario: Some(map),
+            rules: Some(defs),
+            ..Default::default()
+        };
+        let houses = initialize(&mut scene(), &req, false);
+        assert_eq!(
+            houses.civilian_slot(&mission, &rules),
+            Some(mission.house_slot("Town").unwrap())
+        );
+    }
+
+    #[test]
+    fn campaign_power_scales_the_loaded_reactor_once_and_clears_on_exit() {
+        let rules = Rules::new(
+            &serde_json::from_value(json!({
+                "BuildingTypes": [["0", "Reactor"]],
+                "Reactor": [["Strength","800"], ["Power","151"], ["ExtraPower","101"],
+                            ["InfantryAbsorb","yes"]]
+            }))
+            .unwrap(),
+        );
+        let meta = HashMap::from([(
+            1,
+            UnitMeta {
+                type_id: Some("Reactor".to_owned()),
+                max_hp: Some(800),
+                sight: None,
+            },
+        )]);
+        let building = Unit {
+            id: 1,
+            side: 1,
+            kind: 2,
+            hp: 400,
+            x: 2,
+            y: 2,
+        };
+        let walker = Unit {
+            id: 2,
+            side: 1,
+            kind: 0,
+            hp: 100,
+            x: 1,
+            y: 2,
+        };
+        let mut battle = Battle::new(5, 5, vec![building, walker], vec![false; 25]);
+        battle.set_campaign(true);
+        assert!(battle.configure_lift(1, 2, 1, 1));
+        assert!(battle.configure_lift(2, 0, 1, 1));
+        let mut supply = Supply::default();
+        let reactor = rules.get("Reactor").unwrap();
+        supply.observe(&battle, &rules, &meta);
+        assert_eq!(supply.net(&building, reactor), 75);
+        assert!(battle.script_facility_enter(1, 2, 1, 62, 4));
+        supply.observe(&battle, &rules, &meta);
+        assert_eq!(supply.net(&building, reactor), 126);
+        assert!(battle.script_exit(1, 1));
+        supply.observe(&battle, &rules, &meta);
+        assert_eq!(supply.net(&building, reactor), 75);
     }
 
     #[test]

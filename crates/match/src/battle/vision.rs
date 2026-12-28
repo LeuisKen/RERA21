@@ -532,6 +532,9 @@ impl VisionState {
             SightEffect::Waypoint { x, y, radius } => {
                 radius > 0 && self.paint_observer(SightSource::observer(x, y, radius), None)
             }
+            // A single plane has no terrain. The battle expands a zone
+            // across both planes before delivering any discovery events.
+            SightEffect::Zone { .. } => return,
             SightEffect::RevealAll => self.set_all(true),
             SightEffect::Reset => self.set_all(false),
             SightEffect::Reveal { x, y, radius } => self.paint_disk(x, y, radius, true),

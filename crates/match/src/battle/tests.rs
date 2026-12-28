@@ -467,6 +467,54 @@ fn start_difficulty_omitted_defaults_and_valid_tokens_start() {
 }
 
 #[test]
+fn campaign_difficulty_binds_map_overrides_and_independent_controlled_ledgers() {
+    let mut body = start_body();
+    body["campaign"] = json!(true);
+    body["rules"] = rules_sections();
+    body["rules"]["General"] = json!([
+        ["CampaignMoneyDeltaEasy", "100"],
+        ["CampaignMoneyDeltaHard", "-375"]
+    ]);
+    body["rules"]["Easy"] = json!([["ROF", ".8"]]);
+    body["rules"]["Normal"] = json!([["ROF", "90%"]]);
+    body["rules"]["Difficult"] = json!([["ROF", "1.2"]]);
+    body["scenario"] = json!({
+        "Basic": [["Player", "A"]],
+        "General": [["CampaignMoneyDeltaEasy", "325"], ["CampaignMoneyDeltaHard", "bad"]],
+        "Easy": [["ROF", "50%"]],
+        "Difficult": [["ROF", "bad"]],
+        "Houses": [["0", "A"], ["1", "B"], ["2", "C"]],
+        "A": [["Credits", "20"], ["PlayerControl", "yes"]],
+        "B": [["Credits", "2"], ["PlayerControl", "1"]],
+        "C": [["Credits", "20"], ["PlayerControl", "no"]]
+    });
+    let mut session = BattleSession::new();
+    for (level, main, second, player, computer) in [
+        ("easy", 2325, 525, 50, 120),
+        ("normal", 2000, 200, 90, 90),
+        ("hard", 1625, 0, 120, 50),
+    ] {
+        body["difficulty"] = json!(level);
+        let BattleResponse::State { credits, .. } = handle(&mut session, &body) else {
+            panic!("failed to start {level}");
+        };
+        let mission = session.mission.as_ref().unwrap();
+        assert_eq!(credits, main);
+        assert_eq!(mission.plans[0].credits, main);
+        assert_eq!(mission.plans[1].credits, second);
+        assert_eq!(mission.plans[2].credits, 2000);
+        assert_eq!(mission.opening.player_rof.apply(100), player);
+        assert_eq!(mission.opening.computer_rof.apply(100), computer);
+    }
+    // Being the main house does not itself opt into the cash adjustment.
+    body["scenario"]["A"][1][1] = json!("no");
+    assert!(matches!(
+        handle(&mut session, &body),
+        BattleResponse::State { credits: 2000, .. }
+    ));
+}
+
+#[test]
 fn rejects_bounds_ticks_and_missing_session() {
     let mut session = BattleSession::new();
     assert_eq!(
@@ -2720,6 +2768,7 @@ fn spawn_arrivals_limits_huge_count_skips_taken_ids_and_stops_when_full() {
             count: u16::MAX,
             heading: 0,
             at_waypoint: false,
+            ground_team_lines: 1,
             group: 0,
             veteran_percent: None,
             airlift: None,
@@ -4660,9 +4709,17 @@ fn neutral_shelter_start_garrison_sell_unload_and_rejects() {
     assert_eq!(shelter.kind, 2);
     assert!(cargo.is_none());
 
-    // Side-3 without capacity and without Capturable stays invalid_units.
+    // A neutral building does not need a capacity. A wall is an overlay.
     let mut bad = body.clone();
     bad["types"] = json!({ "1": "GI", "2": "HTK", "3": "GACNST" });
+    assert!(matches!(
+        handle(&mut BattleSession::new(), &bad),
+        BattleResponse::State { .. }
+    ));
+    bad["rules"]["GACNST"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(["Wall", "yes"]));
     assert_eq!(
         handle(&mut BattleSession::new(), &bad),
         BattleResponse::error("invalid_units")
@@ -5079,6 +5136,20 @@ fn neutral_bridge_hut_does_not_require_garrison_or_capture_flags() {
             .bridge_repair_hut
     );
     body["rules"]["GAGAP"][1][1] = json!("no");
+    let mut ordinary = BattleSession::new();
+    assert!(matches!(
+        handle(&mut ordinary, &body),
+        BattleResponse::State { .. }
+    ));
+    assert!(
+        !ordinary
+            .battle
+            .as_ref()
+            .unwrap()
+            .quarters(3)
+            .is_some_and(|site| site.bridge_repair_hut)
+    );
+    body["rules"]["GAGAP"][0][1] = json!("0");
     assert_eq!(
         handle(&mut BattleSession::new(), &body),
         BattleResponse::error("invalid_units")
@@ -5223,9 +5294,17 @@ fn neutral_capturable_site_start_capture_mission_and_rejects() {
         "engineer consumed"
     );
 
-    // Ordinary non-capturable house still rejected at start.
+    // The map can place an ordinary non-capturable building.
     let mut ordinary = body.clone();
     ordinary["types"] = json!({ "1": "ENG", "2": "HTK", "3": "GACNST" });
+    assert!(matches!(
+        handle(&mut BattleSession::new(), &ordinary),
+        BattleResponse::State { .. }
+    ));
+    ordinary["rules"]["GACNST"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(["InvisibleInGame", "yes"]));
     assert_eq!(
         handle(&mut BattleSession::new(), &ordinary),
         BattleResponse::error("invalid_units")

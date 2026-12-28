@@ -56,13 +56,46 @@ pub(super) struct Recruit {
     sentry: bool,
 }
 
-/// Neighbours of a `w×h` foundation in visiting order: the front edge, the two
-/// sides from front to back, then the rear edge. The cells directly facing the
-/// foundation come before the corners of the same edge.
+/// Perimeter order belongs to the foundation shape. Compact foundations
+/// prefer the front edge and try its corners last. Long strips start at
+/// the rear corner. Large blocks check both rows before the side columns.
 pub(super) fn exit_ring(w: i32, h: i32) -> impl Iterator<Item = (i32, i32)> {
-    let edge = move |y| (0..w).chain([-1, w]).map(move |x| (x, y));
-    let sides = (0..h).rev().flat_map(move |y| [(-1, y), (w, y)]);
-    edge(h).chain(sides).chain(edge(-1))
+    let block = w.min(h) >= 4;
+    let rear_first = block || w.max(h) >= 5 || (w.min(h) == 1 && w.max(h) >= 3);
+    let row = move |y| {
+        (0..w + 2).map(move |i| {
+            let x = if rear_first {
+                i - 1
+            } else if i == w {
+                -1
+            } else {
+                i.min(w)
+            };
+            (x, y)
+        })
+    };
+    let mut front = row(h);
+    let mut rear = row(-1);
+    let mut sides = (0..h).flat_map(move |i| {
+        let y = if rear_first { i } else { h - 1 - i };
+        [(-1, y), (w, y)]
+    });
+    core::iter::from_fn(move || {
+        if block {
+            rear.next()
+                .or_else(|| front.next())
+                .or_else(|| sides.next())
+        } else if rear_first {
+            rear.next()
+                .or_else(|| sides.next())
+                .or_else(|| front.next())
+        } else {
+            front
+                .next()
+                .or_else(|| sides.next())
+                .or_else(|| rear.next())
+        }
+    })
 }
 
 /// The infantry spot nearest to a point given in leptons from the cell centre.
@@ -107,6 +140,109 @@ impl Battle {
         {
             return Err(ExitRefusal::Busy);
         }
+        self.choose_exit(pi, (w, h), door, trainee, None)
+    }
+
+    /// A team looks for a building at its waypoint, then at its eight
+    /// neighbours clockwise from north. The last suitable building wins.
+    /// Check the physical perimeter first. The member's own permitted area
+    /// is a separate check made only after the building accepts the team.
+    pub fn reinforcement_source(&mut self, (x, y): (i32, i32)) -> Option<u32> {
+        self.ensure_occupancy();
+        let foot = self.recruit_facts(MOBILITY_LAND, Some(SpeedClass::Foot), 0);
+        let mut last = None;
+        for (dx, dy) in (0..8).rev().map(|i| scatter_delta(i, 0)).chain([(0, 0)]) {
+            let Some(cell) = self.cell_index(x.saturating_add(dx), y.saturating_add(dy)) else {
+                continue;
+            };
+            // A passable apron still belongs to its building, even while
+            // a vehicle is driving over the pad.
+            let building = if let Some(&id) = self.apron_cells.get(&cell) {
+                self.index_of(id)
+            } else {
+                let mark = self
+                    .occ_covered
+                    .get(&cell)
+                    .copied()
+                    .unwrap_or(self.occ[cell]);
+                mark.checked_sub(1).map(|i| i as usize)
+            };
+            let Some(base) = building.and_then(|i| self.units.get(i)) else {
+                continue;
+            };
+            if base.kind != KIND_BASE || base.hp <= 0 || last == Some(base.id) {
+                continue;
+            }
+            last = Some(base.id);
+            let (w, h) = self.structure_size(base.id).unwrap_or((1, 1));
+            if exit_ring(w, h).any(|(ox, oy)| {
+                self.cell_index(base.x + ox, base.y + oy)
+                    .is_some_and(|c| self.occ[c] == 0 && self.ground_cell_ok_at(c, false, &foot))
+            }) {
+                return Some(base.id);
+            }
+        }
+        None
+    }
+
+    /// A ground workshop presents its products at the ramp, without
+    /// searching for a foot exit or redirecting a blocked delivery.
+    pub fn reinforcement_lane(
+        &mut self,
+        producer: u32,
+        offset: Option<(i32, i32)>,
+    ) -> Option<BarracksExit> {
+        let pi = self.index_of(producer)?;
+        let base = self.units[pi];
+        if self.factory_delivery(producer).is_some() || self.building_up(pi) {
+            return None;
+        }
+        let (w, h) = self.structure_size(producer)?;
+        let (dx, dy) = offset.unwrap_or((w / 2, h / 2));
+        if !(0..w).contains(&dx) || !(0..h).contains(&dy) {
+            return None;
+        }
+        let doorway = (base.x + dx, base.y + dy);
+        // Before the computer's first building visit the pending unload is
+        // its active mission. Its first contact holds the producer immediately.
+        // A building already on guard can queue the whole team in one visit.
+        if self.computer_controlled(pi) && self.placement_age_at(pi) == Some(0) {
+            self.ensure_occupancy();
+            let c = self.cell_index(doorway.0, doorway.1)?;
+            if self.occ_covered.contains_key(&c) {
+                return None;
+            }
+        }
+        Some(BarracksExit {
+            doorway,
+            outside: (base.x + w, base.y + dy),
+            spot: 0,
+        })
+    }
+
+    /// Scripted infantry leave together, without taking turns in the
+    /// production queue. A usable waypoint precedes the perimeter search.
+    pub fn reinforcement_exit(
+        &mut self,
+        producer: u32,
+        door: BarracksDoor,
+        trainee: Trainee,
+        waypoint: (i32, i32),
+    ) -> Option<BarracksExit> {
+        let pi = self.index_of(producer)?;
+        let size = self.structure_size(producer).unwrap_or((1, 1));
+        self.choose_exit(pi, size, door, trainee, Some(waypoint))
+            .ok()
+    }
+
+    fn choose_exit(
+        &mut self,
+        pi: usize,
+        (w, h): (i32, i32),
+        door: BarracksDoor,
+        trainee: Trainee,
+        waypoint: Option<(i32, i32)>,
+    ) -> Result<BarracksExit, ExitRefusal> {
         self.ensure_occupancy();
         let base = self.units[pi];
         let mode = match trainee.mobility {
@@ -126,6 +262,11 @@ impl Battle {
         };
         let authored = door.exits.into_iter().flatten().find(vacant);
         let (dx, dy) = authored
+            .or_else(|| {
+                waypoint
+                    .map(|(x, y)| (x - base.x, y - base.y))
+                    .filter(vacant)
+            })
             .or_else(|| exit_ring(w, h).find(vacant))
             .ok_or(ExitRefusal::Sealed)?;
         Ok(BarracksExit {

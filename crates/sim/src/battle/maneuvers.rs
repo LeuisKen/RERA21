@@ -24,6 +24,12 @@ pub(super) enum Maneuver {
     None,
     /// Ordinary walking Move keeps navigation through the final stride.
     WalkMove,
+    /// A hit interrupted a team's waypoint. Navigation takes over when the
+    /// current track or footstep ends, independently of weapon reload.
+    WaypointReply {
+        x: i32,
+        y: i32,
+    },
     /// Attack-move destination (formation cell). Resume after temporary Guard.
     Advance {
         x: i32,
@@ -745,6 +751,7 @@ impl Battle {
                         self.agents[ui].maneuver = Maneuver::None;
                     }
                 }
+                Maneuver::WaypointReply { x, y } => self.update_waypoint_reply(ui, x, y),
                 Maneuver::Advance { x, y } => self.update_advance(ui, x, y),
                 Maneuver::Breach {
                     target,

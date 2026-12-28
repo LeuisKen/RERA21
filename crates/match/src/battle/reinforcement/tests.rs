@@ -177,3 +177,73 @@ fn a_fighter_of_a_team_without_an_airfield_falls_at_its_waypoint() {
     let wreck = s.battle.as_ref().unwrap().wreck_poses().next();
     assert!(wreck.is_some());
 }
+
+#[test]
+fn reinforcement_delivery_respects_the_task_force_and_the_trigger_kind() {
+    for (action, flag, value, second, count) in [
+        (7, "Refinery", "yes", "1,FOOT", 0),
+        (80, "Refinery", "yes", "1,FOOT", 0),
+        (80, "Refinery", "no", "1,FOOT", 3),
+        (80, "Weeder", "yes", "1,FOOT", 0),
+        (107, "Refinery", "yes", "1,FOOT", 3),
+        (80, "Refinery", "yes", "1,CAR", 3),
+    ] {
+        let start = json!({
+            "op":"start", "profileId":"yuri", "campaign":true,
+            "width":SIZE, "height":SIZE, "blocked":[], "faction":0,
+            "units":[
+                {"id":1,"side":0,"kind":2,"x":40,"y":40,"hp":100},
+                {"id":2,"side":1,"kind":2,"x":20,"y":20,"hp":100}
+            ],
+            "types":{"1":"YARD","2":"YARD"},
+            "owners":{"1":"West","2":"Red"},
+            "rules":{
+                "BuildingTypes":[["0","YARD"]],
+                "YARD":[["Strength","100"],["Foundation","2x2"],[flag,value]],
+                "InfantryTypes":[["0","FOOT"]],
+                "FOOT":[["Strength","100"],["Speed","4"]],
+                "VehicleTypes":[["0","CAR"]],
+                "CAR":[["Strength","200"],["Speed","6"]]
+            },
+            "scenario":{
+                "Basic":[["Player","West"]],
+                "Houses":[["0","West"],["1","Red"]],
+                "West":[["Country","Americans"],["PlayerControl","yes"]],
+                "Red":[["Country","Russians"]],
+                "Waypoints":[["0","20019"],["1","30030"]],
+                "TaskForces":[["0","force"]],
+                "force":[["0","2,FOOT"],["1",second]],
+                "TeamTypes":[["0","squad"]],
+                "squad":[["House","Red"],["TaskForce","force"],["Waypoint","A"]],
+                "Tags":[["tag","0,go,go"]],
+                "Triggers":[["go","Red,<none>,go,0,1,1,1,0"]],
+                "Events":[["go","1,47,0,1"]],
+                "Actions":[["go",format!("2,{action},1,squad,0,0,0,0,A,80,1,squad,0,0,0,0,B")]]
+            }
+        });
+        let mut s = BattleSession::new();
+        assert!(matches!(
+            s.handle(&serde_json::to_vec(&start).unwrap()),
+            BattleResponse::State { .. }
+        ));
+        for _ in 0..15 {
+            assert!(matches!(
+                s.handle(br#"{"op":"step","ticks":1}"#),
+                BattleResponse::State { .. }
+            ));
+        }
+        let units = s.battle.as_ref().unwrap().units();
+        assert_eq!(
+            units.len(),
+            2 + count + 3,
+            "{action} {flag}={value} {second}"
+        );
+        assert_eq!(
+            units
+                .iter()
+                .filter(|u| (u.x - 30).abs() <= 2 && (u.y - 30).abs() <= 2)
+                .count(),
+            3
+        );
+    }
+}

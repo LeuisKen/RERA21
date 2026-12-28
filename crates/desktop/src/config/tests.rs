@@ -560,3 +560,27 @@ fn explicit_mod_launch_is_unambiguous_and_cannot_name_a_path() {
     assert!(parse(&["--vanilla", "--mod", &digest]).is_err());
     assert!(parse(&["--manage-assets", "--mod", &digest]).is_err());
 }
+
+#[test]
+fn direct_campaign_accepts_the_menu_difficulty_levels() {
+    let root = temp_dir("campaign-level");
+    let parse = |flags: &[&str]| parse_from(args(flags), Some(root.clone().into_os_string()));
+    assert_eq!(
+        parse(&["--campaign", "--direct"]).unwrap().difficulty,
+        Difficulty::Normal
+    );
+    for level in [Difficulty::Easy, Difficulty::Normal, Difficulty::Hard] {
+        let cfg = parse(&["--campaign", "--direct", "--difficulty", level.key()]).unwrap();
+        assert_eq!(cfg.difficulty, level);
+        assert!(cfg.campaign && cfg.direct);
+    }
+    assert_eq!(
+        parse(&["--campaign", "--difficulty=HARD"])
+            .unwrap()
+            .difficulty,
+        Difficulty::Hard
+    );
+    assert!(parse(&["--campaign", "--difficulty"]).is_err());
+    assert!(parse(&["--campaign", "--difficulty=random"]).is_err());
+    fs::remove_dir_all(root).unwrap();
+}

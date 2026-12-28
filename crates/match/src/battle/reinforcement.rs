@@ -1,12 +1,75 @@
-//! Assemble preloaded teams before placing their carriers on the map, and
-//! start the flight of aircraft that arrive.
+//! Resolve ground entries, assemble preloaded teams before placing their
+//! carriers on the map, and start the flight of aircraft that arrive.
 
 use super::live::{LiveBattle, MissionHouses};
 use super::{
     Arrival, KIND_BASE, MOBILITY_FLY, Unit, UnitMeta, advance_next_id, bindings, configure_techno,
     techno_spawn_mobility,
 };
-use rera21_sim::battle::KIND_TANK;
+use rera21_sim::battle::{BarracksDoor, BarracksExit, KIND_INFANTRY, KIND_TANK, Trainee};
+
+/// Choose the source once per action. A building may accept a team yet
+/// refuse to deliver its members. They must not reappear at the waypoint.
+#[derive(Clone, Copy)]
+pub(super) enum GroundEntry {
+    Waypoint,
+    Infantry,
+    Refused,
+    Building(u32, BarracksDoor),
+    Workshop(u32, Option<(i32, i32)>),
+}
+
+impl GroundEntry {
+    pub(super) fn resolve(live: &mut LiveBattle<'_>, team: &[Arrival]) -> Self {
+        let Some(first) = team.first() else {
+            return Self::Waypoint;
+        };
+        if !team.iter().all(|line| {
+            live.rules
+                .get(&line.type_id)
+                .is_some_and(|t| t.kind == KIND_INFANTRY)
+        }) {
+            return Self::Waypoint;
+        }
+        let Some(id) = live.battle.reinforcement_source((first.x, first.y)) else {
+            return Self::Infantry;
+        };
+        let source = live
+            .meta
+            .get(&id)
+            .and_then(|m| m.type_id.as_deref())
+            .and_then(|key| live.rules.get(key));
+        // Resource unloading bays accept vehicles only.
+        if source
+            .is_some_and(|t| t.refinery || live.rules.abilities(t.index).is_some_and(|a| a.weeder))
+        {
+            return Self::Refused;
+        }
+        if let Some(lane) = source.and_then(|t| live.rules.factory_lane(t.index)) {
+            return Self::Workshop(id, lane.offset);
+        }
+        let door = source
+            .map(|t| live.rules.barracks_door(t.index))
+            .unwrap_or_default();
+        Self::Building(id, door)
+    }
+
+    /// A foot exit depends on the trainee's terrain permissions, so the
+    /// whole task-force line can share one perimeter search.
+    pub(super) fn foot_exit(
+        self,
+        battle: &mut super::Battle,
+        trainee: Trainee,
+        waypoint: (i32, i32),
+    ) -> Option<(u32, BarracksExit)> {
+        let Self::Building(id, door) = self else {
+            return None;
+        };
+        battle
+            .reinforcement_exit(id, door, trainee, waypoint)
+            .map(|way| (id, way))
+    }
+}
 
 pub(super) fn spawn_loaded(
     live: &mut LiveBattle<'_>,

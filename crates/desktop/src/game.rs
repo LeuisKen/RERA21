@@ -977,6 +977,7 @@ impl Game {
         let mut mounts = Vec::new();
         let mut unlocked = Vec::new();
         let mut occupied = Vec::new();
+        let mut parked = Vec::new();
         let mut orders = Vec::new();
         let mut charges = Vec::new();
         let mut deployed_ids = &[][..];
@@ -1053,6 +1054,9 @@ impl Game {
                 }
                 if u.kind != 1 {
                     continue;
+                }
+                if s.in_tank_berth(u.id) {
+                    parked.push(u.id);
                 }
                 let mine = s.miner_view(u.id).map(|m| {
                     serde_json::json!({
@@ -1140,6 +1144,7 @@ impl Game {
             "beams": beams,
             "shotBeams": shot_beams,
         });
+        value["parked"] = serde_json::json!(parked);
         if let Some(BattleResponse::State {
             descents, support, ..
         }) = self.state.as_ref()

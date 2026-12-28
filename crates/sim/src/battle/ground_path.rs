@@ -293,6 +293,33 @@ impl Battle {
         TerrainGrid::island_at(self.ground_path.islands.active(), width, x, y, on_bridge)
     }
 
+    /// Visit the connected ground region of a map waypoint, in row order.
+    /// Use the live topology cache, without consulting any moving unit or
+    /// rebuilding a separate component map for each mission action.
+    pub fn visit_ground_zone(&mut self, x: i32, y: i32, mut visit: impl FnMut(&Self, i32, i32)) {
+        let Some(grid) = self.ground_path.terrain.as_ref() else {
+            return;
+        };
+        let width = grid.width();
+        let key = IslandKey {
+            speed: SpeedClass::Track,
+            infantry: false,
+            crush_walls: WallPass::Crushable,
+        };
+        self.ground_path.islands.islands_for(grid, key);
+        let ids = self.ground_path.islands.active();
+        let Some(zone) = TerrainGrid::island_at(ids, width, x, y, false) else {
+            return;
+        };
+        for (y, row) in ids.chunks_exact(usize::from(width) * 2).enumerate() {
+            for (x, pair) in row.chunks_exact(2).enumerate() {
+                if pair[0] == zone {
+                    visit(self, x as i32, y as i32);
+                }
+            }
+        }
+    }
+
     /// Island of the ground below an object, in the plane that the last
     /// [`Self::island_id`] call selected.
     pub(super) fn selected_island(&self, i: usize) -> Option<u16> {

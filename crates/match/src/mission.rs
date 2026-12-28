@@ -15,6 +15,7 @@ mod conditions;
 mod construction;
 mod countries;
 mod delays;
+mod difficulty;
 mod effects;
 mod flashes;
 mod grid;
@@ -106,6 +107,10 @@ pub struct Arrival {
     pub heading: u8,
     /// The trigger names the waypoint, instead of the team.
     pub at_waypoint: bool,
+    /// Length of this ground reinforcement on its first line. Scriptless
+    /// teams also have distinct boundaries, even when sent to the same cell.
+    /// Other lines, chrono deliveries and airlifts have zero here.
+    pub ground_team_lines: usize,
     /// Scripted team instance from `Teams::start_arrival`; `0` means no script.
     pub group: u32,
     /// New members only. None preserves any country bonus.
@@ -120,6 +125,7 @@ pub enum SightEffect {
     RevealAll,
     Reset,
     Waypoint { x: i32, y: i32, radius: i32 },
+    Zone { x: i32, y: i32 },
     Reveal { x: i32, y: i32, radius: i32 },
     Hide { x: i32, y: i32, radius: i32 },
 }
@@ -248,6 +254,7 @@ impl Ending {
 
 /// Absolute 15 Hz campaign trigger clock over map INI sections.
 pub struct Mission {
+    pub(crate) opening: difficulty::Opening,
     trigger_radius: i32,
     triggers: Vec<TriggerInst>,
     by_id: HashMap<String, usize>,
@@ -486,6 +493,8 @@ impl Mission {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
+        let (opening, credit_delta) =
+            difficulty::Opening::read(&index, rules, difficulty_mask, player_house.as_deref());
         let mut house_meta: HashMap<String, HouseMeta> = HashMap::new();
         if let Some(list) = index.get("Houses") {
             for (_, name) in list {
@@ -796,7 +805,8 @@ impl Mission {
             house_pops,
             owner_by_unit: HashMap::new(),
             basic_player_idx,
-            player_credits: 0,
+            player_credits: opening.credits.unwrap_or(0),
+            opening,
             tech_types,
             last_tick: None,
             sight: Vec::new(),
@@ -810,7 +820,7 @@ impl Mission {
             timer_label: None,
             world,
             effects: Vec::new(),
-            plans: construction::read_plans(&index),
+            plans: construction::read_plans(&index, credit_delta),
             houses: Default::default(),
             recruit_jobs: Vec::new(),
             pending_free: Vec::new(),
@@ -1960,12 +1970,17 @@ impl Mission {
                 count: entry.count,
                 heading,
                 at_waypoint: action_wp.is_some(),
+                ground_team_lines: 0,
                 group,
                 veteran_percent: team.veteran_percent,
                 airlift: None,
             });
         }
-        arrivals.len() > before
+        let lines = arrivals.len() - before;
+        if !chrono && lines != 0 {
+            arrivals[before].ground_team_lines = lines;
+        }
+        lines != 0
     }
 
     fn expire_timed_effects(&mut self, tick: u32) {
@@ -2572,8 +2587,7 @@ fn enable_plan_for_production(
     };
     if let Some(plan) = plans.iter_mut().find(|p| p.owner == key) {
         if side != 0 {
-            plan.enabled = true;
-            plan.side = side;
+            plan.request_start(side);
         }
         return;
     }
@@ -2586,6 +2600,7 @@ fn enable_plan_for_production(
         side,
         iq: 0,
         enabled: side != 0,
+        start_requested: false,
         nodes: Vec::new(),
         job: None,
         retry: 0,

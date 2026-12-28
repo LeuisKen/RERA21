@@ -2581,6 +2581,86 @@ fn step_named(teams: &mut Teams, battle: &mut Battle, locals: &mut HashMap<u32, 
 }
 
 #[test]
+fn named_city_building_changes_house_only_while_occupied() {
+    for (side, owner) in [(SIDE_ALLY, 7), (SIDE_ENEMY, 6), (SIDE_PLAYER, 0)] {
+        let (mut teams, _, _) = named_building(SIDE_ENEMY, KIND_INFANTRY, 2);
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_ENEMY, KIND_INFANTRY, 2, 8),
+            unit(2, SIDE_ENEMY, KIND_INFANTRY, 3, 8),
+            unit(10, side, KIND_BASE, 4, 4),
+            unit(20, SIDE_PLAYER, KIND_BASE, 30, 30),
+        ]);
+        battle.configure_mission_houses(Some(0), [(5, 7), (5, 6)]);
+        battle.configure_mission_sight(false, [7]);
+        battle.set_mission_civilian(Some(7));
+        battle.assign_mission_house(10, owner);
+        assert!(battle.configure_quarters(10, quarters_building(2)));
+        for id in [1, 2] {
+            battle.assign_mission_house(id, 5);
+            assert!(battle.configure_quarters(id, quarters_occupier()));
+        }
+        battle.tick();
+        assert_eq!(battle.mission_house(10), Some(7));
+        let mut locals = HashMap::new();
+        for _ in 0..150 {
+            step_named(&mut teams, &mut battle, &mut locals);
+        }
+        assert_eq!(battle.passengers().filter(|p| p.0 == 10).count(), 2);
+        assert_eq!(battle.mission_house(10), Some(5));
+        assert_eq!(battle.scenario_evict(&[10]), [10]);
+        for _ in 0..100 {
+            battle.tick();
+        }
+        assert_eq!(battle.mission_house(10), Some(7));
+        assert!(battle.passengers().all(|p| p.0 != 10));
+    }
+}
+
+#[test]
+fn approaching_infantry_rechecks_the_house_when_a_teammate_takes_the_fort() {
+    let mut battle = campaign_battle(vec![
+        unit(1, SIDE_ENEMY, KIND_INFANTRY, 2, 8),
+        unit(10, SIDE_ENEMY, KIND_BASE, 4, 4),
+        unit(20, SIDE_PLAYER, KIND_BASE, 30, 30),
+    ]);
+    battle.configure_mission_houses(Some(0), [(5, 6)]);
+    battle.assign_mission_house(1, 5);
+    battle.assign_mission_house(10, 5);
+    let mut fort = quarters_building(2);
+    fort.map_garrison = false;
+    assert!(battle.configure_quarters(10, fort));
+    assert!(battle.configure_quarters(1, quarters_occupier()));
+    assert!(battle.script_enter_shelter(1, 10));
+    battle.assign_mission_house(10, 6);
+    battle.tick();
+    assert_eq!(battle.garrison_target_of(1), None);
+    assert!(!battle.script_enter_shelter(1, 10));
+    assert_eq!(battle.mission_house(10), Some(6));
+    battle.assign_mission_house(10, 5);
+    assert!(battle.script_enter_shelter(1, 10));
+}
+
+#[test]
+fn empty_faction_fort_is_not_a_civilian_shelter() {
+    let mut battle = campaign_battle(vec![
+        unit(1, SIDE_ENEMY, KIND_INFANTRY, 2, 8),
+        unit(10, SIDE_PLAYER, KIND_BASE, 4, 4),
+    ]);
+    battle.configure_mission_houses(Some(0), []);
+    battle.configure_mission_sight(false, [7]);
+    battle.set_mission_civilian(Some(7));
+    battle.assign_mission_house(10, 0);
+    battle.assign_mission_house(1, 5);
+    let mut fort = quarters_building(2);
+    fort.map_garrison = false;
+    assert!(battle.configure_quarters(10, fort));
+    assert!(battle.configure_quarters(1, quarters_occupier()));
+    battle.tick();
+    assert_eq!(battle.mission_house(10), Some(0));
+    assert!(!battle.script_enter_shelter(1, 10));
+}
+
+#[test]
 fn a_house_seats_its_own_people_in_the_building_its_script_names() {
     // The civilians are declared allies of the player and stand on that
     // side. Their building does not.
@@ -4668,6 +4748,76 @@ fn undistributed_idle_shroud_speech_sound_firesale_anim() {
 }
 
 #[test]
+fn tank_bunker_line_reserves_a_live_berth_without_passengers() {
+    use rera21_sim::battle::Quarters;
+
+    let mut teams = Teams::new(&sections(&[
+        ("ScriptTypes", &[("0", "sc")]),
+        ("sc", &[("0", "61,0"), ("1", "39,8")]),
+        ("TeamTypes", &[("0", "tm")]),
+        ("tm", &[("Script", "sc")]),
+    ]));
+    let group = teams.start("tm", SIDE_ENEMY);
+    let mut battle = campaign_battle(vec![
+        unit(1, SIDE_ENEMY, KIND_TANK, 1, 3),
+        // Separate approach lanes so the stopped member does not block
+        // the winner's path on the unscaled test grid.
+        unit(2, SIDE_ENEMY, KIND_TANK, 2, 2),
+        unit(3, SIDE_ENEMY, KIND_TANK, 2, 9),
+        unit(10, SIDE_ENEMY, KIND_BASE, 7, 3),
+        unit(11, SIDE_ENEMY, KIND_BASE, 5, 5),
+        unit(20, SIDE_PLAYER, KIND_BASE, 30, 30),
+    ]);
+    for id in [10, 11] {
+        battle.assign_mission_house(id, if id == 10 { 5 } else { 6 });
+        battle.configure_driveway(id, Some(0), None, 0);
+        assert!(battle.configure_quarters(
+            id,
+            Quarters {
+                bunker: true,
+                ..Default::default()
+            }
+        ));
+        teams.mark_facility(
+            id,
+            super::orders::FacilityMark {
+                bunker: true,
+                ..Default::default()
+            },
+        );
+    }
+    for id in [1, 2, 3] {
+        battle.assign_mission_house(id, 5);
+        assert!(battle.configure_quarters(
+            id,
+            Quarters {
+                bunkerable: id != 3,
+                ..Default::default()
+            }
+        ));
+        teams.attach(group, id);
+    }
+    let mut locals = HashMap::new();
+    teams.tick(&mut battle, &mut locals);
+    assert!(teams.facility_seeks.is_empty());
+    let assigned: Vec<_> = [1, 2, 3]
+        .into_iter()
+        .filter(|id| !teams.unit_group.contains_key(id))
+        .collect();
+    assert_eq!(assigned.len(), 1);
+    assert_ne!(assigned[0], 3);
+    for _ in 0..220 {
+        battle.tick();
+        teams.tick(&mut battle, &mut locals);
+    }
+    assert_eq!(battle.bunker_vehicle(10).unwrap().vehicle, assigned[0]);
+    assert_eq!(battle.bunker_host(assigned[0]), Some(10));
+    assert!(!battle.is_carried(assigned[0]));
+    assert!(battle.bunker_vehicle(11).is_none());
+    assert_eq!(locals.get(&8), Some(&true));
+}
+
+#[test]
 fn enter_grinder_via_script_line_consumes_adjacent() {
     let secs = sections(&[
         ("ScriptTypes", &[("0", "sc")]),
@@ -4837,4 +4987,105 @@ fn gather_uses_the_leaders_own_house_and_keeps_a_shared_destination() {
     teams.detach(&[1]);
     teams.tick(&mut b, &mut locals);
     assert!(!teams.groups.contains_key(&group));
+}
+
+#[test]
+fn aggressive_waypoint_counts_contacts_without_retargeting_the_squad() {
+    use rera21_sim::battle::UnitAbilityBind;
+    for (flag, expected) in [("yes", true), ("no", false)] {
+        let mut teams = Teams::new(&sections(&[
+            ("Waypoints", &[("0", "5018"), ("1", "5025")]),
+            ("ScriptTypes", &[("0", "route")]),
+            ("route", &[("0", "3,0"), ("1", "3,1"), ("2", "5,60")]),
+            ("TeamTypes", &[("0", "squad")]),
+            (
+                "squad",
+                &[
+                    ("Script", "route"),
+                    ("Aggressive", flag),
+                    ("Suicide", "yes"),
+                ],
+            ),
+        ]));
+        let group = teams.start("squad", SIDE_ENEMY);
+        teams.attach(group, 1);
+        let mut b = campaign_battle(vec![
+            unit(1, SIDE_ENEMY, KIND_TANK, 3, 5),
+            unit(2, SIDE_PLAYER, KIND_BASE, 4, 7),
+        ]);
+        assert!(b.configure_abilities(
+            1,
+            UnitAbilityBind {
+                opportunity_fire: true,
+                ..Default::default()
+            }
+        ));
+        // Let the initial passive-search deadline elapse before dispatch.
+        for _ in 0..60 {
+            b.tick();
+        }
+        let mut locals = HashMap::new();
+        // The weapon may already have a contact on the first dispatch.
+        // Observe each script visit, including the dispatch itself.
+        for _ in 0..10 {
+            teams.tick(&mut b, &mut locals);
+            if teams.groups[&group].index > 0 {
+                break;
+            }
+            b.tick();
+        }
+        assert_eq!(teams.groups[&group].index, usize::from(expected));
+        if expected {
+            assert!(!b.order_idle(1));
+            b.tick();
+            teams.tick(&mut b, &mut locals);
+            assert_eq!(teams.groups[&group].index, 2);
+        }
+    }
+}
+
+#[test]
+fn waypoint_reply_is_local_to_the_hit_member_and_resumes_after_target_loss() {
+    for (flag, reply) in [(None, true), (Some("no"), true), (Some("yes"), false)] {
+        let mut spec = vec![("Script", "route")];
+        if let Some(value) = flag {
+            spec.push(("Suicide", value));
+        }
+        let mut teams = Teams::new(&sections(&[
+            ("Waypoints", &[("0", "5020")]),
+            ("ScriptTypes", &[("0", "route")]),
+            ("route", &[("0", "3,0")]),
+            ("TeamTypes", &[("0", "squad")]),
+            ("squad", &spec),
+        ]));
+        let group = teams.start("squad", SIDE_ENEMY);
+        teams.attach(group, 1);
+        teams.attach(group, 2);
+        let mut b = campaign_battle(vec![
+            unit(1, SIDE_ENEMY, KIND_TANK, 3, 5),
+            unit(2, SIDE_ENEMY, KIND_TANK, 3, 4),
+            unit(3, SIDE_PLAYER, KIND_INFANTRY, 4, 6),
+        ]);
+        let mut locals = HashMap::new();
+        teams.tick(&mut b, &mut locals);
+        b.script_attack(SIDE_PLAYER, &[3], 1);
+        let mut hit = false;
+        for _ in 0..30 {
+            b.tick();
+            teams.tick(&mut b, &mut locals);
+            if b.settled_wounds().iter().any(|r| r.0 == 1 && r.3 == 3) {
+                hit = true;
+                break;
+            }
+        }
+        assert!(hit);
+        assert_eq!(b.ai_team_attacking(SIDE_ENEMY, 1, 3), reply);
+        assert!(!b.ai_team_attacking(SIDE_ENEMY, 2, 3));
+        b.script_delete(SIDE_PLAYER, &[3]);
+        for _ in 0..240 {
+            b.tick();
+            teams.tick(&mut b, &mut locals);
+        }
+        assert!(b.units().iter().take(2).all(|u| u.x >= 18));
+    }
 }

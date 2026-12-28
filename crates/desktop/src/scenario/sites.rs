@@ -1,8 +1,7 @@
 //! Neutral / Special / Civilian Structures → side-3 kind-2 start units.
 //!
-//! Capturable pads (`Capturable=yes`, no garrison capacity) and occupiable
-//! shelters (`CanBeOccupied=yes` with `MaxNumberOccupants` in 1..=255) become
-//! real battle entities, as do damageable civilian structures. Successful
+//! Map ownership, entry and immunity are independent. A neutral building
+//! can carry an object tag, a weapon and a later change of house. Successful
 //! placements call [`Terrain::mark_site`] for later dedup / interaction; they
 //! never rewrite terrain blocked masks.
 
@@ -23,7 +22,7 @@ enum SiteClass {
     BridgeHut,
     Shelter,
     Capturable,
-    Civilian,
+    Building,
 }
 
 #[derive(Clone, Debug)]
@@ -339,7 +338,7 @@ fn classify_site(rules: &Sections, type_id: &str) -> Option<SiteClass> {
     if flag_yes(super::section_field(Some(rules), type_id, "Capturable").unwrap_or("")) {
         return Some(SiteClass::Capturable);
     }
-    rera21_match::rules::civilian_structure(rules, type_id).then_some(SiteClass::Civilian)
+    rera21_match::rules::map_structure(rules, type_id).then_some(SiteClass::Building)
 }
 
 fn shelter_capacity(rules: &Sections, type_id: &str) -> i32 {

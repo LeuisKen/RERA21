@@ -67,7 +67,7 @@ fn lights_and_invisible_posts_excluded() {
 }
 
 #[test]
-fn civilian_damage_is_independent_of_selection_and_garrison() {
+fn building_admission_is_independent_of_owner_immunity_and_selection() {
     let rules = rules_with(&[
         (
             "SILO",
@@ -101,11 +101,21 @@ fn civilian_damage_is_independent_of_selection_and_garrison() {
             "STONE",
             &[("Strength", "10"), ("Nominal", "yes"), ("Immune", "yes")],
         ),
+        (
+            "TOWER",
+            &[
+                ("Strength", "400"),
+                ("TechLevel", "1"),
+                ("Capturable", "no"),
+                ("Primary", "Gun"),
+            ],
+        ),
+        ("RUIN", &[("Strength", "0")]),
     ]);
-    for name in ["silo", "PIPE"] {
-        assert_eq!(classify_site(&rules, name), Some(SiteClass::Civilian));
+    for name in ["silo", "PIPE", "STONE", "TOWER"] {
+        assert_eq!(classify_site(&rules, name), Some(SiteClass::Building));
     }
-    for name in ["LIGHT", "WALL", "STONE"] {
+    for name in ["LIGHT", "WALL", "RUIN"] {
         assert_eq!(classify_site(&rules, name), None);
     }
 }
@@ -980,7 +990,8 @@ fn maritime_site_keeps_fraction_and_tag_and_leaves_zero_health_gap_free() {
             &[("Naval", "yes"), ("WaterBound", "no"), ("Strength", "500")],
         ),
     ]);
-    assert_eq!(classify_site(&rules, "LAND"), None);
+    // The water restriction concerns placement, not object admission.
+    assert_eq!(classify_site(&rules, "LAND"), Some(SiteClass::Building));
     let water = (30..36).map(|x| (x, 31, 9)).collect::<Vec<_>>();
     let mut land = harness_land_with(&water);
     let mut occupied = HashSet::new();

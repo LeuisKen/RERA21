@@ -10,7 +10,7 @@ use crate::rules::Techno;
 
 #[derive(Clone, Copy, Default)]
 struct HouseGrid {
-    /// Net power surplus (sum of building `Power`; negative = drain).
+    /// Net power after health and admitted passengers. Negative means a deficit.
     power: i32,
     /// Living buildings whose rules `Factory` field is non-empty.
     factories: u32,
@@ -69,7 +69,10 @@ impl Mission {
             };
             typed = typed.saturating_add(1);
             let house = &mut self.grid.houses[slot];
-            house.power = house.power.saturating_add(techno.power);
+            if battle.is_building_turned_on(unit.id) {
+                let power = self.houses.supply.net(unit, techno);
+                house.power = house.power.saturating_add(power);
+            }
             if !techno.factory.is_empty() {
                 house.factories = house.factories.saturating_add(1);
             }

@@ -417,6 +417,31 @@ impl Battle {
         a.order = Order::Attack { target };
     }
 
+    pub(in crate::battle) fn update_waypoint_reply(&mut self, ui: usize, x: i32, y: i32) {
+        let a = &self.agents[ui];
+        if a.move_cooldown == 0
+            && matches!(a.order, Order::Attack { .. })
+            && !a.opportunity_fire
+            && self.is_walking_infantry(ui)
+        {
+            // Visit the weapon once at the landing spot, before restoring Move.
+            self.visit_weapon_release(ui);
+        }
+        let a = &mut self.agents[ui];
+        match a.order {
+            Order::Attack { .. } if a.move_cooldown > 0 => return,
+            Order::Attack { target } if a.opportunity_fire => a.scan.opportunity = target,
+            Order::Idle | Order::Attack { .. } => {}
+            _ => {
+                a.maneuver = super::super::maneuvers::Maneuver::None;
+                return;
+            }
+        }
+        a.maneuver = super::super::maneuvers::Maneuver::None;
+        a.firing_goal = None;
+        a.order = Order::Move { x, y };
+    }
+
     /// A responder can lose its target inside the hit's own callbacks.
     /// It still owes one Attack visit, but has no target to pursue.
     pub(in crate::battle) fn finish_counterattack_at_visit(&mut self, ui: usize) {
