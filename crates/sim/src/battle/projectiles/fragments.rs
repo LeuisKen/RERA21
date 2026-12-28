@@ -126,7 +126,7 @@ impl Fragment {
                     wood: blast.wood,
                     ..super::Flight::default()
                 };
-                battle.resolve_blast(&flight, (x, y), false, false, None);
+                battle.resolve_blast(&flight, (x, y), false, None);
             }
             self.emit(
                 battle,

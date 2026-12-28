@@ -1042,6 +1042,7 @@ mod tests {
             "fill": [["0", "1,Scout"], ["1", "3,Heavy"]],
             "TeamTypes": [["0", "team"]],
             "team": [["House", "Remote"], ["TaskForce", "fill"], ["Script", "move"], ["Full", "yes"]],
+            "Tags":[["tagstart","0,n,start"]],
             "Triggers": [["start", "Remote,<none>,training,0,1,1,1,0"]],
             "Events": [["start", "1,8,0,0"]],
             "Actions": [["start", "2,3,0,1,0,0,0,0,A,4,0,team,0,0,0,0,A"]]

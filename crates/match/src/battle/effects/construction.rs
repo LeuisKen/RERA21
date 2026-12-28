@@ -35,7 +35,6 @@ pub(super) fn update(
     next_id: &mut u32,
     mission: &mut Mission,
     registered: &mut HashSet<u32>,
-    factory: &mut factory::Factory,
 ) {
     sync_house_diplomacy(battle, mission);
     let tick = battle.tick_count();
@@ -52,8 +51,6 @@ pub(super) fn update(
         mission,
         registered,
     };
-    // Factories deliver during the units' turn, before the houses decide.
-    complete_recruit_jobs(live, houses, factory, tick);
     crate::battle::houses::advance(live.battle, houses.mission, Some(rules), live.meta);
     update_base_plans(live, houses, tick);
     deliver_free_units(live, houses);
@@ -109,6 +106,9 @@ fn update_base_plans(live: &mut LiveBattle<'_>, houses: &mut MissionHouses<'_>, 
                 node.x,
                 node.y,
             ) {
+                if let Some(slot) = live.battle.mission_house(producer) {
+                    houses.mission.record_house_product(slot, techno);
+                }
                 plan.credits -= charge.unpaid();
                 super::super::construction::Placement::Computer.begin(
                     live.battle,
@@ -207,7 +207,7 @@ fn deliver_free_units(live: &mut LiveBattle<'_>, houses: &mut MissionHouses<'_>)
     houses.mission.pending_free = pending;
 }
 
-fn complete_recruit_jobs(
+pub(super) fn complete_recruit_jobs(
     live: &mut LiveBattle<'_>,
     houses: &mut MissionHouses<'_>,
     factory: &mut factory::Factory,
@@ -296,6 +296,7 @@ fn complete_recruit_jobs(
                 return false;
             }
         };
+        houses.mission.record_house_product(job.house_slot, product);
         houses
             .mission
             .houses

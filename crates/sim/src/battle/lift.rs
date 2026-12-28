@@ -89,7 +89,8 @@ impl Battle {
     }
 
     fn script_load_instant(&mut self, side: u8, ids: &[u32]) {
-        let carriers = self.lift_carriers(side, ids, true);
+        let mut carriers = Vec::new();
+        self.lift_carriers(side, ids, true, &mut carriers);
         if carriers.is_empty() {
             return;
         }
@@ -155,15 +156,22 @@ impl Battle {
     }
 
     fn script_load_approach(&mut self, side: u8, ids: &[u32]) -> bool {
-        if ids.iter().any(|&id| self.scenario_pending(id)) {
-            return false;
-        }
-        let carriers = self.lift_carriers(side, ids, false);
+        // A long walk can span many team visits. Reuse the order scratch
+        // while the independent passenger reservations are in flight.
+        let mut carriers = core::mem::take(&mut self.order_ids);
+        self.lift_carriers(side, ids, false, &mut carriers);
+        let done = self.approach_carriers(side, ids, &carriers);
+        self.order_ids = carriers;
+        done
+    }
+
+    fn approach_carriers(&mut self, side: u8, ids: &[u32], carriers: &[u32]) -> bool {
+        let pending = ids.iter().any(|&id| self.scenario_pending(id));
         if carriers.is_empty() {
-            return true;
+            return !pending;
         }
 
-        let mut waiting_for_approach = false;
+        let mut waiting_for_approach = pending;
         for &pid in ids {
             if carriers.contains(&pid) || !self.lift_passenger_ok(side, pid) {
                 continue;
@@ -208,13 +216,11 @@ impl Battle {
                 // No seat for this passenger — try the next; excess is skipped.
                 continue;
             }
-            // The team had no pending entries on arrival. Only the
-            // passenger just admitted can have begun an approach.
-            if self.scenario_pending(pid) {
-                return false;
-            }
-            // Adjacent transfer finished. Check for another passenger.
-            return !self.lift_has_boardable(side, ids, &carriers);
+            // Issue one new Enter per visit. Approaches can overlap, but
+            // even an immediate transfer must wait for earlier riders.
+            return !pending
+                && !self.scenario_pending(pid)
+                && !self.lift_has_boardable(side, ids, carriers);
         }
         !waiting_for_approach
     }
@@ -222,9 +228,9 @@ impl Battle {
     // Full checks the team's Naval flag independently of movement zones.
     // A swimmer can use ground transports. In-play boarding only distinguishes
     // aircraft from surface vehicles. Preserve team order within each class.
-    fn lift_carriers(&self, side: u8, ids: &[u32], preload: bool) -> Vec<u32> {
+    fn lift_carriers(&self, side: u8, ids: &[u32], preload: bool, carriers: &mut Vec<u32>) {
         let mut preferred = CarrierClass::Ground;
-        let mut carriers = Vec::new();
+        carriers.clear();
         for &id in ids {
             let Some(i) = self.index_of(id) else {
                 continue;
@@ -248,7 +254,6 @@ impl Battle {
                 carriers.push(id);
             }
         }
-        carriers
     }
 
     fn lift_passenger_ok(&self, side: u8, id: u32) -> bool {

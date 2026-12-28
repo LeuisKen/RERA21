@@ -179,6 +179,7 @@ pub struct Hud {
     catalog_grid: Option<CatalogGrid>,
     // A repeated press before the next presentation must not cancel a new hold.
     pending_pause: HashSet<String>,
+    disabled_build: Option<String>,
     tip: String,
     /// Last painted tip plate in canvas pixels; `None` while tip is hidden.
     tip_bounds: Option<(i32, i32, i32, i32)>,
@@ -908,6 +909,15 @@ impl Hud {
         std::mem::take(&mut self.target_prompt)
     }
 
+    pub(crate) fn take_queue_rejection(
+        &mut self,
+        session: Option<&rera21_match::battle::BattleSession>,
+    ) -> bool {
+        self.disabled_build.take().is_some_and(|id| {
+            session.is_some_and(|s| !s.local_is_observer() && s.build_blocked_by_queue(&id))
+        })
+    }
+
     /// Handle a left click on HUD / menu. May mutate modes, camera, speed, flags.
     #[allow(clippy::too_many_arguments)]
     pub fn click(
@@ -1176,6 +1186,7 @@ impl Hud {
                     input.mode = Mode::Normal;
                 }
                 if !card.enabled && !(overlay.is_head && overlay.paused) {
+                    self.disabled_build = Some(type_id);
                     return None;
                 }
                 Some(Request::Build { type_id })

@@ -5656,16 +5656,12 @@ impl BattleSession {
         }
         // Ready building only: every footprint cell must already be explored.
         // empty_queue / not_ready / invalid_type stay with factory (higher priority).
-        let mut wall = false;
+        let mut placement = None;
         if let Some((tid, w, h)) = self.factory.ready_building(type_id) {
             if !self.placement_explored(x, y, w, h) {
                 return BattleResponse::error("cannot_place");
             }
-            wall = self
-                .rules
-                .as_ref()
-                .and_then(|r| r.get(tid))
-                .is_some_and(|t| t.wall);
+            placement = self.rules.as_ref().and_then(|r| r.get(tid));
         }
         // Delivery mark excludes the structure committed by this place only.
         let prior_next = self.next_id;
@@ -5693,6 +5689,10 @@ impl BattleSession {
         };
         match result {
             Ok(()) => {
+                if let (Some(mission), Some(techno)) = (&mut self.mission, placement) {
+                    mission.record_player_product(techno);
+                }
+                let wall = placement.is_some_and(|t| t.wall);
                 self.bind_additions(prior_next);
                 self.settlement.note_place_building(wall);
                 let exclude = self
@@ -6053,6 +6053,11 @@ impl BattleSession {
                 &mut income,
                 self.bindings.abilities(),
             )),
+            |product| {
+                if let Some(mission) = self.mission.as_mut() {
+                    mission.record_player_product(product);
+                }
+            },
         );
         let produced = self.next_id > id_before;
         // Feed each Opponent. Defeated seats stay skipped for the rest of the match.

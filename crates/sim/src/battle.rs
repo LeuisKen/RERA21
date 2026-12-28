@@ -87,7 +87,7 @@ mod stance;
 mod structures;
 pub use structures::{BaseRefresh, SiteAnswer};
 mod targeting;
-pub use targeting::{ElevationModel, SearchTraits};
+pub use targeting::{ElevationModel, SearchTraits, VhpScan};
 mod tasks;
 mod transport;
 mod turret;
@@ -779,6 +779,8 @@ struct Agent {
     ground_handoff: bool,
     /// What an automatic target search reads from the type of this object.
     search: SearchTraits,
+    estimate: crate::combat::health::EstimatedHealth,
+    air_membership: air_traffic::Membership,
     /// Attack-move / guard / scatter route state (see [`maneuvers`]).
     pub(super) maneuver: maneuvers::Maneuver,
     /// The latest move that the player ordered, and what closes its way.
@@ -913,6 +915,8 @@ fn idle_agent() -> Agent {
         depot: None,
         ground_handoff: false,
         search: SearchTraits::default(),
+        estimate: crate::combat::health::EstimatedHealth::default(),
+        air_membership: Default::default(),
         maneuver: maneuvers::Maneuver::None,
         way: ground_path::Way::default(),
         special: Special::default(),
@@ -1444,6 +1448,7 @@ impl Battle {
                 self.occ_vacate_ground(c, old, mark);
                 self.set_layer_mark(c, mode, mark);
                 self.agents[i].motion.air_height = 0;
+                self.agents[i].air_membership = Default::default();
             }
         }
         if old == MOBILITY_WATER && self.agents[i].motion.sail.needs_update() {
@@ -2116,6 +2121,16 @@ impl Battle {
             mix(u.x as u32);
             mix(u.y as u32);
             mix(u.hp as u32);
+            if let Some(value) = a.estimate.value(u.hp) {
+                mix(value as u32);
+            }
+            if let Some((sector, entered)) = a.air_membership.stamp() {
+                mix(sector);
+                mix(entered);
+            }
+            if a.search.vhp_scan != VhpScan::None {
+                mix(a.search.vhp_scan as u32);
+            }
             if let Some(layer) = a.motion.descent {
                 mix(a.motion.air_height);
                 mix(u32::from(layer == motion::Descent::Tracked)
@@ -2743,6 +2758,7 @@ impl Battle {
     }
 
     fn tick_agent_clock(&mut self, ui: usize) {
+        self.agents[ui].estimate.visit(self.units[ui].hp, self.tick);
         if !self.agents[ui].search_entered && self.has_playable_mask() {
             self.agents[ui].search_entered = self.reached_search_area(ui);
         }
@@ -3280,7 +3296,7 @@ impl Battle {
                     return (Some(step), false);
                 }
                 if let Some(target) = b.agents[ui].facility_ingress {
-                    return b.facility_step(ui, target);
+                    return b.facility_step(ui, target, &mut immediate_walk);
                 }
                 match b.building_ingress_step(ui) {
                     Some(n) => (Some(n), true),

@@ -2,7 +2,7 @@
 //! Ordinary rounds do not carry a flight controller.
 use super::{
     Battle, Flight, MissileSample,
-    guidance::{Course, SCALE, bearing, phase_wave, wave},
+    guidance::{Course, SCALE, bearing, half_bin_wave, phase_angle, wave},
 };
 use crate::battle::turret::DriveTurn;
 use crate::battle::{AIR_TARGET_HEIGHT, KIND_TANK, MOBILITY_FLY, Unit, UnitSpec};
@@ -34,6 +34,9 @@ pub struct RocketRules {
     pub turn: u16,
     /// Signed Q8 remainder after rounding the pitch step to a phase bin.
     pub turn_fraction: i8,
+    /// Thousandths of the launcher's Q8 acceleration step. Keep the
+    /// fractional impulse until after the motor has accumulated it.
+    pub acceleration_fraction: i16,
     /// Aircraft yaw rate in 256ths of a turn per tick. Zero snaps to the new bearing.
     pub rot: u8,
     pub altitude: u16,
@@ -51,10 +54,19 @@ pub struct RocketRules {
 // hands them off together, then replaces them on the same visit. Returning
 // to idle and acquiring a new volley each take one manager update.
 const MANAGER_PERIOD: u32 = 10;
-const FIRST_FILL: u32 = 20;
+const FIRST_FILL: u32 = 2 * MANAGER_PERIOD;
+const MOTOR_SCALE: i32 = 256_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Aim {
+    Target(u32),
+    Ground(i32, i32),
+}
 
 pub(super) struct Rack {
     refill: u32,
+    designate: u32,
+    pending: Option<(u32, Aim)>,
     count: u8,
     launched: u8,
     alternate: bool,
@@ -62,8 +74,13 @@ pub(super) struct Rack {
 
 impl Rack {
     fn new(kind: RocketRules, tick: u32) -> Self {
+        // The first visit follows placement. Filling an empty rack takes
+        // two visits, and its first target can be accepted on the fill visit.
+        let refill = tick.saturating_add(1 + FIRST_FILL);
         Self {
-            refill: tick.saturating_add(FIRST_FILL),
+            refill,
+            designate: refill,
+            pending: None,
             count: kind.count,
             launched: kind.count,
             alternate: kind.alternate,
@@ -78,21 +95,39 @@ impl Rack {
         }
     }
 
-    fn ready(&self, tick: u32) -> Option<usize> {
+    fn ready(&mut self, tick: u32, aim: Aim) -> Option<usize> {
         let next = self.used(tick);
-        if next >= self.count
-            || (next == 0 && tick < self.refill.saturating_add(2 * MANAGER_PERIOD))
-        {
+        if next >= self.count {
             return None;
         }
-        Some(usize::from(next))
+        // Later sockets of a volley use the weapon's burst spacing.
+        if next != 0 {
+            return Some(usize::from(next));
+        }
+        let age = tick.checked_sub(self.designate)?;
+        if !age.is_multiple_of(MANAGER_PERIOD) {
+            return None;
+        }
+        // An order can be cancelled or redirected between manager visits.
+        // Never release against a stale contact after a missed visit.
+        let prior = self.pending.replace((tick, aim));
+        prior
+            .filter(|&(at, target)| tick - at == MANAGER_PERIOD && aim == target)
+            .map(|_| 0)
     }
 
     fn fire(&mut self, index: usize, tick: u32, kind: RocketRules) {
         self.launched = index as u8 + 1;
+        self.pending = None;
+        let visits = |duration: u32| {
+            duration
+                .div_ceil(MANAGER_PERIOD)
+                .saturating_mul(MANAGER_PERIOD)
+        };
         self.refill = tick
-            .saturating_add(kind.release)
-            .saturating_add(u32::from(kind.regen));
+            .saturating_add(visits(kind.release))
+            .saturating_add(visits(u32::from(kind.regen)));
+        self.designate = self.refill.saturating_add(MANAGER_PERIOD);
     }
 }
 
@@ -120,7 +155,7 @@ impl Rockets {
 
 #[derive(Clone, Copy)]
 struct Rocket {
-    /// Stable roster id from ignition until detonation. Independent of rack reuse.
+    /// Stable roster id from tilt until detonation. Independent of rack reuse.
     aircraft: u32,
     kind: RocketRules,
     launched: u32,
@@ -138,8 +173,7 @@ struct Rocket {
 }
 
 fn direction(phase_q8: i32) -> (i64, i64) {
-    let phase = (phase_q8 + 128).div_euclid(256);
-    phase_wave(phase.rem_euclid(8192) as usize)
+    half_bin_wave(phase_q8 / 128)
 }
 
 impl RocketRules {
@@ -195,9 +229,10 @@ impl Rocket {
             position: self.position,
             // During tilt the motor is off. Keep the nose direction for the
             // same pose consumer that handles a moving round.
-            velocity: self
-                .direction()
-                .map(|n| (n * i64::from(self.speed.max(256)) * 16 / SCALE) as i32),
+            velocity: self.direction().map(|n| {
+                (n * i64::from(self.speed.max(MOTOR_SCALE)) / SCALE * 4096 / i64::from(MOTOR_SCALE))
+                    as i32
+            }),
         }
     }
 
@@ -217,10 +252,26 @@ impl Rocket {
             }
             return false;
         }
+        // The transition to powered flight ends this visit. The first
+        // acceleration happens on the next one. A vertical tube has
+        // already spent this visit finishing the lift.
+        if t == k.motor_start() && k.raise == 0 {
+            self.pitch_q8 = i32::from(k.final_pitch) * 256;
+            return false;
+        }
         let [dx, dy, dz] = core::array::from_fn(|axis| {
             i64::from(self.target[axis]) - i64::from(self.position[axis])
         });
-        let distance = (dx * dx + dy * dy).isqrt() as i32;
+        // The lazy trajectory uses whole leptons for progress but the
+        // continuous slope for pitch. Compute the root once, retaining
+        // fractional distance only during the curved portion.
+        let planar = dx * dx + dy * dy;
+        let distance_q16 = if k.lazy && self.cruise_distance != 0 {
+            (i128::from(planar) << 32).isqrt() as i64
+        } else {
+            planar.isqrt() << 16
+        };
+        let distance = (distance_q16 >> 16) as i32;
         let turn = (i32::from(k.turn) * 256 + i32::from(k.turn_fraction)).max(0);
         let [x, y, z] = self.position;
         let floor = surface.map_or(0, |c| {
@@ -235,7 +286,7 @@ impl Rocket {
             self.speed = if self.acceleration == 0 {
                 self.cap
             } else {
-                (self.speed + self.acceleration).min(self.cap)
+                self.speed.saturating_add(self.acceleration).min(self.cap)
             };
         }
         if self.cruise_distance == 0 {
@@ -263,16 +314,22 @@ impl Rocket {
                 {
                     return true;
                 }
-                let goal = if distance == 0 {
-                    -2048
-                } else {
-                    (2048 - i32::from(bearing(dz, i64::from(distance))) / 8).clamp(-2048, 2048)
-                } * 256;
                 if k.lazy {
-                    self.pitch_q8 = goal
-                        + ((i64::from(i32::from(k.final_pitch) * 256 - goal) * i64::from(distance))
-                            / i64::from(self.cruise_distance)) as i32;
+                    let goal = if distance == 0 {
+                        -2048 << 16
+                    } else {
+                        phase_angle(dz << 16, distance_q16)
+                    };
+                    let climb = i64::from(k.final_pitch) << 16;
+                    let blend =
+                        (climb - goal) * i64::from(distance) / i64::from(self.cruise_distance);
+                    self.pitch_q8 = ((goal + blend) / 256) as i32;
                 } else {
+                    let goal = if distance == 0 {
+                        -2048
+                    } else {
+                        (2048 - i32::from(bearing(dz, i64::from(distance))) / 8).clamp(-2048, 2048)
+                    } * 256;
                     self.pitch_q8 += (goal - self.pitch_q8).clamp(-turn, turn);
                 }
             }
@@ -292,7 +349,7 @@ impl Rocket {
                 }
             }
         }
-        self.position = self.along_axis(self.speed / 256);
+        self.position = self.along_axis(self.speed / MOTOR_SCALE);
         false
     }
 }
@@ -327,8 +384,18 @@ impl Battle {
         ))
     }
 
-    pub(super) fn available_rail(&self, id: u32) -> Option<usize> {
-        self.projectiles.racks.get(&id)?.ready(self.tick)
+    pub(super) fn available_rail(
+        &mut self,
+        id: u32,
+        target: u32,
+        cell: (i32, i32),
+    ) -> Option<usize> {
+        let aim = if target == 0 {
+            Aim::Ground(cell.0, cell.1)
+        } else {
+            Aim::Target(target)
+        };
+        self.projectiles.racks.get_mut(&id)?.ready(self.tick, aim)
     }
 
     /// Empty one rail of the launcher `id` and start its reload.
@@ -356,12 +423,16 @@ impl Battle {
             position: origin,
             target,
             ceiling: floor + i32::from(kind.altitude),
-            heading: DriveTurn::heading(yaw),
+            // The socket uses the continuous hull orientation. Its child
+            // receives the nearest of the 256 aircraft headings.
+            heading: DriveTurn::heading(yaw).wrapping_add(128) & !255,
             yaw: DriveTurn::default(),
             pitch_q8: i32::from(kind.initial) * 256,
             speed: 0,
-            cap: i32::from(gun.speed_256) * 256,
-            acceleration: i32::from(gun.acceleration_q8),
+            cap: i32::from(gun.speed_256).saturating_mul(MOTOR_SCALE),
+            acceleration: (i32::from(gun.acceleration_q8) * 1000
+                + i32::from(kind.acceleration_fraction))
+            .max(0),
             cruise_distance: 0,
             diving: false,
         })
@@ -396,11 +467,11 @@ impl Battle {
         let y = rocket.position[1].saturating_add(128).div_euclid(256);
         let outside = x < 0 || y < 0 || x >= self.width || y >= self.height;
         let aircraft = rocket.aircraft;
-        let airborne = rocket.speed > 0 && rocket.kind.strength > 0;
+        let has_aircraft = rocket.kind.strength > 0;
         let index = (aircraft != 0).then(|| self.index_of(aircraft)).flatten();
         let intercepted = aircraft != 0 && index.is_none_or(|i| self.units[i].hp <= 0);
         if !hit && !outside && !intercepted {
-            if airborne {
+            if has_aircraft {
                 self.track_rocket(flight, index, x, y);
             }
             return Course::Flying;
@@ -465,12 +536,30 @@ mod tests {
             heading: DriveTurn::heading(270 * 32),
             yaw: DriveTurn::default(),
             pitch_q8: -1024 * 256,
-            speed: 32 * 256,
-            cap: 32 * 256,
+            speed: 32 * MOTOR_SCALE,
+            cap: 32 * MOTOR_SCALE,
             acceleration: 0,
             cruise_distance: 2048,
             diving: true,
         }
+    }
+
+    #[test]
+    fn terminal_pitch_preserves_sub_lepton_slope_for_warhead_position() {
+        let mut r = descending_round();
+        r.kind.lazy = true;
+        r.kind.final_pitch = 1024;
+        r.kind.body = 256;
+        r.position = [0, 0, 1268];
+        r.target = [84, 14, 1000];
+        r.cruise_distance = 3767;
+        r.speed = 38 * MOTOR_SCALE;
+        r.cap = r.speed;
+        assert!(!r.advance(1, None));
+        // The centre travels 36 leptons down, but the 256-lepton nose
+        // projects another 240. Truncating the slope first gives 241.
+        assert_eq!(r.position[2], 1232);
+        assert_eq!(r.nose()[2], 992);
     }
 
     #[test]
@@ -524,6 +613,48 @@ mod tests {
     }
 
     #[test]
+    fn signed_pitch_keeps_the_half_bin_through_the_dive() {
+        use super::super::guidance::phase_wave;
+        for (angle, bin) in [
+            (0, 0),
+            (127, 0),
+            (128, 1),
+            (-127, 0),
+            (-128, 1),
+            (-256, 8191),
+            (-384, 8191),
+            (-512, 8190),
+            (-640, 8191),
+            (-2048 * 256, 6144),
+            (2048 * 256, 2048),
+        ] {
+            assert_eq!(direction(angle), phase_wave(bin));
+        }
+    }
+
+    #[test]
+    fn designation_cannot_survive_a_missed_visit_or_substitute_target() {
+        let kind = RocketRules {
+            count: 1,
+            release: 60,
+            regen: 400,
+            ..Default::default()
+        };
+        let mut rack = Rack::new(kind, 0);
+        let target = Aim::Target(4);
+        let ground = Aim::Ground(7, 8);
+        assert_eq!(rack.ready(20, target), None);
+        assert_eq!(rack.ready(21, target), None);
+        assert_eq!(rack.ready(31, ground), None);
+        assert_eq!(rack.ready(51, ground), None);
+        assert_eq!(rack.ready(61, ground), Some(0));
+        rack.fire(0, 61, kind);
+        assert_eq!(rack.ready(521, target), None);
+        assert_eq!(rack.ready(531, target), None);
+        assert_eq!(rack.ready(541, target), Some(0));
+    }
+
+    #[test]
     fn salvo_replaces_both_children_before_starting_another_attack() {
         let kind = RocketRules {
             count: 2,
@@ -531,17 +662,20 @@ mod tests {
             regen: 80,
             ..Default::default()
         };
-        let mut rack = Rack::new(kind, 1);
+        let mut rack = Rack::new(kind, 0);
+        let aim = Aim::Target(10);
         assert_eq!(rack.used(20), 2);
         assert_eq!(rack.used(21), 0);
-        assert_eq!(rack.ready(51), Some(0));
+        assert_eq!(rack.ready(41, aim), None);
+        assert_eq!(rack.ready(51, aim), Some(0));
         rack.fire(0, 51, kind);
-        assert_eq!(rack.ready(71), Some(1));
+        assert_eq!(rack.ready(71, aim), Some(1));
         rack.fire(1, 71, kind);
         assert_eq!(rack.used(230), 2);
         assert_eq!(rack.used(231), 0);
-        assert_eq!(rack.ready(250), None);
-        assert_eq!(rack.ready(251), Some(0));
+        assert_eq!(rack.ready(241, aim), None);
+        assert_eq!(rack.ready(250, aim), None);
+        assert_eq!(rack.ready(251, aim), Some(0));
     }
 
     #[test]
@@ -572,8 +706,8 @@ mod tests {
                 yaw: DriveTurn::default(),
                 pitch_q8: i32::from(initial) * 256,
                 speed: 0,
-                cap: 38 * 256,
-                acceleration: 102,
+                cap: 38 * MOTOR_SCALE,
+                acceleration: 2 * MOTOR_SCALE / 5,
                 cruise_distance: 0,
                 diving: false,
             };
@@ -590,6 +724,13 @@ mod tests {
                 high = high.max(r.position[2]);
                 let boosting = high < r.ceiling;
                 let hit = r.advance(t, None);
+                if raise == 0 && t <= ignition + 5 {
+                    // At 0.4 leptons per visit, a 45-degree rail only
+                    // clears the first whole lepton on the fifth impulse.
+                    let age = t - ignition;
+                    assert_eq!(r.speed, age as i32 * (2 * MOTOR_SCALE / 5));
+                    assert_eq!(r.position[2], i32::from(age == 5));
+                }
                 if boosting {
                     assert_eq!(r.heading, 16384);
                     assert_eq!(r.position[1], 0);

@@ -1,11 +1,11 @@
 //! A single controller owns the trajectory. The roster supplies target identity,
-//! relations, health and occupancy while the motor is running.
+//! relations, health and occupancy from the start of the launch sequence.
 use super::{AIR_TARGET_HEIGHT, Battle, Flight, KIND_TANK, MOBILITY_FLY, Rocket, Unit, UnitSpec};
 use crate::battle::{LocomotorKind, MoveZone, StatusBind, idle_agent};
 
 impl Battle {
     /// Embarked units and stored workers keep their ids off the active roster.
-    /// Track insertions once instead of walking every cargo hold on ignition.
+    /// Track insertions once instead of walking every cargo hold on launch.
     pub(in crate::battle) fn reserve_flight_ids_through(&mut self, id: u32) {
         let cursor = &mut self.projectiles.rockets.next_id;
         *cursor = (*cursor).max(id.saturating_add(1));
@@ -36,7 +36,9 @@ impl Battle {
 
     pub(in crate::battle) fn rocket_is_high(&self, i: usize) -> bool {
         self.tracked_rocket(i).is_some_and(|rocket| {
-            !rocket.kind.height_gated || self.agents[i].motion.air_height >= AIR_TARGET_HEIGHT
+            rocket.speed > 0
+                && (!rocket.kind.height_gated
+                    || self.agents[i].motion.air_height >= AIR_TARGET_HEIGHT)
         })
     }
 
@@ -130,12 +132,30 @@ impl Battle {
         let (floor, _) = self.floor_at_offset(i, offset);
         let height = pz.saturating_sub(floor).max(0) as u32;
         self.agents[i].motion.air_height = height;
-        self.agents[i].search.barred =
-            rocket.kind.ignore_auto || (rocket.kind.height_gated && height < AIR_TARGET_HEIGHT);
+        self.agents[i].search.barred = rocket.speed == 0
+            || rocket.kind.ignore_auto
+            || (rocket.kind.height_gated && height < AIR_TARGET_HEIGHT);
     }
 
     /// Digest flight order and physical coordinates, independent of pool slots.
     pub(in crate::battle) fn stamp_rockets(&self, mut mix: impl FnMut(u32)) {
+        for (&id, rack) in &self.projectiles.racks {
+            mix(id);
+            mix(rack.refill);
+            mix(rack.designate);
+            mix(u32::from(rack.launched));
+            if let Some((at, aim)) = rack.pending {
+                mix(at);
+                match aim {
+                    super::Aim::Target(target) => mix(target),
+                    super::Aim::Ground(x, y) => {
+                        mix(0);
+                        mix(x as u32);
+                        mix(y as u32);
+                    }
+                }
+            }
+        }
         if self.projectiles.rockets.live.is_empty() {
             return;
         }

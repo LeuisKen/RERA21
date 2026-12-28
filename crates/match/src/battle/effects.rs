@@ -75,7 +75,12 @@ impl ActionPass<'_> {
         if let Some(rules) = self.rules.as_deref() {
             super::houses::sample_capacity(mission, self.battle, rules, self.meta);
         }
-        mission.advance_with(tick, &mut |m, arrivals| self.commit(m, arrivals, changes));
+        mission.advance_with(
+            tick,
+            self,
+            |host, m, arrivals| host.commit(m, arrivals, changes),
+            Self::deliver_recruits,
+        );
         while let Some(owner) = mission.houses.take_fire_sale(tick) {
             let ids = house_building_targets(self.battle, mission, &owner);
             start_sales(
@@ -91,8 +96,7 @@ impl ActionPass<'_> {
             mission.detach_orders(&ids);
             self.battle.scenario_hunt(&ids);
         }
-        // House construction and recruit production advance once per step,
-        // independently of the number of actions or nested reveals.
+        // Houses choose the next jobs after receiving this step's events.
         let first = *self.next_id;
         construction::update(
             self.battle,
@@ -101,8 +105,29 @@ impl ActionPass<'_> {
             self.next_id,
             mission,
             self.registered,
-            self.factory,
         );
+        self.bind_new_units(first);
+    }
+
+    fn deliver_recruits(&mut self, mission: &mut Mission) {
+        let Some(rules) = self.rules.as_deref() else {
+            return;
+        };
+        let first = *self.next_id;
+        let tick = self.battle.tick_count();
+        construction::complete_recruit_jobs(
+            &mut LiveBattle::new(self.battle, rules, self.meta, self.next_id),
+            &mut MissionHouses {
+                mission,
+                registered: self.registered,
+            },
+            self.factory,
+            tick,
+        );
+        self.bind_new_units(first);
+    }
+
+    fn bind_new_units(&mut self, first: u32) {
         if first < *self.next_id && self.bindings.is_live() {
             let start = self.battle.units().partition_point(|unit| unit.id < first);
             for index in start..self.battle.units().len() {

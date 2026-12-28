@@ -234,6 +234,9 @@ pub struct Ballistics {
     pub sonic_damage: Option<i32>,
     /// The shot opens a spark, flame or rail stream at the muzzle.
     pub particle_stream: bool,
+    /// This shot cannot reserve projected damage. This flag never changes
+    /// aim, guidance, physical scatter or the eventual damage at impact.
+    pub uncertain_hit: bool,
     /// The shot opens a magnetic field that lasts as long as the order.
     pub magnetic: bool,
     pub acceleration_q8: u16,
@@ -242,6 +245,16 @@ pub struct Ballistics {
 }
 
 impl Ballistics {
+    pub(super) fn predicts_damage(&self) -> bool {
+        !self.uncertain_hit && self.sonic_damage.is_none()
+    }
+
+    /// A launcher checks its own range against the target's footprint.
+    /// Its child flies towards a fixed point, but the launcher isn't artillery.
+    pub(in crate::battle) fn arcing_range(&self) -> bool {
+        self.style == 1 && self.rocket.is_none()
+    }
+
     /// Non-turning projectiles derive their acceleration threshold from
     /// weapon range and world gravity, independently of the drop's acceleration.
     pub fn drop_speed(range: i32, gravity: u16, floater: bool) -> u16 {
@@ -1070,7 +1083,7 @@ impl Battle {
         let to_id = ti.map_or(0, |i| self.units[i].id);
         let rail = if let Some(kind) = ballistics.rocket {
             let Some(index) = self
-                .available_rail(from_id)
+                .available_rail(from_id, to_id, cell)
                 .filter(|&n| n < usize::from(kind.count))
             else {
                 return false;
@@ -1417,6 +1430,12 @@ impl Battle {
         self.shot_buf[index].yaw32 = yaw32;
         self.shot_buf[index].hull_yaw32 = hull_yaw32;
         // One successful fire consumes one burst slot; cooldown is inter-shot delay or ROF.
+        if let Some(target) = ti
+            && !impact.inaccurate
+            && ballistics.predicts_damage()
+        {
+            self.account_incoming(target, damage, &verses);
+        }
         self.rearm_weapon(ai, rider, from_id, to_id, &ballistics, rof);
 
         // Berserk fire hits friendlies (WeaponTargeting) — snapshot into splash gate.
@@ -2259,7 +2278,6 @@ impl Battle {
                 &flight,
                 (impact_x, impact_y),
                 homing_alive,
-                false,
                 Some(impact_index),
             );
             return;
@@ -2268,7 +2286,6 @@ impl Battle {
         // Special warhead on the aimed primary before ordinary splash / terrain.
         // Consuming warheads skip HP splash and terrain (baseline detonateNormally=false).
         let mut detonate_normally = true;
-        let mut delay_kill_primary = false;
         if flight.collision != ImpactCollision::Wall
             && let Some((primary_id, _)) =
                 self.direct_victim(&flight, impact_x, impact_y, homing_alive)
@@ -2279,8 +2296,6 @@ impl Battle {
         {
             let hit = self.warhead_hit(ai, ti, flight.damage, flight.slot, Some(effects));
             detonate_normally = hit.detonate_normally;
-            delay_kill_primary =
-                effects.causes_delay_kill && self.units[ti].kind == super::KIND_BASE;
         }
 
         if !detonate_normally {
@@ -2292,7 +2307,6 @@ impl Battle {
             &flight,
             (impact_x, impact_y),
             homing_alive,
-            delay_kill_primary,
             Some(impact_index),
         );
         self.spawn_shrapnel(&flight, impact_x, impact_y);
@@ -2305,14 +2319,12 @@ impl Battle {
         flight: &Flight,
         (impact_x, impact_y): (i32, i32),
         homing_alive: bool,
-        delay_kill_primary: bool,
         impact_index: Option<usize>,
     ) {
         self.resolve_blast_from(
             flight,
             (impact_x, impact_y),
             homing_alive,
-            delay_kill_primary,
             impact_index,
             None,
         );
@@ -2350,7 +2362,7 @@ impl Battle {
             wood: blast.wood,
             ..Flight::default()
         };
-        self.resolve_blast_from(&flight, cell, false, false, None, Some(effects));
+        self.resolve_blast_from(&flight, cell, false, None, Some(effects));
     }
 
     fn resolve_blast_from(
@@ -2358,7 +2370,6 @@ impl Battle {
         flight: &Flight,
         (impact_x, impact_y): (i32, i32),
         homing_alive: bool,
-        delay_kill_primary: bool,
         impact_index: Option<usize>,
         power: Option<super::WarheadEffects>,
     ) {
@@ -2366,13 +2377,7 @@ impl Battle {
         let mut receivers =
             self.blast_receivers(flight, (impact_x, impact_y), homing_alive, effects);
         let base = receivers.start;
-        let primary_hurt = self.damage_receivers(
-            flight,
-            &mut receivers,
-            effects,
-            delay_kill_primary,
-            impact_index,
-        );
+        let primary_hurt = self.damage_receivers(flight, &mut receivers, effects, impact_index);
         self.projectiles.candidates.truncate(base);
         // Finish direct and area damage on the original layer. A collapse
         // removes ground victims and detaches actors from the deck.
@@ -2545,7 +2550,6 @@ impl Battle {
         flight: &Flight,
         receivers: &mut core::ops::Range<usize>,
         effects: super::WarheadEffects,
-        delay_kill_primary: bool,
         impact_index: Option<usize>,
     ) -> bool {
         let source = if effects.psychedelic {
@@ -2599,12 +2603,20 @@ impl Battle {
             if applied == 0 {
                 continue;
             }
-            // Delay-kill buildings: leave 1 HP when this hit would finish them.
-            if delay_kill_primary && victim_id == flight.to_id && applied >= self.units[vi].hp {
-                applied = self.units[vi].hp.saturating_sub(1);
-                if applied == 0 {
-                    continue;
-                }
+            // The fuse belongs to each lethally hit building, including
+            // collateral hits and explosions with no surviving firer.
+            if effects.causes_delay_kill
+                && self.units[vi].kind == super::KIND_BASE
+                && applied >= self.units[vi].hp
+                && self
+                    .abilities
+                    .rows
+                    .get(vi)
+                    .is_some_and(|row| row.eligible_for_delay_kill)
+            {
+                let delay = effects.delay_at(dist_256, flight.spread_256);
+                self.status_delay_kill(victim_id, delay, flight.from_id, flight.firer_side);
+                applied = self.units[vi].hp - 1;
             }
             let before = self.units[vi].hp;
             self.units[vi].hp = self.units[vi].hp.saturating_sub(applied);

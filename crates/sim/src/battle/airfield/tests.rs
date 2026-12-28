@@ -178,6 +178,16 @@ fn pad_fighter_waits_for_orders_then_returns_and_reloads_at_its_slot() {
         }
         b.tick();
         assert_eq!(b.aircraft_ammo(2), Some((1, 1)));
+        let i = b.index_of(2).unwrap();
+        let previous = b.agents[i].air_membership.entered;
+        b.attack(&[2], 3);
+        b.tick();
+        assert!(b.aircraft_airborne(2));
+        let departure = b.agents[i].air_membership.entered;
+        assert!(departure > previous);
+        assert_eq!(departure, b.tick);
+        b.tick();
+        assert_eq!(b.agents[i].air_membership.entered, departure);
     }
 }
 

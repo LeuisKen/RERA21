@@ -316,6 +316,25 @@ fn instant_shot_gravity_is_independent_of_radial_scatter() {
 }
 
 #[test]
+fn uncertain_guided_rounds_omit_predictions_without_changing_flight_or_scatter() {
+    let rules = Rules::new(&sections(&[
+        ("VehicleTypes", &[("0", "CAR")]),
+        ("CAR", &[("Primary", "Plain"), ("Secondary", "Loose")]),
+        ("Plain", &[("Projectile", "Guided")]),
+        ("Loose", &[("Projectile", "Uncertain")]),
+        ("Guided", &[("ROT", "5")]),
+        ("Uncertain", &[("ROT", "5"), ("Inaccurate", "yes")]),
+    ]));
+    let car = rules.get("CAR").unwrap();
+    let mut plain = car.primary.as_ref().unwrap().ballistics;
+    let loose = car.secondary.as_ref().unwrap();
+    assert!(plain.turn > 0 && !plain.uncertain_hit);
+    assert_eq!(loose.flak_scatter_256, 0);
+    plain.uncertain_hit = true;
+    assert_eq!(loose.ballistics, plain);
+}
+
+#[test]
 fn flak_scatter_respects_projectile_kind_and_combat_rules() {
     let build = |limit: &str| {
         Rules::new(&sections(&[

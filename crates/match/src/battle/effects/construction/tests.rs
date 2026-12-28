@@ -322,6 +322,7 @@ fn training_requests(infantry: u32, tanks: u32) -> Value {
         "TeamTypes":[["0","foot"],["1","armor"]],
         "foot":[["House","Remote"],["TaskForce","squad"],["Script","move"],["Full","yes"]],
         "armor":[["House","Remote"],["TaskForce","column"],["Script","move"],["Full","yes"]],
+        "Tags":[["tagstart","0,n,start"],["tagask","0,n,ask"]],
         "Triggers":[["start","Remote,<none>,training,0,1,1,1,0"],["ask","Remote,<none>,request,0,1,1,1,0"]],
         "Events":[["start","1,47,0,1"],["ask","1,47,0,5"]],
         "Actions":[["start","1,3,0,1,0,0,0,0,A"],["ask","2,4,1,foot,0,0,0,0,A,4,1,armor,0,0,0,0,A"]]
@@ -486,6 +487,7 @@ fn recruits_walk_to_the_producing_houses_post_while_the_team_fills() {
         "TaskForces":[["0","squad"]],"squad":[["0","10,SOLDIER"]],
         "TeamTypes":[["0","foot"]],
         "foot":[["House","Remote"],["TaskForce","squad"],["Script","hold"]],
+        "Tags":[["tagask","0,n,ask"]],
         "Triggers":[["ask","Remote,<none>,request,0,1,1,1,0"]],
         "Events":[["ask","1,47,0,5"]],
         "Actions":[["ask","3,137,0,0,0,0,0,0,2,3,0,1,0,0,0,0,A,4,1,foot,0,0,0,0,A"]]
@@ -519,6 +521,7 @@ fn campaign_team_training_obeys_the_live_type_level_and_map_house_ceiling() {
             "TaskForces":[["0","squad"]],"squad":[["0","1,SOLDIER"]],
             "TeamTypes":[["0","foot"]],
             "foot":[["House","Remote"],["TaskForce","squad"],["Script","move"],["Full","yes"]],
+            "Tags":[["tagask","0,n,ask"]],
             "Triggers":[["ask","Remote,<none>,request,0,1,1,1,0"]],
             "Events":[["ask","1,47,0,5"]],
             "Actions":[["ask","2,3,0,1,0,0,0,0,A,4,1,foot,0,0,0,0,A"]]
@@ -542,6 +545,7 @@ fn campaign_team_training_keeps_paid_work_when_a_trigger_changes_eligibility() {
         "TaskForces":[["0","squad"]],"squad":[["0","2,SOLDIER"]],
         "TeamTypes":[["0","foot"]],
         "foot":[["House","Remote"],["TaskForce","squad"],["Script","move"],["Full","yes"]],
+        "Tags":[["tagask","0,n,ask"],["tagraise","0,n,raise"],["tagrestore","0,n,restore"]],
         "Triggers":[["ask","Remote,<none>,request,0,1,1,1,0"],
                     ["raise","Remote,<none>,raise,0,1,1,1,0"],
                     ["restore","Remote,<none>,restore,0,1,1,1,0"]],
@@ -678,6 +682,7 @@ fn mining_session_with(
             "TaskForces":[["0","column"]],"column":[["0",members]],
             "TeamTypes":[["0","armor"]],
             "armor":[["House","Remote"],["TaskForce","column"],["Script","move"],["Full","yes"]],
+            "Tags":[["tagask","0,n,ask"]],
             "Triggers":[["ask","Remote,<none>,request,0,1,1,1,0"]],
             "Events":[["ask","1,47,0,5"]],
             "Actions":[["ask",actions]]
@@ -875,6 +880,7 @@ fn campaign_power_plan_starts_on_activation_then_returns_to_house_visits() {
         let session = production_session(json!({
             "Remote":[["Credits","100"],["IQ","1"],["NodeCount","2"],
                       ["000","POST,15,17"],["001","POST,17,17"]],
+            "Tags":[["tagstart","0,n,start"]],
             "Triggers":[["start","Remote,<none>,start,0,1,1,1,0"]],
             "Events":[["start",format!("1,47,0,{delay}")]],
             "Actions":[["start","1,3,0,1,0,0,0,0,A"]]

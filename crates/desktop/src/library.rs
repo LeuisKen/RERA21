@@ -42,6 +42,17 @@ const RA2_NESTED: &[&str] = &[
     "cameo.mix",
 ];
 
+// Unlike tile sets, the short theater archives can contain the same
+// unqualified sprite names in every theater.
+const THEATER_SPRITES: &[(&str, &str)] = &[
+    ("temperate", "tem.mix"),
+    ("snow", "sno.mix"),
+    ("urban", "urb.mix"),
+    ("newurban", "ubn.mix"),
+    ("desert", "des.mix"),
+    ("lunar", "lun.mix"),
+];
+
 const TERRAIN_NESTED_RA2: &[&str] = &[
     "isotemp.mix",
     "temperat.mix",
@@ -342,6 +353,20 @@ impl Library {
 
     fn layers(&self) -> impl Iterator<Item = &Layer> {
         self.overlays.iter().chain(std::iter::once(&self.base))
+    }
+
+    pub fn select_theater(&mut self, theater: &str) -> Result<(), String> {
+        let selected = THEATER_SPRITES
+            .iter()
+            .find_map(|&(key, file)| key.eq_ignore_ascii_case(theater.trim()).then_some(file));
+        for layer in self
+            .overlays
+            .iter_mut()
+            .chain(std::iter::once(&mut self.base))
+        {
+            layer.set_sprite_archive(selected)?;
+        }
+        Ok(())
     }
 
     /// Reuse existing indexes, preserving the layer order across side changes.
@@ -676,9 +701,20 @@ impl Layer {
             lib.archive.promote(&prefer_mounted);
         }
 
+        lib.set_sprite_archive(None)?;
         lib.load_campaign_maps()?;
 
         Ok(lib)
+    }
+
+    fn set_sprite_archive(&mut self, selected: Option<&str>) -> Result<(), String> {
+        if let Some(file) = selected {
+            self.mount_named(file)?;
+        }
+        for &(_, file) in THEATER_SPRITES {
+            self.archive.set_active(file, selected == Some(file));
+        }
+        Ok(())
     }
 
     fn select_base_side(&mut self, faction: u8) -> Result<(), String> {

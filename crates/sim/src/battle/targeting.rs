@@ -11,9 +11,11 @@
 mod approach;
 mod area;
 mod candidates;
+mod estimate;
 mod passive;
 mod reach;
 pub use candidates::SearchTraits;
+pub use estimate::VhpScan;
 pub(super) use passive::{GroundGuard, PassiveScan};
 pub use reach::ElevationModel;
 
@@ -205,18 +207,30 @@ impl Battle {
         source: ContactSource<'_>,
         area: Option<area::Search>,
     ) -> Option<Option<u32>> {
-        if self.refuses_passive_acquire(attacker) {
+        // A scripted team scan is an explicit acquisition. Its representative
+        // must be present, but need not be allowed to seek contacts on its own.
+        let patrol = matches!(source, ContactSource::Patrol(_));
+        let unavailable = if patrol {
+            self.units[attacker].in_parasite_limbo()
+        } else {
+            self.refuses_passive_acquire(attacker)
+        };
+        if unavailable {
             return Some(None);
         }
         contacts.clear();
         let mends = self.mends(attacker);
         let origin = self.units[attacker];
         let (ax, ay) = area.map_or_else(|| self.guard_cell(attacker), |s| s.post);
+        let mut air_origin = None;
         let radius = match area {
             Some(search) => Some(search.rings()),
             None => self.attack_range_query_radius(attacker),
         };
         let guard = self.agents[attacker].guard_range_256;
+        // An explicit guard radius lets a patrol designate a contact for
+        // the team even when its leader still needs to close to fire.
+        let patrol_guard = patrol && guard > 0 && !mends;
         let rings = if let Some(search) = area {
             i32::from(search.rings())
         } else if guard == 0 {
@@ -265,7 +279,8 @@ impl Battle {
                     ring: if ground { ring } else { 0 },
                     column: ground && column,
                     offset: if !ground {
-                        0
+                        let origin = *air_origin.get_or_insert_with(|| self.air_sector((ax, ay)));
+                        super::air_traffic::sector_order(origin, self.air_sector((x, y)))
                     } else if column {
                         dy
                     } else {
@@ -274,14 +289,22 @@ impl Battle {
                     far_edge: ground && if column { dx > 0 } else { dy > 0 },
                 },
                 below_deck: self.agents[i].motion.flags & super::FLAG_ON_BRIDGE == 0,
-                entered: self.abilities.rows[i].entered_cell_at,
+                entered: if ground {
+                    self.abilities.rows[i].entered_cell_at
+                } else {
+                    self.agents[i].air_membership.entered
+                },
                 index: i,
             });
         };
         if let ContactSource::Patrol(cell) = source {
             // Occupancy includes foundations, sub-cells and air traffic. Allow
             // for the reserved cell of a vehicle crossing a cell boundary.
-            let r = i32::from(radius?) + 1;
+            let r = if patrol_guard {
+                rings
+            } else {
+                i32::from(radius?)
+            } + 1;
             for y in ay.saturating_sub(r).max(0)..=ay.saturating_add(r).min(self.height - 1) {
                 for x in ax.saturating_sub(r).max(0)..=ax.saturating_add(r).min(self.width - 1) {
                     self.collect_layers_at_cell(x, y, cell);
@@ -337,8 +360,7 @@ impl Battle {
         if contacts.is_empty() {
             return Some(None);
         }
-        // Ground-cell stacks are newest first. The airborne list traverses
-        // in insertion order, so the first of two equally scored flights wins.
+        // Ground stacks are newest first. Each airborne sector is oldest first.
         contacts.sort_unstable_by_key(|c| {
             let order = if c.cell.ground {
                 (!c.entered, !c.index)
@@ -397,7 +419,7 @@ impl Battle {
                 let reached = if mends {
                     self.mends_from_here(attacker, i)
                 } else {
-                    self.in_attack_range(attacker, i, d)
+                    patrol_guard || self.in_attack_range(attacker, i, d)
                 };
                 if !reached {
                     continue;
@@ -417,6 +439,9 @@ impl Battle {
                 distance
             };
             let score = self.threat_score(attacker, i, distance / 256);
+            let Some(score) = self.scan_score(attacker, i, score) else {
+                continue;
+            };
             if best.is_none_or(|(s, _)| score > s) {
                 best = Some((score, u.id));
             }
@@ -424,10 +449,15 @@ impl Battle {
         Some(best.map(|(_, id)| id))
     }
 
-    fn script_leader(&self, side: u8, members: &[u32], ratings: &[i32]) -> Option<usize> {
+    fn script_leader(
+        &self,
+        side: u8,
+        members: impl Iterator<Item = u32>,
+        ratings: &[i32],
+    ) -> Option<usize> {
         let mut leader = None;
         let mut best = -1;
-        for &id in members {
+        for id in members {
             let Some(i) = self.index_of(id) else { continue };
             let u = self.units[i];
             if u.hp <= 0 || u.side != side || u.in_parasite_limbo() {
@@ -453,7 +483,7 @@ impl Battle {
         members: &[u32],
         ratings: &[i32],
     ) -> Option<&super::Unit> {
-        let i = self.script_leader(side, members, ratings)?;
+        let i = self.script_leader(side, members.iter().copied(), ratings)?;
         Some(&self.units[i])
     }
 
@@ -469,7 +499,7 @@ impl Battle {
         if !self.campaign || self.winner.is_some() || !self.script_team_ready(members) {
             return None;
         }
-        let leader = self.script_leader(side, members, ratings)?;
+        let leader = self.script_leader(side, members.iter().copied(), ratings)?;
         let origin = self.object_center_256(leader);
         let mut best = None;
         for (ti, u) in self.units.iter().enumerate() {
@@ -495,8 +525,8 @@ impl Battle {
         best.map(|(_, id)| id)
     }
 
-    /// A patrol takes one representative's in-range contact for the whole
-    /// group. Members arrive in stable order, which also breaks rating ties.
+    /// A patrol scans from the most recent eligible arrival on rating ties.
+    /// The attachment order is independent of the command batch's ID order.
     pub fn script_patrol_target(
         &mut self,
         side: u8,
@@ -507,7 +537,7 @@ impl Battle {
         if !self.campaign || self.winner.is_some() {
             return None;
         }
-        let leader = self.script_leader(side, members, ratings)?;
+        let leader = self.script_leader(side, members.iter().rev().copied(), ratings)?;
         self.ensure_occupancy();
         let mut contacts = self
             .targeting

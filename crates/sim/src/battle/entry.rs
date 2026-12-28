@@ -883,19 +883,22 @@ impl Battle {
     /// object then occupies the slot just visited, so its clocks and motion
     /// resume on the following visit. Pending seats alone never stop a peer.
     pub(super) fn visit_contact_clocks(&mut self) -> bool {
+        self.tick_cargo_cooldowns();
         self.entries.displaced.clear();
         let arriving = self.finish_leading_contact();
+        let boarding = self.order_bank.next_activation != 0 && self.has_boarding_contact();
         if self.order_bank.next_activation == 0
-            || !self.entries.pending.iter().any(|p| {
-                p.kind == BuildingUse::BioReactor
-                    && self.index_of(p.unit).is_some_and(|ui| {
-                        self.agents[ui].facility_ingress == Some(p.building)
-                            && self.agents[ui].move_cooldown == 1
-                            && self
-                                .index_of(p.building)
-                                .is_some_and(|ti| self.on_shelter_footprint(ui, ti))
-                    })
-            })
+            || !boarding
+                && !self.entries.pending.iter().any(|p| {
+                    p.kind == BuildingUse::BioReactor
+                        && self.index_of(p.unit).is_some_and(|ui| {
+                            self.agents[ui].facility_ingress == Some(p.building)
+                                && self.agents[ui].move_cooldown == 1
+                                && self
+                                    .index_of(p.building)
+                                    .is_some_and(|ti| self.on_shelter_footprint(ui, ti))
+                        })
+                })
         {
             // A timer gives us its immediate successor directly. No visit
             // list or sort is needed when no ingress changes the roster.
@@ -914,7 +917,14 @@ impl Battle {
             let Some(ui) = self.index_of(id) else {
                 continue;
             };
+            let boarding_stride = boarding && self.agents[ui].move_cooldown == 1;
             self.tick_agent_clock(ui);
+            if boarding_stride && self.finish_boarding_contact(ui) {
+                if let Some(&(_, next)) = cursor.next() {
+                    self.move_into_visited_slot(next);
+                }
+                continue;
+            }
             let Some(target) = self.agents[ui].facility_ingress else {
                 continue;
             };

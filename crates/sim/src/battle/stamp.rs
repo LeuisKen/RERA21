@@ -59,6 +59,7 @@ impl Battle {
         self.stamp_projectile_payloads(&mut state);
         self.stamp_sonic(&mut state);
         self.stamp_wing_missions(&mut state);
+        self.stamp_delay_kills(&mut state);
         self.stamp_sinking(&mut state);
         self.stamp_infantry_ends(&mut state);
         self.stamp_deck_flights(&mut state);

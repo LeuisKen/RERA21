@@ -989,6 +989,9 @@ impl Battle {
             if departing {
                 // A new sortie departs along the parked airframe heading,
                 // regardless of the last inbound velocity.
+                // The pad keeps a column reservation, not the previous
+                // sortie's position in the airborne search order.
+                self.agents[i].air_membership.entered = self.tick;
                 f.course = f.mount;
                 f.leg = Leg::Outbound;
                 f.lift = 0;

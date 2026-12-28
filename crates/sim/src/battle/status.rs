@@ -61,6 +61,8 @@ pub(super) struct Status {
     bomb_detectors: Vec<(u32, u16)>,
     bomb_refresh: u8,
     delay_kills: Vec<DelayKill>,
+    /// Detonated buildings leave the active roster on their next visit.
+    retiring_fuses: Vec<(u64, u32)>,
     drains: Vec<DrainLink>,
     magnets: Vec<MagnetLink>,
     lift_bindings: Vec<LiftBinding>,
@@ -181,6 +183,7 @@ struct DelayKill {
     id: u32,
     until: u32,
     attacker: u32,
+    side: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -1206,38 +1209,46 @@ impl Battle {
         }
     }
 
-    pub(super) fn status_delay_kill(&mut self, ti: usize, frames: u16, attacker: u32) -> bool {
-        if ti >= self.units.len() || frames == 0 {
-            return false;
+    /// Each building has one fuse. A later hit can bring its deadline
+    /// forward but cannot postpone an explosion that has already been armed.
+    pub(in crate::battle) fn status_delay_kill(
+        &mut self,
+        id: u32,
+        frames: u32,
+        attacker: u32,
+        side: u8,
+    ) {
+        let pending = &mut self.control.status.delay_kills;
+        let hit = DelayKill {
+            id,
+            until: self.tick.saturating_add(frames),
+            attacker,
+            side,
+        };
+        match pending.binary_search_by_key(&id, |e| e.id) {
+            Ok(i) if hit.until < pending[i].until => pending[i] = hit,
+            Ok(_) => {}
+            Err(i) => pending.insert(i, hit),
         }
-        let id = self.units[ti].id;
-        if self.control.status.delay_kills.iter().any(|e| e.id == id) {
-            return false;
+    }
+
+    pub(in crate::battle) fn stamp_delay_kills(&self, stamp: &mut super::super::SyncStamp) {
+        let retiring = &self.control.status.retiring_fuses;
+        if !retiring.is_empty() {
+            stamp.word(retiring.len() as u32);
+            for &(visit, id) in retiring {
+                stamp.wide(visit);
+                stamp.word(id);
+            }
         }
-        // Leave 1 HP for the delayed fuse.
-        if self.units[ti].hp > 1 {
-            let before = self.units[ti].hp;
-            self.units[ti].hp = 1;
-            self.observe_hit(ti, before, 1, attacker);
-        }
-        let until = self.tick.saturating_add(u32::from(frames));
-        match self
-            .control
-            .status
-            .delay_kills
-            .binary_search_by_key(&id, |e| e.id)
-        {
-            Ok(_) => false,
-            Err(i) => {
-                self.control.status.delay_kills.insert(
-                    i,
-                    DelayKill {
-                        id,
-                        until,
-                        attacker,
-                    },
-                );
-                true
+        let pending = &self.control.status.delay_kills;
+        if !pending.is_empty() {
+            stamp.word(pending.len() as u32);
+            for hit in pending {
+                stamp.word(hit.id);
+                stamp.word(hit.until);
+                stamp.word(hit.attacker);
+                stamp.word(hit.side.into());
             }
         }
     }
@@ -2053,14 +2064,54 @@ impl Battle {
             .partition_point(|row| row.target <= host)
     }
 
+    /// A removal advances the cursor past the object that slides into its
+    /// slot. A live intervening object consumes this skip. Only build the
+    /// visit list when a removal and a ready fuse actually overlap.
+    fn displaced_fuses(&mut self) -> Vec<(u64, u32)> {
+        let status = &mut self.control.status;
+        if status.retiring_fuses.is_empty() {
+            return Vec::new();
+        }
+        if !status.delay_kills.iter().any(|f| f.until <= self.tick) {
+            status.retiring_fuses.clear();
+            return Vec::new();
+        }
+        let mut active = self.take_active_visits();
+        let retired = &mut self.control.status.retiring_fuses;
+        retired.sort_unstable();
+        let mut cursor = 0;
+        active.retain(|slot| {
+            let start = cursor;
+            while cursor < retired.len() && retired[cursor] < *slot {
+                cursor += 1;
+            }
+            // Adjacent retiring objects alternate between removing and
+            // absorbing the preceding removal's displaced visit.
+            !(cursor - start).is_multiple_of(2)
+        });
+        retired.clear();
+        active.sort_unstable_by_key(|&(_, id)| id);
+        active
+    }
+
     fn tick_delay_kills(&mut self) {
         if self.control.status.delay_kills.is_empty() {
+            self.control.status.retiring_fuses.clear();
             return;
         }
         let now = self.tick;
+        let mut displaced = self.displaced_fuses();
         let mut i = 0;
         while i < self.control.status.delay_kills.len() {
             let row = self.control.status.delay_kills[i];
+            if now < row.until
+                || displaced
+                    .binary_search_by_key(&row.id, |&(_, id)| id)
+                    .is_ok()
+            {
+                i += 1;
+                continue;
+            }
             let Some(ti) = self.index_of(row.id) else {
                 self.control.status.delay_kills.remove(i);
                 continue;
@@ -2069,30 +2120,34 @@ impl Battle {
                 self.control.status.delay_kills.remove(i);
                 continue;
             }
-            if now < row.until {
-                i += 1;
-                continue;
-            }
             if self.status_invulnerable(row.id) {
                 // Hold fuse while invulnerable; retry next tick.
                 i += 1;
                 continue;
             }
             self.control.status.delay_kills.remove(i);
+            self.control
+                .status
+                .retiring_fuses
+                .push((self.agents[ti].activation, row.id));
             let before = self.units[ti].hp;
             self.units[ti].hp = 0;
-            if before > 0 {
-                let seat = self.wound_firer_side(row.attacker);
-                self.push_combat_wound(row.id, row.attacker, seat, before);
-                self.abilities_on_damage(ti);
-                self.observe_hit_pre_clear(ti, before, 0, row.attacker);
-                self.combat_fell(ti, 0);
-                self.record_campaign_event(super::super::CampaignEvent::Destroyed {
-                    id: row.id,
-                    attacker: row.attacker,
-                });
-                let _ = self.abilities_note_kill(row.attacker, row.id, false);
-            }
+            self.push_combat_wound(row.id, row.attacker, row.side, before);
+            self.abilities_on_damage(ti);
+            self.observe_hit_pre_clear(ti, before, 0, row.attacker);
+            self.combat_fell_by(ti, 0, row.side);
+            self.record_combat_loss(row.id, row.attacker, Some(row.side));
+            let _ = self.abilities_note_kill(row.attacker, row.id, false);
+            // A detonation can arm or remove other entries in this list.
+            i = self
+                .control
+                .status
+                .delay_kills
+                .partition_point(|hit| hit.id <= row.id);
+        }
+        if displaced.capacity() != 0 {
+            displaced.clear();
+            self.order_bank.visit_order = displaced;
         }
     }
 

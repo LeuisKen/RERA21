@@ -1145,8 +1145,21 @@ fn check_launcher_regeneration(spread_256: u16, fringe_damage: i32) {
     assert!(b.configure_ballistics(1, shot, Ballistics::default()));
     assert_eq!(b.rocket_rack(1), Some((1, 1, true)));
     b.attack(&[1], 2);
+    // The first eligible manager visit designates the target. The next
+    // one starts the tilt, without spending the launcher's reload twice.
+    for _ in 0..10 {
+        b.tick();
+        assert!(b.missile_samples().next().is_none());
+        assert_eq!(b.rocket_rack(1), Some((1, 1, true)));
+    }
     b.tick();
     let start = b.missile_samples().next().unwrap();
+    let child = (0..b.units().len())
+        .find(|&i| b.rocket_aircraft_at(i))
+        .unwrap();
+    let aircraft_id = b.units()[child].id;
+    assert!(!b.rocket_is_high(child));
+    assert!(b.agents[child].search.barred);
     assert_eq!(b.rocket_rack(1), Some((0, 1, true)));
     let health = hp(&b, 2);
     for _ in 0..30 {
@@ -1166,6 +1179,9 @@ fn check_launcher_regeneration(spread_256: u16, fringe_damage: i32) {
         assert!(b.shots().is_empty());
         let sample = b.missile_samples().next().unwrap();
         assert_eq!(sample.motor_age, (age as u32).checked_sub(60));
+        assert_eq!(b.units()[child].id, aircraft_id);
+        assert_eq!(b.rocket_is_high(child), age > 60);
+        assert_eq!(b.agents[child].search.barred, age <= 60);
         high = high.max(sample.position[2]);
     }
     assert!(high >= 768);
@@ -1268,6 +1284,10 @@ fn rocket_interception_uses_aircraft_armor_and_stops_the_original_payload() {
         }
         let health = hp(&b, 2);
         b.attack(&[1], 2);
+        for _ in 0..10 {
+            b.tick();
+            assert!(b.missile_samples().next().is_none());
+        }
         b.tick();
         assert!(b.missile_samples().next().is_some());
         b.order_stop(&[1]);
@@ -1427,6 +1447,10 @@ fn campaign_defense_needs_an_owner_hostility_power_reach_and_a_lethal_intercept(
         }
         let health = hp(&b, 2);
         b.script_attack(SIDE_ENEMY, &[1], 2);
+        for _ in 0..10 {
+            b.tick();
+            assert!(b.missile_samples().next().is_none());
+        }
         b.tick();
         assert!(b.missile_samples().next().is_some());
         b.script_stop(SIDE_ENEMY, &[1]);

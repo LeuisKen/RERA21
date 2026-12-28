@@ -117,27 +117,18 @@ fn missile_speed_256(speed: i32) -> u16 {
     }
 }
 
-/// General `*Acceleration` → `acceleration_q8` (`round(value * 256)`, saturate u16).
-/// Missing / non-finite / non-positive → 0 (no accel, immediate cap).
-fn family_acceleration_q8(lookup: &SectionIndex<'_>, family: Family) -> u16 {
-    match parse_number(
-        lookup
-            .value("General", family.acceleration_key())
-            .unwrap_or(""),
-    ) {
-        None => 0,
-        Some(n) if !n.is_finite() || n <= 0.0 => 0,
-        Some(n) => {
-            let v = (n * 256.0).round();
-            if !v.is_finite() || v <= 0.0 {
-                0
-            } else if v >= f64::from(u16::MAX) {
-                u16::MAX
-            } else {
-                v as u16
-            }
-        }
-    }
+/// Keep the rounded Q8 value for time estimates and its signed remainder
+/// for the powered trajectory. A decimal thrust of 0.4 must reach 2 on
+/// the fifth motor visit, before displacement is truncated to whole leptons.
+fn family_acceleration(lookup: &SectionIndex<'_>, family: Family) -> (u16, i16) {
+    let value = lookup
+        .value("General", family.acceleration_key())
+        .and_then(parse_number)
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or(0.0);
+    let scaled = (value * 256.0).min(f64::from(u16::MAX));
+    let rounded = scaled.round();
+    (rounded as u16, ((scaled - rounded) * 1000.0).round() as i16)
 }
 
 /// Host `SpawnsNumber`; empty / illegal → 1.
@@ -228,11 +219,12 @@ pub(super) fn overlay_spawned_missile(
     } else {
         0
     };
-    ballistics.acceleration_q8 = if speed_ok {
-        family_acceleration_q8(lookup, family)
+    let (acceleration, acceleration_fraction) = if speed_ok {
+        family_acceleration(lookup, family)
     } else {
-        0
+        (0, 0)
     };
+    ballistics.acceleration_q8 = acceleration;
 
     let pause =
         parse_u16_clamped(lookup.value("General", family.pause_key()).unwrap_or("")).unwrap_or(0);
@@ -295,6 +287,7 @@ pub(super) fn overlay_spawned_missile(
             final_pitch: pitch("PitchFinal"),
             turn: turn.round() as u16,
             turn_fraction: ((turn - turn.round()) * 256.0).round() as i8,
+            acceleration_fraction,
             rot: parse_i32_floor(lookup.value(&spawn_id, "ROT").unwrap_or(""))
                 .unwrap_or(0)
                 .clamp(0, 127) as u8,

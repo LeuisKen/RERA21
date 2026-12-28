@@ -400,7 +400,7 @@ impl Battle {
                 }
             }
         }
-        let hurt = self.damage_receivers(round, &mut (first..end), effects, false, None);
+        let hurt = self.damage_receivers(round, &mut (first..end), effects, None);
         self.projectiles.candidates.truncate(first);
         if hurt {
             self.retaliate_from_primary(round);

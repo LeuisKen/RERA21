@@ -240,6 +240,40 @@ fn approach_waits_on_pending_without_reset_then_completes() {
 }
 
 #[test]
+fn script_load_reserves_one_seat_per_visit_while_other_passengers_are_walking() {
+    for seats in [1, 2] {
+        let mut b = with_enemy(vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 1),
+            u(2, SIDE_PLAYER, KIND_INFANTRY, 0, 2),
+            u(3, SIDE_PLAYER, KIND_TANK, 6, 1),
+        ]);
+        for id in [1, 2] {
+            assert!(b.configure_lift(id, 0, 1, 1));
+        }
+        assert!(b.configure_lift(3, seats, 1, 1));
+        let ids = [1, 2, 3];
+        assert!(!b.script_load(SIDE_PLAYER, &ids, false));
+        assert!(b.scenario_pending(1));
+        assert!(!b.scenario_pending(2));
+        b.tick();
+        assert!(!b.script_load(SIDE_PLAYER, &ids, false));
+        assert!(b.scenario_pending(1));
+        assert_eq!(b.scenario_pending(2), seats == 2);
+        assert_eq!(b.transport_occupied_size(3), u32::from(seats));
+        for _ in 0..80 {
+            b.tick();
+            if b.script_load(SIDE_PLAYER, &ids, false) {
+                break;
+            }
+        }
+        assert!(b.script_load(SIDE_PLAYER, &ids, false));
+        assert!(b.is_carried(1));
+        assert_eq!(b.is_carried(2), seats == 2);
+        assert_eq!(b.cargo_count(3), usize::from(seats));
+    }
+}
+
+#[test]
 fn script_load_unload_reject_non_campaign_ended_and_bad_side() {
     let mut b = with_enemy(vec![
         u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),

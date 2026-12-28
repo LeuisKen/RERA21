@@ -1902,6 +1902,11 @@ impl Game {
         if self.hud.take_target_prompt() {
             self.audio.eva("eva_selecttarget");
         }
+        if self.hud.take_queue_rejection(self.session.as_ref()) {
+            // Rejected clicks have no build request or acceptance receipt.
+            self.audio.general("guibuildsound");
+            self.audio.general("scoldsound");
+        }
         if self.hud.active_tab != before_tab {
             self.audio.general("guitabsound");
         }

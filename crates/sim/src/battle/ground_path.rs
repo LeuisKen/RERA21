@@ -643,14 +643,29 @@ impl Battle {
         self.ground_route_step(start, goal, id, 0)
     }
 
-    pub(super) fn facility_step(&mut self, ui: usize, target: u32) -> (Option<(i32, i32)>, bool) {
+    pub(super) fn facility_step(
+        &mut self,
+        ui: usize,
+        target: u32,
+        immediate_walk: &mut bool,
+    ) -> (Option<(i32, i32)>, bool) {
         let Some(ti) = self.index_of(target) else {
             return (None, false);
         };
         let u = self.units[ui];
         let t = self.units[ti];
-        if t.hp <= 0 || t.side != u.side || self.on_shelter_footprint(ui, ti) {
+        // Landing on the foundation ends an approach. A recruit starting
+        // in its own doorway has not landed yet and can step inward.
+        if t.hp <= 0 || t.side != u.side {
             return (None, false);
+        }
+        if self.on_shelter_footprint(ui, ti) {
+            if !self.leaving_producer(u.id) {
+                return (None, false);
+            }
+            // The mission reserved entry during placement. The first object
+            // visit spends a real walking stride, not a second admission.
+            *immediate_walk = true;
         }
         let step = self.ground_route_step((u.x, u.y), self.entry_goal(ti), u.id, ti as u32 + 1);
         let entering = step.is_some_and(|(x, y)| self.cell_on_shelter(ti, x, y));

@@ -25,7 +25,7 @@ impl Battle {
         let t = self.units[ti];
         let (w, h) = self.footprint(t.id).map_or((1, 1), |f| (f.w, f.h));
         let gun = &self.agents[ui].ballistics[usize::from(slot)];
-        let (minimum, arc) = (gun.minimum_256, gun.style == 1);
+        let (minimum, arc) = (gun.minimum_256, gun.arcing_range());
         let mode = self.agents[ui].mobility;
         let start = self.cell_index(u.x, u.y)?;
         let usable = |b: &mut Self, (x, y): (i32, i32)| {

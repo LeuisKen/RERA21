@@ -170,6 +170,7 @@ pub struct AbilityProfile {
     pub not_human: bool,
     pub crewed: bool,
     pub explodes: bool,
+    pub eligible_for_delay_kill: bool,
     pub immune: bool,
     pub immune_to_radiation: bool,
     pub immune_to_poison: bool,
@@ -387,6 +388,7 @@ impl Default for AbilityProfile {
             not_human: false,
             crewed: false,
             explodes: false,
+            eligible_for_delay_kill: false,
             immune: false,
             immune_to_radiation: false,
             immune_to_poison: false,
@@ -723,6 +725,10 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
         not_human: parse_bool(lookup.value(section, "NotHuman").unwrap_or(""), false),
         crewed: parse_bool(lookup.value(section, "Crewed").unwrap_or(""), false),
         explodes: parse_bool(lookup.value(section, "Explodes").unwrap_or(""), false),
+        eligible_for_delay_kill: parse_bool(
+            lookup.value(section, "EligibleForDelayKill").unwrap_or(""),
+            false,
+        ),
         immune: parse_bool(lookup.value(section, "Immune").unwrap_or(""), false),
         immune_to_radiation: parse_bool(
             lookup.value(section, "ImmuneToRadiation").unwrap_or(""),

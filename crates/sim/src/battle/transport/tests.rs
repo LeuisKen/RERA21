@@ -23,6 +23,25 @@ fn step_approach(b: &mut Battle) {
     b.tick();
 }
 
+fn configure_walker(b: &mut Battle, id: u32) {
+    assert!(b.configure(
+        id,
+        UnitSpec {
+            max_hp: 100,
+            targets: 0,
+            range_256: 0,
+            damage: 0,
+            rof: 0,
+            speed: 4,
+            armor: 0,
+            verses: [1000; 11],
+            secondary: None,
+        }
+    ));
+    assert!(b.configure_locomotor(id, super::super::LocomotorKind::Foot));
+    assert!(b.configure_motion(id, 100));
+}
+
 fn walking_party(x: i32) -> Battle {
     let mut b = Battle::new(
         8,
@@ -40,22 +59,7 @@ fn walking_party(x: i32) -> Battle {
     for _ in 0..466 {
         b.scenario_rng.next_u32();
     }
-    assert!(b.configure(
-        1,
-        UnitSpec {
-            max_hp: 100,
-            targets: 0,
-            range_256: 0,
-            damage: 0,
-            rof: 0,
-            speed: 4,
-            armor: 0,
-            verses: [1000; 11],
-            secondary: None,
-        }
-    ));
-    assert!(b.configure_locomotor(1, super::super::LocomotorKind::Foot));
-    assert!(b.configure_motion(1, 100));
+    configure_walker(&mut b, 1);
     b.seed_infantry_spots(&[(1, 1)]);
     assert_eq!(b.unit_sub_cell(1), Some(0));
     b
@@ -85,6 +89,119 @@ fn team_enter_uses_the_same_walk_as_a_player_order() {
             assert_eq!(team.stride_ticks(1), player.stride_ticks(1));
         }
         assert!(team.is_carried(1));
+    }
+}
+
+#[test]
+fn only_scripted_riders_can_share_the_last_stride_into_a_stationary_carrier() {
+    for (side, player_order) in [
+        (SIDE_PLAYER, true),
+        (SIDE_PLAYER, false),
+        (SIDE_ENEMY, false),
+    ] {
+        let other = if side == SIDE_PLAYER {
+            SIDE_ENEMY
+        } else {
+            SIDE_PLAYER
+        };
+        let mut b = Battle::new(
+            8,
+            8,
+            vec![
+                u(1, side, KIND_INFANTRY, 2, 1),
+                u(2, side, KIND_INFANTRY, 1, 2),
+                u(3, side, KIND_TANK, 1, 1),
+                u(4, other, KIND_BASE, 7, 7),
+            ],
+            open_map(8, 8),
+        );
+        if side == SIDE_ENEMY {
+            assert!(b.set_skirmish_seats([(SIDE_PLAYER, 1, false), (SIDE_ENEMY, 2, true)]));
+        } else {
+            b.set_campaign(true);
+        }
+        for id in [1, 2] {
+            assert!(b.configure_lift(id, 0, 1, 1));
+            configure_walker(&mut b, id);
+        }
+        b.seed_infantry_spots(&[(1, 2), (2, 3)]);
+        assert!(b.configure_lift(3, 2, 1, 1));
+        if player_order {
+            assert!(b.board(&[(1, 1), (2, 1)], 3, 2, 1));
+        } else {
+            for _ in 0..2 {
+                let done = if side == SIDE_PLAYER {
+                    b.script_load(side, &[1, 2, 3], false)
+                } else {
+                    b.ai_team_cargo(side, &[1, 2, 3], false)
+                };
+                assert!(!done);
+                b.tick();
+            }
+        }
+        let mut shared = false;
+        for _ in 0..200 {
+            b.tick();
+            if b.is_carried(2) {
+                assert!(b.is_carried(1));
+                break;
+            }
+            if [1, 2].iter().all(|&id| {
+                b.index_of(id)
+                    .is_some_and(|i| (b.units[i].x, b.units[i].y) == (1, 1))
+            }) {
+                assert_ne!(b.unit_sub_cell(1), b.unit_sub_cell(2));
+                shared = true;
+            }
+        }
+        assert_eq!(shared, !player_order);
+        assert_eq!(b.cargo_count(3), 2);
+    }
+}
+
+#[test]
+fn a_completed_stride_displaces_only_the_next_active_visit() {
+    for adjacent in [true, false] {
+        let mut b = Battle::new(
+            8,
+            8,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 2, 1),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 2, 1),
+                u(3, SIDE_PLAYER, KIND_TANK, 1, 1),
+                u(4, SIDE_PLAYER, KIND_INFANTRY, 4, 4),
+                u(5, SIDE_ENEMY, KIND_BASE, 7, 7),
+            ],
+            open_map(8, 8),
+        );
+        b.set_campaign(true);
+        for id in [1, 2] {
+            assert!(b.configure_lift(id, 0, 1, 1));
+            configure_walker(&mut b, id);
+        }
+        b.seed_infantry_spots(&[(1, 3), (2, 2)]);
+        assert!(b.configure_lift(3, 2, 1, 1));
+        let order = if adjacent { [4, 1, 2] } else { [1, 4, 2] };
+        b.start_object_visits(&order.map(|id| (id, 0)));
+        // Align the final strides. The only variable is the position of
+        // a non-passenger elsewhere on the map in the active roster.
+        for id in [1, 2] {
+            assert!(b.scenario_board_one(SIDE_PLAYER, id, 1, 3, 2, 1));
+        }
+        for _ in 0..100 {
+            b.tick();
+            if b.is_carried(1) {
+                break;
+            }
+        }
+        assert!(b.is_carried(1));
+        assert_eq!(b.missed_contact_visit(2), adjacent);
+        assert_eq!(b.is_carried(2), !adjacent);
+        if !adjacent {
+            assert!(b.missed_contact_visit(4));
+        }
+        b.tick();
+        assert_eq!(b.cargo_count(3), 2);
     }
 }
 

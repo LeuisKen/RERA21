@@ -93,7 +93,7 @@ impl Mission {
             || t.disabled
             || t.destroyed
             || (t.difficulty_bits & self.difficulty_mask) == 0
-            || t.last_executed_tick == Some(tick)
+            || t.already_delivered(tick, self.grid.reading_clock)
             || t.events.is_empty()
             || self.world.tag_expired(idx, tick)
         {

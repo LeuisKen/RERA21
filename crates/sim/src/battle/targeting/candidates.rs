@@ -7,9 +7,11 @@ use super::super::{Battle, KIND_BASE};
 /// warhead's damage through. Orders and return fire still engage it.
 const SEARCH_MIN_VERSES: i32 = 20;
 
-/// What an automatic search reads from the type of its target.
+/// Type-specific behavior for an automatic search.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SearchTraits {
+    /// How an attacker treats a contact already covered by incoming fire.
+    pub vhp_scan: super::VhpScan,
     /// No search picks it (`LegalTarget=no`, walls, hidden and immune structures).
     pub barred: bool,
     /// `Insignificant=yes`: passed over while it belongs to the map.

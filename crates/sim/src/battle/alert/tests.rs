@@ -291,6 +291,42 @@ fn hunt_nearest_engageable_skips_worker_ally_and_invalid_weapon() {
 }
 
 #[test]
+fn hunt_compares_foundation_centers_before_breaking_ties() {
+    use crate::battle::KIND_TANK;
+    for (upper, lower) in [(2, 3), (3, 2)] {
+        // The two sites share a cell ring. Their centers are at 2.5 and
+        // 5.5, so only the hunter in row 4 has a tie.
+        for (row, expected) in [(3, upper), (4, 2), (5, lower)] {
+            let mut b = Battle::new(
+                16,
+                9,
+                vec![
+                    u(1, SIDE_ENEMY, KIND_TANK, 1, row),
+                    u(upper, SIDE_PLAYER, KIND_BASE, 12, 2),
+                    u(lower, SIDE_PLAYER, KIND_BASE, 12, 5),
+                ],
+                open_map(16, 9),
+            );
+            b.set_campaign(true);
+            assert!(b.configure(1, gun(14, 10)));
+            assert!(b.reserve_structure(upper, 2, 2));
+            assert!(b.reserve_structure(lower, 2, 2));
+            b.scenario_hunt(&[1]);
+            assert_eq!(b.agents[0].order, Order::Attack { target: expected });
+            let other = if expected == lower { upper } else { lower };
+            b.agents[0].order = Order::Attack { target: other };
+            b.visit_hunt(0);
+            assert_eq!(b.agents[0].order, Order::Attack { target: other });
+            let ti = b.index_of(other).unwrap();
+            b.units[ti].hp = 0;
+            b.tick = b.agents[0].scan.visit;
+            b.visit_hunt(0);
+            assert_eq!(b.agents[0].order, Order::Attack { target: expected });
+        }
+    }
+}
+
+#[test]
 fn hunt_reacquires_after_target_loss_on_stagger() {
     let mut b = Battle::new(
         12,

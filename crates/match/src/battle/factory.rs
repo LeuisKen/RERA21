@@ -733,7 +733,7 @@ impl Factory {
         next_id: &mut u32,
     ) {
         let mut live = LiveBattle::new(b, rules, meta, next_id);
-        self.tick_with_side_income(&mut live, None);
+        self.tick_with_side_income(&mut live, None, |_| {});
     }
 
     /// Session economy path: FreeUnit blocked refunds can land in `income[owner_side]`.
@@ -741,6 +741,7 @@ impl Factory {
         &mut self,
         live: &mut LiveBattle<'_>,
         credit: Option<FreeCredit<'_>>,
+        mut delivered: impl FnMut(&Techno),
     ) {
         let rules = live.rules;
         // Idle frames still need power / ownership / credit gates (destroy, income, base).
@@ -761,7 +762,7 @@ impl Factory {
             // Low power is folded into cached catalog T; do not skip alternate ticks.
             // Land (Q_LAND) charges before naval (Q_NAVAL) on the shared balance.
             for qi in 0..QUEUE_COUNT {
-                self.advance_tab_billed(live, qi);
+                self.advance_tab_billed(live, qi, &mut delivered);
             }
             return;
         }
@@ -778,7 +779,7 @@ impl Factory {
             return;
         }
         for qi in 0..QUEUE_COUNT {
-            self.advance_tab(live, qi);
+            self.advance_tab(live, qi, &mut delivered);
         }
     }
 
@@ -921,7 +922,12 @@ impl Factory {
         Ok(())
     }
 
-    fn advance_tab(&mut self, live: &mut LiveBattle<'_>, tab: usize) {
+    fn advance_tab(
+        &mut self,
+        live: &mut LiveBattle<'_>,
+        tab: usize,
+        delivered: &mut impl FnMut(&Techno),
+    ) {
         if self.tabs[tab].paused {
             return;
         }
@@ -947,19 +953,26 @@ impl Factory {
             Some(job) => job.type_id.clone(),
             None => return,
         };
-        self.deliver_head(live, tab, type_id);
+        self.deliver_head(live, tab, type_id, delivered);
     }
 
     /// Hand a finished mobile to its producer. The producer makes one attempt.
     /// Money comes back at once for a product that cannot leave, and the next
     /// item takes its place. A producer that has yet to open keeps the item.
-    fn deliver_head(&mut self, live: &mut LiveBattle<'_>, tab: usize, type_id: String) {
+    fn deliver_head(
+        &mut self,
+        live: &mut LiveBattle<'_>,
+        tab: usize,
+        type_id: String,
+        delivered: &mut impl FnMut(&Techno),
+    ) {
         let rules = live.rules;
         let outcome = self.spawn_mobile(live, &type_id);
         match outcome {
             Ok(()) => {
                 if let Some(techno) = rules.get(&type_id) {
                     live.battle.score_production(SIDE_PLAYER, techno.kind);
+                    delivered(techno);
                 }
                 *self.lifetime_built.entry(type_id).or_insert(0) += 1;
             }
@@ -1077,7 +1090,12 @@ impl Factory {
 
     /// Progressive path: charge from live credits each tick; ready only when fully paid.
     /// Uses catalog-cached T from the last producer/power sync — never rescans units here.
-    fn advance_tab_billed(&mut self, live: &mut LiveBattle<'_>, tab: usize) {
+    fn advance_tab_billed(
+        &mut self,
+        live: &mut LiveBattle<'_>,
+        tab: usize,
+        delivered: &mut impl FnMut(&Techno),
+    ) {
         let rules = live.rules;
         if self.tabs[tab].paused {
             return;
@@ -1109,7 +1127,7 @@ impl Factory {
             }
             job.type_id.clone()
         };
-        self.deliver_head(live, tab, type_id);
+        self.deliver_head(live, tab, type_id, delivered);
     }
 
     fn refund_for(&self, job: &Job, active: bool) -> i64 {
@@ -1400,6 +1418,15 @@ impl Factory {
             .unwrap_or(0)
     }
 
+    /// Requirements for a new order before the factory checks queue space.
+    fn can_order(&self, i: usize, credits: u32) -> bool {
+        let card = &self.catalog[i];
+        card.unlocked
+            && self.limit_ok.get(i).copied().unwrap_or(true)
+            // Progressive production charges per tick.
+            && (self.progressive || credits >= card.cost)
+    }
+
     fn apply_enabled(&mut self, b: &Battle) {
         let credits = b.credits();
         let cap = self.queue_capacity;
@@ -1412,15 +1439,11 @@ impl Factory {
             self.tabs[4].len() >= fifo_capacity(4, cap, air),
             self.tabs[5].len() >= fifo_capacity(5, cap, air),
         ];
-        for (i, card) in self.catalog.iter_mut().enumerate() {
-            let gated = self.gate_ok.get(i).copied().unwrap_or(false);
-            let limited = self.limit_ok.get(i).copied().unwrap_or(true);
+        for i in 0..self.catalog.len() {
             let qi = self.prod_queue.get(i).copied().unwrap_or(0) as usize;
             let queue_full = full.get(qi).copied().unwrap_or(true);
-            // Progressive path: enqueue without full-balance gate; charge happens per tick.
-            let funded = self.progressive || credits >= card.cost;
-            card.unlocked = gated;
-            card.enabled = gated && limited && !queue_full && funded;
+            self.catalog[i].unlocked = self.gate_ok.get(i).copied().unwrap_or(false);
+            self.catalog[i].enabled = !queue_full && self.can_order(i, credits);
         }
     }
 
@@ -1950,6 +1973,25 @@ fn rects_adjacent(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
 }
 
 impl super::BattleSession {
+    /// Whether only MaximumQueuedObjects blocks a new order for this product.
+    /// Land and naval units share a sidebar tab but have separate queues.
+    pub fn build_blocked_by_queue(&self, type_id: &str) -> bool {
+        let f = &self.factory;
+        let Some(i) = f.catalog.iter().position(|c| eq_id(&c.type_id, type_id)) else {
+            return false;
+        };
+        let Some(&queue) = f.prod_queue.get(i) else {
+            return false;
+        };
+        let qi = usize::from(queue);
+        matches!(qi, queues::Q_INFANTRY | queues::Q_LAND | queues::Q_NAVAL)
+            && f.tabs[qi].len() >= fifo_capacity(qi, f.queue_capacity, f.air_slots)
+            && self
+                .battle
+                .as_ref()
+                .is_some_and(|b| f.can_order(i, b.credits()))
+    }
+
     /// Sidebar tab for the products of each factory of the player. The
     /// factories are in the order in which they were created.
     pub fn factory_tabs(&self) -> impl Iterator<Item = u8> + '_ {

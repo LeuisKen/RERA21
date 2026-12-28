@@ -1023,16 +1023,19 @@ impl Battle {
                 continue;
             }
             let arrival = self.arrival_fire_target(ui);
-            let (x, y, target_index) =
+            let guns = &self.agents[ui].ballistics;
+            let (x, y, target_index, rail) =
                 if let Order::AttackGround { x, y, .. } = self.agents[ui].order {
-                    if !self.in_ground_range(ui, x, y)
-                        || self.ground_weapon(ui, x, y).is_some_and(|(slot, _)| {
-                            self.agents[ui].ballistics[usize::from(slot)].omni_fire
-                        })
-                    {
+                    if !self.in_ground_range(ui, x, y) {
                         continue;
                     }
-                    (x, y, None)
+                    let gun = self
+                        .ground_weapon(ui, x, y)
+                        .map(|(slot, _)| &guns[usize::from(slot)]);
+                    if gun.is_some_and(|gun| gun.omni_fire) {
+                        continue;
+                    }
+                    (x, y, None, gun.is_some_and(|gun| gun.rocket.is_some()))
                 } else {
                     let target = match self.agents[ui].order {
                         Order::Attack { target }
@@ -1047,7 +1050,16 @@ impl Battle {
                     let Some(ti) = self.index_of(target) else {
                         continue;
                     };
-                    if !self.units[ti].has_combat_position() || self.hull_free_fire(ui, ti) {
+                    if !self.units[ti].has_combat_position() {
+                        continue;
+                    }
+                    let gun = if guns.iter().any(|gun| gun.omni_fire || gun.rocket.is_some()) {
+                        self.tracked_weapon(ui, ti)
+                            .map(|(slot, _)| &guns[usize::from(slot)])
+                    } else {
+                        None
+                    };
+                    if gun.is_some_and(|gun| gun.omni_fire) {
                         continue;
                     }
                     let contact = matches!(self.agents[ui].order, Order::Attack { .. })
@@ -1076,10 +1088,15 @@ impl Battle {
                     if !in_reach {
                         continue;
                     }
-                    (self.units[ti].x, self.units[ti].y, Some(ti))
+                    (
+                        self.units[ti].x,
+                        self.units[ti].y,
+                        Some(ti),
+                        gun.is_some_and(|gun| gun.rocket.is_some()),
+                    )
                 };
-            if vessel {
-                let Some(heading) = self.hull_bearing(ui, target_index, x, y) else {
+            if vessel || rail {
+                let Some(heading) = self.hull_bearing(ui, target_index, x, y, rail) else {
                     continue;
                 };
                 let desired = DriveTurn::yaw_from_raw(heading);
@@ -1287,14 +1304,6 @@ impl Battle {
         plain_abs_yaw(tur.desired_yaw32, tur.yaw32) < gate
     }
 
-    fn hull_free_fire(&self, ui: usize, ti: usize) -> bool {
-        let guns = &self.agents[ui].ballistics;
-        (guns[0].omni_fire || guns[1].omni_fire)
-            && self
-                .tracked_weapon(ui, ti)
-                .is_some_and(|(slot, _)| guns[usize::from(slot)].omni_fire)
-    }
-
     /// Check the fixed weapon before the hull turns. A turret checks its own bearing.
     pub(super) fn body_may_fire(&self, ui: usize, ti: usize) -> bool {
         let a = &self.agents[ui];
@@ -1322,8 +1331,17 @@ impl Battle {
         self.hull_permits_fire(ui, slot, None, x, y)
     }
 
-    fn hull_bearing(&self, ui: usize, target: Option<usize>, x: i32, y: i32) -> Option<u16> {
-        if self.agents[ui].mobility == super::MOBILITY_WATER && self.is_ship_drive(ui) {
+    /// A fixed rail gives its heading to the departing aircraft. Track
+    /// the physical target, including the offset of an even-sized base.
+    fn hull_bearing(
+        &self,
+        ui: usize,
+        target: Option<usize>,
+        x: i32,
+        y: i32,
+        rail: bool,
+    ) -> Option<u16> {
+        if (self.agents[ui].mobility == super::MOBILITY_WATER && self.is_ship_drive(ui)) || rail {
             return match target {
                 Some(ti) => self.contact_bearing(ui, ti),
                 None => self.vehicle_bearing(ui, x * 256, y * 256),
@@ -1350,7 +1368,7 @@ impl Battle {
         let Some(body) = self.agents[ui].body else {
             return true;
         };
-        let Some(desired) = self.hull_bearing(ui, target, x, y) else {
+        let Some(desired) = self.hull_bearing(ui, target, x, y, gun.rocket.is_some()) else {
             return true;
         };
         within_fire_arc(DriveTurn::heading(body.yaw32), desired, gun.turn != 0)

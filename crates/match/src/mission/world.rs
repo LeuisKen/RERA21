@@ -1,6 +1,6 @@
 //! Campaign world-event observer: cell / object entry, line cross, tagged combat
 //! loss from `CampaignEvent`, health thresholds, building presence, discovery /
-//! selection focus, new-building / produce pulses (19 / 20 / 21 / 22),
+//! selection focus, production history (19 / 20 / 21 / 22),
 //! near-waypoint (34), bridge collapse (31), and immediate-entry / compound
 //! delivery helpers. Consumed by `Mission` via `matches` / `consume` /
 //! `repeat` / `clear`; no snapshot output.
@@ -50,19 +50,14 @@ struct AttackPulse {
     attacker_house: Option<usize>,
 }
 
-#[derive(Clone, Copy)]
-struct BuildPulse {
-    bidx: usize,
-    house: Option<usize>,
-}
-
-/// New on-field unit/aircraft production (events 20 / 21 / 22).
-#[derive(Clone, Copy)]
-struct ProducePulse {
-    /// Trigger event kind: 20 vehicle, 21 infantry, 22 aircraft.
-    kind: u32,
-    tidx: usize,
-    house: Option<usize>,
+/// Most recent factory output per house, in each rules table's own order.
+/// A delivered product remains the last one even if it leaves the battlefield.
+#[derive(Default, Clone, Copy)]
+struct Production {
+    building: Option<usize>,
+    vehicle: Option<usize>,
+    infantry: Option<usize>,
+    aircraft: Option<usize>,
 }
 
 /// Real tile enter this tick (had a prior on-field position); used by event 34.
@@ -184,11 +179,7 @@ pub(super) struct WorldEvents {
     prev_pos: HashMap<u32, (i32, i32)>,
     /// Scratch positions; swapped with `prev_pos` each observe.
     next_pos: HashMap<u32, (i32, i32)>,
-    /// Prior-frame live building unit ids (registered `BuildingTypes` only).
-    prev_buildings: HashSet<u32>,
-    /// Scratch building set; swapped with `prev_buildings` each observe.
-    next_buildings: HashSet<u32>,
-    /// First `observe` only seeds state (no entry / death / build pulses).
+    /// First observation seeds positions and alive ids without generating pulses.
     seeded: bool,
     /// House slot → building-type index → live count.
     building_counts: HashMap<usize, HashMap<usize, u32>>,
@@ -217,10 +208,8 @@ pub(super) struct WorldEvents {
     selected: HashMap<String, Vec<u32>>,
     /// The same for the step before.
     selected_before: HashMap<String, Vec<u32>>,
-    /// New live buildings this frame (event 19); seed / transfers excluded.
-    builds: Vec<BuildPulse>,
-    /// New on-field produce pulses (20 / 21 / 22); seed / transfer / cargo excluded.
-    produces: Vec<ProducePulse>,
+    /// Indexed by the same compact house slots as ownership and production.
+    production: Vec<Production>,
     /// Real on-field tile enters this frame (event 34); birth / unload excluded.
     tile_enters: Vec<TileEnter>,
     /// Bridge piece HP diff → collapse cell keys (event 31).
@@ -360,8 +349,6 @@ impl WorldEvents {
             next_alive: HashSet::new(),
             prev_pos: HashMap::new(),
             next_pos: HashMap::new(),
-            prev_buildings: HashSet::new(),
-            next_buildings: HashSet::new(),
             seeded: false,
             building_counts: HashMap::new(),
             building_ordinals: HashMap::new(),
@@ -378,8 +365,7 @@ impl WorldEvents {
             discovered: HashMap::new(),
             selected: HashMap::new(),
             selected_before: HashMap::new(),
-            builds: Vec::new(),
-            produces: Vec::new(),
+            production: Vec::new(),
             tile_enters: Vec::new(),
             bridge: BridgeState::default(),
             delivered_entries: DeliveredEntries::default(),
@@ -509,8 +495,6 @@ impl WorldEvents {
         }
         self.discovered.clear();
         self.selected.clear();
-        self.builds.clear();
-        self.produces.clear();
         if self.near_watch {
             self.tile_enters.clear();
         }
@@ -521,7 +505,6 @@ impl WorldEvents {
         self.building_ordinals.clear();
         self.next_alive.clear();
         self.next_pos.clear();
-        self.next_buildings.clear();
 
         for unit in battle.units() {
             if unit.hp <= 0 {
@@ -533,9 +516,6 @@ impl WorldEvents {
                 && let Some((type_id, _)) = resolve(unit.id)
             {
                 self.count_building(unit.id, type_id, owner_by_unit.get(&unit.id).copied());
-                if self.building_ordinals.contains_key(&unit.id) {
-                    self.next_buildings.insert(unit.id);
-                }
             }
         }
 
@@ -551,68 +531,10 @@ impl WorldEvents {
         if !self.seeded {
             mem::swap(&mut self.prev_alive, &mut self.next_alive);
             mem::swap(&mut self.prev_pos, &mut self.next_pos);
-            mem::swap(&mut self.prev_buildings, &mut self.next_buildings);
             self.seeded = true;
             self.withheld.events.clear();
             self.withheld.health.clear();
             return;
-        }
-
-        // Event 19: first frame a live registered building id appears (spawn or MCV→base).
-        // Starting buildings were seeded above; owner transfers of existing ids do not pulse.
-        for (&id, &bidx) in &self.building_ordinals {
-            if self.prev_buildings.contains(&id) {
-                continue;
-            }
-            self.builds.push(BuildPulse {
-                bidx,
-                house: owner_by_unit.get(&id).copied(),
-            });
-        }
-
-        // Events 20 / 21 / 22: first on-field appearance of a non-building id.
-        // Seed, owner transfer, and cargo exit stay in prev_alive → no produce pulse.
-        if !self.vehicle_index.is_empty()
-            || !self.infantry_index.is_empty()
-            || !self.aircraft_index.is_empty()
-        {
-            for unit in battle.units() {
-                if unit.hp <= 0 || unit.kind == KIND_BASE {
-                    continue;
-                }
-                if self.prev_alive.contains(&unit.id) {
-                    continue;
-                }
-                let Some((type_id, _)) = resolve(unit.id) else {
-                    continue;
-                };
-                let key = normalize(type_id);
-                let house = owner_by_unit.get(&unit.id).copied();
-                // AircraftTypes wins over VehicleTypes so flyers are never mixed as vehicles.
-                if let Some(&tidx) = self.aircraft_index.get(&key) {
-                    self.produces.push(ProducePulse {
-                        kind: 22,
-                        tidx,
-                        house,
-                    });
-                } else if unit.kind == KIND_INFANTRY {
-                    if let Some(&tidx) = self.infantry_index.get(&key) {
-                        self.produces.push(ProducePulse {
-                            kind: 21,
-                            tidx,
-                            house,
-                        });
-                    }
-                } else if unit.kind == KIND_TANK
-                    && let Some(&tidx) = self.vehicle_index.get(&key)
-                {
-                    self.produces.push(ProducePulse {
-                        kind: 20,
-                        tidx,
-                        house,
-                    });
-                }
-            }
         }
 
         // Entry pulses: move into a CellTag (spawn / first sight never counts).
@@ -771,7 +693,6 @@ impl WorldEvents {
         self.withheld.health.clear();
         mem::swap(&mut self.prev_alive, &mut self.next_alive);
         mem::swap(&mut self.prev_pos, &mut self.next_pos);
-        mem::swap(&mut self.prev_buildings, &mut self.next_buildings);
     }
 
     // Both a move and a vertical landing can reach the same tagged cell.
@@ -867,11 +788,8 @@ impl WorldEvents {
         if kind == 32 || kind == 57 {
             return self.building_match(kind, param, house);
         }
-        if kind == 19 {
-            return self.build_pulse_match(param, house);
-        }
-        if kind == 20 || kind == 21 || kind == 22 {
-            return self.produce_pulse_match(kind, param, house);
+        if matches!(kind, 19..=22) {
+            return self.production_matches(kind, param, house);
         }
         if kind == 34 {
             return self.near_waypoint_match(param, house);
@@ -961,8 +879,19 @@ impl WorldEvents {
         let Some(bind) = self.bind(idx) else {
             return true;
         };
-        if bind.repeat != RepeatMode::OnceAll || !self.once_all.contains_key(&idx) {
+        if bind.repeat != RepeatMode::OnceAll {
             return true;
+        }
+        let Some(remaining) = self.once_all.get(&idx) else {
+            return false;
+        };
+        // A state poll carries no object or cell to detach. It can fire
+        // only for the last attachment, never for an unattached tag.
+        if events
+            .iter()
+            .all(|event| !super::is_discrete_event(event.kind) && !matches!(event.kind, 4 | 33))
+        {
+            return remaining.len() == 1;
         }
         let tag = bind.tag.clone();
         let mut debit: Vec<TargetId> = Vec::new();
@@ -1131,8 +1060,6 @@ impl WorldEvents {
         self.discovered.clear();
         mem::swap(&mut self.selected, &mut self.selected_before);
         self.selected.clear();
-        self.builds.clear();
-        self.produces.clear();
         if self.near_watch {
             self.tile_enters.clear();
         }
@@ -1367,46 +1294,45 @@ impl WorldEvents {
         }
     }
 
-    fn build_pulse_match(&self, param: i64, house: Option<usize>) -> bool {
-        let Some(house) = house else {
-            return false;
-        };
-        if param < 0 {
-            return false;
+    /// Called after a successful factory handoff or building placement.
+    /// Aircraft share a simulation kind with vehicles, but use a separate table.
+    pub(super) fn record_product(&mut self, slot: usize, kind: u8, id: &str) {
+        let upper;
+        let mut key = id.trim();
+        if key.as_bytes().iter().any(u8::is_ascii_lowercase) {
+            upper = normalize(key);
+            key = &upper;
         }
-        let Ok(bidx) = usize::try_from(param) else {
-            return false;
-        };
-        if bidx >= self.building_index.len() {
-            return false;
+        if self.production.len() <= slot {
+            self.production.resize(slot + 1, Production::default());
         }
-        self.builds
-            .iter()
-            .any(|p| p.bidx == bidx && p.house == Some(house))
+        let last = &mut self.production[slot];
+        match kind {
+            KIND_BASE => last.building = self.building_index.get(key).copied(),
+            KIND_INFANTRY => last.infantry = self.infantry_index.get(key).copied(),
+            KIND_TANK => {
+                if let Some(&ordinal) = self.aircraft_index.get(key) {
+                    last.aircraft = Some(ordinal);
+                } else {
+                    last.vehicle = self.vehicle_index.get(key).copied();
+                }
+            }
+            _ => {}
+        }
     }
 
-    fn produce_pulse_match(&self, kind: u32, param: i64, house: Option<usize>) -> bool {
-        let Some(house) = house else {
+    fn production_matches(&self, kind: u32, param: i64, house: Option<usize>) -> bool {
+        let Some(last) = house.and_then(|slot| self.production.get(slot)) else {
             return false;
         };
-        if param < 0 {
-            return false;
-        }
-        let Ok(tidx) = usize::try_from(param) else {
-            return false;
-        };
-        let len = match kind {
-            20 => self.vehicle_index.len(),
-            21 => self.infantry_index.len(),
-            22 => self.aircraft_index.len(),
+        let value = match kind {
+            19 => last.building,
+            20 => last.vehicle,
+            21 => last.infantry,
+            22 => last.aircraft,
             _ => return false,
         };
-        if tidx >= len {
-            return false;
-        }
-        self.produces
-            .iter()
-            .any(|p| p.kind == kind && p.tidx == tidx && p.house == Some(house))
+        value.is_some_and(|ordinal| usize::try_from(param) == Ok(ordinal))
     }
 
     /// Event 34: real EnterTile within planar squared distance < 4 of a known waypoint.
@@ -1435,6 +1361,17 @@ impl WorldEvents {
 }
 
 impl Mission {
+    pub(crate) fn record_player_product(&mut self, product: &crate::rules::Techno) {
+        if let Some(slot) = self.basic_player_idx {
+            self.world.record_product(slot, product.kind, &product.id);
+        }
+    }
+
+    pub(crate) fn record_house_product(&mut self, slot: u32, product: &crate::rules::Techno) {
+        self.world
+            .record_product(slot as usize, product.kind, &product.id);
+    }
+
     /// A tag receives no events while one of its own triggers runs. `events`
     /// and `health` are the lengths of the two streams before the action.
     /// Objects with another tag still report what the same action does to them.
