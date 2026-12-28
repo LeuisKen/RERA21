@@ -312,8 +312,9 @@ impl Battle {
             return;
         };
         for (y, row) in ids.chunks_exact(usize::from(width) * 2).enumerate() {
-            for (x, pair) in row.chunks_exact(2).enumerate() {
-                if pair[0] == zone {
+            let (cells, _) = row.as_chunks::<2>();
+            for (x, &[ground, _]) in cells.iter().enumerate() {
+                if ground == zone {
                     visit(self, x as i32, y as i32);
                 }
             }
