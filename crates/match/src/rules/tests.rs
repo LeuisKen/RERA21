@@ -5045,3 +5045,49 @@ fn infantry_body_lists_override_defaults_and_distinguish_nonhuman_actors() {
     assert_eq!(bodies("Droid"), ["Scrap"]);
     assert!(Rules::new(&sections(&[])).general.dead_bodies.is_empty());
 }
+
+#[test]
+fn a_positive_tech_level_does_not_grant_an_owner() {
+    let ini = sections(&[
+        ("Countries", &[("0", "Alpha"), ("1", "Beta")]),
+        ("Alpha", &[("Side", "GDI")]),
+        ("Beta", &[("Side", "Nod")]),
+        ("BuildingTypes", &[("0", "Apartment"), ("1", "Workshop")]),
+        ("Apartment", &[("TechLevel", "1"), ("Cost", "400")]),
+        ("Workshop", &[("TechLevel", "1"), ("Owner", "Alpha")]),
+        ("InfantryTypes", &[("0", "Observer")]),
+        ("Observer", &[("TechLevel", "4"), ("Owner", "")]),
+    ]);
+    let rules = Rules::new(&ini);
+    for id in ["Apartment", "Observer"] {
+        let t = rules.get(id).unwrap();
+        assert!(!rules.faction_owns(0, t));
+        assert!(!rules.faction_owns(1, t));
+        assert!(!rules.country_owns(t, Some("Alpha")));
+    }
+    let t = rules.get("Workshop").unwrap();
+    assert!(rules.faction_owns(0, t));
+    assert!(rules.country_owns(t, Some("Alpha")));
+    assert!(!rules.faction_owns(1, t));
+}
+
+#[test]
+fn prerequisites_only_bind_registered_buildings_and_group_tokens() {
+    let rules = Rules::new(&sections(&[
+        ("BuildingTypes", &[("0", "YARD"), ("1", "PLANT")]),
+        (
+            "General",
+            &[
+                ("PrerequisitePower", "PLANT,REMOVED"),
+                ("PrerequisiteTech", "REMOVED"),
+            ],
+        ),
+        ("InfantryTypes", &[("0", "UNIT")]),
+        ("REMOVED", &[("TechLevel", "1")]),
+        ("UNIT", &[("Prerequisite", "REMOVED,power,YaRd,UNIT")]),
+    ]));
+    assert_eq!(rules.get("UNIT").unwrap().prerequisites, ["power", "YaRd"]);
+    assert_eq!(rules.general.prereq_list(PrereqCategory::Power), ["PLANT"]);
+    assert!(rules.general.prereq_list(PrereqCategory::Tech).is_empty());
+    assert!(rules.general.prereq_defined[PrereqCategory::Tech as usize]);
+}

@@ -152,6 +152,7 @@ impl ImpactArt {
 /// Pre-indexed warhead table filled while building [`super::Rules`].
 #[derive(Debug, Default)]
 pub struct WeaponIndex {
+    pub(crate) fire: Vec<rera21_sim::battle::FireProfile>,
     pub(crate) lasers: Vec<rera21_sim::battle::LaserProfile>,
     pub(crate) payloads: Vec<rera21_sim::battle::WarheadEffects>,
     /// Lowercased warhead id → profile.
@@ -195,6 +196,11 @@ impl WeaponIndex {
             }
         };
         let mut index = Self {
+            fire: lookup
+                .fire_ids
+                .keys()
+                .map(|name| fire_profile(lookup, name))
+                .collect(),
             lasers: laser_table(lookup),
             impact_art: lookup
                 .impact_ids
@@ -810,6 +816,68 @@ pub(super) fn charge_payload(
     })
 }
 
+/// Resolve the system and its child independently. A missing child or image
+/// must never turn the weapon into an ordinary damaging projectile.
+fn fire_profile(lookup: &SectionIndex<'_>, weapon: &str) -> rera21_sim::battle::FireProfile {
+    use rera21_sim::battle::{FireConfig, FireProfile};
+    let system = lookup
+        .value(weapon, "AttachedParticleSystem")
+        .unwrap_or("")
+        .trim();
+    let particle = lookup.value(system, "HoldsWhat").unwrap_or("").trim();
+    if [system, particle].iter().any(|id| {
+        id.is_empty() || !eq_key(lookup.value(id, "BehavesLike").unwrap_or("").trim(), "Fire")
+    }) {
+        return FireProfile::default();
+    }
+    let value = |key| lookup.value(particle, key).unwrap_or("").trim();
+    let int = |key, default| parse_i32_floor(value(key)).unwrap_or(default);
+    let speed = |key| (parse_number(value(key)).unwrap_or(0.0) * 65_536.0).round() as i32;
+    let warhead = value("Warhead");
+    let wh = parse_warhead(lookup, warhead);
+    let mut verses = [1000; 11];
+    for (out, &v) in verses.iter_mut().zip(&wh.verses) {
+        *out = v;
+    }
+    let end = int("EndStateAI", 0);
+    FireProfile {
+        image: value("Image").to_owned(),
+        config: FireConfig {
+            lifetime: lookup
+                .value(system, "Lifetime")
+                .and_then(parse_i32_floor)
+                .unwrap_or(-1),
+            spawn_frames: lookup
+                .value(system, "SpawnFrames")
+                .and_then(parse_i32_floor)
+                .unwrap_or(1),
+            velocity_q16: speed("Velocity"),
+            deacc_q16: speed("Deacc"),
+            max_ec: int("MaxEC", 1),
+            max_dc: int("MaxDC", 0) as i16,
+            damage: if warhead.is_empty() || eq_key(warhead, "none") {
+                0
+            } else {
+                int("Damage", 0)
+            },
+            verses,
+            spread_256: wh.spread_256,
+            edge_1000: wh.edge_1000,
+            effects: crate::battle::warhead_effects(&wh),
+            wood: wh.wood,
+            start_state: int("StartStateAI", 0) as u8,
+            end_state: end as u8,
+            advance: int("StateAIAdvance", 4) as u8,
+            normalized: parse_bool(value("Normalized"), false),
+            delete_on_limit: parse_bool(value("DeleteOnStateLimit"), false),
+            final_damage_state: int("FinalDamageState", end) as u8,
+            translucency: int("Translucency", 0) as u8,
+            fade25: int("Translucent25State", 255) as u8,
+            fade50: int("Translucent50State", 255) as u8,
+        },
+    }
+}
+
 pub(crate) fn resolve_weapon(
     lookup: &SectionIndex<'_>,
     raw: &str,
@@ -859,6 +927,23 @@ pub(crate) fn resolve_weapon(
     }
     ballistics.minimum_256 =
         missiles::minimum_range_256(lookup.value(&name, "MinimumRange").unwrap_or(""));
+    // Engagement selection requires a positive attack strength. Some streams
+    // only specify ambient or child damage. Neither enters the impact path.
+    let damage = if damage == 0 && ballistics.fire_profile != 0 {
+        let system = lookup
+            .value(&name, "AttachedParticleSystem")
+            .unwrap_or("")
+            .trim();
+        let child = lookup.value(system, "HoldsWhat").unwrap_or("").trim();
+        lookup
+            .value(&name, "AmbientDamage")
+            .and_then(parse_i32_floor)
+            .filter(|&n| n > 0)
+            .or_else(|| lookup.value(child, "Damage").and_then(parse_i32_floor))
+            .unwrap_or(0)
+    } else {
+        damage
+    };
     let mut weapon = Weapon {
         radiation: super::parse_rad_hit(lookup, &name),
         flak_scatter_256: flak_scatter(lookup, &name, &ballistics),
@@ -996,13 +1081,27 @@ pub(super) fn parse_mount_flh(raw: &str) -> Option<[i16; 3]> {
     fields.next().is_none().then_some(values)
 }
 
+// A building's primary pixel pivot is shared by both weapon slots. Dual
+// offset keeps the selected weapon's rotating socket on top of that pivot.
+fn pixel_pivot(lookup: &SectionIndex<'_>, id: &str) -> Option<([i16; 2], bool)> {
+    let (x, y) = lookup
+        .value(id, "PrimaryFirePixelOffset")?
+        .split_once(',')?;
+    let pixel = [x.trim().parse().ok()?, y.trim().parse().ok()?];
+    let dual = parse_bool(
+        lookup.value(id, "PrimaryFireDualOffset").unwrap_or(""),
+        false,
+    );
+    Some((pixel, dual))
+}
+
 pub(super) fn mount(
     lookup: &SectionIndex<'_>,
     id: &str,
     secondary: bool,
     building: bool,
 ) -> rera21_sim::battle::GunMount {
-    socket(
+    let mut mount = socket(
         lookup,
         id,
         if secondary {
@@ -1011,12 +1110,28 @@ pub(super) fn mount(
             ["PrimaryFireFLH", "Weapon1FLH"]
         },
         building,
-    )
+    );
+    if building && let Some((pixel, dual)) = pixel_pivot(lookup, id) {
+        mount.turret_xy = pixel;
+        if !dual {
+            mount.flh = [0; 3];
+            mount.pivot = 0;
+        }
+    }
+    mount
 }
 
 /// Rank-specific sockets inherit the same slot, including the turret pivot.
 /// A valid explicit zero is an override, not a missing socket.
-pub(super) fn elite_flh(lookup: &SectionIndex<'_>, id: &str, secondary: bool) -> Option<[i16; 3]> {
+pub(super) fn elite_flh(
+    lookup: &SectionIndex<'_>,
+    id: &str,
+    secondary: bool,
+    building: bool,
+) -> Option<[i16; 3]> {
+    if building && pixel_pivot(lookup, id).is_some_and(|(_, dual)| !dual) {
+        return None;
+    }
     let keys = if secondary {
         ["EliteSecondaryFireFLH", "EliteWeapon2FLH"]
     } else {
@@ -1094,6 +1209,9 @@ pub(crate) fn parse_ballistics(
         lookup.value(weapon, "UseFireParticles").unwrap_or(""),
         false,
     );
+    ballistics.fire_profile = super::map_get_normalized(&lookup.fire_ids, weapon)
+        .copied()
+        .unwrap_or_default();
     ballistics.uncertain_hit = flame;
     ballistics.particle_stream = flame
         || ["UseSparkParticles", "IsRailgun"]

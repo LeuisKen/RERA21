@@ -695,6 +695,9 @@ impl Input {
             if let Some(order) = session.contextual_order(ids, t.id) {
                 return TargetAction::Command(order);
             }
+            if t.kind == KIND_BASE && session.armory_refused(ids, t.id) {
+                return TargetAction::Blocked(crate::cursor::Icon::NoEnter);
+            }
             // A timed stance has no manual pack command. Hovering the owner
             // shows the unavailable deploy action, distinct from blocked ground.
             if ids == [t.id]

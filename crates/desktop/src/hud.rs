@@ -381,6 +381,7 @@ impl ShpArt {
 struct HudAssets {
     game_font: Option<counter::GameFont>,
     cameo_pal: Option<Palette>,
+    missing_cameo: std::cell::OnceCell<Option<Image>>,
     unavailable: Option<Image>,
     sheets: HashMap<String, ShpArt>,
     // Each variant is loaded at first use, including negative lookups.
@@ -1609,6 +1610,7 @@ impl Hud {
                 .ok()
                 .and_then(|font| counter::GameFont::decode(font, sidebar_ink(self.side))),
             cameo_pal,
+            missing_cameo: Default::default(),
             unavailable: load_slot_mask(lib),
             sheets,
             cameos: Default::default(),
@@ -2319,6 +2321,13 @@ impl Hud {
                     c.blit(img, x, y);
                     return;
                 }
+            }
+            if let Some(img) = assets.missing_cameo.get_or_init(|| {
+                load_shp_art(lib, "xxicon.shp", assets.cameo_pal.as_ref())
+                    .and_then(|sheet| sheet.frames.into_iter().next())
+            }) {
+                c.blit(img, x, y);
+                return;
             }
         }
         draw_cameo_placeholder(c, type_id, x, y, cw, ch);

@@ -45,15 +45,15 @@ impl PrereqCategory {
         PrereqCategory::Proc,
     ];
 
+    pub(crate) fn from_token(token: &str) -> Option<Self> {
+        super::ai_plan::GROUPS
+            .iter()
+            .position(|(name, _, _)| name.eq_ignore_ascii_case(token))
+            .map(|i| Self::ALL[i])
+    }
+
     fn key(self) -> &'static str {
-        match self {
-            PrereqCategory::Power => "PrerequisitePower",
-            PrereqCategory::Factory => "PrerequisiteFactory",
-            PrereqCategory::Barracks => "PrerequisiteBarracks",
-            PrereqCategory::Radar => "PrerequisiteRadar",
-            PrereqCategory::Tech => "PrerequisiteTech",
-            PrereqCategory::Proc => "PrerequisiteProc",
-        }
+        super::ai_plan::GROUPS[self as usize].2
     }
 }
 
@@ -766,6 +766,8 @@ pub struct General {
     /// Missing key → `[0, 0, 0]` (no fixed subsidy); short lists zero-fill.
     pub multiplayer_aicm: [u32; 3],
     pub prereq: [Vec<String>; 6],
+    /// An explicitly empty category must not inherit another list.
+    pub(crate) prereq_defined: [bool; 6],
     pub repair: RepairGlobals,
     pub veteran: VeteranGlobals,
     pub combat: CombatGlobals,
@@ -851,6 +853,7 @@ impl Default for General {
             ai_virtual_purifiers: [4, 2, 0],
             multiplayer_aicm: [0, 0, 0],
             prereq: Default::default(),
+            prereq_defined: [false; 6],
             repair: RepairGlobals::default(),
             veteran: VeteranGlobals::default(),
             combat: CombatGlobals::default(),
@@ -1131,7 +1134,10 @@ impl General {
         g.multiplayer_aicm =
             parse_difficulty_triple(lookup.value("General", "MultiplayerAICM"), [0, 0, 0]);
         for (i, cat) in PrereqCategory::ALL.iter().enumerate() {
-            g.prereq[i] = parse_list(lookup.value("General", cat.key()).unwrap_or(""));
+            if let Some(value) = lookup.value("General", cat.key()) {
+                g.prereq_defined[i] = true;
+                g.prereq[i] = parse_list(value);
+            }
         }
         g.repair = parse_repair(lookup);
         g.veteran = parse_veteran(lookup);

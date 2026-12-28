@@ -22,6 +22,7 @@ pub struct Pips {
     offsets: Vec<(String, i32)>,
     mobile: mobile::Mobile,
     resource: Vec<Option<Crop>>,
+    resource_size: (i32, i32),
     building_sheet: Vec<Option<Crop>>,
     wrench: ShpCrops,
     layout: PipLayout,
@@ -55,6 +56,7 @@ impl Default for Pips {
             offsets: Vec::new(),
             mobile: mobile::Mobile::default(),
             resource: Vec::new(),
+            resource_size: (0, 0),
             building_sheet: Vec::new(),
             wrench: ShpCrops::default(),
             layout: PipLayout::for_profile(ProfileId::Ra2),
@@ -118,6 +120,7 @@ impl Pips {
         let infantry_brd = brd.frames.get(1).cloned().flatten();
 
         let pips = load_shp_crops(lib, "pips.shp", &pal);
+        let resource = load_shp_crops(lib, "pips2.shp", &pal);
         let layout = PipLayout::for_profile(lib.profile());
         let [g, y, r] = layout.health;
         let unit_green = pips.frames.get(g).cloned().flatten();
@@ -129,7 +132,8 @@ impl Pips {
             border_size: (brd.sheet_w, brd.sheet_h),
             offsets: selection_offsets(rules),
             mobile: mobile::Mobile::load(rules),
-            resource: load_shp_crops(lib, "pips2.shp", &pal).frames,
+            resource_size: (resource.sheet_w, resource.sheet_h),
+            resource: resource.frames,
             infantry_brd,
             unit_green,
             unit_yellow,

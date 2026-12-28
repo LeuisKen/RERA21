@@ -227,6 +227,9 @@ impl Battle {
             && self.body_facing_cell(ui, slot, x, y)
         {
             let rof = weapon.rof;
+            if self.stream_blocks_weapon(ui, slot) {
+                return;
+            }
             if self.agents[ui].wing_slots != 0 && self.dispatch_air_launch(ui, None, slot, rof) {
                 return;
             }

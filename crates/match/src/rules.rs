@@ -401,7 +401,7 @@ impl Rules {
         let lookup = SectionIndex::build(sections);
         let mut mp = parse_mp_dialog(&lookup);
         mp.super_weapons |= campaign;
-        let general = General::new(&lookup);
+        let mut general = General::new(&lookup);
         let weapons = WeaponIndex::build(&lookup);
         let mut by_id = BTreeMap::new();
 
@@ -410,6 +410,24 @@ impl Rules {
         ingest_types(&lookup, "VehicleTypes", 1, false, &mut by_id);
         ingest_types(&lookup, "AircraftTypes", 1, true, &mut by_id);
         ingest_types(&lookup, "BuildingTypes", 2, false, &mut by_id);
+
+        // A section alone does not define a building. Resolve named entries
+        // only once the full registry (including map additions) is available.
+        if lookup.get("BuildingTypes").is_some() {
+            let buildings: BTreeMap<_, _> = by_id
+                .iter()
+                .filter(|(_, t)| t.kind == 2)
+                .map(|(key, _)| (key.clone(), ()))
+                .collect();
+            let registered = |name: &String| map_get_normalized(&buildings, name).is_some();
+            for names in &mut general.prereq {
+                names.retain(registered);
+            }
+            for t in by_id.values_mut() {
+                t.prerequisites
+                    .retain(|name| PrereqCategory::from_token(name).is_some() || registered(name));
+            }
+        }
 
         let mut index_keys = Vec::with_capacity(by_id.len());
         let mut rubble_types = Vec::new();
@@ -728,6 +746,15 @@ impl Rules {
         faction_owns_with_countries(faction, techno, Some(&self.countries))
     }
 
+    /// An empty Owner list sets no country bits. A ruleset without a country
+    /// registry can still describe products shared by anonymous factions.
+    pub(crate) fn country_owns(&self, techno: &Techno, country: Option<&str>) -> bool {
+        if techno.owner.is_empty() {
+            return self.countries.is_empty();
+        }
+        country.is_some_and(|id| techno.owner.iter().any(|name| eq_key(name, id)))
+    }
+
     /// Production house / stolen / BuildLimit gate for `Techno.index`.
     pub fn prod_gate(&self, index: u16) -> Option<&ProdGate> {
         self.prod_gates.get(&index)
@@ -753,6 +780,12 @@ impl Rules {
             .map(|g| g.requires_stolen)
             .unwrap_or(0);
         need & !stolen == 0
+    }
+
+    /// The per-type owned count excludes untracked objects. This does
+    /// not remove their physical footprint, power or factory services.
+    pub(crate) fn tracks_ownership(&self, techno: &Techno) -> bool {
+        !techno.insignificant && !self.abilities(techno.index).is_some_and(|p| p.dont_score)
     }
 
     /// BuildLimit for `techno` (`i32::MAX` = unlimited when unset).
@@ -1165,6 +1198,7 @@ pub(super) struct SectionIndex<'a> {
     occupant_ids: BTreeMap<String, u32>,
     /// One-based optical weapon ids, stable across normal/elite slot binding.
     laser_ids: BTreeMap<String, u32>,
+    fire_ids: BTreeMap<String, u32>,
 }
 
 impl<'a> SectionIndex<'a> {
@@ -1185,6 +1219,18 @@ impl<'a> SectionIndex<'a> {
                         || eq_key(key, "MaxDebris")
                         || eq_key(key, "MinDebris")
                 })
+            })
+            .enumerate()
+            .map(|(i, (name, _))| (name.clone(), (i + 1) as u32))
+            .collect();
+        let fire_ids = map
+            .iter()
+            .filter(|(_, entries)| {
+                entries
+                    .iter()
+                    .rev()
+                    .find(|(key, _)| eq_key(key, "UseFireParticles"))
+                    .is_some_and(|(_, raw)| parse_bool(raw, false))
             })
             .enumerate()
             .map(|(i, (name, _))| (name.clone(), (i + 1) as u32))
@@ -1246,6 +1292,7 @@ impl<'a> SectionIndex<'a> {
             impact_ids,
             payload_ids,
             laser_ids,
+            fire_ids,
             muzzle_ids,
             occupant_ids,
         }
@@ -1416,7 +1463,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
             let mut sockets = [ground.ballistics.mount, air.ballistics.mount];
             if elite {
                 for (i, socket) in sockets.iter_mut().enumerate() {
-                    if let Some(flh) = weapons::elite_flh(lookup, section, i != 0) {
+                    if let Some(flh) = weapons::elite_flh(lookup, section, i != 0, kind == 2) {
                         socket.flh = flh;
                     }
                 }
@@ -1651,6 +1698,26 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
             });
     let body_turn = if let Some(jet) = jumpjet {
         Some(jet.turn_rate.saturating_mul(45))
+    } else if kind == rera21_sim::battle::KIND_BASE
+        && turret.is_none()
+        && (primary
+            .iter()
+            .chain(&secondary)
+            .any(|w| w.ballistics.fire_profile != 0)
+            || ["ElitePrimary", "EliteSecondary"].iter().any(|key| {
+                lookup
+                    .value(section, key)
+                    .is_some_and(|name| map_get_normalized(&lookup.fire_ids, name.trim()).is_some())
+            }))
+    {
+        // A fixed building can turn its logical muzzle without a turret
+        // sprite or a pre-fire facing gate. Only streams sample this arc.
+        Some(rot_to_step32(
+            lookup
+                .value(section, "ROT")
+                .and_then(parse_number)
+                .unwrap_or(0.0),
+        ))
     } else {
         parse_body_turn_step32(lookup, section, kind, from_aircraft)
     };
@@ -1937,6 +2004,32 @@ fn parse_quarters(
 
     // Buildings: CanBeOccupied + MaxNumberOccupants in 1..=255.
     if kind == 2 {
+        if parse_bool(lookup.value(section, "Armory").unwrap_or(""), false) {
+            // A negative initial magazine permits one admission before the
+            // decrement clamps it to zero. Training does not reload like a weapon.
+            let ammo = lookup
+                .value(section, "Ammo")
+                .and_then(parse_i32_floor)
+                .unwrap_or(-1);
+            let capacity = u32::try_from(ammo).unwrap_or(1);
+            let minutes = lookup
+                .value("General", "IRepairRate")
+                .and_then(parse_number)
+                .unwrap_or(0.016);
+            // Each Repair mission visit advances infantry service by one.
+            // Mission rate uses single-precision minutes, the progress test
+            // rounds upward since it compares before converting to an integer.
+            let visits = (minutes * f64::from(60 * rera21_sim::battle::TICKS_PER_SECOND))
+                .ceil()
+                .max(1.) as u32;
+            let interval = lookup
+                .value("Repair", "Rate")
+                .and_then(mission_rate_ticks)
+                .unwrap_or(1)
+                .max(1);
+            quarters.armory = Some(capacity);
+            quarters.course_ticks = visits.saturating_mul(interval);
+        }
         // Engineer repair is enabled for buildings unless explicitly disabled.
         // ClickRepairable only governs the player's paid repair tool.
         quarters.repairable = parse_bool(lookup.value(section, "Repairable").unwrap_or(""), true);
@@ -3759,7 +3852,7 @@ pub(crate) fn faction_owns_with_countries(
     countries: Option<&BTreeMap<String, Country>>,
 ) -> bool {
     if techno.owner.is_empty() {
-        return true;
+        return countries.is_none_or(BTreeMap::is_empty);
     }
     if let (Some(side), Some(map)) = (faction_side(faction), countries)
         && !map.is_empty()

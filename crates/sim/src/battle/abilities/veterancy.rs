@@ -225,6 +225,13 @@ impl VeteranState {
         self.announced = self.level;
     }
 
+    /// Training directly assigns a rank. A recruit below rookie level
+    /// first earns veteran status. A regular or veteran graduates elite.
+    pub(crate) fn graduate(&mut self, rules: &VeteranRules) {
+        self.authored = true;
+        self.store(if self.progress < 0 { ONE } else { 2 * ONE }, rules);
+    }
+
     fn banked_credits(&self) -> u32 {
         let fraction = self.progress.max(0) % ONE;
         let scaled = i128::from(fraction) * i128::from(self.thresh);

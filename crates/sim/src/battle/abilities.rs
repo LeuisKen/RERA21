@@ -1298,6 +1298,17 @@ impl Battle {
         self.abilities.kill_epoch = self.abilities.kill_epoch.wrapping_add(1);
     }
 
+    pub(super) fn graduate_infantry(&mut self, id: u32) {
+        let Some(ui) = self.index_of(id) else { return };
+        self.abilities.rows[ui]
+            .veteran
+            .graduate(&self.abilities.globals.veteran);
+        self.apply_veteran_passives(ui);
+        if self.abilities.rows[ui].veteran.is_elite() {
+            self.apply_elite_weapons(ui);
+        }
+    }
+
     /// Script / crate promote by steps.
     pub fn abilities_promote(&mut self, id: u32, steps: u8) -> bool {
         let Some(ui) = self.index_of(id) else {

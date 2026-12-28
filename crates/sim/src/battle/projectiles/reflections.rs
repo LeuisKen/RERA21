@@ -136,6 +136,7 @@ impl Battle {
             },
         });
         let child = Flight {
+            particle_carrier: false,
             boarding: false,
             launch_row: None,
             after_unit: self.order_bank.next_activation.saturating_sub(1),

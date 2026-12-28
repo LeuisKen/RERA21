@@ -1,5 +1,5 @@
 //! Shared building enter / exit for players and campaign squads.
-//! Covers tank bunker, grinder / recycle, bio reactor, hospital, and battle-bunker
+//! Covers tank bunker, grinder / recycle, bio reactor, hospital, armory, and battle-bunker
 //! garrison hand-off. Progress, admission, ownership, and destruction clearing.
 //!
 
@@ -36,6 +36,22 @@ pub enum BuildingUse {
     BattleBunker = 5,
     /// A vehicle remains a live battlefield unit while being serviced.
     Service = 6,
+    /// Single-infantry training with a finite supply of courses.
+    Armory = 7,
+}
+
+impl BuildingUse {
+    fn allied_entry(self) -> bool {
+        matches!(self, Self::Service | Self::Armory)
+    }
+
+    fn queued_ingress(self) -> bool {
+        matches!(self, Self::BioReactor | Self::Armory)
+    }
+
+    fn single_bed(self) -> bool {
+        matches!(self, Self::Hospital | Self::Armory)
+    }
 }
 
 /// Match-visible pulses from enter / repair / infiltrate / recycle completions.
@@ -80,6 +96,7 @@ struct HospitalJob {
     building: u32,
     patient: u32,
     ready_at: u32,
+    training: bool,
     /// HP already restored; exit may still be blocked (keep job, retry perimeter).
     healed: bool,
 }
@@ -149,12 +166,17 @@ impl Battle {
             BuildingUse::BioReactor
         } else if self.recycler(q) {
             BuildingUse::Grinder
+        } else if q.armory.is_some() {
+            BuildingUse::Armory
         } else if q.hospital {
             BuildingUse::Hospital
         } else {
             return None;
         };
-        (self.units[i].side == SIDE_PLAYER && self.facility_structure_ok(i, kind)).then_some(kind)
+        ((self.units[i].side == SIDE_PLAYER
+            || kind.allied_entry() && self.service_owner(i, SIDE_PLAYER))
+            && self.facility_structure_ok(i, kind))
+        .then_some(kind)
     }
 
     pub fn can_exit_facility(&self, target: u32) -> bool {
@@ -459,7 +481,7 @@ impl Battle {
         }
         if self.units[ti].side != side
             && kind != BuildingUse::Garrison
-            && !(kind == BuildingUse::Service && self.service_owner(ti, side))
+            && !(kind.allied_entry() && self.service_owner(ti, side))
         {
             return None;
         }
@@ -546,6 +568,9 @@ impl Battle {
                 q.is_some_and(|q| q.infantry_absorb || q.unit_absorb) && self.agents[ti].lift[0] > 0
             }
             BuildingUse::Hospital => q.is_some_and(|q| q.hospital),
+            BuildingUse::Armory => {
+                q.is_some_and(|q| q.armory.is_some_and(|capacity| q.courses_used < capacity))
+            }
             BuildingUse::Grinder => q.is_some_and(|q| self.recycler(q)),
         }
     }
@@ -610,6 +635,15 @@ impl Battle {
                 let size = self.lift_size(ui);
                 !(size > limit && limit > 0)
             }
+            BuildingUse::Armory => {
+                u.kind == KIND_INFANTRY
+                    && !self.is_deployed(u.id)
+                    && self
+                        .abilities
+                        .rows
+                        .get(ui)
+                        .is_some_and(|row| !row.veteran.is_max(&self.abilities.globals.veteran))
+            }
             BuildingUse::Hospital => u.kind == KIND_INFANTRY && u.hp < self.unit_max_hp(ui),
             BuildingUse::Grinder => {
                 let grinding = bq.is_some_and(|q| q.grinding);
@@ -665,6 +699,13 @@ impl Battle {
     }
 
     fn facility_room(&self, ti: usize, kind: BuildingUse) -> Option<u32> {
+        if kind == BuildingUse::Armory {
+            // One contact at a time. Other members of a group may approach
+            // the door, but a course is not a seat reserved for each of them.
+            return self
+                .hospital_waiting(self.units[ti].id, self.entries.pending.len())
+                .then_some(0);
+        }
         if !matches!(kind, BuildingUse::TankBunker | BuildingUse::BioReactor) {
             return None;
         }
@@ -738,6 +779,7 @@ impl Battle {
         self.cancel_garrison(batch);
         self.cancel_entry(batch);
 
+        let mut training_contact = false;
         for &id in batch {
             let Some(ui) = self.index_of(id) else {
                 continue;
@@ -753,6 +795,13 @@ impl Battle {
             self.agents[ui].engineer_target = None;
             self.agents[ui].garrison_target = None;
 
+            if kind == BuildingUse::Armory {
+                if training_contact {
+                    self.park_facility_entrant(ui, ti);
+                    continue;
+                }
+                training_contact = true;
+            }
             if kind == BuildingUse::Service {
                 if self.units[ui].hp >= self.unit_max_hp(ui) {
                     self.agents[ui].order = Order::Idle;
@@ -793,7 +842,7 @@ impl Battle {
                     next_service: None,
                     landed: None,
                 });
-            } else if kind == BuildingUse::BioReactor && self.is_walking_infantry(ui) {
+            } else if kind.queued_ingress() && self.is_walking_infantry(ui) {
                 self.dispatch_absorber(
                     ui,
                     ti,
@@ -809,9 +858,7 @@ impl Battle {
                 );
             } else if self.adjacent_to_capture_target(ui, ti) {
                 self.agents[ui].order = Order::Idle;
-                if kind == BuildingUse::Hospital
-                    && self.hospital_waiting(target, self.entries.pending.len())
-                {
+                if kind.single_bed() && self.hospital_waiting(target, self.entries.pending.len()) {
                     self.entries.pending.push(PendingEnter {
                         unit: id,
                         building: target,
@@ -859,7 +906,7 @@ impl Battle {
             && self.units[ui].side == pending.side
             && self.facility_structure_ok(ti, pending.kind)
             && (self.units[ti].side == pending.side
-                || (pending.kind == BuildingUse::Service && self.service_owner(ti, pending.side))
+                || (pending.kind.allied_entry() && self.service_owner(ti, pending.side))
                 || (pending.kind == BuildingUse::Garrison && self.units[ti].side == SIDE_NEUTRAL))
             && self.facility_unit_ok(ui, ti, pending.kind, false)
     }
@@ -890,7 +937,7 @@ impl Battle {
         if self.order_bank.next_activation == 0
             || !boarding
                 && !self.entries.pending.iter().any(|p| {
-                    p.kind == BuildingUse::BioReactor
+                    p.kind.queued_ingress()
                         && self.index_of(p.unit).is_some_and(|ui| {
                             self.agents[ui].facility_ingress == Some(p.building)
                                 && self.agents[ui].move_cooldown == 1
@@ -946,7 +993,7 @@ impl Battle {
                 continue;
             };
             let pending = self.entries.pending[i];
-            if pending.kind != BuildingUse::BioReactor
+            if !pending.kind.queued_ingress()
                 || !self.valid_entry_contact(pending, ui, ti)
                 || !self.visit_ingress(ui)
             {
@@ -997,7 +1044,7 @@ impl Battle {
                 i += 1;
                 continue;
             }
-            if pending.kind == BuildingUse::BioReactor
+            if pending.kind.queued_ingress()
                 && self.is_walking_infantry(ui)
                 && self.agents[ui].facility_ingress.is_none()
             {
@@ -1053,7 +1100,7 @@ impl Battle {
                 }
                 continue;
             }
-            if pending.kind == BuildingUse::Hospital && self.hospital_waiting(pending.building, i) {
+            if pending.kind.single_bed() && self.hospital_waiting(pending.building, i) {
                 self.agents[ui].order = Order::Idle;
                 i += 1;
                 continue;
@@ -1146,14 +1193,16 @@ impl Battle {
                     .is_some_and(|q| q.grinding);
                 self.recycle_entrant(ui, ti, grinding)
             }
-            BuildingUse::TankBunker | BuildingUse::BioReactor | BuildingUse::Hospital => {
+            BuildingUse::TankBunker
+            | BuildingUse::BioReactor
+            | BuildingUse::Hospital
+            | BuildingUse::Armory => {
                 let size = self.entry_cost(ui, kind);
                 let capacity = self.facility_capacity(ti, kind);
                 let occupied = self.transport_occupied_size(building_id);
                 if occupied.saturating_add(u32::from(size)) > capacity {
                     return false;
                 }
-                let hospital = kind == BuildingUse::Hospital;
                 self.cancel_capture(&[unit_id]);
                 self.cancel_garrison(&[unit_id]);
                 let Some(ui) = self.index_of(unit_id) else {
@@ -1182,16 +1231,30 @@ impl Battle {
                     );
                     return true;
                 }
-                self.embark_at(ui, size, building_id, true);
-                if hospital {
-                    let ready_at = self.tick.saturating_add(HOSPITAL_HEAL_TICKS);
+                if kind.single_bed() {
+                    let training = kind == BuildingUse::Armory;
+                    let ticks = if training {
+                        let Some(q) = self.agents[ti].quarters.as_mut() else {
+                            return false;
+                        };
+                        if q.courses_used >= q.armory.unwrap_or(0) {
+                            return false;
+                        }
+                        q.courses_used += 1;
+                        q.course_ticks.max(1)
+                    } else {
+                        HOSPITAL_HEAL_TICKS
+                    };
+                    let ready_at = self.tick.saturating_add(ticks);
                     self.entries.hospital.push(HospitalJob {
                         building: building_id,
                         patient: unit_id,
                         ready_at,
+                        training,
                         healed: false,
                     });
                 }
+                self.embark_at(ui, size, building_id, true);
                 true
             }
             BuildingUse::Garrison | BuildingUse::BattleBunker | BuildingUse::Service => false,
@@ -1216,17 +1279,20 @@ impl Battle {
                 continue;
             };
             if self.units[ti].hp <= 0
-                || !self.agents[ti]
-                    .quarters
-                    .as_ref()
-                    .is_some_and(|q| q.hospital)
+                || !self.agents[ti].quarters.as_ref().is_some_and(|q| {
+                    if job.training {
+                        q.armory.is_some()
+                    } else {
+                        q.hospital
+                    }
+                })
             {
                 self.entries.hospital.remove(i);
                 continue;
             }
             // Restore HP once when the timer elapses — even if the exit is blocked.
             // Patient is limbo cargo; heal the cargo entry (roster index_of is empty).
-            if !job.healed {
+            if !job.training && !job.healed {
                 let _ = self.heal_carried_full(job.patient);
                 job.healed = true;
                 self.entries.hospital[i] = job;
@@ -1236,18 +1302,32 @@ impl Battle {
                 });
             }
             self.ensure_occupancy();
-            let (bx, by, w, h) = match self.footprint(job.building) {
-                Some(fp) => (self.units[ti].x, self.units[ti].y, fp.w.max(1), fp.h.max(1)),
-                None => (self.units[ti].x, self.units[ti].y, 1, 1),
+            let exit = if job.training {
+                let (x, y) = self.entry_goal(ti);
+                self.infantry_sub_free_at(x, y).then_some((x, y))
+            } else {
+                let (bx, by, w, h) = match self.footprint(job.building) {
+                    Some(fp) => (self.units[ti].x, self.units[ti].y, fp.w.max(1), fp.h.max(1)),
+                    None => (self.units[ti].x, self.units[ti].y, 1, 1),
+                };
+                self.first_entry_perimeter_free(bx, by, w, h, MOBILITY_LAND)
             };
-            let Some((x, y)) = self.first_entry_perimeter_free(bx, by, w, h, MOBILITY_LAND) else {
+            let Some((x, y)) = exit else {
                 // Exit blocked — keep the healed patient queued (do not destroy).
                 i = i.saturating_add(1);
                 continue;
             };
-            if !self.exit_passenger(job.building, x, y) {
+            // Graduates stand at the center of the building. An occupied
+            // center still goes through the normal free-spot lookup.
+            let spot = job.training.then_some(0);
+            if !self.exit_passenger_at(job.building, x, y, spot) {
                 i = i.saturating_add(1);
                 continue;
+            }
+            if job.training {
+                // Passenger restoration puts the ability row back on the roster,
+                // where the rank change can also switch weapons and passives.
+                self.graduate_infantry(job.patient);
             }
             self.entries.hospital.remove(i);
         }

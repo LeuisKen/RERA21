@@ -137,7 +137,9 @@ pub use projectiles::{
     Ballistics, DamageCue, FireSight, FragmentEffect, FragmentSample, GunMount, ImpactTiming,
     InstantAim, MissileSample, RocketRules, RoundHold, slope_change,
 };
-pub use projectiles::{CrashPayload, FieldSpan, SonicSpan};
+pub use projectiles::{
+    CrashPayload, FieldSpan, FireConfig, FireParticleSample, FireProfile, SonicSpan,
+};
 pub use sailing::ShipRules;
 pub use sorties::AirLaunch;
 pub use stance::{DeploymentChange, DeploymentCue, InfantryDeploy, InfantryStance};
@@ -2226,7 +2228,11 @@ impl Battle {
                 mix(piece.hp as u32);
             }
         }
-        result
+        // The input journal reconstructs live streams and their particle RNG.
+        // Validate their future contacts before accepting a restored game.
+        let mut stamp = SyncStamp::new(result);
+        self.stamp_fire_particles(&mut stamp);
+        stamp.finish()
     }
 
     /// Issue a move for living player mobile units. Enemy IDs and bases ignored.
@@ -2274,6 +2280,9 @@ impl Battle {
         let goals = self.group_goals((x, y));
         if self.order_ids.is_empty() {
             return false;
+        }
+        for &id in &self.order_ids {
+            self.projectiles.release_fire_link(id);
         }
         self.cancel_boarding_for_orders();
         self.cancel_engineer_for_orders();
@@ -2458,6 +2467,7 @@ impl Battle {
                 self.agents[i].scan.ordered();
                 self.reset_column_wait(id);
                 if stopping {
+                    self.projectiles.release_fire_link(id);
                     self.agents[i].wing_command = sorties::WingCommand::Ready;
                     self.stop_ground_track(i);
                     self.stop_drive_mission(i);
@@ -3915,7 +3925,7 @@ impl Battle {
         // and never participates in HP resolution.
         if self.agents[ui].wing_slots == 0 {
             let (slot, damage) = self.slot_damage(ui, ti);
-            if damage <= 0 {
+            if damage <= 0 || self.stream_blocks_weapon(ui, slot) {
                 return;
             }
             if self.units[ui].kind == KIND_BASE
@@ -4873,6 +4883,11 @@ impl Battle {
                 .spec
                 .as_ref()
                 .map_or(0, |s| usize::from(s.armor.min(10)));
+            // A stream's projected direct hit is always zero. Once the slot
+            // passed its Verses gate, child damage is decided at contact.
+            if self.agents[ai].ballistics[usize::from(slot)].fire_profile != 0 {
+                return (slot, weapon.damage);
+            }
             (slot, mul_millipercent(weapon.damage, weapon.verses[armor]))
         } else {
             (0, kind_stats(self.units[ai].kind).damage)

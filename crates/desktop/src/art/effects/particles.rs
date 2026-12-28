@@ -8,7 +8,7 @@ use std::{collections::HashMap, f64::consts::FRAC_1_SQRT_2, rc::Rc, str::FromStr
 #[derive(Default)]
 pub(super) struct Clouds {
     plans: HashMap<String, Option<DamagePlan>>,
-    refinery: Vec<SmokeSheet>,
+    sheets: Vec<ParticleSheet>,
     sources: HashMap<String, Option<Rc<Source>>>,
     emitters: HashMap<u32, Emitter>,
     puffs: Vec<Puff>,
@@ -18,9 +18,16 @@ pub(super) struct Clouds {
     tick: Option<u32>,
 }
 
-// A map generally has one or two distinct refinery smoke sheets. Cache
-// misses too. The same file may have a different blend as a damage effect.
-struct SmokeSheet {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SheetKind {
+    Animation,
+    Directional,
+}
+
+// A given name can refer to both an animation and a raw particle image.
+// Cache misses and each distinct blend without allocating on a hit.
+struct ParticleSheet {
+    kind: SheetKind,
     name: String,
     opacity: u8,
     clip: Option<Rc<Clip>>,
@@ -690,6 +697,23 @@ impl Art {
         }
     }
 
+    // A particle selects a physical SHP cel, including the direction bank.
+    // It never runs the animation of the same name or inherits its palette.
+    fn fire_sheet(&self, lib: &Library, name: &str, opacity: u8) -> Option<Rc<Clip>> {
+        let palette = super::Palette::parse(&lib.read("anim.pal").ok()?).ok()?;
+        let file = format!("{}.shp", name.to_ascii_lowercase());
+        let mut clip = Clip::load(
+            lib,
+            &self.art_ini,
+            &self.theater,
+            name,
+            palette,
+            Some((&file, 0, usize::MAX)),
+        )?;
+        clip.opacity = Some(opacity);
+        Some(Rc::new(clip))
+    }
+
     /// Unloading emits particles in the simulation. The image cache has no
     /// lifetime clock of its own, and selling the source does not erase smoke.
     pub(crate) fn paint_gas(
@@ -724,7 +748,7 @@ impl Art {
         }
     }
 
-    pub(crate) fn paint_refinery_smoke(
+    pub(crate) fn paint_world_particles(
         &mut self,
         c: &mut Canvas,
         lib: &Library,
@@ -746,25 +770,40 @@ impl Art {
                 floor.saturating_add(dz),
             ];
             Some((
+                SheetKind::Animation,
                 particle.owner,
                 particle.image,
                 particle.damaging,
                 position,
-                particle.frame,
+                usize::from(particle.frame),
                 particle.translucency,
             ))
         });
         let damage = session.damage_smoke().map(|p| {
             (
+                SheetKind::Animation,
                 p.owner,
                 p.image,
                 p.damaging,
+                p.position,
+                usize::from(p.frame),
+                p.translucency,
+            )
+        });
+        let fire = session.visible_fire_particles().map(|p| {
+            (
+                SheetKind::Directional,
+                0,
+                p.image,
+                true,
                 p.position,
                 p.frame,
                 p.translucency,
             )
         });
-        for (owner, name, damaging, [x, y, z], frame, translucency) in refinery.chain(damage) {
+        for (kind, owner, name, damaging, [x, y, z], frame, translucency) in
+            refinery.chain(damage).chain(fire)
+        {
             if !self.effects.detail.admits(damaging) {
                 continue;
             }
@@ -773,13 +812,19 @@ impl Art {
             let index = self
                 .effects
                 .particles
-                .refinery
+                .sheets
                 .iter()
-                .position(|s| s.opacity == opacity && s.name == name)
+                .position(|s| s.kind == kind && s.opacity == opacity && s.name == name)
                 .unwrap_or_else(|| {
-                    let clip = self.clip(lib, name).map(|clip| with_opacity(clip, opacity));
-                    let cache = &mut self.effects.particles.refinery;
-                    cache.push(SmokeSheet {
+                    let clip = match kind {
+                        SheetKind::Animation => {
+                            self.clip(lib, name).map(|clip| with_opacity(clip, opacity))
+                        }
+                        SheetKind::Directional => self.fire_sheet(lib, name, opacity),
+                    };
+                    let cache = &mut self.effects.particles.sheets;
+                    cache.push(ParticleSheet {
+                        kind,
                         name: name.to_owned(),
                         opacity,
                         clip,
@@ -787,13 +832,13 @@ impl Art {
                     cache.len() - 1
                 });
             let fx = &mut self.effects;
-            if let Some(clip) = &fx.particles.refinery[index].clip {
+            if let Some(clip) = &fx.particles.sheets[index].clip {
                 paint(
                     c,
                     &mut fx.drawn,
                     clip,
                     owner,
-                    usize::from(frame),
+                    frame,
                     556 + wx - cam.0,
                     480 + wy - cam.1,
                 );

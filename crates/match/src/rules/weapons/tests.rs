@@ -1292,3 +1292,177 @@ fn promoted_projectiles_keep_each_socket_and_accept_zero_or_custom_offsets() {
         );
     }
 }
+
+#[test]
+fn fire_stream_resolves_the_child_warhead_image_and_timers() {
+    let rows = sections(&[
+        ("BuildingTypes", &[("0", "Tower")]),
+        (
+            "Tower",
+            &[("Primary", "Torch"), ("Secondary", "Bullet"), ("ROT", "10")],
+        ),
+        (
+            "Torch",
+            &[
+                ("UseFireParticles", "yes"),
+                ("AttachedParticleSystem", "syst"),
+                ("AmbientDamage", "4"),
+                ("Damage", "0"),
+                ("Range", "4.5"),
+                ("Warhead", "Marker"),
+            ],
+        ),
+        (
+            "Bullet",
+            &[("AttachedParticleSystem", "Syst"), ("Damage", "8")],
+        ),
+        (
+            "Syst",
+            &[
+                ("HoldsWhat", "Ember"),
+                ("Lifetime", "25"),
+                ("SpawnFrames", "2"),
+                ("BehavesLike", "Fire"),
+            ],
+        ),
+        (
+            "Ember",
+            &[
+                ("Image", "WIDE_PARTICLE_NAME_01"),
+                ("BehavesLike", "fire"),
+                ("Velocity", "28.0"),
+                ("Deacc", "0.01"),
+                ("MaxEC", "500"),
+                ("MaxDC", "3"),
+                ("Damage", "7"),
+                ("Warhead", "Burn"),
+                ("Normalized", "yes"),
+                ("EndStateAI", "19"),
+                ("FinalDamageState", "14"),
+                ("DeleteOnStateLimit", "yes"),
+                ("Translucent25State", "10"),
+                ("Translucent50State", "15"),
+            ],
+        ),
+        ("Marker", &[("Verses", "20%"), ("InfDeath", "1")]),
+        (
+            "Burn",
+            &[
+                ("Verses", "300%,80%"),
+                ("InfDeath", "4"),
+                ("CellSpread", ".5"),
+                ("ProneDamage", "600%"),
+            ],
+        ),
+    ]);
+    let rules = Rules::new(&rows);
+    let tower = rules.get("Tower").unwrap();
+    assert_eq!((tower.turret, tower.body_turn), (None, Some(450)));
+    let gun = tower.primary.as_ref().unwrap();
+    assert!(gun.ballistics.particle_stream && gun.ballistics.uncertain_hit);
+    assert_eq!(gun.damage, 4);
+    assert_eq!(tower.secondary.as_ref().unwrap().ballistics.fire_profile, 0);
+    assert_eq!(rules.weapons.fire.len(), 1);
+    let profile = &rules.weapons.fire[gun.ballistics.fire_profile as usize - 1];
+    assert_eq!(profile.image, "WIDE_PARTICLE_NAME_01");
+    let p = profile.config;
+    assert_eq!(
+        (p.damage, p.lifetime, p.spawn_frames, p.max_ec, p.max_dc),
+        (7, 25, 2, 500, 3)
+    );
+    assert_eq!((p.velocity_q16, p.deacc_q16), (28 << 16, 655));
+    assert_eq!(
+        (p.start_state, p.end_state, p.advance, p.final_damage_state),
+        (0, 19, 4, 14)
+    );
+    assert!(p.normalized && p.delete_on_limit);
+    assert_eq!((p.fade25, p.fade50), (10, 15));
+    assert_eq!(p.effects.infantry_death, 4);
+    assert_eq!(p.effects.prone_damage_1000, Some(6000));
+    assert_eq!(&p.verses[..3], &[3000, 800, 1000]);
+    assert_eq!(p.spread_256, 128);
+}
+
+#[test]
+fn fire_stream_defaults_follow_each_child_and_invalid_links_are_inert() {
+    let rows = sections(&[
+        ("VehicleTypes", &[("0", "Vehicle")]),
+        ("Vehicle", &[("Primary", "A"), ("Secondary", "B")]),
+        (
+            "A",
+            &[
+                ("UseFireParticles", "yes"),
+                ("AttachedParticleSystem", "System"),
+            ],
+        ),
+        (
+            "B",
+            &[
+                ("UseFireParticles", "yes"),
+                ("AttachedParticleSystem", "Missing"),
+            ],
+        ),
+        ("System", &[("BehavesLike", "Fire"), ("HoldsWhat", "Ember")]),
+        (
+            "Ember",
+            &[
+                ("BehavesLike", "Fire"),
+                ("EndStateAI", "12"),
+                ("Damage", "9"),
+            ],
+        ),
+    ]);
+    let rules = Rules::new(&rows);
+    let car = rules.get("Vehicle").unwrap();
+    let profile =
+        |gun: &super::Weapon| rules.weapons.fire[gun.ballistics.fire_profile as usize - 1].config;
+    let cfg = profile(car.primary.as_ref().unwrap());
+    assert_eq!(
+        (cfg.lifetime, cfg.spawn_frames, cfg.max_ec, cfg.max_dc),
+        (-1, 1, 1, 0)
+    );
+    assert_eq!(cfg.final_damage_state, 12);
+    assert_eq!(
+        cfg.damage, 0,
+        "without a child warhead no receiver is called"
+    );
+    assert_eq!(profile(car.secondary.as_ref().unwrap()).max_ec, 0);
+}
+
+#[test]
+fn primary_pixel_pivot_is_shared_while_dual_offset_rotates_each_socket() {
+    for dual in [true, false] {
+        let rows = sections(&[
+            ("BuildingTypes", &[("0", "Fixed")]),
+            (
+                "Fixed",
+                &[
+                    ("Primary", "Torch"),
+                    ("Secondary", "Gun"),
+                    ("PrimaryFirePixelOffset", "0,10"),
+                    ("PrimaryFireDualOffset", if dual { "yes" } else { "no" }),
+                    ("PrimaryFireFLH", "90,0,40"),
+                    ("SecondaryFireFLH", "30,5,20"),
+                    ("SecondaryFirePixelOffset", "7,-18"),
+                    ("TurretAnimX", "12"),
+                    ("TurretAnimY", "6"),
+                ],
+            ),
+            ("Torch", &[("Damage", "2")]),
+            ("Gun", &[("Damage", "3")]),
+        ]);
+        let rules = Rules::new(&rows);
+        let fixed = rules.get("Fixed").unwrap();
+        let first = fixed.primary.as_ref().unwrap().ballistics.mount;
+        let second = fixed.secondary.as_ref().unwrap().ballistics.mount;
+        assert_eq!(first.turret_xy, [0, 10]);
+        assert_eq!(second.turret_xy, [0, 10]);
+        if dual {
+            assert_eq!(first.offset(270 * 32, 0), [47, -43, 40]);
+            assert_eq!(second.flh, [30, 5, 20]);
+        } else {
+            assert_eq!(first.offset(0, 0), [-43, -43, 0]);
+            assert_eq!(first.offset(0, 0), second.offset(270 * 32, 0));
+        }
+    }
+}

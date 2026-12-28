@@ -605,26 +605,16 @@ pub(super) fn meets_prerequisites_with_proc(
 }
 
 fn prereq_satisfied(owned: &[String], rules: &Rules, req: &str, proc_alt: bool) -> bool {
-    let upper = req.to_ascii_uppercase();
-    let cat = match upper.as_str() {
-        "POWER" => Some(PrereqCategory::Power),
-        "FACTORY" => Some(PrereqCategory::Factory),
-        "BARRACKS" => Some(PrereqCategory::Barracks),
-        "RADAR" => Some(PrereqCategory::Radar),
-        "TECH" => Some(PrereqCategory::Tech),
-        "PROC" => Some(PrereqCategory::Proc),
-        _ => None,
-    };
-    if let Some(cat) = cat {
+    if let Some(cat) = PrereqCategory::from_token(req) {
         let names = &rules.general.prereq[cat as usize];
-        if !names.is_empty() {
+        if rules.general.prereq_defined[cat as usize] || !names.is_empty() {
             if names.iter().any(|n| owned.iter().any(|id| eq_id(id, n))) {
                 return true;
             }
             // PROC also met by PrerequisiteProcAlternate vehicles.
             return cat == PrereqCategory::Proc && proc_alt;
         }
-        // Empty General list → classic stock fallback (keeps bare test rules working).
+        // Missing General key → classic stock fallback (keeps bare test rules working).
         return match cat {
             PrereqCategory::Power => {
                 owned_intersects(owned, &["GAPOWR", "NAPOWR", "NANRCT", "YAPOWR"])

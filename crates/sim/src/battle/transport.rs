@@ -1951,6 +1951,17 @@ impl Battle {
         agent.maneuver = Maneuver::None;
         let id = unit.id;
         let kind = unit.kind;
+        // The graduate reappears on the armory itself. Inspect the old
+        // occupancy marks before inserting a possibly lower roster id.
+        let stacked = self.cell_index(x, y).is_some_and(|cell| {
+            self.bare_depot(cell)
+                || (kind == KIND_INFANTRY
+                    && self.occ[cell]
+                        .checked_sub(1)
+                        .and_then(|i| self.agents.get(i as usize))
+                        .and_then(|a| a.quarters.as_ref())
+                        .is_some_and(|q| q.armory.is_some()))
+        });
         let pos = self.units.partition_point(|u| u.id < id);
         self.units.insert(pos, unit);
         self.agents.insert(pos, agent);
@@ -1959,10 +1970,7 @@ impl Battle {
         self.agents[pos].placed = self.tick;
         // occ_note_insert pads a default ability row; replace with the limbo-owned row
         // so veteran / purchase / auto-repair stay aligned with this id after exit.
-        if self
-            .cell_index(x, y)
-            .is_some_and(|cell| self.bare_depot(cell))
-        {
+        if stacked {
             self.occ_note_insert_stacked(pos, x, y);
         } else {
             self.occ_note_insert(pos, x, y);

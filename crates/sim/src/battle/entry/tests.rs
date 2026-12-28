@@ -993,3 +993,120 @@ fn bio_reactor_exit_clears_cargo() {
     assert!(!b.is_carried(2), "exit clears bio cargo");
     assert!(b.entries.hospital.is_empty());
 }
+
+fn armory_fixture(stock: u32) -> Battle {
+    let mut b = Battle::new(
+        12,
+        9,
+        vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 3, 3),
+            u(2, SIDE_PLAYER, KIND_BASE, 4, 3),
+            u(3, SIDE_PLAYER, KIND_INFANTRY, 3, 4),
+            u(4, SIDE_PLAYER, KIND_TANK, 4, 5),
+            u(5, SIDE_ENEMY, KIND_INFANTRY, 11, 8),
+        ],
+        open(12, 9),
+    );
+    b.set_campaign(true);
+    assert!(b.reserve_structure(2, 1, 1));
+    assert!(b.configure_quarters(
+        2,
+        Quarters {
+            armory: Some(stock),
+            course_ticks: 7,
+            ..Default::default()
+        }
+    ));
+    b
+}
+
+#[test]
+fn armory_spends_once_on_entry_and_returns_the_same_soldier_without_healing() {
+    use crate::battle::VeteranLevel;
+    for (rank, result) in [
+        (-25, VeteranLevel::Veteran),
+        (0, VeteranLevel::Elite),
+        (100, VeteranLevel::Elite),
+    ] {
+        let mut b = armory_fixture(1);
+        b.place_veterancy(1, rank);
+        b.units[0].hp = 13;
+        assert!(!b.can_enter(&[4], 2, BuildingUse::Armory));
+        assert!(!b.script_enter(SIDE_ENEMY, 5, 2, BuildingUse::Armory));
+        assert!(b.enter(&[1], 2, BuildingUse::Armory));
+        assert!(b.is_carried(1));
+        assert_eq!(b.quarters(2).unwrap().courses_used, 1);
+        assert!(!b.can_enter(&[3], 2, BuildingUse::Armory));
+        b.tick += 6;
+        b.tick_entries();
+        assert!(b.is_carried(1));
+        b.tick += 1;
+        b.tick_entries();
+        assert_eq!(b.veteran_level(1), Some(result));
+        let graduate = b.units[b.index_of(1).unwrap()];
+        assert_eq!(b.unit_sub_cell(1), Some(0));
+        assert_eq!((graduate.x, graduate.y, graduate.hp), (4, 3, 13));
+        assert!(!b.is_carried(1));
+        assert!(b.building_pulses().is_empty());
+        b.tick += 500;
+        b.tick_entries();
+        assert_eq!(b.quarters(2).unwrap().courses_used, 1);
+        assert_eq!(b.facility_kind(2), None);
+    }
+}
+
+#[test]
+fn armory_rejects_elites_and_does_not_charge_cancelled_walkers() {
+    let mut b = armory_fixture(2);
+    b.place_veterancy(1, 200);
+    assert_eq!(b.facility_entrants(&[4, 3, 1, 3], 2), Some(vec![3]));
+    assert!(b.configure(
+        3,
+        crate::battle::UnitSpec {
+            max_hp: 100,
+            targets: 0,
+            range_256: 0,
+            damage: 0,
+            rof: 0,
+            speed: 4,
+            armor: 0,
+            verses: [1000; 11],
+            secondary: None,
+        }
+    ));
+    assert!(b.configure_locomotor(3, crate::battle::LocomotorKind::Foot));
+    assert!(b.configure_motion(3, 100));
+    assert!(b.enter(&[3], 2, BuildingUse::Armory));
+    assert_eq!(b.entry_destination(3), Some(2));
+    b.cancel_entry(&[3]);
+    assert_eq!(b.entry_destination(3), None);
+    assert!(b.agents[b.index_of(3).unwrap()].facility_ingress.is_none());
+    assert_eq!(b.quarters(2).unwrap().courses_used, 0);
+    assert!(b.script_enter(SIDE_PLAYER, 3, 2, BuildingUse::Armory));
+    for _ in 0..120 {
+        b.tick();
+        if b.veteran_level(3) == Some(crate::battle::VeteranLevel::Elite) {
+            break;
+        }
+    }
+    assert_eq!(b.veteran_level(3), Some(crate::battle::VeteranLevel::Elite));
+    assert_eq!(b.quarters(2).unwrap().courses_used, 1);
+    assert!(!b.can_enter(&[3], 2, BuildingUse::Armory));
+}
+
+#[test]
+fn armory_group_uses_one_course_and_does_not_auto_train_the_rest() {
+    let mut b = armory_fixture(4);
+    assert!(b.enter(&[3, 1], 2, BuildingUse::Armory));
+    assert!(b.is_carried(1));
+    assert!(!b.can_enter(&[3], 2, BuildingUse::Armory));
+    assert_eq!(b.entry_destination(3), None);
+    for _ in 0..40 {
+        b.tick_entries();
+        b.tick += 1;
+    }
+    assert_eq!(b.quarters(2).unwrap().courses_used, 1);
+    assert_eq!(b.veteran_level(1), Some(crate::battle::VeteranLevel::Elite));
+    assert_eq!(b.veteran_level(3), Some(crate::battle::VeteranLevel::None));
+    assert!(b.can_enter(&[3], 2, BuildingUse::Armory));
+}

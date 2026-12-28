@@ -510,6 +510,36 @@ fn map_rules_overlay_merges_existing_and_new_types() {
 }
 
 #[test]
+fn building_lists_register_referenced_types_before_foundations_and_prerequisites() {
+    let sections = |b: &[u8]| ini_to_sections(&Ini::parse(b).unwrap());
+    let base = sections(
+        b"[BuildingTypes]\n0=YARD\n[AI]\nBuildPower=Plant,missing\nBuildTech=LAB\n\
+          [Plant]\nTechLevel=1\nPower=150\nImage=PLANTART\nOwner=A\n\
+          [LAB]\nTechLevel=7\nOwner=A\n[Unused]\nTechLevel=2\nOwner=A\n",
+    );
+    let map = sections(
+        b"[ai]\nbuildpower=Next,PLANT\nBuildTech=\n[plant]\nPower=175\n\
+          [NEXT]\nTechLevel=2\nOwner=B\n[BuildingTypes]\n6=SITE\n",
+    );
+    let merged = apply_map_rules_overlay(base, &map);
+    let ids: Vec<_> = merged["BuildingTypes"]
+        .iter()
+        .map(|(_, id)| id.as_str())
+        .collect();
+    assert_eq!(ids, ["YARD", "SITE", "Plant", "LAB", "Next"]);
+    assert_eq!(section_field(Some(&merged), "AI", "BuildTech"), Some("LAB"));
+    let art = sections(b"[PLANTART]\nFoundation=3x2\n");
+    let rules = Rules::new(&merge_art_foundations(merged, &art, |_, _| None));
+    let plant = rules.get("PLANT").unwrap();
+    assert_eq!(
+        (plant.kind, plant.power, plant.foundation),
+        (KIND_BASE, 175, Some((3, 2)))
+    );
+    assert_eq!(rules.get("NEXT").unwrap().tech_level, 2);
+    assert!(rules.get("Unused").is_none());
+}
+
+#[test]
 fn gate_references_bind_building_rules_and_art_without_promoting_other_overlays() {
     let sections = |b: &[u8]| ini_to_sections(&Ini::parse(b).unwrap());
     let base = sections(
@@ -1880,5 +1910,40 @@ fn threat_defaults_follow_type_load_and_reload_order() {
     assert_eq!(
         section_field(Some(&merged), "General", "EnemyHouseThreatBonus"),
         Some("2")
+    );
+}
+
+#[test]
+fn firing_offsets_resolve_the_building_image_and_keep_scenario_overrides() {
+    let mut rules = Sections::from([
+        ("BuildingTypes".into(), vec![("0".into(), "POST".into())]),
+        (
+            "POST".into(),
+            vec![
+                ("Image".into(), "TOWER".into()),
+                ("PrimaryFirePixelOffset".into(), "3,6".into()),
+            ],
+        ),
+    ]);
+    let art = Sections::from([(
+        "TOWER".into(),
+        vec![
+            ("PrimaryFirePixelOffset".into(), "4,8".into()),
+            ("PrimaryFireDualOffset".into(), "yes".into()),
+            ("PrimaryFireFLH".into(), "32,0,42".into()),
+        ],
+    )]);
+    merge_weapon_mounts(&mut rules, &art);
+    assert_eq!(
+        section_field(Some(&rules), "POST", "PrimaryFirePixelOffset"),
+        Some("3,6")
+    );
+    assert_eq!(
+        section_field(Some(&rules), "POST", "PrimaryFireDualOffset"),
+        Some("yes")
+    );
+    assert_eq!(
+        section_field(Some(&rules), "POST", "PrimaryFireFLH"),
+        Some("32,0,42")
     );
 }

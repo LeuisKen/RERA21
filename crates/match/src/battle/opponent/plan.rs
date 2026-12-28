@@ -149,7 +149,7 @@ impl Opponent {
             && rules.available_to_country(t, self.country.as_deref())
             && self.country.as_deref().map_or_else(
                 || rules.faction_owns(self.faction, t),
-                |country| t.owner.is_empty() || t.owner.iter().any(|owner| eq_id(owner, country)),
+                |country| rules.country_owns(t, Some(country)),
             )
     }
 
@@ -299,7 +299,9 @@ impl Opponent {
     }
 
     pub(super) fn within_build_limit(&self, rules: &Rules, t: &Techno) -> bool {
-        self.build_plan.count(t.index) < rules.build_limit_of(t).unsigned_abs()
+        let limit = rules.build_limit_of(t);
+        (limit > 0 && !rules.tracks_ownership(t))
+            || self.build_plan.count(t.index) < limit.unsigned_abs()
     }
 
     pub(super) fn plan_building(

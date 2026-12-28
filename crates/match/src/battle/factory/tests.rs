@@ -2258,6 +2258,7 @@ fn transport_vehicles_appear_only_when_rules_define_them() {
 /// Extended roster: defenses tab, legal TechLevel/Owner gates, war-factory MCV, credits.
 #[test]
 fn three_factions_extended_roster_defense_mcv_and_gates() {
+    // Each technology center is registered but absent from the starting base.
     // Allied: NASAM/ATESLA on defenses; AMCV from vehicles when FACTORY + credits.
     {
         let rules = Rules::new(&sections(&[
@@ -2272,6 +2273,7 @@ fn three_factions_extended_roster_defense_mcv_and_gates() {
                     ("5", "NASAM"),
                     ("6", "ATESLA"),
                     ("7", "GAPILL"),
+                    ("8", "GATECH"),
                 ],
             ),
             (
@@ -2543,6 +2545,7 @@ fn three_factions_extended_roster_defense_mcv_and_gates() {
         factory.refresh(&b, &rules, &meta);
         let cat = factory.view().0;
         assert!(cat.iter().any(|c| c.type_id == "NASAM" && c.enabled));
+        assert!(cat.iter().any(|c| c.type_id == "ATESLA" && !c.enabled));
         assert!(cat.iter().any(|c| c.type_id == "GGI" && c.enabled));
         assert!(cat.iter().any(|c| c.type_id == "ADOG" && c.enabled));
         assert!(cat.iter().any(|c| c.type_id == "GAWEAP" && c.enabled));
@@ -2595,6 +2598,7 @@ fn three_factions_extended_roster_defense_mcv_and_gates() {
                     ("5", "NAFLAK"),
                     ("6", "TESLA"),
                     ("7", "NANRCT"),
+                    ("8", "NATECH"),
                 ],
             ),
             (
@@ -2872,6 +2876,7 @@ fn three_factions_extended_roster_defense_mcv_and_gates() {
                     ("4", "YAWEAP"),
                     ("5", "YAGGUN"),
                     ("6", "YAGRND"),
+                    ("7", "YATECH"),
                 ],
             ),
             (
@@ -7533,4 +7538,30 @@ fn base_normal_and_ally_build_gate_placement_anchors() {
     assert!(!session.placement_adjacent(4, 18, 1, 1, 2));
     assert!(!session.placement_adjacent(4, 9, 1, 1, 2));
     assert!(!session.placement_adjacent(4, 2, 1, 1, 2));
+}
+
+#[test]
+fn positive_build_limit_counts_only_tracked_instances_and_keeps_their_services() {
+    for (key, value, available) in [
+        ("Insignificant", "no", false),
+        ("Insignificant", "yes", true),
+        ("DontScore", "yes", true),
+    ] {
+        let mut data = allied_rules_sections();
+        data.get_mut("GAPOWR").unwrap().extend([
+            ("BuildLimit".into(), "1".into()),
+            (key.into(), value.into()),
+        ]);
+        let rules = Rules::new(&data);
+        let (mut b, mut meta, mut next) = yard_battle();
+        seed_building(&mut b, &rules, &mut meta, &mut next, 2, "GAPOWR", (9, 9));
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        let (catalog, _, power) = factory.view();
+        assert_eq!(power.output, 200);
+        let card = catalog.iter().find(|c| c.type_id == "GAPOWR").unwrap();
+        assert!(card.unlocked);
+        assert_eq!(card.enabled, available);
+        assert_eq!(factory.build(&mut b, "GAPOWR").is_ok(), available);
+    }
 }

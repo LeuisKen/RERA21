@@ -273,3 +273,35 @@ fn map_scale_and_cargo_size_determine_the_row() {
         [WHITE, BLUE, WHITE, WHITE, BLUE, WHITE]
     );
 }
+
+#[test]
+fn armory_rounds_follow_the_foundation_and_omit_spent_slots() {
+    use super::super::{Crop, Image, PipLayout, ProfileId};
+    for profile in [ProfileId::Ra2, ProfileId::Yuri] {
+        let layout = PipLayout::for_profile(profile);
+        let mut resource = vec![None; layout.round + 1];
+        resource[layout.round] = Some(Crop {
+            img: Image::new(4, 9, [1, 0, 0, 255].repeat(4 * 9)),
+            x: 2,
+            y: 2,
+        });
+        let pips = Pips {
+            layout,
+            resource,
+            resource_size: (8, 12),
+            ..Default::default()
+        };
+        let mut canvas = Canvas::new();
+        canvas.pixels.fill(0);
+        pips.draw_building_ammo(&mut canvas, (60, 60), 2, 3, 0);
+        let red = |x: usize, y: usize| canvas.pixels[4 * (y * canvas.w + x)];
+        assert_eq!(
+            (red(64, 51), red(64, 52), red(67, 60), red(67, 61)),
+            (0, 1, 1, 0)
+        );
+        assert_eq!(
+            (red(68, 53), red(68, 54), red(71, 62), red(72, 56)),
+            (0, 1, 1, 0)
+        );
+    }
+}
