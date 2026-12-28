@@ -835,6 +835,96 @@ impl Battle {
         stationary_bearing(center, offset, mount.aim_offset())
     }
 
+    fn building_cell_aim(&self, ui: usize, x: i32, y: i32) -> Option<u16> {
+        let u = self.units[ui];
+        let (w, h) = self.footprint(u.id).map_or((1, 1), |f| (f.w, f.h));
+        let slots = &self.agents[ui].ballistics;
+        let mount = if slots[0].mount.building {
+            slots[0].mount
+        } else {
+            slots[1].mount
+        };
+        let center = (2 * (x - u.x) + 1 - w, 2 * (y - u.y) + 1 - h);
+        stationary_bearing(center, (0, 0), mount.aim_offset())
+    }
+
+    /// A turret and a fixed building's primary facing use the same aim
+    /// pivot and ROT clock. The latter must not install a visible turret.
+    fn aim_fixed_building(&mut self, ui: usize) {
+        // A ready fixed gun fires directly. Its first rearm visit sets
+        // the desired facing, so the first spray samples the original yaw.
+        if self.agents[ui].cooldown == 0 && !self.projectiles.fire_linked(self.units[ui].id) {
+            return;
+        }
+        let heading = match self.weapon_order(ui) {
+            Order::Attack { target } | Order::Guard { target } => self
+                .index_of(target)
+                .filter(|&ti| self.units[ti].hp > 0)
+                .and_then(|ti| self.building_aim(ui, ti)),
+            Order::AttackGround { x, y, .. } => self.building_cell_aim(ui, x, y),
+            _ => None,
+        };
+        let Some(heading) = heading else { return };
+        let Some(body) = &mut self.agents[ui].body else {
+            return;
+        };
+        let desired = DriveTurn::yaw_from_raw(heading);
+        // Reissuing the same order can have cancelled the active turn
+        // without changing the desired bearing. Resume from this heading.
+        if desired == body.desired_yaw32 && (body.turning || body.yaw32 == desired) {
+            return;
+        }
+        body.drive = DriveTurn::begin(DriveTurn::heading(body.yaw32), heading, body.step32);
+        body.desired_yaw32 = desired;
+        body.turning = body.drive.remaining != 0;
+        if !body.turning {
+            body.yaw32 = desired;
+        }
+    }
+
+    /// A fixed muzzle is projected along the object-to-target bearing.
+    /// The independent turning clock steers the outgoing stream instead.
+    pub(super) fn fixed_socket_yaw(&self, ui: usize, target: [i32; 3]) -> u16 {
+        let [x, y, _] = self.object_center_256(ui);
+        let east = i64::from(target[0]) - i64::from(x);
+        let north = i64::from(y) - i64::from(target[1]);
+        DriveTurn::yaw_from_raw(super::projectiles::mount_bearing(north, east) as u16)
+    }
+
+    pub(super) fn stamp_stream_mount(&self, ui: usize, stamp: &mut super::SyncStamp) {
+        let agent = &self.agents[ui];
+        let (yaw, desired, rate, arc) = if self.units[ui].kind == KIND_BASE
+            && let Some(t) = agent.turret
+        {
+            stamp.word(2);
+            stamp.word(u32::from(t.mount_heading));
+            (t.yaw32, t.desired_yaw32, t.step32, t.travel)
+        } else if let Some(b) = agent.body {
+            stamp.word(1);
+            stamp.word(u32::from(b.turning) | (u32::from(b.scripted) << 1));
+            (b.yaw32, b.desired_yaw32, b.step32, b.drive)
+        } else {
+            stamp.word(0);
+            return;
+        };
+        stamp.word(u32::from(yaw) | (u32::from(desired) << 16));
+        stamp.word(u32::from(rate) | (u32::from(arc.remaining) << 16));
+        stamp.word(u32::from(arc.delta_per_tick as u16));
+    }
+
+    pub(super) fn stream_sweep_yaw(&self, ui: usize) -> Option<u16> {
+        let agent = &self.agents[ui];
+        if self.units[ui].kind == KIND_BASE
+            && let Some(turret) = agent.turret
+        {
+            return (turret.travel.remaining != 0).then_some(turret.yaw32);
+        }
+        agent
+            .body
+            .filter(|body| body.turning)
+            .map(|body| body.yaw32)
+    }
+
     /// A rolling hull may already have reserved the next cell. Use the
     /// physical firing position and keep the full angle through the slew.
     fn vehicle_bearing(&self, ui: usize, tx: i32, ty: i32) -> Option<u16> {
@@ -946,16 +1036,7 @@ impl Battle {
                         let u = self.units[ui];
                         let (dx, dy) = (x - u.x, y - u.y);
                         if u.kind == KIND_BASE {
-                            let (w, h) = self.footprint(u.id).map_or((1, 1), |f| (f.w, f.h));
-                            let slots = &self.agents[ui].ballistics;
-                            let mount = if slots[0].mount.building {
-                                slots[0].mount
-                            } else {
-                                slots[1].mount
-                            };
-                            let center = (2 * dx + 1 - w, 2 * dy + 1 - h);
-                            if let Some(raw) =
-                                stationary_bearing(center, (0, 0), mount.aim_offset())
+                            if let Some(raw) = self.building_cell_aim(ui, x, y)
                                 && let Some(tur) = &mut self.agents[ui].turret
                             {
                                 tur.track_mount(raw);
@@ -1012,6 +1093,10 @@ impl Battle {
             let Some(body) = self.agents[ui].body else {
                 continue;
             };
+            if self.units[ui].kind == KIND_BASE && !body.scripted {
+                self.aim_fixed_building(ui);
+                continue;
+            }
             // A fixed naval mount follows a moving contact during an in-place
             // turn. An active crossing or script still owns the hull.
             let vessel =
@@ -1199,6 +1284,14 @@ impl Battle {
             let Some(body) = self.agents[ui].body else {
                 continue;
             };
+            if stationary && body.drive.remaining != 0 {
+                if let Some(body) = &mut self.agents[ui].body {
+                    body.drive.advance();
+                    body.yaw32 = body.drive.yaw(body.desired_yaw32);
+                    body.turning = body.drive.remaining != 0;
+                }
+                continue;
+            }
             if !body.turning || body.drive.remaining != 0 {
                 continue;
             }
@@ -1375,7 +1468,7 @@ impl Battle {
         y: i32,
     ) -> bool {
         let gun = &self.agents[ui].ballistics[usize::from(slot)];
-        if self.agents[ui].turret.is_some() || gun.omni_fire {
+        if self.units[ui].kind == KIND_BASE || self.agents[ui].turret.is_some() || gun.omni_fire {
             return true;
         }
         let Some(body) = self.agents[ui].body else {

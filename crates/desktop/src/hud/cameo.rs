@@ -257,11 +257,9 @@ pub(super) fn sort_key_for_card(
     let vehicle = card.kind == KIND_VEHICLE;
     let aircraft = vehicle && meta.considered_aircraft;
     let naval = vehicle && meta.naval;
-    let own_side = match meta.planning_side {
-        Some(side) => planning_side_matches(side, player_side),
-        // Missing planning side: keep catalog members together as own-faction.
-        None => true,
-    };
+    let own_side = meta
+        .planning_side
+        .is_some_and(|side| planning_side_matches(side, player_side));
     let cost = i32::try_from(card.cost).unwrap_or(i32::MAX);
     CameoSortKey {
         own_side,

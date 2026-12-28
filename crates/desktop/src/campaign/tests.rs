@@ -443,6 +443,43 @@ Allies=
 }
 
 #[test]
+fn only_registered_buildings_claim_foundations_and_keep_source_rows() {
+    let map = ini(r#"
+[Basic]
+Player=Greece
+[Structures]
+20=Greece,UNLISTED,256,2,2,0,None,1,0,1,0,0,None,None,None,0,1
+11=Russians,MTNK,256,7,7,0,None,1,0,1,0,0,None,None,None,0,1
+4=Greece,gapowr,256,2,2,0,None,1,0,1,0,0,None,None,None,1,1
+"#);
+    let mut rules = tiny_rules();
+    rules.insert("UNLISTED".into(), vec![("Foundation".into(), "4x4".into())]);
+    let mut req = base_req(rules);
+    populate_core(&mut req, &map, 12, 12, |_, _| SURFACE_LAND).unwrap();
+    assert_eq!(req.units.len(), 1);
+    let plant = &req.units[0];
+    assert_eq!((plant.x, plant.y), (2, 2));
+    assert!(req.types[&plant.id.to_string()].eq_ignore_ascii_case("GAPOWR"));
+    assert!(req.map_repair_disabled.is_empty());
+}
+
+#[test]
+fn structures_without_a_building_table_keep_permissive_placement() {
+    let map = ini(r#"
+[Basic]
+Player=Greece
+[Structures]
+0=Greece,GAPOWR,256,2,2,0,None,1,0,1,0,0,None,None,None,0,1
+"#);
+    let mut rules = tiny_rules();
+    rules.remove("BuildingTypes");
+    let mut req = base_req(rules);
+    populate_core(&mut req, &map, 12, 12, |_, _| SURFACE_LAND).unwrap();
+    assert_eq!(req.units.len(), 1);
+    assert_eq!(req.map_repair_disabled, [req.units[0].id]);
+}
+
+#[test]
 fn multi_cell_foundation_blocks_overlap() {
     let map = ini(r#"
 [Basic]

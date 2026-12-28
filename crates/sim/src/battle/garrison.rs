@@ -133,6 +133,11 @@ pub struct Quarters {
     pub spyable: bool,
     /// Infantry hospital enter / heal (`Hospital=yes`).
     pub hospital: bool,
+    /// Number of courses this building can issue over its lifetime.
+    pub armory: Option<u32>,
+    /// Courses consumed on physical entry, independent of passenger capacity.
+    pub courses_used: u32,
+    pub course_ticks: u32,
     /// Grinder / recycle plant (`Grinding=yes`).
     pub grinding: bool,
     /// Start tick of the recycling, wall lift or wall retraction animation.
@@ -185,6 +190,9 @@ impl Default for Quarters {
             too_big_to_fit_under_bridge: false,
             spyable: false,
             hospital: false,
+            armory: None,
+            courses_used: 0,
+            course_ticks: 1,
             grinding: false,
             facility_start: None,
             empty_layer_at: None,
@@ -212,6 +220,9 @@ impl Battle {
             return false;
         }
         if let Some(old) = self.agents[i].quarters.as_ref() {
+            if old.armory.is_some() && quarters.armory.is_some() {
+                quarters.courses_used = old.courses_used;
+            }
             if old.infantry_absorb == quarters.infantry_absorb {
                 quarters.empty_layer_at = old.empty_layer_at;
             }

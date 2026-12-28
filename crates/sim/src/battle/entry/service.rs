@@ -15,7 +15,18 @@ pub(super) enum Visit {
 
 impl Battle {
     pub(in crate::battle) fn stamp_service_visits(&self, state: &mut SyncStamp) {
+        for job in &self.entries.hospital {
+            if job.training {
+                state.word(job.building);
+                state.word(job.patient);
+                state.word(job.ready_at);
+            }
+        }
         for pending in &self.entries.pending {
+            if pending.kind == BuildingUse::Armory {
+                state.word(pending.unit);
+                state.word(pending.building);
+            }
             if pending.kind != BuildingUse::Service {
                 continue;
             }
@@ -70,7 +81,7 @@ impl Battle {
         if matches!(pending.next_service, Some(Visit::Depart(_))) {
             self.entries.service_departures -= 1;
         }
-        if matches!(pending.kind, BuildingUse::BioReactor | BuildingUse::Grinder)
+        if (pending.kind.queued_ingress() || pending.kind == BuildingUse::Grinder)
             && let Some(ui) = self.index_of(pending.unit)
             && self.agents[ui].facility_ingress.take().is_some()
         {

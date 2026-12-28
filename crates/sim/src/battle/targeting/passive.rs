@@ -203,6 +203,13 @@ impl Battle {
             if self.units[i].kind == KIND_BASE {
                 state.word(a.grid_visit_hp as u32);
                 state.word(self.grid_health(i) as u32);
+                if let Some(q) = a.quarters.as_ref()
+                    && let Some(capacity) = q.armory
+                {
+                    state.word(capacity);
+                    state.word(q.courses_used);
+                    state.word(q.course_ticks);
+                }
             }
             if a.stance.is_some() {
                 state.word(

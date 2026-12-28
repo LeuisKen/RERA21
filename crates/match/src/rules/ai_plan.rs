@@ -23,7 +23,7 @@ pub(crate) const RECRUIT_MISSIONS: [(&str, rera21_sim::battle::RecruitMission); 
     ]
 };
 
-const GROUPS: [(&str, &str, &str); 6] = [
+pub(super) const GROUPS: [(&str, &str, &str); 6] = [
     ("POWER", "BuildPower", "PrerequisitePower"),
     ("FACTORY", "BuildWeapons", "PrerequisiteFactory"),
     ("BARRACKS", "BuildBarracks", "PrerequisiteBarracks"),
@@ -215,7 +215,15 @@ impl PlanRules {
             programs: Programs::read(lookup, types, general),
             ordered,
             groups: GROUPS.map(|(_, key, _)| ai(key)),
-            production: GROUPS.map(|(_, _, key)| lookup.value("General", key).map(list)),
+            production: PrereqCategory::ALL.map(|cat| {
+                general.prereq_defined[cat as usize].then(|| {
+                    general
+                        .prereq_list(cat)
+                        .iter()
+                        .filter_map(|name| index(name))
+                        .collect()
+                })
+            }),
             yards: ai("BuildConst"),
             defenses,
             uniform_defense: legacy,

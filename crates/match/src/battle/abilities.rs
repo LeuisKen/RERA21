@@ -179,6 +179,7 @@ impl SessionAbilities {
                     delay: cfg.support_delay.unwrap_or(secondary.rof),
                 })
             });
+            battle.set_fire_profiles(&rules.weapons.fire);
             battle.set_laser_profiles(&rules.weapons.lasers, support);
             battle.set_projectile_payloads(&rules.weapons.payloads);
             session.apply_combat_damage(battle, rules);

@@ -292,10 +292,18 @@ where
         .section("Structures")
         .filter(|_| campaign)
         .unwrap_or_default();
+    let has_building_table = rules_section(rules, "BuildingTypes").is_some();
     let mut repair_disabled = vec![false; structures.len()];
     for (row, (_, value)) in structures.iter().enumerate() {
         let fields = split_fields(value);
         if fields.len() <= 15 {
+            continue;
+        }
+        // A section with building properties alone does not register a type.
+        // Reject it before reserving a footprint or assigning an object ID.
+        if has_building_table
+            && rules_kind.get(&fields[1].trim().to_ascii_lowercase()) != Some(&KIND_BASE)
+        {
             continue;
         }
         repair_disabled[row] = parse_i32(&fields[15]) == 0;

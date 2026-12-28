@@ -232,6 +232,13 @@ impl Pips {
         let style = self
             .mobile
             .style(unit.type_id.as_deref().unwrap_or_default());
+        if let Scale::Ammo { wrap } = style.scale
+            && let Some((remaining, capacity)) = session.armory_ammo(unit.id)
+        {
+            let left = super::roof_corners(at, shape.0, shape.1, 0).3;
+            self.draw_building_ammo(canvas, left, remaining, capacity, wrap);
+            return;
+        }
         if style.scale == Scale::MindControl {
             if let Some(load) = session.control_load(unit.id) {
                 let left = super::roof_corners(at, shape.0, shape.1, 0).3;
@@ -360,6 +367,48 @@ impl Pips {
         }
     }
 
+    /// Magazine pips use the round sprites even on a building. Positions
+    /// follow the left foundation edge and unwrapped rows omit spent rounds.
+    fn draw_building_ammo(
+        &self,
+        canvas: &mut Canvas,
+        left: (i32, i32),
+        loaded: u32,
+        capacity: u32,
+        wrap: u16,
+    ) {
+        let (w, h) = self.resource_size;
+        let frames = self.ammo_frames(loaded, capacity, wrap);
+        for (seat, frame) in frames.enumerate() {
+            let seat = seat as i32;
+            let anchor = (left.0 + 6 + seat * 4, left.1 - 4 + seat * 2);
+            if anchor.0 - w >= canvas.w as i32 || anchor.1 - h >= canvas.h as i32 {
+                break;
+            }
+            if let Some(Some(pip)) = self.resource.get(frame) {
+                super::blit_centered_crop(canvas, pip, anchor, w, h);
+            }
+        }
+    }
+
+    fn ammo_frames(&self, loaded: u32, capacity: u32, wrap: u16) -> impl Iterator<Item = usize> {
+        let round = self.layout.round;
+        let rounds = loaded.min(capacity);
+        let wrap = u32::from(wrap);
+        let columns = if wrap == 0 { rounds } else { wrap };
+        (0..columns).map(move |col| {
+            if wrap == 0 {
+                return round;
+            }
+            // Each column represents a clip, filled a layer at a time.
+            let level = rounds
+                .saturating_sub(col)
+                .div_ceil(wrap)
+                .min(capacity / wrap);
+            round + 1 + level as usize
+        })
+    }
+
     fn draw_ammo(
         &self,
         canvas: &mut Canvas,
@@ -377,24 +426,14 @@ impl Pips {
         // The bullet inset is two pixels higher than the square capacity row.
         let x = at.0 - border.img.w as i32 / 2 - empty.x;
         let y = at.1 + 4 - empty.y;
-        let round = self.layout.round;
-        let rounds = loaded.min(capacity);
-        let columns = if wrap == 0 { rounds } else { wrap };
-        for col in 0..columns {
-            let column = x + i32::from(col) * empty.img.w as i32;
+        for (col, frame) in self
+            .ammo_frames(u32::from(loaded), u32::from(capacity), wrap)
+            .enumerate()
+        {
+            let column = x + col as i32 * empty.img.w as i32;
             if column >= canvas.w as i32 {
                 break;
             }
-            let frame = if wrap == 0 {
-                round
-            } else {
-                // Each column represents one clip, filled a layer at a time.
-                let level = rounds
-                    .saturating_sub(col)
-                    .div_ceil(wrap)
-                    .min(capacity / wrap);
-                round + 1 + usize::from(level)
-            };
             if let Some(Some(pip)) = self.resource.get(frame) {
                 canvas.blit(&pip.img, column + pip.x, y + pip.y);
             }

@@ -105,7 +105,7 @@ pub use opening::{
     MapOverride, OpeningBudget, OpeningPlan, OpeningRequest, OpeningSeat, SeatDraft,
     plan_opening_at, reorder_starts_farthest,
 };
-pub use rera21_sim::battle::{Ballistics, FieldSpan, SonicSpan};
+pub use rera21_sim::battle::{Ballistics, FieldSpan, FireParticleSample, SonicSpan};
 pub use rera21_sim::battle::{
     BridgePiece, CombatVisual, CombatVisualKind, DriveSamples, GunMount, InfantryFall,
     InfantryStance, MissileSample, OrderTarget, PowerPhase, PowerupKind, RoundHold, WakeSample,
@@ -4565,6 +4565,18 @@ impl BattleSession {
             let (profiles, emitters) = bind(rules);
             battle.set_death_gas(profiles, emitters);
         }
+    }
+
+    pub fn visible_fire_particles(&self) -> impl Iterator<Item = FireParticleSample<'_>> + '_ {
+        self.battle
+            .iter()
+            .flat_map(|b| b.fire_particles())
+            .filter(|sample| {
+                let [x, y, _] = sample.position;
+                self.vision.as_ref().is_none_or(|v| {
+                    v.is_explored((x + 128).div_euclid(256), (y + 128).div_euclid(256))
+                })
+            })
     }
 
     pub fn visible_gas(&self) -> impl Iterator<Item = GasSample> + '_ {

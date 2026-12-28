@@ -1121,7 +1121,30 @@ fn merge_type_list_entries(target: &mut Vec<(String, String)>, overlay: &[(Strin
     }
 }
 
-const AI_GATE_LISTS: [&str; 2] = ["NSGates", "EWGates"];
+// Typed building references allocate missing types in reader order. Keep
+// this separate from integer prerequisite lists and arbitrary section names.
+const AI_BUILDING_LISTS: &[&str] = &[
+    "BuildConst",
+    "BuildPower",
+    "BuildRefinery",
+    "BuildBarracks",
+    "BuildTech",
+    "BuildWeapons",
+    "AlliedBaseDefenses",
+    "SovietBaseDefenses",
+    "ThirdBaseDefenses",
+    "BuildDefense",
+    "BuildPDefense",
+    "BuildAA",
+    "BuildHelipad",
+    "BuildRadar",
+    "ConcreteWalls",
+    "NSGates",
+    "EWGates",
+    "BuildNavalYard",
+    "BuildDummy",
+    "NeutralTechBuildings",
+];
 const GATE_POINTERS: [&str; 4] = ["GDIGateOne", "GDIGateTwo", "NodGateOne", "NodGateTwo"];
 
 const TECHNO_TYPE_LISTS: [&str; 4] = [
@@ -1196,12 +1219,12 @@ fn merge_section_entries(target: &mut Vec<(String, String)>, overlay: &[(String,
         index.insert(key.to_ascii_lowercase(), i);
     }
     for (key, value) in overlay {
-        // An empty read keeps the previous animation or gate value.
+        // An empty read keeps the previous animation or building reference.
         if value.trim().is_empty()
             && (key.eq_ignore_ascii_case("DamageFireTypes")
                 || key.eq_ignore_ascii_case("OreTwinkle")
                 || key.eq_ignore_ascii_case("OreTwinkleChance")
-                || AI_GATE_LISTS
+                || AI_BUILDING_LISTS
                     .iter()
                     .chain(&GATE_POINTERS)
                     .any(|name| key.eq_ignore_ascii_case(name)))
@@ -1274,12 +1297,12 @@ fn selection_front_types(base: &Sections, map: &Sections) -> Vec<String> {
     front
 }
 
-/// A gate reference looks up a building type, creating it if needed. Each
+/// Each typed reference looks up a building type, creating it if needed. Each
 /// rules layer reads the AI lists before the four individual gate pointers.
 /// Overriding a pointer later does not unregister the original building.
-fn gate_references(layer: &Sections) -> impl Iterator<Item = &str> {
-    let lists = AI_GATE_LISTS
-        .into_iter()
+fn building_references(layer: &Sections) -> impl Iterator<Item = &str> {
+    let lists = AI_BUILDING_LISTS
+        .iter()
         .filter_map(move |key| section_field(Some(layer), "AI", key))
         .flat_map(|list| list.split(','));
     let pointers = GATE_POINTERS
@@ -1307,17 +1330,17 @@ fn apply_map_rules_overlay(base: Sections, map: &Sections) -> Sections {
     let mut new_type_ids: HashSet<String> = HashSet::new();
     // Keep map-only definitions through the section filter below. Unresolved
     // references in the stock rules have no building data to import.
-    let mut gates = Vec::new();
-    for id in gate_references(&out).chain(gate_references(map)) {
+    let mut referenced_buildings = Vec::new();
+    for id in building_references(&out).chain(building_references(map)) {
         let lower = id.to_ascii_lowercase();
         if !base_index.contains_key(&lower) && find_section_key(map, id).is_none() {
             continue;
         }
         if new_type_ids.insert(lower) {
-            gates.push((String::new(), id.to_owned()));
+            referenced_buildings.push((String::new(), id.to_owned()));
         }
     }
-    if !gates.is_empty() && !base_index.contains_key("buildingtypes") {
+    if !referenced_buildings.is_empty() && !base_index.contains_key("buildingtypes") {
         out.insert("BuildingTypes".into(), Vec::new());
         base_index.insert("buildingtypes".into(), "BuildingTypes".into());
     }
@@ -1360,10 +1383,10 @@ fn apply_map_rules_overlay(base: Sections, map: &Sections) -> Sections {
 
     // Reserve explicit map slots first. An empty key asks the list merger
     // for the next free number and preserves an already registered type.
-    if !gates.is_empty()
+    if !referenced_buildings.is_empty()
         && let Some(buildings) = base_index.get("buildingtypes").and_then(|k| out.get_mut(k))
     {
-        merge_type_list_entries(buildings, &gates);
+        merge_type_list_entries(buildings, &referenced_buildings);
     }
 
     for (map_key, map_entries) in map {
@@ -1807,6 +1830,8 @@ fn merge_weapon_mounts(
         }
         for name in [
             "PrimaryFireFLH",
+            "PrimaryFirePixelOffset",
+            "PrimaryFireDualOffset",
             "SecondaryFireFLH",
             "ElitePrimaryFireFLH",
             "EliteSecondaryFireFLH",

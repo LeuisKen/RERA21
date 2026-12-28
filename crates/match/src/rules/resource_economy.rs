@@ -98,9 +98,7 @@ impl super::Rules {
         let entry = self.country(country);
         let parent = entry.map_or(country, |c| c.parent.as_str());
         let side = entry.and_then(|c| (0..=2).find(|&f| super::faction_side(f) == Some(c.side)));
-        let owns = |t: &Techno| {
-            t.owner.is_empty() || t.owner.iter().any(|owner| super::eq_key(owner, parent))
-        };
+        let owns = |t: &Techno| self.country_owns(t, Some(parent));
         OreTypes {
             miner: first_owned(&self.by_id, &self.harvester_units, 1, owns),
             refinery: first_owned(&self.by_id, &self.build_refinery, 2, |t| {

@@ -31,6 +31,19 @@ fn head(type_id: &str, remaining: u32, total: u32, ready: bool) -> Current {
 }
 
 #[test]
+fn unassigned_planning_side_sorts_after_the_players_faction() {
+    let rules =
+        Ini::parse(b"[LOCAL]\nAIBasePlanningSide=1\nTechLevel=5\n[OTHER]\nTechLevel=1\n").unwrap();
+    let csf = HashMap::new();
+    let cards = [card("OTHER", 0, true), card("LOCAL", 0, true)];
+    let items = collect_catalog_items(&cards, 0, &[], None, |c| {
+        sort_key_for_card(c, &resolve_cameo_rules_meta(&rules, &csf, &c.type_id), 1)
+    });
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].type_id, "LOCAL");
+}
+
+#[test]
 fn explicit_aircraft_flag_beats_production_lane() {
     let rules = Ini::parse(b"[AircraftTypes]\n0=JET\n1=AIR\n[JET]\nConsideredAircraft=no\n[VehicleTypes]\n0=HOVER\n[HOVER]\nConsideredAircraft=yes\n").unwrap();
     let csf = HashMap::new();

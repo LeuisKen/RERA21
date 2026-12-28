@@ -125,10 +125,7 @@ impl super::BattleSession {
             })
         };
         if owned(&rules.build_refinery) && !owned(&rules.harvester_units) {
-            let may_build = |t: &Techno| {
-                t.owner.is_empty()
-                    || country.is_some_and(|c| t.owner.iter().any(|id| id.eq_ignore_ascii_case(c)))
-            };
+            let may_build = |t: &Techno| rules.country_owns(t, country);
             let mut miners = rules.harvester_units.iter().filter_map(|id| rules.get(id));
             if let Some(t) = miners.find(|t| t.kind == 1 && may_build(t)) {
                 return Some(t.index);

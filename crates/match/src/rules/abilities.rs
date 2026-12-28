@@ -558,7 +558,7 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
         (false, &mut elite_primary_weapon, &techno.primary),
         (true, &mut elite_secondary_weapon, &techno.secondary),
     ] {
-        let flh = super::weapons::elite_flh(lookup, section, secondary);
+        let flh = super::weapons::elite_flh(lookup, section, secondary, kind == 2);
         if elite.is_none() && flh.is_some() {
             elite.clone_from(regular);
         }

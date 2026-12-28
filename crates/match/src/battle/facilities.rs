@@ -1149,5 +1149,26 @@ fn clamp_i32_trunc(raw: &str, default: i32, max: i32) -> i32 {
     }
 }
 
+impl super::BattleSession {
+    /// An unavailable course still provides a refusal cursor to infantry.
+    pub fn armory_refused(&self, ids: &[u32], target: u32) -> bool {
+        let Some(battle) = self.visible_capacity_owner(target) else {
+            return false;
+        };
+        battle.quarters(target).is_some_and(|q| q.armory.is_some())
+            && ids.iter().any(|&id| {
+                super::unit_by_sorted_id(battle.units(), id)
+                    .is_some_and(|u| u.kind == KIND_INFANTRY && u.side == SIDE_PLAYER)
+            })
+    }
+
+    /// Remaining training charges and initial capacity, subject to owner visibility.
+    pub fn armory_ammo(&self, id: u32) -> Option<(u32, u32)> {
+        let q = self.visible_capacity_owner(id)?.quarters(id)?;
+        let capacity = q.armory?;
+        Some((capacity.saturating_sub(q.courses_used), capacity))
+    }
+}
+
 #[cfg(test)]
 mod tests;

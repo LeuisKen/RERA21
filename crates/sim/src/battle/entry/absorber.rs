@@ -32,14 +32,14 @@ impl Battle {
         let at = same
             .find(|(_, p)| p.unit > entry.unit)
             .map_or(self.entries.pending.len(), |(i, _)| i);
-        self.park_absorber_entrant(ui, ti);
+        self.park_facility_entrant(ui, ti);
         self.entries.pending.insert(at, entry);
     }
 
     /// Only one approaching passenger holds the building's contact. Other
     /// reservations keep their destination but walk to nearby open ground
     /// under the normal Move mission until the contact becomes available.
-    fn park_absorber_entrant(&mut self, ui: usize, ti: usize) {
+    pub(super) fn park_facility_entrant(&mut self, ui: usize, ti: usize) {
         let mode = self.agents[ui].mobility;
         let facts = self.ground_mover_at(self.units[ui].id, mode, Some(ui));
         let center = self.entry_goal(ti);

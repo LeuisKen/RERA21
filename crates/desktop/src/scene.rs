@@ -330,7 +330,7 @@ pub(crate) fn draw(
     // Alpha sprites composite after the objects that receive their light.
     decor.draw_alpha_layer(c, view);
     if let Some(session) = session {
-        art.paint_refinery_smoke(c, lib, land, cam, session);
+        art.paint_world_particles(c, lib, land, cam, session);
         art.paint_gas(c, lib, cam, session);
         art.paint_nuclear(c, lib, cam, session);
     }

@@ -24,8 +24,10 @@ mod arc;
 pub(super) mod guidance;
 mod magnetic;
 pub use magnetic::FieldSpan;
+mod fire;
 mod rocket;
 mod sonic;
+pub use fire::{FireConfig, FireParticleSample, FireProfile};
 pub use rocket::RocketRules;
 pub use sonic::SonicSpan;
 mod lead;
@@ -234,6 +236,9 @@ pub struct Ballistics {
     pub sonic_damage: Option<i32>,
     /// The shot opens a spark, flame or rail stream at the muzzle.
     pub particle_stream: bool,
+    /// One-based fire system profile. Its particles own damage, even if its
+    /// shot happens to specify a nonzero strength.
+    pub fire_profile: u32,
     /// This shot cannot reserve projected damage. This flag never changes
     /// aim, guidance, physical scatter or the eventual damage at impact.
     pub uncertain_hit: bool,
@@ -357,6 +362,7 @@ pub(super) struct Projectiles {
     disk_segments: Vec<(Shot, [[i32; 3]; 2])>,
     landings: Vec<boarding::Landing>,
     waves: Vec<sonic::Wave>,
+    fire: fire::Streams,
     fields: Vec<magnetic::Field>,
     wave_rounds: Vec<sonic::Companion>,
     racks: BTreeMap<u32, rocket::Rack>,
@@ -461,6 +467,7 @@ impl Projectiles {
 
 #[derive(Clone, Copy, Default)]
 struct Flight {
+    particle_carrier: bool,
     after_unit: u64,
     displaced: bool,
     boarding: bool,
@@ -569,6 +576,9 @@ impl Battle {
             stamp.word(flight.to_id);
             stamp.word(flight.due_tick);
             stamp.word(flight.payload_id);
+            if flight.particle_carrier {
+                stamp.word(u32::from(flight.particle_carrier));
+            }
             stamp.wide(flight.after_unit);
             stamp.word(flight.effect_prefix as u32);
             stamp.word((flight.effect_prefix >> 32) as u32);
@@ -873,6 +883,7 @@ impl Battle {
         let mut smoke = super::smoke::SmokePass::default();
         let mut ground = animation::GroundPass::default();
         let mut sonic = sonic::Pass::default();
+        let mut fire = fire::Pass::default();
         let mut read_fx = 0;
         let mut write_fx = 0;
         let mut crew = escapes::Pass::default();
@@ -909,6 +920,12 @@ impl Battle {
                         self.projectiles.fragments[write_piece] = piece;
                         write_piece += 1;
                     }
+                    done
+                } else if fire.owns(&self.projectiles.fire, fx.id) {
+                    let first = self.combat_visuals.len();
+                    self.projectiles.effect_prefix = Some(fx.id);
+                    let done = fire.visit(self, held);
+                    skipped += self.removed_predecessors_since(first);
                     done
                 } else if sonic.owns(&self.projectiles, fx.id) {
                     let first = self.combat_visuals.len();
@@ -974,6 +991,7 @@ impl Battle {
                 guidance::Course::Expired if flight.boarding => {
                     self.boarding_contact(flight, false)
                 }
+                guidance::Course::Impact if flight.particle_carrier => {}
                 guidance::Course::Impact => {
                     self.projectiles.effect_prefix = Some(flight.effect_prefix);
                     // Structures and vehicles already had their turn. Each removal before
@@ -992,6 +1010,7 @@ impl Battle {
         self.projectiles.fragments.truncate(write_piece);
         smoke.finish(&mut self.damage_smoke);
         ground.finish(self);
+        fire.finish(&mut self.projectiles.fire);
         sonic.finish(&mut self.projectiles);
     }
 
@@ -1175,7 +1194,7 @@ impl Battle {
             self.suicide_release(ai);
             return false;
         }
-        if damage == 0 {
+        if damage == 0 && ballistics.fire_profile == 0 {
             return false;
         }
 
@@ -1184,6 +1203,11 @@ impl Battle {
         let from_y = self.shot_buf[index].y;
         let from_id = rider.map_or(self.units[ai].id, |_| self.shot_buf[index].from);
         let to_id = ti.map_or(0, |i| self.units[i].id);
+        if self.projectiles.fire_linked(from_id)
+            || (ballistics.fire_profile != 0 && matches!(self.agents[ai].order, Order::Move { .. }))
+        {
+            return false;
+        }
         let rail = if let Some(kind) = ballistics.rocket {
             let Some(index) = self
                 .available_rail(from_id, to_id, cell)
@@ -1227,6 +1251,8 @@ impl Battle {
         let (mut yaw32, hull_yaw32) = self.fire_bearings(ai, cell);
         if rider.is_some() {
             yaw32 = super::turret::yaw32_from_delta(cell.0 - from_x, cell.1 - from_y);
+        } else if ballistics.mount.building && self.agents[ai].turret.is_none() {
+            yaw32 = self.fixed_socket_yaw(ai, self.stream_aim(ti, cell));
         }
         let rotary_pair = passenger
             .map_or(&self.agents[ai], |(_, a)| a)
@@ -1615,6 +1641,7 @@ impl Battle {
             0
         };
         let record = Flight {
+            particle_carrier: ballistics.fire_profile != 0,
             boarding,
             rocket,
             launch_row: missile.map(|_| output),
@@ -1674,7 +1701,19 @@ impl Battle {
             rad_radius_256: impact.rad_radius_256,
         };
 
-        if let Some(ambient) = ballistics.sonic_damage
+        if ballistics.fire_profile != 0 {
+            // The carrier still participates in the ordered visit pass. Its
+            // expiry can hold the following system, but it cannot detonate.
+            self.shot_buf[index].effect.damage = 0;
+            self.projectiles.flights.push(Flight {
+                damage: 0,
+                ..record
+            });
+            if let Some(origin) = self.shot_buf[index].effect.projectile_position {
+                let aim = self.stream_aim(ti, cell);
+                self.emit_fire_stream(ai, &record, ballistics, origin, aim);
+            }
+        } else if let Some(ambient) = ballistics.sonic_damage
             && (ti.is_some()
                 || matches!(self.weapon_order(ai),
                 Order::AttackGround { x, y, .. } if (x, y) == cell))
@@ -2673,6 +2712,25 @@ impl Battle {
         effects: super::WarheadEffects,
         impact_index: Option<usize>,
     ) -> bool {
+        self.damage_receivers_with_credit(
+            flight,
+            receivers,
+            effects,
+            impact_index,
+            Some(flight.firer_side),
+        )
+    }
+
+    // A power may belong to a house without a live firer. An environmental
+    // contact has neither, so the attacker's seat cannot be inferred from id.
+    fn damage_receivers_with_credit(
+        &mut self,
+        flight: &Flight,
+        receivers: &mut core::ops::Range<usize>,
+        effects: super::WarheadEffects,
+        impact_index: Option<usize>,
+        credit: Option<u8>,
+    ) -> bool {
         let source = if effects.psychedelic {
             self.index_of(flight.from_id)
         } else {
@@ -2766,7 +2824,7 @@ impl Battle {
             // Mutual exclusion: already-dead victims skipped above; non-lethal skips here.
             if before > 0 && after <= 0 {
                 self.combat_fell_by(vi, flight.infantry_death, flight.firer_side);
-                self.record_combat_loss(victim_id, flight.from_id, Some(flight.firer_side));
+                self.record_combat_loss(victim_id, flight.from_id, credit);
                 let _ = self.abilities_note_kill(flight.from_id, victim_id, false);
             }
             if victim_id == flight.to_id {
@@ -3465,6 +3523,7 @@ impl Battle {
             };
             let delayed = flight_t > 0;
             let child = Flight {
+                particle_carrier: false,
                 boarding: false,
                 launch_row: None,
                 after_unit: self.order_bank.next_activation.saturating_sub(1),
@@ -3545,6 +3604,7 @@ impl Battle {
                 flight_ticks(d256, parent.shrapnel_speed_256, 0, 0)
             };
             let child = Flight {
+                particle_carrier: false,
                 boarding: false,
                 launch_row: None,
                 after_unit: self.order_bank.next_activation.saturating_sub(1),

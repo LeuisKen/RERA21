@@ -164,7 +164,7 @@ impl Battle {
         ))
     }
 
-    fn shell_floor(&self, p: [i32; 3]) -> i32 {
+    pub(super) fn shell_floor(&self, p: [i32; 3]) -> i32 {
         let [x, y] = cell(p);
         self.terrain_grid()
             .and_then(|grid| grid.get(x, y))

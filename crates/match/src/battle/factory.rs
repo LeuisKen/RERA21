@@ -1337,7 +1337,9 @@ impl Factory {
                 let Some(techno) = rules.get(tid) else {
                     continue;
                 };
-                if self.limit_watch.binary_search(&techno.index).is_err() {
+                if self.limit_watch.binary_search(&techno.index).is_err()
+                    || !rules.tracks_ownership(techno)
+                {
                     continue;
                 }
                 let slot = self.limit_owned.entry(techno.index).or_insert(0);

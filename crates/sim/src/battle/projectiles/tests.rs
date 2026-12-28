@@ -4454,6 +4454,7 @@ fn bridge_projectile_uses_field_half_collapse_not_fixed_wipe() {
     ));
     // Aim at empty bridge cell via inaccurate? Direct flight aim at bridge.
     let flight = Flight {
+        particle_carrier: false,
         after_unit: 0,
         displaced: false,
         effect_prefix: 0,
@@ -5235,4 +5236,255 @@ fn retiring_object_displaces_only_its_immediate_successor() {
     assert!(b.projectiles.displace_after(3, 4));
     assert!(b.projectiles.flights[0].displaced);
     assert!(!b.projectiles.animations[0].displaced);
+}
+
+fn fire_stream_battle() -> Battle {
+    flame_weapon(KIND_TANK)
+}
+
+fn flame_weapon(kind: u8) -> Battle {
+    let mut b = Battle::new(
+        9,
+        5,
+        vec![
+            u(1, SIDE_PLAYER, kind, 1, 2),
+            Unit {
+                hp: 500,
+                ..u(2, SIDE_ENEMY, KIND_TANK, 4, 2)
+            },
+        ],
+        open_map(9, 5),
+    );
+    b.seed_scenario(7);
+    assert!(b.configure(1, gunner(100, 3)));
+    assert!(b.configure(2, unarmed()));
+    let gun = Ballistics {
+        particle_stream: true,
+        fire_profile: 1,
+        uncertain_hit: true,
+        inviso: true,
+        ..instant_burst(2, [0; 7], [0; 16])
+    };
+    assert!(b.configure_ballistics(1, gun, Ballistics::default()));
+    b.set_fire_profiles(&[FireProfile {
+        image: "FLARE".into(),
+        config: FireConfig {
+            lifetime: 9,
+            spawn_frames: 1,
+            velocity_q16: 40 << 16,
+            max_ec: 120,
+            max_dc: 3,
+            damage: 2,
+            verses: [1000; 11],
+            start_state: 1,
+            end_state: 19,
+            normalized: true,
+            fade25: 10,
+            fade50: 15,
+            delete_on_limit: true,
+            final_damage_state: 14,
+            ..Default::default()
+        },
+    }]);
+    b.attack(&[1], 2);
+    b
+}
+
+#[test]
+fn fire_stream_is_the_only_damage_and_holds_rearm_until_the_tail_expires() {
+    let mut b = fire_stream_battle();
+    let (mut seen, mut faded, mut shots) = (false, false, 0);
+    let initial = hp(&b, 2);
+    for _ in 0..160 {
+        b.tick();
+        assert!(b.impacts().is_empty());
+        if let Some(shot) = b.shots().first() {
+            assert_eq!(shot.effect.damage, 0);
+            shots += 1;
+            if shots == 2 {
+                break;
+            }
+            assert_eq!(b.agents[0].cooldown, 3);
+        }
+        let count = b.fire_particles().count();
+        if !seen {
+            assert_eq!(hp(&b, 2), initial);
+        }
+        seen |= count > 0;
+        assert!(count <= 9);
+        for p in b.fire_particles() {
+            assert_eq!(p.image, "FLARE");
+            assert!((1..19).contains(&(p.frame % 19)));
+            faded |= p.translucency != 0;
+        }
+        if count > 0 {
+            assert_eq!(shots, 1);
+        }
+    }
+    assert_eq!(shots, 2);
+    assert!(seen && faded);
+    assert!(
+        (1..100).contains(&(initial - hp(&b, 2))),
+        "only repeated child damage"
+    );
+}
+
+#[test]
+fn fire_stream_release_stops_births_but_preserves_travelling_children() {
+    for cause in 0..3 {
+        let mut b = fire_stream_battle();
+        for _ in 0..24 {
+            b.tick();
+            if b.fire_particles().count() >= 3 {
+                break;
+            }
+        }
+        let before = b.fire_particles().count();
+        assert!(before >= 3);
+        match cause {
+            0 => {
+                b.order_stop(&[1]);
+            }
+            1 => b.move_to(&[1], 1, 4),
+            _ => {
+                b.units[1].hp = 0;
+            }
+        }
+        // Visit just the active projectile pass, without reacquisition.
+        b.tick += 1;
+        b.visit_projectiles(0);
+        assert!(!b.projectiles.fire_linked(1));
+        assert_eq!(b.fire_particles().count(), before);
+        for _ in 0..90 {
+            b.tick += 1;
+            b.visit_projectiles(0);
+            assert!(b.fire_particles().count() <= before);
+        }
+        assert_eq!(b.fire_particles().count(), 0);
+    }
+}
+
+#[test]
+fn fire_stream_render_queries_do_not_change_replayed_state() {
+    let mut a = fire_stream_battle();
+    let mut b = fire_stream_battle();
+    let mut frames = 0;
+    for _ in 0..100 {
+        a.tick();
+        frames += a.fire_particles().count();
+        frames += a.fire_particles().count();
+        b.tick();
+        assert_eq!(a.sync_stamp(), b.sync_stamp());
+        assert_eq!(a.save_stamp(), b.save_stamp());
+        assert_eq!(a.scenario_rng, b.scenario_rng);
+    }
+    assert!(frames > 0);
+}
+
+#[test]
+fn fire_stream_without_a_matching_child_never_falls_back_to_impact_damage() {
+    let mut b = fire_stream_battle();
+    b.set_fire_profiles(&[]);
+    let hp_before = hp(&b, 2);
+    let mut launches = 0;
+    for _ in 0..20 {
+        b.tick();
+        launches += b.shots().len();
+        assert!(b.fire_particles().next().is_none());
+    }
+    assert!(launches > 1);
+    assert_eq!(hp_before, hp(&b, 2));
+}
+
+#[test]
+fn fire_stream_fixed_mount_fires_then_sweeps_on_rearm_for_cell_and_unit_orders() {
+    for ground in [false, true] {
+        let mut b = flame_weapon(KIND_BASE);
+        assert!(b.configure_body_turn(1, 10 * 45));
+        assert!(b.seed_body_yaw(1, 0));
+        if ground {
+            assert!(b.order_ground_one(1, 4, 2));
+        }
+        let (mut fired, mut swept) = (false, false);
+        let mut positions = Vec::new();
+        for _ in 0..17 {
+            b.tick();
+            if !b.shots().is_empty() {
+                assert!(b.body_turn_idle(1));
+                fired = true;
+            }
+            swept |= fired && !b.body_turn_idle(1);
+            positions.clear();
+            positions.extend(b.fire_particles().map(|p| p.position));
+        }
+        assert!(fired && swept);
+        assert!(b.turret_yaw32(1).is_none());
+        assert!(b.body_turn_idle(1));
+        // The first drops are north of the beam. Subsequent drops travel
+        // to the east. An already emitted drop must never turn with the gun.
+        assert!(positions.iter().any(|p| p[1] < 256));
+        assert!(positions.iter().any(|p| p[0] > 2 * 256 && p[1] > 256));
+    }
+}
+
+#[test]
+fn fire_stream_contacts_do_not_award_environmental_kills_to_player_zero() {
+    let mut b = fire_stream_battle();
+    b.set_campaign(true);
+    b.units[1].hp = 1;
+    for _ in 0..80 {
+        b.tick();
+        if b.index_of(2).is_none() {
+            break;
+        }
+    }
+    assert!(
+        b.campaign_events()
+            .iter()
+            .any(|event| matches!(event, CampaignEvent::Destroyed { id: 2, attacker: 0 }))
+    );
+    assert_eq!(b.mission_kills(), 0);
+}
+
+#[test]
+fn fire_stream_stamps_distinguish_a_pending_sweep_and_a_harmless_carrier() {
+    let mut b = flame_weapon(KIND_BASE);
+    assert!(b.configure_body_turn(1, 10 * 45));
+    for _ in 0..8 {
+        b.tick();
+        if b.fire_particles().next().is_some() {
+            break;
+        }
+    }
+    assert!(b.fire_particles().next().is_some());
+    let (save, sync) = (b.save_stamp(), b.sync_stamp());
+    assert!(b.configure_body_turn(1, 5 * 45));
+    assert_ne!(save, b.save_stamp());
+    assert_ne!(sync, b.sync_stamp());
+    b.projectiles.flights.push(Flight::default());
+    let sync = b.sync_stamp();
+    b.projectiles.flights.last_mut().unwrap().particle_carrier = true;
+    assert_ne!(sync, b.sync_stamp());
+}
+
+#[test]
+fn fire_stream_blocks_other_slot_without_consuming_it_or_erasing_live_drops() {
+    let mut b = fire_stream_battle();
+    for _ in 0..8 {
+        b.tick();
+        if b.fire_particles().next().is_some() {
+            break;
+        }
+    }
+    let live = b.fire_particles().count();
+    assert!(live > 0);
+    let before = b.agents[0].cooldown;
+    assert!(b.stream_blocks_weapon(0, 0));
+    assert!(b.projectiles.fire_linked(1));
+    assert!(b.stream_blocks_weapon(0, 1));
+    assert!(!b.projectiles.fire_linked(1));
+    assert_eq!(b.weapon_order(0), Order::Idle);
+    assert_eq!(b.agents[0].cooldown, before);
+    assert_eq!(b.fire_particles().count(), live);
+    assert!(!b.stream_blocks_weapon(0, 1));
 }

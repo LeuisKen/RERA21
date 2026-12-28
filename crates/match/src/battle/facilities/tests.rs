@@ -1776,3 +1776,64 @@ fn legacy_tick_matches_side1_income_slot() {
     assert_eq!(b.credits(), 1000);
     assert_eq!(b2.credits(), 1000);
 }
+
+#[test]
+fn armory_binds_overrides_and_consumed_charges_survive_refresh() {
+    use rera21_sim::battle::BuildingUse;
+    for (ammo, expected) in [(None, 1), (Some("0"), 0), (Some("6"), 6)] {
+        let mut sections: Sections = BTreeMap::new();
+        sections.insert("BuildingTypes".into(), vec![("0".into(), "School".into())]);
+        sections.insert(
+            "General".into(),
+            vec![("IRepairRate".into(), ".001".into())],
+        );
+        sections.insert(
+            "Repair".into(),
+            vec![("Rate".into(), ".08".into()), ("Rate".into(), ".02".into())],
+        );
+        let mut keys = vec![
+            ("Strength".into(), "500".into()),
+            ("Armory".into(), "no".into()),
+            ("Armory".into(), "yes".into()),
+            ("Reload".into(), "1".into()),
+        ];
+        if let Some(v) = ammo {
+            keys.push(("Ammo".into(), v.into()));
+        }
+        sections.insert("School".into(), keys);
+        let mut b = open_battle(vec![
+            Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 4,
+                y: 4,
+                hp: 500,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 4,
+                y: 3,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+            Unit {
+                id: 3,
+                side: SIDE_ENEMY,
+                x: 11,
+                y: 11,
+                hp: 500,
+                kind: KIND_BASE,
+            },
+        ]);
+        let rules = crate::rules::Rules::new(&sections);
+        let q = rules.get("School").unwrap().quarters;
+        assert!(b.configure_quarters(1, q));
+        assert_eq!(q.armory, Some(expected));
+        assert_eq!(q.course_ticks, 17);
+        assert_eq!(b.enter(&[2], 1, BuildingUse::Armory), expected > 0);
+        assert!(b.configure_quarters(1, q));
+        assert_eq!(b.quarters(1).unwrap().courses_used, u32::from(expected > 0));
+    }
+}
