@@ -78,10 +78,26 @@ impl Battle {
         if members.len() < 2 {
             return true;
         }
-        let Some([x, y]) = self.script_team_center(members) else {
+        // Prefer the formation centre. If its terrain or occupants prevent
+        // entry, rally on the first field member in task order instead.
+        let Some(anchor) = members.iter().find_map(|&id| {
+            let i = self.index_of(id)?;
+            (self.units[i].side == side && self.on_recruit_roster(i) && !self.is_carried(id))
+                .then_some(i)
+        }) else {
             return false;
         };
-        let zone = self.rally_point(x / 256, y / 256);
+        let Some([cx, cy]) = self.team_center(members, |i| self.units[i].side == side) else {
+            return false;
+        };
+        self.ensure_occupancy();
+        let (x, y) = (cx / 256, cy / 256);
+        let unit = &self.units[anchor];
+        let (x, y, zone) = if self.passable_for(x, y, unit.id) {
+            (x, y, self.rally_point(x, y))
+        } else {
+            (unit.x, unit.y, self.object_center_256(anchor))
+        };
         let limit = (u64::from(stray) + 1).saturating_pow(2);
         let mut together = true;
         for &id in members {
@@ -109,7 +125,22 @@ impl Battle {
             if !moving {
                 together = false;
                 if !self.deployment_blocks_move(i) {
-                    self.script_move(side, &[id], x / 256, y / 256);
+                    let goal = if self.passable_for(x, y, id) {
+                        (x, y)
+                    } else {
+                        // A mobile assembly target can occupy its own cell.
+                        // Pick its reachable edge on this member's approach.
+                        (y - 1..=y + 1)
+                            .flat_map(|cy| (x - 1..=x + 1).map(move |cx| (cx, cy)))
+                            .filter(|&(cx, cy)| self.passable_for(cx, cy, id))
+                            .min_by_key(|&(cx, cy)| {
+                                let dx = i64::from(cx) * 256 - i64::from(pos[0]);
+                                let dy = i64::from(cy) * 256 - i64::from(pos[1]);
+                                dx * dx + dy * dy
+                            })
+                            .unwrap_or((x, y))
+                    };
+                    self.script_move(side, &[id], goal.0, goal.1);
                 }
             }
         }
@@ -316,7 +347,14 @@ impl Battle {
 
     /// Only the wounded mover interrupts its own scripted route. Use the
     /// normal response checks, including concealment and NoRetaliation.
-    pub fn script_answer_fire(&mut self, side: u8, id: u32, source: u32, owner: u8) -> bool {
+    pub fn script_answer_fire(
+        &mut self,
+        side: u8,
+        id: u32,
+        source: u32,
+        owner: u8,
+        engage: bool,
+    ) -> bool {
         let Some(i) = self.index_of(id) else {
             return false;
         };
@@ -341,8 +379,18 @@ impl Battle {
         }
         self.stop_ground_track(i);
         self.begin_counterattack(i, source);
-        self.agents[i].maneuver = Maneuver::WaypointReply { x, y };
+        self.agents[i].maneuver = Maneuver::WaypointReply {
+            x,
+            y,
+            engage: engage && !self.player_controls_at(i),
+        };
         true
+    }
+
+    /// Only an in-range reply can take precedence over a patrol's shared target.
+    pub fn script_patrol_reply(&self, id: u32) -> bool {
+        self.index_of(id)
+            .is_some_and(|i| self.keeps_patrol_reply(i))
     }
 
     /// A temporary loss of control can clear a move without reaching its goal.

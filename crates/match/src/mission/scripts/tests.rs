@@ -3905,38 +3905,23 @@ fn panic_scatter_unpanic_multi_member_from_script_entry() {
     teams.attach(group, 3);
     let mut locals = HashMap::new();
 
-    // Panic line: infantry flagged, movers issued once.
     teams.tick(&mut battle, &mut locals);
-    assert!(battle.unit_panicked(1));
-    assert!(battle.unit_panicked(2));
-    assert!(
-        !battle.unit_panicked(3),
-        "vehicles must not take script panic"
-    );
-    assert!(
-        matches!(
-            teams.groups.get(&group).map(|g| g.phase),
-            Some(Phase::Scattering)
-        ),
-        "panic must wait on issued movers"
-    );
-    // Second script tick without battle step must not re-issue / clear orders.
-    let busy1 = !battle.order_idle(1);
-    let busy2 = !battle.order_idle(2);
-    teams.tick(&mut battle, &mut locals);
-    assert_eq!(!battle.order_idle(1), busy1);
-    assert_eq!(!battle.order_idle(2), busy2);
-
-    wait_local(&mut teams, &mut battle, &mut locals, 7);
-    assert!(
-        !battle.unit_panicked(1),
-        "Unpanic must clear infantry panic"
-    );
-    assert!(!battle.unit_panicked(2));
+    assert!(battle.unit_panicked(1) && battle.unit_panicked(2));
     assert!(!battle.unit_panicked(3));
-    assert!(battle.order_idle(1));
-    assert!(battle.order_idle(2));
-    assert!(battle.order_idle(3));
+    assert!((1..=3).all(|id| battle.order_idle(id)));
+
+    battle.tick();
+    teams.tick(&mut battle, &mut locals);
+    assert!((1..=3).all(|id| battle.script_scatter_pending(id)));
+    assert!(battle.unit_panicked(1));
+    assert!(!battle.unit_panicked(3));
+    battle.tick();
+    teams.tick(&mut battle, &mut locals);
+    assert!((1..=3).all(|id| !battle.unit_panicked(id)));
+    assert!(!locals.contains_key(&7));
+    battle.tick();
+    teams.tick(&mut battle, &mut locals);
+    assert_eq!(locals.get(&7), Some(&true));
 }
 
 #[test]
@@ -3965,7 +3950,15 @@ fn scatter_completes_then_advances_without_forced_delay() {
         .iter()
         .find(|u| u.id == 1)
         .map(|u| (u.x, u.y));
-    wait_local(&mut teams, &mut battle, &mut locals, 3);
+    battle.tick();
+    teams.tick(&mut battle, &mut locals);
+    assert_eq!(locals.get(&3), Some(&true));
+    for _ in 0..TEST_STEP_BUDGET {
+        if battle.order_idle(1) {
+            break;
+        }
+        battle.tick();
+    }
     let end = battle
         .units()
         .iter()
@@ -3976,9 +3969,7 @@ fn scatter_completes_then_advances_without_forced_delay() {
 }
 
 #[test]
-fn panic_vehicle_does_not_overspeed_while_infantry_does() {
-    // Seed 0: infantry (2,2)→(3,2) and tank (6,2)→(7,2) are both ortho.
-    // speed=12 / scale=100: panic pace 24 → stride 5; vehicle pace 12 → 9.
+fn panic_alone_does_not_double_stride_speed() {
     let secs = sections(&[
         ("ScriptTypes", &[("0", "sc")]),
         ("sc", &[("0", "19,0"), ("1", "39,1")]),
@@ -4003,7 +3994,10 @@ fn panic_vehicle_does_not_overspeed_while_infantry_does() {
     teams.tick(&mut battle, &mut locals);
     assert!(battle.unit_panicked(1));
     assert!(!battle.unit_panicked(2));
-    // Drive one sim step so strides commit under panic.
+    // Panic itself does not issue a movement order.
+    assert!(battle.order_idle(1) && battle.order_idle(2));
+    battle.script_move(SIDE_ENEMY, &[1], 3, 2);
+    battle.script_move(SIDE_ENEMY, &[2], 7, 2);
     battle.tick();
     let inf_pos = battle
         .units()
@@ -4019,12 +4013,8 @@ fn panic_vehicle_does_not_overspeed_while_infantry_does() {
     assert_eq!(tank_pos, Some((7, 2)));
     let inf_stride = battle.stride_ticks(1);
     let tank_stride = battle.stride_ticks(2);
-    assert_eq!(inf_stride, 5, "panicked infantry ortho stride");
-    assert_eq!(tank_stride, 9, "vehicle ortho stride without panic");
-    assert!(
-        inf_stride < tank_stride,
-        "panicked infantry stride {inf_stride} must be shorter than vehicle {tank_stride}"
-    );
+    assert_eq!(tank_stride, 9);
+    assert_eq!(inf_stride, tank_stride);
     assert!(
         !battle.unit_panicked(2),
         "vehicles must not take script panic"
@@ -4052,11 +4042,10 @@ fn scatter_no_cell_or_fly_advances_without_stuck() {
     teams.attach(group, 1);
     let mut locals = HashMap::new();
     teams.tick(&mut battle, &mut locals);
-    assert_eq!(
-        locals.get(&4),
-        Some(&true),
-        "fly / no-cell scatter must advance same step"
-    );
+    assert!(!locals.contains_key(&4));
+    battle.tick();
+    teams.tick(&mut battle, &mut locals);
+    assert_eq!(locals.get(&4), Some(&true));
     assert!(battle.order_idle(1));
 }
 
@@ -4082,10 +4071,8 @@ fn scatter_member_detach_does_not_stuck_team() {
     teams.attach(group, 2);
     let mut locals = HashMap::new();
     teams.tick(&mut battle, &mut locals);
-    assert!(matches!(
-        teams.groups.get(&group).map(|g| g.phase),
-        Some(Phase::Scattering)
-    ));
+    assert!(battle.script_scatter_pending(1));
+    assert!(battle.script_scatter_pending(2));
     teams.detach(&[1]);
     wait_local(&mut teams, &mut battle, &mut locals, 8);
     assert!(!teams.busy(1));
@@ -4167,10 +4154,7 @@ fn unpanic_recovers_without_issuing_move() {
     teams.tick(&mut battle, &mut locals);
     assert!(battle.unit_panicked(1));
     wait_local(&mut teams, &mut battle, &mut locals, 6);
-    assert!(
-        !battle.unit_panicked(1),
-        "41 must clear panic after scatter settles"
-    );
+    assert!(!battle.unit_panicked(1), "41 must clear infantry panic");
     let pos = battle
         .units()
         .iter()
@@ -4190,11 +4174,7 @@ fn unpanic_recovers_without_issuing_move() {
 }
 
 #[test]
-fn panic_holds_until_scaled_stride_before_unpanic_local() {
-    // 19 Panic → 41 Unpanic → set local. Seed 0 prefers ortho east (5,4).
-    // Keep the same quadrant at both ends so the leg is exactly one cell.
-    // Panic doubles the speed. Integer movement advances 51 leptons per
-    // tick, leaving one lepton for the arrival check on the sixth update.
+fn panic_and_recovery_preserve_an_existing_route() {
     let secs = sections(&[
         ("ScriptTypes", &[("0", "sc")]),
         ("sc", &[("0", "19,0"), ("1", "41,0"), ("2", "39,11")]),
@@ -4215,68 +4195,30 @@ fn panic_holds_until_scaled_stride_before_unpanic_local() {
     teams.attach(group, 1);
     let mut locals = HashMap::new();
 
+    battle.script_move(SIDE_ENEMY, &[1], 10, 4);
     teams.tick(&mut battle, &mut locals);
     assert!(battle.unit_panicked(1));
-    assert!(
-        matches!(
-            teams.groups.get(&group).map(|g| g.phase),
-            Some(Phase::Scattering)
-        ),
-        "panic must enter Scattering while the mover is in flight"
-    );
-    assert!(!locals.contains_key(&11));
-
-    // Reserving the next cell does not complete the walk.
     battle.tick();
-    let pos = battle
-        .units()
-        .iter()
-        .find(|u| u.id == 1)
-        .map(|u| (u.x, u.y))
-        .unwrap();
-    assert_eq!(pos, (5, 4), "seed 0 must pick the east ortho cell");
-    assert_eq!(battle.unit_sub_cell(1), Some(2));
-    assert_eq!(
-        battle.stride_ticks(1),
-        256_u16.div_ceil(51),
-        "panic should double the pace for the entire stride"
-    );
-    assert!(
-        battle.script_scatter_pending(1),
-        "arrival tick must stay pending while last stride cools"
-    );
-
-    // Script tick during cool must not clear panic or set the local.
     teams.tick(&mut battle, &mut locals);
-    assert!(
-        battle.unit_panicked(1),
-        "panic must hold through stride cool"
-    );
-    assert!(
-        !locals.contains_key(&11),
-        "local must wait until scatter pending clears"
-    );
-    assert!(
-        matches!(
-            teams.groups.get(&group).map(|g| g.phase),
-            Some(Phase::Scattering)
-        ),
-        "must remain Scattering until stride completes"
-    );
-
-    wait_local(&mut teams, &mut battle, &mut locals, 11);
-    assert!(
-        !battle.unit_panicked(1),
-        "41 clears panic only after settle"
-    );
-    assert!(!battle.script_scatter_pending(1));
-    assert_eq!(battle.stride_ticks(1), 0);
-    assert!(battle.order_idle(1));
+    assert!(!battle.unit_panicked(1));
+    assert!(!locals.contains_key(&11));
+    battle.tick();
+    teams.tick(&mut battle, &mut locals);
+    assert_eq!(locals.get(&11), Some(&true));
+    assert!(battle.script_scatter_pending(1));
+    for _ in 0..TEST_STEP_BUDGET {
+        if battle.order_idle(1) {
+            break;
+        }
+        battle.tick();
+    }
+    let u = battle.units().iter().find(|u| u.id == 1).unwrap();
+    assert_eq!((u.x, u.y), (10, 4));
 }
 
 #[test]
 fn scatter_height_blocked_ground_advances_without_stuck() {
-    // Ground member with every neighbour height-blocked: no cell → same-step advance.
+    // Ground member with every neighbour height-blocked: no cell, but the next visit advances.
     let secs = sections(&[
         ("ScriptTypes", &[("0", "sc")]),
         ("sc", &[("0", "21,0"), ("1", "39,12")]),
@@ -4311,11 +4253,10 @@ fn scatter_height_blocked_ground_advances_without_stuck() {
         .find(|u| u.id == 1)
         .map(|u| (u.x, u.y));
     teams.tick(&mut battle, &mut locals);
-    assert_eq!(
-        locals.get(&12),
-        Some(&true),
-        "height-blocked ground scatter must advance same step"
-    );
+    assert!(!locals.contains_key(&12));
+    battle.tick();
+    teams.tick(&mut battle, &mut locals);
+    assert_eq!(locals.get(&12), Some(&true));
     assert!(battle.order_idle(1));
     assert_eq!(
         battle
@@ -4368,10 +4309,8 @@ fn scatter_finished_member_guard_does_not_block_peers() {
     teams.attach(group, 2);
     let mut locals = HashMap::new();
     teams.tick(&mut battle, &mut locals);
-    assert!(matches!(
-        teams.groups.get(&group).map(|g| g.phase),
-        Some(Phase::Scattering)
-    ));
+    assert!(!locals.contains_key(&13));
+    assert!(battle.script_scatter_pending(2));
 
     // Drain the fast mover; leave the slow one still pending.
     let mut fast_settled = false;
@@ -4399,17 +4338,9 @@ fn scatter_finished_member_guard_does_not_block_peers() {
     assert!(battle.script_scatter_pending(2));
 
     teams.tick(&mut battle, &mut locals);
-    assert!(
-        matches!(
-            teams.groups.get(&group).map(|g| g.phase),
-            Some(Phase::Scattering)
-        ),
-        "peer still moving must keep Scattering"
-    );
-    assert!(!locals.contains_key(&13));
-
-    wait_local(&mut teams, &mut battle, &mut locals, 13);
-    assert!(!battle.script_scatter_pending(2));
+    assert_eq!(locals.get(&13), Some(&true));
+    assert!(battle.script_scatter_pending(2));
+    assert!(!battle.order_idle(1));
 }
 
 fn brace_spec() -> rera21_sim::battle::UnitSpec {
@@ -5429,7 +5360,13 @@ fn aggressive_waypoint_counts_contacts_without_retargeting_the_squad() {
 
 #[test]
 fn waypoint_reply_is_local_to_the_hit_member_and_resumes_after_target_loss() {
-    for (flag, reply) in [(None, true), (Some("no"), true), (Some("yes"), false)] {
+    for (action, flag, reply) in [
+        ("3,0", None, true),
+        ("3,0", Some("no"), true),
+        ("3,0", Some("yes"), false),
+        ("16,0", None, true),
+        ("16,0", Some("yes"), false),
+    ] {
         let mut spec = vec![("Script", "route")];
         if let Some(value) = flag {
             spec.push(("Suicide", value));
@@ -5437,7 +5374,7 @@ fn waypoint_reply_is_local_to_the_hit_member_and_resumes_after_target_loss() {
         let mut teams = Teams::new(&sections(&[
             ("Waypoints", &[("0", "5020")]),
             ("ScriptTypes", &[("0", "route")]),
-            ("route", &[("0", "3,0")]),
+            ("route", &[("0", action)]),
             ("TeamTypes", &[("0", "squad")]),
             ("squad", &spec),
         ]));
@@ -5450,6 +5387,11 @@ fn waypoint_reply_is_local_to_the_hit_member_and_resumes_after_target_loss() {
             unit(3, SIDE_PLAYER, KIND_INFANTRY, 4, 6),
         ]);
         let mut locals = HashMap::new();
+        if action == "16,0" {
+            // Isolate the individual response between leader scans.
+            teams.patrol_scan = 120;
+            b.tick();
+        }
         teams.tick(&mut b, &mut locals);
         b.script_attack(SIDE_PLAYER, &[3], 1);
         let mut hit = false;
@@ -5470,5 +5412,52 @@ fn waypoint_reply_is_local_to_the_hit_member_and_resumes_after_target_loss() {
             teams.tick(&mut b, &mut locals);
         }
         assert!(b.units().iter().take(2).all(|u| u.x >= 18));
+    }
+}
+
+#[test]
+fn aggressive_patrol_retains_a_local_reply_when_the_leader_finds_another_target() {
+    for engage in [false, true] {
+        let mut teams = Teams::new(&sections(&[
+            ("Waypoints", &[("0", "8020")]),
+            ("ScriptTypes", &[("0", "route")]),
+            ("route", &[("0", "16,0")]),
+            ("TeamTypes", &[("0", "squad")]),
+            (
+                "squad",
+                &[
+                    ("Script", "route"),
+                    ("Aggressive", if engage { "yes" } else { "no" }),
+                ],
+            ),
+        ]));
+        let group = teams.start("squad", SIDE_ENEMY);
+        teams.attach(group, 1);
+        teams.attach(group, 2);
+        let mut b = campaign_battle(vec![
+            unit(1, SIDE_ENEMY, KIND_TANK, 3, 8),
+            unit(2, SIDE_ENEMY, KIND_TANK, 3, 24),
+            unit(3, SIDE_ALLY, KIND_BASE, 3, 7),
+            unit(4, SIDE_ALLY, KIND_BASE, 3, 23),
+        ]);
+        b.configure_mission_houses(Some(0), []);
+        for (id, house) in [(1, 1), (2, 1), (3, 2), (4, 2)] {
+            b.assign_mission_house(id, house);
+        }
+        b.script_move(SIDE_ENEMY, &[1, 2], 20, 8);
+        assert!(b.script_answer_fire(SIDE_ENEMY, 1, 3, SIDE_ALLY, engage));
+        teams.tick(&mut b, &mut HashMap::new());
+        assert!(matches!(
+            teams.groups[&group].phase,
+            Phase::Patrolling {
+                contact: Some(4),
+                ..
+            }
+        ));
+        assert!(b.ai_team_attacking(SIDE_ENEMY, 2, 4));
+        assert!(b.ai_team_attacking(SIDE_ENEMY, 1, if engage { 3 } else { 4 }));
+        b.scenario_destroy(&[3]);
+        assert!(!b.script_patrol_reply(1));
+        assert!(b.ai_team_attacking(SIDE_ENEMY, 2, 4));
     }
 }

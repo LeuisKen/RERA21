@@ -119,7 +119,7 @@ impl Battle {
             && !self.is_braced(i)
             && !self.changing_deployment(i)
             && a.motion.bridge_fall == 0
-            && !a.motion.panic
+            && !a.motion.posture.panicked()
     }
 
     pub(super) fn visit_sentry_idle(&mut self, i: usize) {

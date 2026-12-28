@@ -4620,7 +4620,8 @@ impl Battle {
         }
     }
 
-    /// Water-zone target: pure naval, water building / floater, amphib on water, or submerged.
+    /// A low aircraft or amphibious unit uses the surface under it. A bridge
+    /// deck is land even when the underlying cell contains water.
     fn is_water_target(&self, ti: usize) -> bool {
         let naval = &self.agents[ti].naval;
         if naval.underwater || naval.naval || naval.floats {
@@ -4630,9 +4631,10 @@ impl Battle {
         if mobility == MOBILITY_WATER {
             return true;
         }
-        if mobility == MOBILITY_AMPHIBIOUS {
+        if mobility == MOBILITY_AMPHIBIOUS || (mobility == MOBILITY_FLY && !self.air_target(ti)) {
             let u = &self.units[ti];
-            return self.cell_is_water(u.x, u.y);
+            return self.agents[ti].motion.flags & FLAG_ON_BRIDGE == 0
+                && self.cell_is_water(u.x, u.y);
         }
         false
     }

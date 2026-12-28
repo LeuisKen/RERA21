@@ -2,7 +2,7 @@ use super::super::{
     Battle, CombatVisualKind, KIND_BASE, KIND_INFANTRY, KIND_TANK, Quarters, SIDE_ENEMY,
     SIDE_NEUTRAL, SIDE_PLAYER, TARGETS_ALL, Unit, UnitSpec, default_hp,
 };
-use super::{DIAG_LEPTONS, ORTHO_LEPTONS, rescale_rem, take_stride};
+use super::{DIAG_LEPTONS, ORTHO_LEPTONS, take_stride};
 use alloc::vec;
 
 fn u(id: u32, side: u8, kind: u8, x: i32, y: i32) -> Unit {
@@ -935,9 +935,10 @@ fn variable_foot_stride_finishes_before_starting_the_next_step() {
         b.tick();
     }
     assert_eq!(b.units[0].x, 3);
-    assert_eq!(b.stride_ticks(1), 13);
+    // The script changes the walking sequence, not its displacement.
+    assert_eq!(b.stride_ticks(1), 25);
     assert!(b.configure_motion(1, 100));
-    assert!(!b.unit_panicked(1));
+    assert!(b.unit_panicked(1));
     assert_eq!(b.stride_ticks(1), 0);
     assert_eq!(b.agents[0].motion.walk_arrival, 0);
     b.tick();
@@ -1321,7 +1322,7 @@ fn script_panic_permissions_reject_and_read_is_honest() {
 }
 
 #[test]
-fn panic_doubles_scaled_stride_ortho_diag_and_real_move() {
+fn panic_preserves_scaled_stride_ortho_diag_and_real_move() {
     let mut b = Battle::new(
         8,
         4,
@@ -1339,24 +1340,24 @@ fn panic_doubles_scaled_stride_ortho_diag_and_real_move() {
     assert!(b.set_script_panic(SIDE_PLAYER, 1, true));
 
     let i = b.index_of(1).unwrap();
-    // speed 12 → 24; first ortho ceil(100/24) = 5.
-    assert_eq!(b.commit_move_stride(i, false), 5);
+    // At speed 12 the first orthogonal stride takes ceil(100/12) steps.
+    assert_eq!(b.commit_move_stride(i, false), 9);
     let d0 = b.commit_move_stride(i, true);
     let o1 = b.commit_move_stride(i, false);
     assert_eq!(
-        5u32 + u32::from(d0) + u32::from(o1),
-        ceil_total(&[ORTHO_LEPTONS, DIAG_LEPTONS, ORTHO_LEPTONS], 100, 24)
+        9u32 + u32::from(d0) + u32::from(o1),
+        ceil_total(&[ORTHO_LEPTONS, DIAG_LEPTONS, ORTHO_LEPTONS], 100, 12)
     );
 
-    // Fresh series on the real move path (three cells → total 13).
+    // Fresh series on the real move path (three cells → total 25).
     assert!(b.configure_motion(1, 100));
     assert!(b.set_script_panic(SIDE_PLAYER, 1, true));
     b.move_to(&[1], 3, 0);
     b.tick();
     assert_eq!(b.units().iter().find(|x| x.id == 1).unwrap().x, 1);
-    assert_eq!(b.stride_ticks(1), 5);
+    assert_eq!(b.stride_ticks(1), 9);
 
-    let mut total = 5u32;
+    let mut total = 9u32;
     let mut steps = 1u32;
     let mut last_x = 1i32;
     for _ in 0..40 {
@@ -1372,12 +1373,12 @@ fn panic_doubles_scaled_stride_ortho_diag_and_real_move() {
         }
     }
     assert_eq!(steps, 3);
-    assert_eq!(total, 13);
+    assert_eq!(total, 25);
     assert_eq!(last_x, 3);
 }
 
 #[test]
-fn panic_zero_speed_cap_legacy_cooldown_and_reconfigure_clear() {
+fn panic_preserves_zero_speed_legacy_cooldown_and_reconfiguration() {
     let mut b = Battle::new(
         8,
         1,
@@ -1399,47 +1400,36 @@ fn panic_zero_speed_cap_legacy_cooldown_and_reconfigure_clear() {
     assert_eq!(b.commit_move_stride(i, false), 0);
     assert_eq!(b.agents[i].motion.stride, 0);
 
-    // Speed cap: panicked 60 → 120 clamped by scale 100 → one-tick ortho.
+    // A nonzero speed still uses the normal type rate.
     assert!(b.configure(1, mobile_spec(60)));
     assert!(b.configure_motion(1, 100));
     assert!(b.set_script_panic(SIDE_PLAYER, 1, true));
-    let i = b.index_of(1).unwrap();
-    assert_eq!(b.commit_move_stride(i, false), 1);
+    assert_eq!(b.commit_move_stride(i, false), 2);
 
-    // Non-panic path unchanged after clear.
+    assert!(b.set_script_panic(SIDE_PLAYER, 1, false));
     assert!(b.configure_motion(1, 100));
     assert!(b.configure(1, mobile_spec(12)));
-    let i = b.index_of(1).unwrap();
     assert_eq!(b.commit_move_stride(i, false), 9);
 
-    // Existing cooldown + committed stride preserved across toggle; rem keeps
-    // fractional phase under the new den (not the raw pre-toggle integer).
     assert!(b.configure_motion(1, 100));
     b.move_to(&[1], 4, 0);
     b.tick();
     assert_eq!(b.stride_ticks(1), 9);
-    let cool_before = b.agents[b.index_of(1).unwrap()].move_cooldown;
-    let rem_before = b.agents[b.index_of(1).unwrap()].motion.rem;
-    // speed 12 → den 3072; panic 24 → den 6144.
-    let rem_phase = rescale_rem(rem_before, 12 * ORTHO_LEPTONS, 24 * ORTHO_LEPTONS);
+    let cool_before = b.agents[i].move_cooldown;
+    let rem_before = b.agents[i].motion.rem;
     assert!(b.set_script_panic(SIDE_PLAYER, 1, true));
-    assert_eq!(b.agents[b.index_of(1).unwrap()].move_cooldown, cool_before);
-    assert_eq!(b.agents[b.index_of(1).unwrap()].motion.rem, rem_phase);
+    assert_eq!(b.agents[i].move_cooldown, cool_before);
+    assert_eq!(b.agents[i].motion.rem, rem_before);
     assert_eq!(b.stride_ticks(1), 9);
-    // Drain committed cooldown; next success uses panicked pace + phase rem.
-    let i = b.index_of(1).unwrap();
     b.agents[i].move_cooldown = 0;
     b.agents[i].order = super::super::Order::Move { x: 4, y: 0 };
     b.resolve_movement();
     assert_eq!(b.units[i].x, 2);
-    assert_eq!(b.agents[i].motion.stride, 4);
-
-    // Morph / reconfigure clears panic.
+    assert_eq!(b.agents[i].motion.stride, 8);
     assert!(b.unit_panicked(1));
     assert!(b.configure_motion(1, 100));
-    assert!(!b.unit_panicked(1));
+    assert!(b.unit_panicked(1));
 
-    // Legacy scale-0 path ignores panic (see TODO(compat) at commit).
     // Period = 20/speed with speed=4 → 5; destination must not be enemy-owned.
     assert!(b.configure(1, mobile_spec(4)));
     assert!(b.configure_motion(1, 0));
@@ -1459,125 +1449,134 @@ fn panic_zero_speed_cap_legacy_cooldown_and_reconfigure_clear() {
 }
 
 #[test]
-fn panic_toggle_preserves_phase_five_ten_five() {
-    // base speed=10, scale=100: panic ortho → 5 / rem=5119; clear → 10; panic → 5.
-    let mut b = Battle::new(
-        8,
-        1,
-        vec![
-            u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
-            u(2, SIDE_ENEMY, KIND_TANK, 7, 0),
-        ],
-        open_map(8, 1),
-    );
-    b.set_campaign(true);
-    assert!(b.configure(1, mobile_spec(10)));
-    assert!(b.configure_motion(1, 100));
+fn panic_restarts_the_shared_fear_clock_and_unpanic_clears_it() {
+    let mut b = foot_at_center();
+    b.configure_infantry_posture(1, true, false);
     assert!(b.set_script_panic(SIDE_PLAYER, 1, true));
-    let i = b.index_of(1).unwrap();
-
-    assert_eq!(b.commit_move_stride(i, false), 5);
-    assert_eq!(b.agents[i].motion.rem, 5119);
-
-    let cool = b.agents[i].move_cooldown;
-    let stride = b.agents[i].motion.stride;
+    for _ in 0..100 {
+        b.tick();
+    }
+    assert!(b.unit_panicked(1));
+    assert!(b.agents[0].motion.posture.prone);
+    // Refreshing while the panic strip is active resets the counter to 300.
+    assert!(b.set_script_panic(SIDE_PLAYER, 1, true));
+    for _ in 0..100 {
+        b.tick();
+    }
+    assert!(b.unit_panicked(1));
+    b.tick();
+    assert!(!b.unit_panicked(1));
+    assert!(b.agents[0].motion.posture.prone);
+    for _ in 0..149 {
+        b.tick();
+    }
+    assert!(b.agents[0].motion.posture.prone);
+    b.tick();
+    assert!(!b.agents[0].motion.posture.prone);
+    b.fear_on_hit(0, true);
+    b.tick();
+    assert!(b.agents[0].motion.posture.prone);
     assert!(b.set_script_panic(SIDE_PLAYER, 1, false));
-    assert_eq!(b.agents[i].move_cooldown, cool);
-    assert_eq!(b.agents[i].motion.stride, stride);
-    // (5119+1)*2560/5120 - 1 = 2559; next ortho must be 10, not 11.
-    assert_eq!(b.agents[i].motion.rem, 2559);
-    assert_eq!(b.commit_move_stride(i, false), 10);
-
-    assert!(b.set_script_panic(SIDE_PLAYER, 1, true));
-    assert_eq!(b.agents[i].motion.rem, 5119);
-    assert_eq!(b.commit_move_stride(i, false), 5);
+    b.tick();
+    assert!(!b.agents[0].motion.posture.prone);
 }
 
 #[test]
-fn panic_repeat_set_does_not_stack_pace() {
-    let mut b = Battle::new(
-        6,
+fn panic_observes_type_and_rank_immunity_but_unpanic_only_checks_type() {
+    use super::super::abilities::{UnitAbilityBind, VeteranLevel, ability_bits};
+    let mut b = foot_at_center();
+    assert!(b.configure_abilities(
         1,
-        vec![
-            u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
-            u(2, SIDE_ENEMY, KIND_TANK, 5, 0),
-        ],
-        open_map(6, 1),
-    );
-    b.set_campaign(true);
-    assert!(b.configure(1, mobile_spec(10)));
-    assert!(b.configure_motion(1, 100));
-    assert!(b.set_script_panic(SIDE_PLAYER, 1, true));
-    let i = b.index_of(1).unwrap();
-    assert_eq!(b.commit_move_stride(i, false), 5);
-    let rem_after = b.agents[i].motion.rem;
-    assert!(b.set_script_panic(SIDE_PLAYER, 1, true));
-    assert!(b.set_script_panic(SIDE_PLAYER, 1, true));
-    assert_eq!(b.agents[i].motion.rem, rem_after);
-    // Still single doubling (pace 20): next ortho stays 5, not a 4× pace.
-    assert_eq!(b.commit_move_stride(i, false), 5);
+        UnitAbilityBind {
+            fearless: true,
+            ..Default::default()
+        }
+    ));
+    assert!(!b.set_script_panic(SIDE_PLAYER, 1, true));
+    assert!(!b.set_script_panic(SIDE_PLAYER, 1, false));
+    for rank in [VeteranLevel::Veteran, VeteranLevel::Elite] {
+        let mut b = foot_at_center();
+        assert!(b.set_script_panic(SIDE_PLAYER, 1, true));
+        assert!(b.configure_abilities(
+            1,
+            UnitAbilityBind {
+                trainable: true,
+                initial_level: rank,
+                veteran_bits: if rank == VeteranLevel::Veteran {
+                    ability_bits::FEARLESS
+                } else {
+                    0
+                },
+                elite_bits: if rank == VeteranLevel::Elite {
+                    ability_bits::FEARLESS
+                } else {
+                    0
+                },
+                ..Default::default()
+            }
+        ));
+        assert_eq!(b.abilities.rows[0].veteran.level, rank);
+        assert!(!b.set_script_panic(SIDE_PLAYER, 1, true));
+        assert!(b.set_script_panic(SIDE_PLAYER, 1, false));
+        assert!(!b.unit_panicked(1));
+        b.configure_infantry_posture(1, true, false);
+        b.fear_on_hit(0, true);
+        b.tick();
+        assert!(!b.agents[0].motion.posture.prone);
+    }
+}
+
+#[test]
+fn only_active_computer_seats_may_apply_skirmish_team_panic() {
+    for computer in [true, false] {
+        let mut b = Battle::new(
+            6,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 5, 0),
+            ],
+            open_map(6, 1),
+        );
+        assert!(b.set_skirmish_seats([(SIDE_PLAYER, 1, false), (SIDE_ENEMY, 2, computer)]));
+        assert!(!b.set_script_panic(SIDE_PLAYER, 1, true));
+        assert!(!b.set_script_panic(SIDE_ENEMY, 1, true));
+        assert_eq!(b.set_script_panic(SIDE_ENEMY, 2, true), computer);
+        assert_eq!(b.unit_panicked(2), computer);
+        assert_eq!(b.set_script_panic(SIDE_ENEMY, 2, false), computer);
+        assert!(!b.unit_panicked(2));
+    }
 }
 
 #[test]
 fn panic_toggle_mid_series_ortho_diag_keeps_phase() {
-    let mut b = Battle::new(
-        6,
-        4,
-        vec![
-            u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
-            u(2, SIDE_ENEMY, KIND_TANK, 5, 3),
-        ],
-        open_map(6, 4),
-    );
-    b.set_campaign(true);
+    let mut b = foot_at_center();
     assert!(b.configure(1, mobile_spec(10)));
-    assert!(b.configure_motion(1, 100));
-    let i = b.index_of(1).unwrap();
-
-    let t0 = b.commit_move_stride(i, false);
-    assert_eq!(t0, 10);
-    let rem_after_ortho = b.agents[i].motion.rem;
-    assert!(b.set_script_panic(SIDE_PLAYER, 1, true));
-    let rem_panic = rescale_rem(rem_after_ortho, 10 * ORTHO_LEPTONS, 20 * ORTHO_LEPTONS);
-    assert_eq!(b.agents[i].motion.rem, rem_panic);
-    let d0 = b.commit_move_stride(i, true);
-    assert!(b.set_script_panic(SIDE_PLAYER, 1, false));
-    let o1 = b.commit_move_stride(i, false);
-
-    // Manual phase-preserving reference: ortho@10, diag@20, ortho@10.
     let mut rem = u16::MAX;
-    let mut expect = u32::from(take_stride(&mut rem, 100, 10, false));
-    rem = rescale_rem(rem, 10 * ORTHO_LEPTONS, 20 * ORTHO_LEPTONS);
-    expect += u32::from(take_stride(&mut rem, 100, 20, true));
-    rem = rescale_rem(rem, 20 * ORTHO_LEPTONS, 10 * ORTHO_LEPTONS);
-    expect += u32::from(take_stride(&mut rem, 100, 10, false));
-    assert_eq!(u32::from(t0) + u32::from(d0) + u32::from(o1), expect);
+    for (diagonal, panic) in [(false, false), (true, true), (true, true), (false, false)] {
+        let before = b.agents[0].motion.rem;
+        assert!(b.set_script_panic(SIDE_PLAYER, 1, panic));
+        assert_eq!(b.agents[0].motion.rem, before);
+        assert_eq!(
+            b.commit_move_stride(0, diagonal),
+            take_stride(&mut rem, 100, 10, diagonal)
+        );
+    }
 }
 
 #[test]
-fn panic_speed_cap_clips_at_scale() {
-    let mut b = Battle::new(
-        6,
-        1,
-        vec![
-            u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
-            u(2, SIDE_ENEMY, KIND_TANK, 5, 0),
-        ],
-        open_map(6, 1),
-    );
-    b.set_campaign(true);
-    // 60 → panic 120, pace clipped to scale 100 → one-tick ortho like speed≥scale.
+fn panic_does_not_affect_the_speed_cap() {
+    let mut b = foot_at_center();
     assert!(b.configure(1, mobile_spec(60)));
-    assert!(b.configure_motion(1, 100));
     assert!(b.set_script_panic(SIDE_PLAYER, 1, true));
-    let i = b.index_of(1).unwrap();
-    assert_eq!(b.commit_move_stride(i, false), 1);
-    // Clear panic: rem maps back to den-1 for pace 60 → first non-panic interval 2.
+    assert_eq!(b.commit_move_stride(0, false), 2);
     assert!(b.set_script_panic(SIDE_PLAYER, 1, false));
-    assert_eq!(b.agents[i].motion.rem, (60 * ORTHO_LEPTONS - 1) as u16);
-    assert_eq!(b.commit_move_stride(i, false), 2);
-    assert_eq!(b.commit_move_stride(i, false), 2);
-    assert_eq!(b.commit_move_stride(i, false), 1);
+    assert_eq!(b.commit_move_stride(0, false), 2);
+    assert_eq!(b.commit_move_stride(0, false), 1);
+    assert!(b.configure_motion(1, 100));
+    assert!(b.configure(1, mobile_spec(120)));
+    assert!(b.set_script_panic(SIDE_PLAYER, 1, true));
+    assert_eq!(b.commit_move_stride(0, false), 1);
 }
 
 #[test]

@@ -525,6 +525,12 @@ impl Battle {
             stamp.word(flight.to_id);
             stamp.word(flight.due_tick);
             stamp.word(flight.payload_id);
+            if flight.rocket != 0 {
+                self.stamp_rocket_exhaust(flight.rocket, stamp);
+            }
+            if let Some(missile) = &flight.missile {
+                missile.stamp(stamp);
+            }
         }
     }
 

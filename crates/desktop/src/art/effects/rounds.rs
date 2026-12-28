@@ -50,7 +50,7 @@ struct Plan {
 enum FlightKind {
     Surface,
     Air,
-    Rocket { rising: bool },
+    Rocket,
 }
 
 struct FlightModel {
@@ -96,9 +96,7 @@ impl FlightModel {
         (read("Altitude") != 0).then(|| Self {
             model: model.to_owned(),
             shadow: !flag_yes(rules.get(model, "NoShadow")),
-            kind: FlightKind::Rocket {
-                rising: family == "CMisl",
-            },
+            kind: FlightKind::Rocket,
         })
     }
 }
@@ -629,7 +627,7 @@ impl Art {
         let launched = plan
             .voxel
             .as_ref()
-            .is_some_and(|v| matches!(v.kind, FlightKind::Rocket { .. }));
+            .is_some_and(|v| matches!(v.kind, FlightKind::Rocket));
         let guided = (shot.style == 2 || launched) && shot.projectile_position.is_some();
         self.effects.rounds.flying.push(Round {
             side,
@@ -916,16 +914,23 @@ impl Round {
             if continuous && let Some(line) = self.plan.line {
                 line.connect(previous, self.at, s.tick, now, &mut emit);
             }
-            if let Some(FlightKind::Rocket { rising }) = self.plan.voxel.as_ref().map(|v| v.kind) {
-                // The pause and the lift share one exhaust cadence. Moving
-                // trailers and takeoff audio follow the same motor sample.
-                if (rising && s.motor_age.is_none() && age.is_multiple_of(24))
-                    || (!rising && s.motor_age == Some(0))
-                {
-                    emit(Trail::Smoke("V3TAKOFF", project(self.at), s.tick, self.id));
+            if let Some(FlightKind::Rocket) = self.plan.voxel.as_ref().map(|v| v.kind) {
+                let outlet = if continuous { previous } else { self.at };
+                for _ in 0..s.takeoff_puffs {
+                    emit(Trail::Smoke(
+                        MissileSample::TAKEOFF,
+                        project(outlet),
+                        s.tick,
+                        self.id,
+                    ));
                 }
-                if s.motor_age.is_some_and(|t| t.is_multiple_of(3)) {
-                    emit(Trail::Smoke("V3TRAIL", project(self.at), s.tick, self.id));
+                if s.trail {
+                    emit(Trail::Smoke(
+                        MissileSample::MOTOR_TRAIL,
+                        project(outlet),
+                        s.tick,
+                        self.id,
+                    ));
                 }
             }
             if let Some((kind, delay)) = &self.plan.smoke

@@ -69,6 +69,8 @@ fn first_guided_sample_does_not_connect_to_the_launcher() {
     });
     let first = MissileSample {
         motor_age: None,
+        takeoff_puffs: 0,
+        trail: false,
         from: missile.id,
         slot: 0,
         launched: missile.tick,
@@ -111,6 +113,8 @@ fn shroud_gap_preserves_flight_without_connecting_across_hidden_ticks() {
         });
         let start = MissileSample {
             motor_age: None,
+            takeoff_puffs: 0,
+            trail: false,
             from: missile.id,
             slot: missile.slot,
             launched: missile.tick,
@@ -390,6 +394,8 @@ fn vertical_voxel_uses_its_downward_sample_without_tracking_the_aim_cell() {
     shell.arc = Some([0, 0, 0, 1]);
     let sample = MissileSample {
         motor_age: None,
+        takeoff_puffs: 0,
+        trail: false,
         from: shell.id,
         slot: shell.slot,
         launched: shell.tick,
@@ -416,6 +422,8 @@ fn physical_shell_visits_replace_analytic_ticks_and_outlive_the_estimate() {
     });
     let launch = MissileSample {
         motor_age: None,
+        takeoff_puffs: 0,
+        trail: false,
         from: shell.id,
         slot: shell.slot,
         launched: shell.tick,
@@ -461,6 +469,8 @@ fn physical_samples_are_scoped_to_one_launch_and_slot() {
     let mut shell = flight(6.0);
     let other = MissileSample {
         motor_age: None,
+        takeoff_puffs: 0,
+        trail: false,
         from: shell.id,
         slot: 1,
         launched: shell.tick,

@@ -4502,8 +4502,12 @@ impl BattleSession {
     }
 
     /// Bind total duration and the per-frame timer for each impact image.
-    pub fn configure_impact_clocks(&mut self, clock: impl FnMut(&str) -> (u32, u32)) {
+    pub fn configure_impact_clocks(&mut self, mut clock: impl FnMut(&str) -> (u32, u32)) {
         if let (Some(battle), Some(rules)) = (&mut self.battle, &self.rules) {
+            battle.set_rocket_exhaust_clocks(
+                clock(MissileSample::TAKEOFF),
+                clock(MissileSample::MOTOR_TRAIL),
+            );
             battle.set_impact_clocks(rules.weapons.impact_timing(clock));
         }
     }

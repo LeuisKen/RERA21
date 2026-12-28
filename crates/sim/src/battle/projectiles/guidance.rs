@@ -19,6 +19,7 @@ enum Target {
     Airborne,
     Aircraft,
     ParkedAircraft,
+    LostAirContact,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -36,6 +37,9 @@ pub struct MissileSample {
     /// Zero on the simulation step the motor starts, absent for ordinary rounds
     /// and a rocket still on the launcher.
     pub motor_age: Option<u32>,
+    /// Exhaust released on this visit, before travel.
+    pub takeoff_puffs: u8,
+    pub trail: bool,
     pub from: u32,
     pub launched: u32,
     pub tick: u32,
@@ -47,6 +51,10 @@ pub struct MissileSample {
 }
 
 impl MissileSample {
+    pub const MOTOR_TRAIL: &str = "V3TRAIL";
+
+    pub const TAKEOFF: &str = "V3TAKOFF";
+
     pub fn key(self) -> (u32, u32, u8) {
         (self.launched, self.from, self.slot)
     }
@@ -65,6 +73,7 @@ pub(super) struct Missile {
     level: bool,
     arm: u16,
     initial_aim: [i32; 3],
+    air_lock: bool,
     last_half_range: i64,
     progress: i64,
     age: u16,
@@ -220,10 +229,24 @@ impl Missile {
             level: rules.level,
             arm: rules.arm,
             initial_aim: [0; 3],
+            air_lock: false,
             last_half_range: i64::MAX,
             progress: 0,
             age: 0,
         }
+    }
+
+    pub(super) fn stamp(&self, state: &mut super::super::SyncStamp) {
+        state.word(u32::from(self.air_lock));
+        for v in self.initial_aim.into_iter().chain(self.position) {
+            state.word(v as u32);
+        }
+        for v in self.velocity {
+            state.wide(v as u64);
+        }
+        state.word(u32::from(self.age));
+        state.wide(self.last_half_range as u64);
+        state.wide(self.progress as u64);
     }
 
     fn delta(&self, target: [i32; 3]) -> [i64; 3] {
@@ -288,6 +311,23 @@ impl Missile {
         vector.map(|v| (i128::from(v) * i128::from(speed) / i128::from(norm)) as i64)
     }
 
+    /// Air contacts disappear without a replacement cell. Keep the current
+    /// horizontal heading and steer up before integrating this step.
+    fn climb_after_loss(&self, [x, y, z]: [i64; 3]) -> [i64; 3] {
+        let old = bearing(z, length([x, y, 0]));
+        let pitch = approach(old, (QUARTER / 2) as i16, i32::from(self.turn) * 256);
+        let (rise, run) = wave(pitch);
+        let projected = wave(old).1;
+        let planar = |v: i64| {
+            if projected > 0 {
+                v * run / projected
+            } else {
+                v * run / SCALE
+            }
+        };
+        [planar(x), planar(y), length([x, y, z]) * rise / SCALE]
+    }
+
     /// Check the actual path, independently of the forward terrain probe.
     /// Extra samples are needed only for speeds over one cell per tick.
     fn contact(&mut self, from: [i32; 3], surface: impl Fn(i32, i32) -> Option<Surface>) -> Course {
@@ -330,26 +370,36 @@ impl Missile {
         let before = length(self.delta(target));
         let origin = self.position;
         if self.age == 0 {
-            self.initial_aim = target;
-            self.last_half_range = before;
+            if !self.air_lock {
+                self.initial_aim = target;
+            }
+            self.last_half_range = length(self.delta(self.initial_aim));
         }
         self.age = self.age.saturating_add(1);
-        let velocity = self.accelerate(target);
+        let lost = kind == Target::LostAirContact;
+        let mut velocity = self.accelerate(self.initial_aim);
+        if lost {
+            velocity = self.climb_after_loss(velocity);
+        }
         for (p, v) in self.position.iter_mut().zip(velocity) {
             *p = p.saturating_add((v / UNIT) as i32);
         }
         let [dx, dy, dz] = self.delta(target);
-        let [vx, vy, vz] = velocity;
-        let turn = i32::from(self.turn) * 256;
-        let yaw = approach(bearing(-vy, vx), bearing(-dy, dx), turn);
-        let (sin, cos) = wave(yaw);
-        let planar = length([vx, vy, 0]);
-        let x = cos * planar / SCALE;
-        let y = -sin * planar / SCALE;
-        self.velocity = if self.level {
-            [x, y, 0]
+        self.velocity = if lost {
+            velocity
         } else {
-            self.pitch([x, y, vz], [dx, dy, dz], (cos, sin), kind, &surface)
+            let [vx, vy, vz] = velocity;
+            let turn = i32::from(self.turn) * 256;
+            let yaw = approach(bearing(-vy, vx), bearing(-dy, dx), turn);
+            let (sin, cos) = wave(yaw);
+            let planar = length([vx, vy, 0]);
+            let x = cos * planar / SCALE;
+            let y = -sin * planar / SCALE;
+            if self.level {
+                [x, y, 0]
+            } else {
+                self.pitch([x, y, vz], [dx, dy, dz], (cos, sin), kind, &surface)
+            }
         };
         let contact = self.contact(origin, surface);
         // A surface collision and the armed fuse can occur in the same
@@ -367,7 +417,7 @@ impl Missile {
         let live = length(self.delta(target));
         let close = length([dx, dy, dz / 4]) * UNIT <= length(self.velocity) / 2;
         let airborne = matches!(kind, Target::Airborne | Target::Aircraft);
-        if close || (airborne && live < i64::from(PROXIMITY)) {
+        if (!lost && close) || (airborne && live < i64::from(PROXIMITY)) {
             self.position = target;
             return Course::Impact;
         }
@@ -376,7 +426,7 @@ impl Missile {
             if half_range < 32 {
                 // A moving target may already be far from this fuse. Its
                 // current position must not pull the explosion along with it.
-                if target == self.initial_aim {
+                if !lost && target == self.initial_aim {
                     self.position = target;
                 }
                 return Course::Impact;
@@ -517,6 +567,12 @@ impl Battle {
         };
         let origin = core::array::from_fn(|i| base[i].saturating_add(mount[i]));
         let mut missile = Missile::new(self.tick, origin, yaw, rules);
+        // The target may move earlier in this same projectile pass. The fuse
+        // and the launch pitch are set when the weapon releases the round.
+        if !rules.level && target.0.is_some_and(|ti| self.air_target(ti)) {
+            missile.initial_aim = self.missile_target(target.0, target.1, target.2);
+            missile.air_lock = true;
+        }
         let release = if aircraft.is_some() && rules.turn == 1 {
             let (ti, x, y) = target;
             let aim = self.missile_target(ti, x, y);
@@ -557,8 +613,12 @@ impl Battle {
                 && self.units[i].hp > 0
                 && !self.units[i].in_parasite_limbo()
         });
-        let target = self.missile_target(ti, flight.aim_x, flight.aim_y);
-        let kind = ti.map_or(Target::Ground, |i| {
+        let fallback = if missile.air_lock {
+            Target::LostAirContact
+        } else {
+            Target::Ground
+        };
+        let kind = ti.map_or(fallback, |i| {
             let aircraft = self.rocket_aircraft_at(i)
                 || self.airfield.previous_launch(self.units[i].id).is_some();
             let airborne = self.air_target(i) && super::targets_match(flight.targets, true);
@@ -569,6 +629,11 @@ impl Battle {
                 (false, false) => Target::Ground,
             }
         });
+        let target = if kind == Target::LostAirContact {
+            missile.initial_aim
+        } else {
+            self.missile_target(ti, flight.aim_x, flight.aim_y)
+        };
         let grid = self.terrain_grid();
         let reached = missile.advance(target, kind, |x, y| {
             let Some(grid) = grid else {
@@ -602,6 +667,8 @@ impl Battle {
                 let [x, y, z, _] = shell.step;
                 return Some(MissileSample {
                     motor_age: None,
+                    takeoff_puffs: 0,
+                    trail: false,
                     from: flight.from_id,
                     launched: travel.launched,
                     slot: flight.slot,
@@ -613,6 +680,8 @@ impl Battle {
             let m = flight.missile?;
             Some(MissileSample {
                 motor_age: None,
+                takeoff_puffs: 0,
+                trail: false,
                 from: flight.from_id,
                 launched: m.launched,
                 slot: flight.slot,

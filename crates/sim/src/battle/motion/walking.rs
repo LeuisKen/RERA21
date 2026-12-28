@@ -247,7 +247,7 @@ impl Battle {
         let speed = agent.spec.map_or(0, |spec| spec.speed);
         // Apply the combined rate in leptons. Rounding a speed of 4 boosted
         // by 20% to a whole speed point first would discard the entire boost.
-        let distance = i32::from(speed) * 256 * if agent.motion.panic { 2 } else { 1 };
+        let distance = i32::from(speed) * 256;
         let distance = self.veteran_speed_at(ui).apply(distance);
         let scale = i32::from(agent.motion.scale);
         // The surface class decides whether the walker can enter. Once a

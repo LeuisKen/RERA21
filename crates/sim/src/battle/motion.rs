@@ -1,7 +1,6 @@
 //! Integer move cadence. Fixed-speed ground vehicles pay for track samples;
 //! walking infantry travel between their actual spots within adjacent cells.
 //! `scale == 0` keeps legacy kind / spec move periods.
-//! Campaign script Panic / Unpanic doubles infantry pace once on the scaled path.
 //! Drive facing holds (bound hull not yet facing the next cell) are queried here;
 //! [`Battle::prepare_drive_step`] owns starting the TurnTask.
 //! Compact locomotor runtime (`kind` / `zone` / `carry` / `pace` / `flags`) is owned
@@ -114,8 +113,6 @@ pub(super) struct Motion {
     pub(super) mining_approach: u32,
     /// Movement scale; 0 disables scaled strides.
     pub scale: u8,
-    /// Script Panic flag (fills scale padding; no heap). Cleared on configure.
-    pub panic: bool,
     pub(super) posture: super::infantry_fire::Posture,
     /// Bresenham remainder (`u16::MAX` = not primed since configure).
     pub rem: u16,
@@ -343,7 +340,7 @@ impl Battle {
             && self.agents[ui].naval.ship.is_none()
     }
 
-    /// Bind movement scale on a living unit. Resets remainder, last stride, panic,
+    /// Bind movement scale on a living unit. Resets remainder, last stride,
     /// and move cooldown so the next cell step is immediate (morph / first move).
     pub fn configure_motion(&mut self, id: u32, scale: u8) -> bool {
         let Some(i) = self.index_of(id) else {
@@ -381,7 +378,6 @@ impl Battle {
             guard_station: None,
             mining_approach: 0,
             scale,
-            panic: false,
             posture: self.agents[i].motion.posture,
             rem,
             stride: 0,
@@ -412,13 +408,10 @@ impl Battle {
         true
     }
 
-    /// Campaign script Panic / Unpanic for same-side living infantry.
-    /// Rejects non-campaign, ended battles, wrong side, dead, non-infantry, and
-    /// missing ids. Flips the flag only (no stride / cooldown reset; no auto-clear).
-    /// When the flag changes under a primed scaled remainder, rescales `rem` so
-    /// `(rem + 1) / den` stays equivalent across the new pace denominator.
+    /// Team Panic and Unpanic share the infantry fear clock with combat.
+    /// Neither command replaces the current order or restarts the stride.
     pub fn set_script_panic(&mut self, side: u8, id: u32, panic: bool) -> bool {
-        if !self.campaign || self.winner.is_some() {
+        if self.winner.is_some() || !(self.campaign || self.ai_team_active(side)) {
             return false;
         }
         let Some(i) = self.index_of(id) else {
@@ -428,36 +421,29 @@ impl Battle {
         if u.side != side || u.hp <= 0 || u.kind != KIND_INFANTRY {
             return false;
         }
-        let old_panic = self.agents[i].motion.panic;
-        if old_panic == panic {
-            // Repeat set must not restack pace or churn rem.
-            return true;
+        let row = &self.abilities.rows[i];
+        // Rank immunity prevents a new panic but does not prevent clearing
+        // fear accumulated before the promotion.
+        let immune = if panic {
+            row.resists_fear()
+        } else {
+            row.fearless
+        };
+        if immune {
+            return false;
         }
-        let scale = self.agents[i].motion.scale;
-        let rem = self.agents[i].motion.rem;
-        if scale != 0 && rem != REM_UNPRIMED {
-            let base = match self.agents[i].spec {
-                Some(spec) => spec.speed,
-                None => 0,
-            };
-            let old_den = pace_den(scale, effective_speed(base, old_panic));
-            let new_den = pace_den(scale, effective_speed(base, panic));
-            self.agents[i].motion.rem = rescale_rem(rem, old_den, new_den);
-        }
-        self.agents[i].motion.panic = panic;
-        if let Some(walk) = &mut self.agents[i].motion.walk {
-            walk.restart_action(self.tick);
-        }
+        let fear = if panic {
+            super::infantry_fire::FEAR_LIMIT
+        } else {
+            0
+        };
+        self.set_infantry_fear(i, fear);
         true
     }
 
-    /// Whether unit `id` currently holds the script Panic flag.
-    /// Missing ids return false (never fabricated).
+    /// Whether a walk action currently selects the panic sequence.
     pub fn unit_panicked(&self, id: u32) -> bool {
-        let Some(i) = self.index_of(id) else {
-            return false;
-        };
-        self.agents[i].motion.panic
+        self.panic_animation(id)
     }
 
     /// Last full step interval while this unit is in move cooldown.
@@ -531,7 +517,6 @@ impl Battle {
 
     /// After a successful cell step: set last stride and return move cooldown.
     /// `diagonal` selects the longer cell traversal.
-    /// Script Panic doubles effective speed once on the scaled path (FootLocomotor).
     /// Drive/Hover inertia updates `pace`/`carry` via acceleration rules (not a fixed Δ).
     /// Applies terrain speed stretch, then crush / infantry sub-cell via pending from-cell.
     pub(super) fn commit_move_stride(&mut self, ui: usize, diagonal: bool) -> u16 {
@@ -640,8 +625,6 @@ impl Battle {
             || self.agents[ui].motion.carry > 0);
 
         let ticks = if scale == 0 {
-            // 零倍率 (scale==0): legacy kind/spec periods. Panic doubling stays on the
-            // scaled path only — verified against FootLocomotor when scale is bound.
             self.agents[ui].motion.stride = 0;
             if inertia {
                 self.apply_inertia_pace(ui);
@@ -654,9 +637,6 @@ impl Battle {
             // Veteran FASTER multiplies tile speed (baseline MoveTrait).
             if speed > 0 {
                 speed = self.veteran_speed_at(ui).apply_u16(speed);
-            }
-            if self.agents[ui].motion.panic {
-                speed = speed.saturating_mul(2);
             }
             if speed == 0 {
                 self.agents[ui].motion.stride = 0;
@@ -716,9 +696,6 @@ impl Battle {
         };
         if base > 0 {
             base = self.veteran_speed_at(ui).apply_u16(base);
-        }
-        if self.agents[ui].motion.panic {
-            base = base.saturating_mul(2);
         }
         if base == 0 {
             self.agents[ui].motion.pace = 0;
@@ -810,27 +787,6 @@ fn yaw32_arc_abs(from: u16, to: u16) -> u16 {
     let b = to % CIRCLE;
     let raw = a.abs_diff(b);
     raw.min(CIRCLE.saturating_sub(raw))
-}
-
-/// Effective move speed after an optional single Panic doubling.
-fn effective_speed(base: u16, panic: bool) -> u16 {
-    if panic { base.saturating_mul(2) } else { base }
-}
-
-/// Bresenham denominator `min(speed, scale) * 256` (0 when pace is 0).
-fn pace_den(scale: u8, speed: u16) -> u32 {
-    let pace = u32::from(speed.min(u16::from(scale)));
-    pace.saturating_mul(ORTHO_LEPTONS)
-}
-
-/// Keep fractional phase `(rem + 1) / old_den` when the pace denominator changes.
-/// Unprimed / zero dens leave `rem` untouched.
-fn rescale_rem(rem: u16, old_den: u32, new_den: u32) -> u16 {
-    if rem == REM_UNPRIMED || old_den == 0 || new_den == 0 || old_den == new_den {
-        return rem;
-    }
-    let mapped = (u32::from(rem) + 1).saturating_mul(new_den) / old_den;
-    mapped.saturating_sub(1) as u16
 }
 
 /// One successful cell: accumulate `distance * scale` against `pace * 256`.
