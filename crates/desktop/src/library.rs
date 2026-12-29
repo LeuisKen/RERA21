@@ -118,6 +118,16 @@ impl ProfileId {
         }
     }
 
+    /// Only archives with readable indexes in the selected installation
+    /// count as a complete set. Loose add-ons cannot satisfy a dependency.
+    pub(crate) fn complete_in(self, root: &Path) -> bool {
+        use rera21_assets::install;
+        let names = self.required();
+        install::layout(root, names)
+            .and_then(|(game, _)| install::check_directory(&game, names))
+            .is_ok()
+    }
+
     pub(crate) fn campaign_archives(self) -> &'static [&'static str] {
         match self {
             Self::Ra2 => &["maps01.mix", "maps02.mix"],
@@ -657,9 +667,10 @@ impl Layer {
             let paired = index == 1
                 && profile == ProfileId::Yuri
                 && has_packs(&lib.by_name, profile.required())
-                && !has_packs(&lib.by_name, profile.base());
+                && (!has_packs(&lib.by_name, profile.base())
+                    || !ProfileId::Ra2.complete_in(&roots[0]));
             if paired {
-                // A partial copy beside the expansion must not override pieces
+                // A partial or broken copy beside the expansion must not override pieces
                 // of the complete base game selected as its second root.
                 let mut base = HashMap::new();
                 walk_root(root, profile, profile.base(), &mut base, &mut limits)?;

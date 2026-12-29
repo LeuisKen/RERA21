@@ -15,9 +15,13 @@ fn check_mix(path: &Path) -> Result<()> {
     if !meta.is_file() || meta.len() > LIMIT {
         return Err("invalid MIX type or size".into());
     }
+    check_index(File::open(path)?, meta.len())
+}
+
+fn check_index(input: impl Read, size: u64) -> Result<()> {
     let mut header = Vec::new();
-    File::open(path)?.take(787_000).read_to_end(&mut header)?;
-    if mix::parse_index(&header, meta.len() as usize)?.is_empty() {
+    input.take(787_000).read_to_end(&mut header)?;
+    if mix::parse_index(&header, size as usize)?.is_empty() {
         return Err("empty MIX index".into());
     }
     Ok(())
@@ -125,6 +129,97 @@ pub fn layout(root: &Path, required: &[&str]) -> Result<(PathBuf, Option<PathBuf
     ))
 }
 
+type PackageZip = ZipArchive<BufReader<File>>;
+
+fn open_zip(source: &Path) -> Result<PackageZip> {
+    let meta = fs::metadata(source)?;
+    if !meta.is_file() || meta.len() > LIMIT {
+        return Err("Invalid archive or ZIP exceeds 1 GiB".into());
+    }
+    let mut zip = ZipArchive::new(BufReader::new(File::open(source)?))?;
+    if zip.len() > 4096 || zip.has_overlapping_files()? {
+        return Err("Invalid ZIP layout".into());
+    }
+    Ok(zip)
+}
+
+struct ZipSet {
+    folder: Option<String>,
+    members: Vec<Option<usize>>,
+}
+
+// Each profile must come from one unambiguous directory. Two profiles in
+// one archive may live in separate directories. Inspection and installation
+// must agree on the paths and file types they accept.
+fn zip_sets<const N: usize>(
+    zip: &mut PackageZip,
+    groups: [&[&str]; N],
+    mut progress: impl FnMut(u64) -> io::Result<()>,
+) -> Result<[ZipSet; N]> {
+    let mut sets = groups.map(|names| ZipSet {
+        folder: None,
+        members: vec![None; names.len()],
+    });
+    let mut remaining = LIMIT;
+    for index in 0..zip.len() {
+        progress(0)?;
+        let raw = zip.by_index_raw(index)?;
+        let name = raw.name();
+        if name.starts_with("__MACOSX/") || raw.is_dir() {
+            continue;
+        }
+        let (folder, leaf) = name.rsplit_once('/').unwrap_or(("", name));
+        for (names, set) in groups.iter().zip(&mut sets) {
+            let Some(i) = names.iter().position(|n| leaf.eq_ignore_ascii_case(n)) else {
+                continue;
+            };
+            if name.starts_with('/')
+                || name.contains(['\\', ':', '\0'])
+                || folder.split('/').any(|part| matches!(part, "." | ".."))
+                || !raw.is_file()
+                || raw.encrypted()
+                || set.folder.as_deref().is_some_and(|p| p != folder)
+                || set.members[i].replace(index).is_some()
+            {
+                return Err("Unsafe or ambiguous MIX entry".into());
+            }
+            set.folder.get_or_insert_with(|| folder.to_owned());
+            remaining = remaining
+                .checked_sub(raw.size())
+                .ok_or("Import exceeds 1 GiB")?;
+        }
+    }
+    Ok(sets)
+}
+
+/// Probe MIX indexes without staging files. Full decompression and CRC
+/// verification belong to the subsequent, explicitly requested import.
+pub fn probe_zip<const N: usize>(
+    source: &Path,
+    groups: [&[&str]; N],
+    mut progress: impl FnMut(u64) -> io::Result<()>,
+) -> Result<[bool; N]> {
+    let mut zip = open_zip(source)?;
+    let sets = zip_sets(&mut zip, groups, &mut progress)?;
+    let mut supported = [false; N];
+    for (ready, set) in supported.iter_mut().zip(sets) {
+        if set.folder.is_none() || set.members.iter().any(Option::is_none) {
+            continue;
+        }
+        *ready = true;
+        for index in set.members.into_iter().flatten() {
+            progress(0)?;
+            let input = zip.by_index(index)?;
+            let size = input.size();
+            if check_index(input, size).is_err() {
+                *ready = false;
+                break;
+            }
+        }
+    }
+    Ok(supported)
+}
+
 /// Per-file checksums cover exactly what was installed, including optional files.
 pub struct Installed {
     pub required: Vec<u32>,
@@ -163,6 +258,13 @@ pub fn install_package(
     create_private_dir(dest)?;
     let mut created = Vec::new();
     let result = (|| -> Result<_> {
+        let package = if source.is_dir() {
+            None
+        } else {
+            let mut zip = open_zip(source)?;
+            let [set] = zip_sets(&mut zip, [names], &mut progress)?;
+            Some((zip, set))
+        };
         let mut remaining = LIMIT;
         let mut hashes = BTreeMap::new();
         let mut extract = |name: &str, size: u64, input: &mut dyn Read| -> Result<()> {
@@ -179,49 +281,13 @@ pub fn install_package(
         };
         let mut folders = Vec::new();
         let mut archive = None;
-        if source.is_dir() {
-            let (game, maps) = layout(source, names)?;
-            for (name, path) in names.iter().zip(check_directory(&game, names)?) {
-                let mut file = File::open(path)?;
-                extract(name, file.metadata()?.len(), &mut file)?;
+        if let Some((mut zip, set)) = package {
+            let game = set.folder.ok_or("Missing game files in ZIP")?;
+            for (&name, member) in names.iter().zip(set.members) {
+                let index = member.ok_or_else(|| format!("Missing {name}"))?;
+                let mut input = zip.by_index(index)?;
+                extract(name, input.size(), &mut input)?;
             }
-            folders.push(game);
-            folders.extend(maps);
-        } else {
-            let meta = fs::metadata(source)?;
-            if !meta.is_file() || meta.len() > LIMIT {
-                return Err("Invalid archive or ZIP exceeds 1 GiB".into());
-            }
-            let mut zip = ZipArchive::new(BufReader::new(File::open(source)?))?;
-            if zip.len() > 4096 || zip.has_overlapping_files()? {
-                return Err("Invalid ZIP layout".into());
-            }
-            let mut parent = None;
-            for index in 0..zip.len() {
-                let raw = zip.by_index_raw(index)?;
-                let name = raw.name();
-                if name.starts_with("__MACOSX/") || raw.is_dir() {
-                    continue;
-                }
-                let (folder, leaf) = name.rsplit_once('/').unwrap_or(("", name));
-                let Some(&file) = names.iter().find(|n| leaf.eq_ignore_ascii_case(n)) else {
-                    continue;
-                };
-                if name.starts_with('/')
-                    || name.contains(['\\', ':', '\0'])
-                    || folder.split('/').any(|part| matches!(part, "." | ".."))
-                    || !raw.is_file()
-                    || raw.encrypted()
-                    || parent.as_deref().is_some_and(|p| p != folder)
-                {
-                    return Err("Unsafe or ambiguous MIX entry".into());
-                }
-                parent = Some(folder.to_owned());
-                let size = raw.size();
-                drop(raw);
-                extract(file, size, &mut zip.by_index(index)?)?;
-            }
-            let game = parent.ok_or("Missing game files in ZIP")?;
             let (base, leaf) = game.rsplit_once('/').unwrap_or(("", &game));
             let maps = if leaf.eq_ignore_ascii_case("game") {
                 base
@@ -234,6 +300,14 @@ pub fn install_package(
                 format!("{maps}/maps")
             };
             archive = Some((zip, game, maps));
+        } else {
+            let (game, maps) = layout(source, names)?;
+            for (name, path) in names.iter().zip(check_directory(&game, names)?) {
+                let mut file = File::open(path)?;
+                extract(name, file.metadata()?.len(), &mut file)?;
+            }
+            folders.push(game);
+            folders.extend(maps);
         }
         check_directory(dest, names)?;
         // Keep map data separate from unrelated files in a larger distribution.
@@ -355,6 +429,8 @@ mod tests {
                 "game/other.exe",
             ],
         );
+        assert_eq!(probe_zip(&zip, [NAMES], |_| Ok(())).unwrap(), [true]);
+        assert!(!dest.exists());
         let hashes = install(&zip, &dest, NAMES, |_| Ok(())).unwrap();
         assert_eq!(hashes.len(), 3);
         assert_eq!(fs::read_dir(&dest).unwrap().count(), 3);
@@ -377,6 +453,7 @@ mod tests {
             &["link", "language.mix", "multi.mix"],
         ] {
             pack(&zip, entries);
+            assert!(!matches!(probe_zip(&zip, [NAMES], |_| Ok(())), Ok([true])));
             assert!(
                 install(&zip, &dest, NAMES, |_| Ok(())).is_err(),
                 "{entries:?}"

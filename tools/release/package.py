@@ -1,5 +1,6 @@
 """Stage, archive, extract and smoke-test the native client on the target OS."""
 
+import base64
 import json
 import os
 import platform
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -22,6 +24,32 @@ EXT = ".exe" if SYSTEM == "windows" else ""
 
 def command(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
+
+
+def check_catalog():
+    """Fail packaging early on a partial configuration, without contacting the provider."""
+    url = os.environ.get("RERA21_RESOURCE_CATALOG_URL", "")
+    public_key = os.environ.get("RERA21_RESOURCE_PUBLIC_KEY", "")
+    channel = os.environ.get("RERA21_RESOURCE_CHANNEL", "") or "stable"
+    if not url and not public_key:
+        return
+    try:
+        parsed = urlsplit(url)
+        valid = (url.isascii() and parsed.scheme == "https" and parsed.hostname
+                 and parsed.username is None and parsed.port != 0
+                 and not re.search(r"[\\#\x00-\x20\x7f]", url))
+    except ValueError:
+        valid = False
+    if not valid:
+        sys.exit("Provide a direct HTTPS RERA21_RESOURCE_CATALOG_URL without credentials.")
+    try:
+        key = base64.b64decode(public_key, validate=True)
+    except ValueError:
+        key = b""
+    if len(key) != 32 or not any(key) or base64.b64encode(key).decode() != public_key:
+        sys.exit("RERA21_RESOURCE_PUBLIC_KEY must contain one Base64-encoded Ed25519 public key.")
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", channel):
+        sys.exit("Invalid RERA21_RESOURCE_CHANNEL.")
 
 
 def version():
@@ -130,6 +158,9 @@ def smoke(folder, work, number):
 
 
 def main():
+    if sys.argv[1:] == ["--check-catalog"]:
+        check_catalog()
+        return
     number = version()
     if sys.argv[1:] == ["--version"]:
         print(number)

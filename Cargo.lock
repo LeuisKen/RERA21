@@ -1925,6 +1925,7 @@ dependencies = [
  "rera21-match",
  "rera21-profiles",
  "rfd",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

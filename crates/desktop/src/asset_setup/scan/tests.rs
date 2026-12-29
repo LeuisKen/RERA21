@@ -17,11 +17,13 @@ fn detects_whole_installations_in_order_without_combining_directories() {
         [root.clone(), base.clone(), root.clone()],
         &AtomicBool::new(false),
     );
-    assert_eq!(found.len(), 2);
+    assert_eq!(found.len(), 3);
     assert_eq!(found[0].path, base);
     assert!(found[0].ra2 && !found[0].yuri);
-    assert_eq!(found[1].path, game);
-    assert!(found[1].ra2 && found[1].yuri);
+    assert_eq!(found[1].path, root.join("expansion"));
+    assert!(!found[1].ra2 && found[1].yuri);
+    assert_eq!(found[2].path, game);
+    assert!(found[2].ra2 && found[2].yuri);
     assert!(search([root], &AtomicBool::new(true)).is_empty());
 }
 
@@ -223,7 +225,7 @@ fn split_package_preserves_the_authorized_boundary_on_scan_and_reopen() {
 }
 
 #[test]
-fn finds_an_expansion_only_with_a_previously_mounted_base() {
+fn finds_a_separate_expansion_before_and_after_registering_a_base() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let base = root.join("config");
@@ -238,11 +240,15 @@ fn finds_an_expansion_only_with_a_previously_mounted_base() {
         search.walk([md.clone()], Origin::Index, 0);
         search.finish()
     };
-    assert!(scan().is_empty());
+    let only = scan();
+    assert_eq!(only.len(), 1);
+    assert!(!only[0].ra2 && only[0].yuri);
     record(&base, store::Request::Link(ra.clone()));
     let hits = scan();
     assert_eq!(hits.len(), 2);
     assert!(hits[1].yuri && !hits[1].ra2);
     fs::remove_file(ra.join("RA2.MIX")).unwrap();
-    assert!(scan().is_empty());
+    let only = scan();
+    assert_eq!(only.len(), 1);
+    assert!(!only[0].ra2 && only[0].yuri);
 }

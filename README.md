@@ -76,21 +76,48 @@ cargo fetch --locked
 | Red Alert 2 | `--profile ra2` | `language.mix`, `ra2.mix`, `multi.mix` |
 | Yuri’s Revenge | `--profile yuri` | `langmd.mix`, `ra2md.mix`, `multimd.mix` |
 
-Run `./tools/desktop.sh` without a configured source to open setup. On first launch, **Scan this time** starts a local, read-only search. It checks the following locations in order.
+Run `./tools/desktop.sh` without a configured source to open setup. Choose **Find games on this computer** to search locally, or select or drop a game folder, MIX file or ZIP. You can add the base game and expansion in either order. Yuri’s Revenge needs **both** sets of files. Review the detected sources and choose the game to play. Folders stay in place. ZIPs are imported only when you confirm.
+
+The optional, read-only search checks these locations in order.
 
 1. Previously verified locations, Steam libraries including custom libraries, EA installation settings and Windows installation records.
 2. Folders beside the launcher, common game locations such as Games, Westwood, Applications and Program Files, then Spotlight in your macOS home folder or Windows Search where available.
 3. Desktop, Downloads, Documents and common extraction folders. The scan looks for unpacked files and does not open ZIP archives.
 
-The search skips directory links and limits folder traversal to three levels with a separate budget for each personal folder. It can continue when an index is unavailable. Cancel any time. Each result shows its source. Select a folder and version, then **Verify and play** to remember it. For Yuri’s Revenge, discovery checks for the base game archives in the same folder. No search results are uploaded.
+The search skips directory links and limits folder traversal to three levels with a separate budget for each personal folder. It can continue when an index is unavailable. Cancel any time. No search results are uploaded. When several copies are available, the guide prefers a complete installation and lets you change the selection.
 
-**Choose manually** skips the scan. You can request another scan from **Local files**. Choose the game version, then select a folder or one of its MIX files to use the installation in place. **Import copy** copies just the three files listed above. Local ZIPs and direct HTTPS ZIP links use the same importer. Supply your own files or a link you have permission to use. The ZIP and the extracted files are each limited to 1 GiB.
+**More options** opens the full setup screen, including storage and MOD management. **Local files** lets you choose a profile and link or copy a source. **Download from URL** accepts a direct HTTPS link to a ZIP. Use only files you are authorized to access. The 1 GiB limit applies separately to the ZIP and its extracted contents.
 
 The client remembers the verified local source for offline play. It never saves the download URL. Open **遊戲資源** on the main menu or run with `--manage-assets` to switch sources, verify files or remove an import. Unlinking a folder leaves the original files in place. Imports are stored under `~/.config/rera21/game-data/packs` or `$RERA21_CONFIG_DIR/game-data/packs`.
 
 Add `--direct` to start a skirmish without the lobby. You can also set `RERA21_ASSETS` instead of passing `--assets`. Keep the rest of your game installation available for maps, art and audio. See the [game profiles](crates/profiles/src/classic.rs) and [asset loader](crates/desktop/src/library.rs).
 
 During a battle, move the pointer to an edge or corner to scroll. On macOS the game captures the pointer inside the game area. Hold Command to release it temporarily, or press Command+G to toggle capture. Opening the pause menu or switching apps also releases it.
+
+### Optional download catalog
+
+Distributors can configure **Get game files** with build environment variables or the equivalent repository variables in the Desktop packages workflow. Leave them unset for the local setup guide with **How to get files**. Opening setup, scanning, or launching a saved game never requests the catalog.
+
+| Build variable | Value |
+| --- | --- |
+| `RERA21_RESOURCE_CATALOG_URL` | Direct HTTPS URL of the signed catalog |
+| `RERA21_RESOURCE_PUBLIC_KEY` | Standard Base64 of the 32-byte Ed25519 public key |
+| `RERA21_RESOURCE_CHANNEL` | Optional channel, default `stable`. Use 1–64 ASCII letters, digits, dots, underscores or hyphens. |
+
+These values are visible in the client. Keep the private signing key offline and never include credentials. Only list files you have permission to distribute. To change mirrors, publish a new signed catalog at the same location. Changing the catalog URL or trust key requires a new build.
+
+The HTTPS response is JSON up to 64 KiB with two fields, `payload` (standard Base64 of the exact UTF-8 JSON bytes) and `signature` (standard Base64 of the Ed25519 signature over those **decoded bytes**). The payload contains `version` (integer `1`), `channel`, `expires` (Unix seconds, UTC), and one or both of `ra2` and `yuri`. Each game entry contains the following fields.
+
+| Field | Meaning |
+| --- | --- |
+| `name` | Display name of at most 80 characters |
+| `bytes` | Exact ZIP length, from 1 byte to 1 GiB |
+| `sha256` | 64 hexadecimal digits for that ZIP |
+| `mirrors` | 1–8 direct HTTPS URLs for identical bytes, tried in order |
+
+Keep base and expansion downloads separate. A player who has one set of files can supply it locally. The client verifies the signature, channel and expiration before presenting options. It downloads only after confirmation, rejects redirects, and verifies both length and digest before importing either package. The existing manual URL importer remains separate.
+
+Run `python3 tools/test-resource-catalog.py` with Node.js and OpenSSL for a working loopback example using temporary keys and synthetic archives.
 
 ## Can I build a commercial RTS with RERA21?
 
