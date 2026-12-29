@@ -74,23 +74,7 @@ fn switch_installed_games_offscreen() {
     let flags = ["--manage-assets", "--offscreen", "--frames=2"];
     let mut game = Game::new(config::parse_from(flags.map(String::from), None).unwrap()).unwrap();
     game.asset_page.as_mut().unwrap().interactive = true;
-    let mut canvas = Canvas::new();
-    let mut overlay = Overlay::new(canvas.w as u32, canvas.h as u32);
-    let mut capture = |game: &mut Game, name: &str| {
-        let start = Instant::now();
-        while game.asset_page.as_ref().is_some_and(|p| p.job.is_some()) {
-            assert!(start.elapsed() < Duration::from_secs(30), "{name}");
-            canvas.labels.begin();
-            let _ = game.frame(0., &mut canvas);
-            std::thread::sleep(Duration::from_millis(8));
-        }
-        // The frame that consumes a completed job may have replaced the menu.
-        canvas.labels.begin();
-        let _ = game.frame(0., &mut canvas);
-        overlay.update(&canvas.labels);
-        let path = output.join(format!("switch-{name}.png"));
-        crate::platform::write_png(&path, &overlay.capture(&canvas)).unwrap();
-    };
+    let mut capture = capture_frames(&output, "switch");
 
     link(&mut game, ProfileId::Yuri, &yuri);
     capture(&mut game, "01-missing-base");
@@ -155,4 +139,80 @@ fn switch_installed_games_offscreen() {
     capture(&mut game, "12-ra2-reopened");
     check_menu(&game, ProfileId::Ra2);
     assert_eq!(store::entries(&base).unwrap().len(), 2);
+}
+
+fn capture_frames<'a>(output: &'a Path, prefix: &'a str) -> impl FnMut(&mut Game, &str) + 'a {
+    let mut canvas = Canvas::new();
+    let mut overlay = Overlay::new(canvas.w as u32, canvas.h as u32);
+    move |game: &mut Game, name: &str| {
+        let start = Instant::now();
+        while game.asset_page.as_ref().is_some_and(|p| {
+            p.job.is_some()
+                || matches!(
+                    p.discovery,
+                    Discovery::Searching(_) | Discovery::Inspecting(_)
+                )
+        }) {
+            assert!(start.elapsed() < Duration::from_secs(30), "{name}");
+            canvas.labels.begin();
+            let _ = game.frame(0., &mut canvas);
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        // The frame that consumes a completed job may have replaced the menu.
+        canvas.labels.begin();
+        let _ = game.frame(0., &mut canvas);
+        overlay.update(&canvas.labels);
+        let path = output.join(format!("{prefix}-{name}.png"));
+        crate::platform::write_png(&path, &overlay.capture(&canvas)).unwrap();
+    }
+}
+
+/// Exercise first-run drop, confirmation, both game menus and the existing MOD tab.
+#[test]
+#[ignore = "requires separate local RA2 and Yuri archives and isolated settings"]
+fn guided_launch_offscreen() {
+    let output = PathBuf::from(std::env::var_os("RERA21_TEST_OUTPUT").unwrap());
+    let ra2 = output.join("ra2").canonicalize().unwrap();
+    let yuri = output.join("yuri").canonicalize().unwrap();
+    let base = store::location().expect("set RERA21_CONFIG_DIR");
+    assert!(base.is_absolute() && !base.exists());
+    let flags = ["--manage-assets", "--offscreen", "--frames=2"];
+    let mut game = Game::new(config::parse_from(flags.map(String::from), None).unwrap()).unwrap();
+    let mut first = Page::startup(ProfileId::Yuri, true);
+    first.zh = true;
+    assert!(matches!(first.discovery, Discovery::Prompt));
+    game.asset_page = Some(first);
+    let mut capture = capture_frames(&output, "guide");
+    capture(&mut game, "01-first");
+    press(&mut game, 973, 860);
+    press(&mut game, 1032, 300);
+    assert!(game.asset_page.as_ref().unwrap().tab == Tab::Mods);
+    capture(&mut game, "02-mods");
+    press(&mut game, 193, 860);
+    assert!(matches!(
+        game.asset_page.as_ref().unwrap().discovery,
+        Discovery::Prompt
+    ));
+    game.dropped_file(&yuri);
+    capture(&mut game, "03-missing-base");
+    let p = game.asset_page.as_ref().unwrap();
+    assert!(
+        p.guide.selected(ProfileId::Yuri).is_some() && p.guide.selected(ProfileId::Ra2).is_none()
+    );
+    game.dropped_file(&ra2);
+    capture(&mut game, "04-pair");
+    assert!(store::entries(&base).unwrap().is_empty());
+    press(&mut game, 938, 860);
+    capture(&mut game, "05-yuri");
+    check_menu(&game, ProfileId::Yuri);
+    let roots = [yuri, ra2.clone()];
+    manage(&mut game, ProfileId::Yuri, &roots);
+    capture(&mut game, "06-manager");
+    select(&mut game, ProfileId::Ra2);
+    press(&mut game, 980, 860);
+    capture(&mut game, "07-classic");
+    check_menu(&game, ProfileId::Ra2);
+    drop(game);
+    let classic = restart(ProfileId::Ra2, &[ra2]);
+    check_menu(&classic, ProfileId::Ra2);
 }

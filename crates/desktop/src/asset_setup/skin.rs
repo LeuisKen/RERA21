@@ -319,6 +319,7 @@ fn radar(c: &mut Canvas, cx: i32, cy: i32) {
 pub(super) enum Key {
     Normal,
     Primary,
+    Secondary,
     Destructive,
     Selected,
     Field,
@@ -355,6 +356,11 @@ pub(super) fn key(
     let (bx, by, bw, bh) = inset(rect, 6);
     if kind == Key::Field {
         c.rect(bx, by, bw, bh, BLACK);
+        return TEXT;
+    }
+    if kind == Key::Secondary && !hot && !down && !focus {
+        gradient(c, (bx, by, bw, bh), [65, 51, 46, 255], [26, 18, 17, 255]);
+        bevel(c, (bx, by, bw, bh), [107, 82, 72, 255], BLACK);
         return TEXT;
     }
     // A lit red lens behind a bevel, with darker ends and a fine glass reflection.
@@ -408,11 +414,4 @@ pub(super) fn key(
     } else {
         GOLD
     }
-}
-
-pub(super) fn step(c: &mut Canvas, x: i32, y: i32, n: i32) {
-    let rect = (x, y, 46, 38);
-    gradient(c, rect, [135, 17, 8, 255], [61, 6, 3, 255]);
-    bevel(c, rect, [207, 58, 21, 255], RULE);
-    crate::menu::font::label(c, &format!("{n:02}"), x, y + 6, 46, 22, true, GOLD);
 }

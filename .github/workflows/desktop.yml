@@ -55,7 +55,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y libasound2-dev pkg-config
       - name: Build desktop client
-        run: cargo build --locked --release -p rera21-desktop --bin rera21-desktop
+        env:
+          RERA21_RESOURCE_CATALOG_URL: ${{ vars.RERA21_RESOURCE_CATALOG_URL }}
+          RERA21_RESOURCE_PUBLIC_KEY: ${{ vars.RERA21_RESOURCE_PUBLIC_KEY }}
+          RERA21_RESOURCE_CHANNEL: ${{ vars.RERA21_RESOURCE_CHANNEL }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/release/package.py --check-catalog
+          cargo build --locked --release -p rera21-desktop --bin rera21-desktop
       - name: Package and test both launchers from the extracted archive
         run: python3 tools/release/package.py ${{ matrix.target }}
       - name: Record the native archive digests and timestamp

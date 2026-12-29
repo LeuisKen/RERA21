@@ -155,9 +155,7 @@ pub(super) fn selected(base: &Path, list: &[Entry], profile: ProfileId) -> Optio
     list.iter().position(|e| e.profile == profile).or_else(|| {
         list.iter().position(|e| {
             (!e.managed() || e.check_owner(base).is_ok())
-                && e.path(base).is_ok_and(|root| {
-                    missing(&root, profile.required()).is_ok_and(|names| names.is_empty())
-                })
+                && e.path(base).is_ok_and(|root| profile.complete_in(&root))
         })
     })
 }
@@ -188,13 +186,19 @@ fn roots_for(
         return Ok(vec![root]);
     }
     let absent = missing(&root, profile.base())?;
-    if absent.is_empty() {
+    // A truncated archive alongside an expansion needs the same complete
+    // replacement as a missing archive. Keep the diagnostic if no base exists.
+    let bundled_error = if absent.is_empty() {
         let (dir, _) = install::layout(&root, profile.base())?;
-        install::check_directory(&dir, profile.base())?;
-        return Ok(vec![root]);
-    }
+        match install::check_directory(&dir, profile.base()) {
+            Ok(_) => return Ok(vec![root]),
+            Err(error) => error,
+        }
+    } else {
+        format!("{MISSING_BASE}{}", absent.join(", ")).into()
+    };
     let Some(companion) = selected(base, list, ProfileId::Ra2).map(|i| &list[i]) else {
-        return Err(format!("{MISSING_BASE}{}", absent.join(", ")).into());
+        return Err(bundled_error);
     };
     let dependency = companion.path(base)?;
     if let Some(progress) = verify {
@@ -298,15 +302,38 @@ pub(super) struct Progress {
     pub downloading: AtomicBool,
 }
 impl Progress {
-    fn add(&self, n: u64) -> io::Result<()> {
+    pub(super) fn add(&self, n: u64) -> io::Result<()> {
         if self.cancel.load(Relaxed) {
             return Err(io::Error::other("Cancelled"));
         }
-        self.bytes.fetch_add(n, Relaxed);
+        if n != 0 {
+            self.bytes.fetch_add(n, Relaxed);
+        }
         Ok(())
     }
 }
 
+/// Classify the selected source without registering it or inferring a
+/// dependency from the surrounding directories. The second flag only means
+/// the expansion's own archives are present.
+pub(super) fn detect(path: &Path, progress: &Progress) -> Result<(bool, bool)> {
+    progress.add(0)?;
+    let groups = [ProfileId::Ra2.required(), ProfileId::Yuri.required()];
+    let [ra2, yuri] = if path.is_dir() {
+        let mut ready = [false; 2];
+        for (flag, names) in ready.iter_mut().zip(groups) {
+            let (game, _) = install::layout(path, names)?;
+            *flag = install::check_directory(&game, names).is_ok();
+            progress.add(0)?;
+        }
+        ready
+    } else {
+        install::probe_zip(path, groups, |n| progress.add(n))?
+    };
+    Ok((ra2, yuri))
+}
+
+#[derive(Clone)]
 pub(super) enum Request {
     Link(PathBuf),
     Import(PathBuf),
@@ -318,23 +345,38 @@ pub(super) struct Prepared {
     pub entry: Entry,
     pub roots: Vec<PathBuf>,
     pub library: Library,
-    staging: Option<TempDir>,
+    companion: Option<Entry>,
+    staging: Vec<TempDir>,
 }
 
 impl Prepared {
     // Only the foreground UI can publish a completed job. Dropping a cancelled
     // or rejected job also drops its unpublished directory.
-    pub fn commit(mut self, base: &Path) -> Result<(ProfileId, Vec<PathBuf>, Library)> {
+    pub fn commit(self, base: &Path) -> Result<(ProfileId, Vec<PathBuf>, Library)> {
         let profile = self.library.profile();
         // Launching the other mode of a shared install must not change the
         // preferred source for the mode that owns its receipt.
-        if profile == self.entry.profile {
+        if profile == self.entry.profile || self.companion.is_some() {
             let mut list = entries(base)?;
-            list.retain(|e| e.profile != self.entry.profile || e.source != self.entry.source);
-            list.insert(0, self.entry);
+            // A shared folder needs only one record unless an older explicit
+            // choice would otherwise take precedence over the other mode.
+            let companion = match self.companion {
+                Some(other) if other.source == self.entry.source => {
+                    list.retain(|e| e.source != self.entry.source);
+                    list.iter()
+                        .any(|e| e.profile == other.profile)
+                        .then_some(other)
+                }
+                other => other,
+            };
+            // Keep both staging directories owned until the single index swap succeeds.
+            for entry in companion.into_iter().chain([self.entry]) {
+                list.retain(|e| e.profile != entry.profile || e.source != entry.source);
+                list.insert(0, entry);
+            }
             write_list(base, &list)?;
         }
-        if let Some(dir) = self.staging.take() {
+        for dir in self.staging {
             let _ = dir.keep();
         }
         Ok((profile, self.roots, self.library))
@@ -347,8 +389,54 @@ pub(super) fn prepare(
     request: Request,
     progress: &Progress,
 ) -> Result<Prepared> {
-    let mut staging = None;
     let list = entries(base)?;
+    stage(base, profile, request, &list, progress, None)
+}
+
+/// Validate both choices before publishing either one. The expansion can
+/// resolve its base from a staged receipt, without changing the saved source.
+pub(super) fn prepare_pair(
+    base: &Path,
+    profile: ProfileId,
+    ra2: Request,
+    yuri: Request,
+    progress: &Progress,
+) -> Result<Prepared> {
+    let shared = matches!((&ra2, &yuri), (Request::Import(a), Request::Import(b)) if a == b);
+    let classic = prepare(base, ProfileId::Ra2, ra2, progress)?;
+    // The total extraction limit also covers optional campaign files.
+    let remaining = if shared {
+        LIMIT.saturating_sub(classic.entry.bytes)
+    } else {
+        LIMIT
+    };
+    let expansion = stage(
+        base,
+        ProfileId::Yuri,
+        yuri,
+        std::slice::from_ref(&classic.entry),
+        progress,
+        Some(remaining),
+    )?;
+    let (mut launch, other) = match profile {
+        ProfileId::Ra2 => (classic, expansion),
+        ProfileId::Yuri => (expansion, classic),
+    };
+    launch.companion = Some(other.entry);
+    launch.staging.extend(other.staging);
+    Ok(launch)
+}
+
+fn stage(
+    base: &Path,
+    profile: ProfileId,
+    request: Request,
+    list: &[Entry],
+    progress: &Progress,
+    paired_budget: Option<u64>,
+) -> Result<Prepared> {
+    progress.add(0)?;
+    let mut staging = None;
     let names = profile.required();
     let mut entry = match request {
         Request::Link(path) => Entry {
@@ -388,17 +476,32 @@ pub(super) fn prepare(
             progress.downloading.store(false, Relaxed);
             progress.bytes.store(0, Relaxed);
             progress.add(0)?;
+            // A combined ZIP may supply both slots. Extract the base files
+            // once and keep each mode's campaign archives in its own slot.
+            let mut remaining = paired_budget.unwrap_or(LIMIT);
+            let optional;
+            let archives = if paired_budget.is_some() {
+                profile.campaign_archives()
+            } else {
+                optional = profile.import_archives();
+                &optional
+            };
             let installed = install::install_package(
                 input,
                 &dir.path().join("data"),
                 names,
-                &profile.import_archives(),
+                archives,
                 |staged| {
-                    let roots = roots_for(base, &list, profile, staged.to_owned(), None)?;
+                    let roots = roots_for(base, list, profile, staged.to_owned(), None)?;
                     let lib = Library::open(&roots, profile.name())?;
                     Ok(crate::menu::campaign_catalog::loose_missions(&lib))
                 },
-                |n| progress.add(n),
+                |n| {
+                    remaining = remaining
+                        .checked_sub(n)
+                        .ok_or_else(|| io::Error::other("Import exceeds 1 GiB"))?;
+                    progress.add(n)
+                },
             )?;
             staging = Some(dir);
             Entry {
@@ -424,8 +527,16 @@ pub(super) fn prepare(
             .iter()
             .try_fold(0, |n, p| fs::metadata(p).map(|meta| n + meta.len()))?;
     }
-    let roots = roots_for(base, &list, profile, path, Some(progress))?;
+    // The base of a pair has already been verified in this transaction.
+    let roots = roots_for(
+        base,
+        list,
+        profile,
+        path,
+        paired_budget.is_none().then_some(progress),
+    )?;
     let library = Library::open(&roots, profile.name())?;
+    progress.add(0)?;
     if let Some(dir) = &staging {
         let receipt = File::create_new(dir.path().join("receipt.json"))?;
         serde_json::to_writer(receipt, &entry)?;
@@ -434,7 +545,8 @@ pub(super) fn prepare(
         entry,
         roots,
         library,
-        staging,
+        companion: None,
+        staging: staging.into_iter().collect(),
     })
 }
 
@@ -545,3 +657,6 @@ fn loopback_https_import() {
         );
     }
 }
+
+#[cfg(test)]
+mod tests;

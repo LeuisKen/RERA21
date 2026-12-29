@@ -1,5 +1,6 @@
 //! Asset-independent setup and storage pages. The host supplies paths, text,
 //! pointer or touch events. The game owns drawing and all state transitions.
+mod catalog;
 mod discovery;
 mod manager;
 mod scan;
@@ -33,7 +34,13 @@ enum Action {
     Language,
     AskScan,
     AllowScan,
-    UseFound,
+    Play(ProfileId),
+    More,
+    GetFiles,
+    PickDownload(ProfileId),
+    Download,
+    Cycle(ProfileId),
+    SkipExpansion,
     Back,
     Tab(Tab),
     Mod(manager::Command),
@@ -121,6 +128,7 @@ pub(crate) struct Page {
     status: Option<(String, bool)>,
     job: Option<Job>,
     discovery: Discovery,
+    guide: discovery::Guide,
     leave: bool,
 }
 
@@ -169,6 +177,7 @@ impl Page {
             status,
             job: None,
             discovery: Discovery::Idle,
+            guide: discovery::Guide::default(),
             leave: false,
         };
         page.update_slots();
@@ -286,9 +295,12 @@ impl Page {
     pub(crate) fn choose(&mut self, path: &Path) {
         if self.job.is_some()
             || self.confirm
-            || self.discovery.active()
             || !(self.interactive || self.tab == Tab::Mods && self.mods.scripted)
         {
+            return;
+        }
+        if self.discovery.active() {
+            self.inspect_choice(path);
             return;
         }
         if self.tab == Tab::Mods {
@@ -315,6 +327,8 @@ impl Page {
             let dialog = rfd::FileDialog::new();
             let path = if folder {
                 dialog.pick_folder()
+            } else if self.discovery.active() {
+                dialog.add_filter("ZIP", &["zip", "ZIP"]).pick_file()
             } else {
                 dialog
                     .add_filter("MIX / ZIP", &["mix", "zip", "MIX", "ZIP"])
@@ -437,8 +451,23 @@ impl Page {
         }
         match id {
             Action::Language => self.zh = !self.zh,
-            Action::AskScan if self.interactive => self.discovery = Discovery::Prompt(None),
-            Action::AskScan | Action::AllowScan | Action::UseFound | Action::Contact(_) => {}
+            Action::AskScan if self.interactive => {
+                self.open_guide();
+                self.guide.from_manager = true;
+            }
+            Action::AskScan
+            | Action::AllowScan
+            | Action::Play(_)
+            | Action::Contact(_)
+            | Action::SkipExpansion
+            | Action::Cycle(_)
+            | Action::PickDownload(_)
+            | Action::Download
+            | Action::GetFiles
+            | Action::More => {}
+            Action::Back if self.guide.first_run && self.return_roots.is_empty() => {
+                self.open_guide()
+            }
             Action::Back => self.leave = true,
             Action::Mod(command) => self.mod_action(command),
             Action::Tab(Tab::Mods) => self.show_mods(),
@@ -577,6 +606,16 @@ impl Page {
     }
 
     fn prepare(&mut self, profile: ProfileId, request: Request, intent: Intent) {
+        self.submit(intent, move |base, progress| {
+            store::prepare(base, profile, request, progress)
+        });
+    }
+
+    fn submit(
+        &mut self,
+        intent: Intent,
+        work: impl FnOnce(&Path, &Progress) -> store::Result<Prepared> + Send + 'static,
+    ) {
         let Some(base) = self.base.clone() else {
             self.error(self.t(
                 "请将 RERA21_CONFIG_DIR 设置为可写目录。",
@@ -590,8 +629,7 @@ impl Page {
         let task = std::thread::Builder::new()
             .name("game-data".into())
             .spawn(move || {
-                let prepared =
-                    store::prepare(&base, profile, request, &worker).map_err(|e| e.to_string());
+                let prepared = work(&base, &worker).map_err(|e| e.to_string());
                 let _ = tx.send(prepared);
             });
         match task {
@@ -629,6 +667,7 @@ impl Page {
             };
             if let Some(result) = result {
                 self.job = None;
+                self.pressed = None;
                 match result {
                     Ok(_) if intent == Intent::Verify => {
                         self.update_slots();
@@ -658,6 +697,17 @@ impl Page {
                             }
                             Err(e) => self.error(e.to_string()),
                         }
+                    }
+                    Err(error) if self.discovery.active() => {
+                        self.error(if self.zh {
+                            if matches!(self.discovery, Discovery::Online(..)) {
+                                "下载或校验失败。请重试，或返回选择本地文件。".to_owned()
+                            } else {
+                                "无法载入所选游戏文件，请确认文件完整或重新选择。".to_owned()
+                            }
+                        } else {
+                            error
+                        });
                     }
                     Err(error) => {
                         self.editing = self.tab == Tab::Web;

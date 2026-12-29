@@ -1,5 +1,6 @@
 //! Fixed logical pixels match the rest of the desktop shell. Both rendering
 //! and hit testing consume the same controls, including the confirmation page.
+mod guide;
 use super::manager::Command as Mod;
 use super::skin::{self, ALERT, DIM, GOLD, Key, LIGHT, RULE, TEXT};
 use super::{Action, Canvas, Discovery, Page, ProfileId, Rect, Relaxed, Tab, contains};
@@ -198,82 +199,16 @@ impl Page {
             }
             return controls;
         }
+        if self.discovery.active() {
+            self.guide_controls(&mut add);
+            return controls;
+        }
         add(
             Language,
             (1000, 42, 172, 48),
             self.t("English", "中文"),
             false,
         );
-        match &self.discovery {
-            Discovery::Prompt(_) => {
-                // Keep the consent and subsequent launch hit targets disjoint.
-                add(
-                    Cancel,
-                    (108, 832, 280, 70),
-                    self.t("手动选择", "Choose manually"),
-                    false,
-                );
-                add(
-                    AllowScan,
-                    primary,
-                    self.t("允许自动查找", "Allow automatic search"),
-                    false,
-                );
-                return controls;
-            }
-            Discovery::Searching(_) => {
-                add(Cancel, back, self.t("取消扫描", "Cancel scan"), false);
-                return controls;
-            }
-            Discovery::Found {
-                folders,
-                index,
-                profile,
-            } => {
-                let folder = &folders[*index];
-                if *index > 0 {
-                    add(
-                        Previous,
-                        (848, 302, 132, 54),
-                        self.t("上一个", "Previous"),
-                        false,
-                    );
-                }
-                if *index + 1 < folders.len() {
-                    add(Next, (994, 302, 136, 54), self.t("下一个", "Next"), false);
-                }
-                if folder.ra2 {
-                    add(
-                        Profile(ProfileId::Ra2),
-                        (392, 542, 364, 58),
-                        self.t("红色警戒 2", "Red Alert 2"),
-                        *profile == ProfileId::Ra2,
-                    );
-                }
-                if folder.yuri {
-                    add(
-                        Profile(ProfileId::Yuri),
-                        (768, 542, 364, 58),
-                        self.t("尤里的复仇", "Yuri’s Revenge"),
-                        *profile == ProfileId::Yuri,
-                    );
-                }
-                add(
-                    Cancel,
-                    (108, 832, 280, 70),
-                    self.t("手动选择", "Choose manually"),
-                    false,
-                );
-                add(
-                    UseFound,
-                    (748, 637, 384, 70),
-                    self.t("校验并启动", "Verify and play"),
-                    false,
-                );
-                return controls;
-            }
-            Discovery::Idle => {}
-        }
         if self.tab == super::Tab::Mods && self.mods.modal() {
             self.mod_controls(&mut add);
             return controls;
@@ -310,7 +245,9 @@ impl Page {
         add(
             Back,
             back,
-            if self.return_roots.is_empty() {
+            if self.guide.first_run && self.return_roots.is_empty() {
+                self.t("返回引导", "Back to setup")
+            } else if self.return_roots.is_empty() {
                 self.t("退出", "Quit")
             } else {
                 self.t("返回主菜单", "Back to menu")
@@ -446,7 +383,10 @@ impl Page {
     pub(super) fn draw(&mut self, c: &mut Canvas) {
         let scope = matches!(
             self.discovery,
-            Discovery::Prompt(_) | Discovery::Searching(_)
+            Discovery::Prompt
+                | Discovery::Searching(_)
+                | Discovery::Inspecting(_)
+                | Discovery::Help
         ) || self.job.is_some()
             || (self.tab == Tab::Mods && self.mods.busy());
         self.backdrop.paint(c, scope);
@@ -459,26 +399,53 @@ impl Page {
             .map(|(m, _)| m);
         draw_notices(c, self.zh, self.hover, notice);
         let storage = self.tab == Tab::Storage;
-        let (title, subtitle) = match self.discovery {
-            Discovery::Prompt(_) => (
-                self.t("要在本机查找游戏资源吗？", "Search for game files?"),
+        let (title, subtitle) = match &self.discovery {
+            _ if self.job.is_some() && self.discovery.active() => (
+                self.t("准备游戏文件", "Preparing game files"),
+                self.t("完成校验后自动进入游戏。", "The game will start after verification."),
+            ),
+            Discovery::Prompt => (
+                self.t("先找到你的游戏文件", "Find your game files"),
                 self.t(
-                    "RERA21 可以帮你找到已安装的《红色警戒 2》和《尤里的复仇》。",
-                    "RERA21 can locate your existing Red Alert 2 or Yuri’s Revenge installation.",
+                    "需要《红色警戒 2》的游戏文件。想玩《尤里的复仇》，还需添加资料片文件。",
+                    "Start with your Red Alert 2 files. Yuri’s Revenge also needs the expansion files.",
                 ),
             ),
             Discovery::Searching(_) => (
-                self.t("正在查找游戏资源…", "Searching for game files…"),
+                self.t("正在查找游戏文件…", "Searching for games…"),
                 self.t(
-                    "依次检查安装记录、常用游戏位置和个人文件夹。",
-                    "Checking installation records, game folders and personal folders.",
+                    "依次检查安装记录、常用游戏目录、系统索引和个人文件夹。",
+                    "Checking installation records, game folders, the system index and personal folders.",
                 ),
             ),
-            Discovery::Found { .. } => (
-                self.t("找到本地游戏资源", "Game files found"),
+            Discovery::Inspecting(check) => (
+                if check.online {
+                    self.t("正在验证资源清单…", "Verifying the catalog…")
+                } else {
+                    self.t("正在识别游戏文件…", "Identifying game files…")
+                },
+                self.t("完成后请确认要使用的文件。", "Review the files before continuing."),
+            ),
+            Discovery::Help => (
+                self.t("如何获取游戏文件？", "How do I get the files?"),
                 self.t(
-                    "确认游戏目录和版本后，即可直接使用原文件。",
-                    "Check the folder and game version before using these files in place.",
+                    "RERA21 不包含游戏文件。请使用你拥有的游戏。",
+                    "RERA21 comes without game data. Use a copy you own.",
+                ),
+            ),
+            Discovery::Found => self.found_heading(),
+            Discovery::Online(_, None) => (
+                self.t("你想玩哪个版本？", "Choose a game"),
+                self.t(
+                    "选择后可查看下载来源和大小，确认后才会下载。",
+                    "Review the source and size before downloading.",
+                ),
+            ),
+            Discovery::Online(_, Some(_)) => (
+                self.t("确认下载", "Review download"),
+                self.t(
+                    "只下载你有权使用的文件。下载完成后会自动校验并导入。",
+                    "Only download files you may use. Files are verified before import.",
                 ),
             ),
             Discovery::Idle if self.confirm => {
@@ -526,9 +493,7 @@ impl Page {
         text(c, title, 110, 131, 1060, 49, [0, 0, 0, 245]);
         text(c, title, 108, 128, 1060, 49, GOLD);
         text(c, subtitle, 110, 199, 1060, 22, TEXT);
-        if self.discovery.active() {
-            self.draw_discovery(c);
-        } else if let Some(job) = &self.job {
+        if let Some(job) = &self.job {
             let downloading = job.progress.downloading.load(Relaxed);
             let bytes = job.progress.bytes.load(Relaxed);
             let title = if downloading {
@@ -559,6 +524,8 @@ impl Page {
                 22,
                 TEXT,
             );
+        } else if self.discovery.active() {
+            self.draw_discovery(c);
         } else if self.tab == Tab::Mods {
             self.draw_mods(c);
         } else if storage {
@@ -798,105 +765,7 @@ impl Page {
             label_wrap(c, self.t("可随时取消扫描。仅保存你选定且通过校验的目录。", "You can cancel at any time. Only a folder you choose and verify will be saved."), 152, 536, 568, 120, 22, TEXT);
             return;
         }
-        if let Discovery::Found { folders, index, .. } = &self.discovery {
-            let count = format!(
-                "{}   {} / {}     ·     {}",
-                self.t("游戏目录", "Game folder"),
-                index + 1,
-                folders.len(),
-                self.source_label(folders[*index].origin)
-            );
-            label(c, &count, 152, 316, 680, 26, false, GOLD);
-            c.rect(150, 382, 980, 1, RULE);
-            label_wrap(
-                c,
-                &folders[*index].path.to_string_lossy(),
-                152,
-                411,
-                970,
-                106,
-                23,
-                TEXT,
-            );
-            label(
-                c,
-                self.t("游戏版本", "Game version"),
-                152,
-                556,
-                218,
-                23,
-                false,
-                GOLD,
-            );
-            label_wrap(
-                c,
-                if folders[*index].managed.is_some() {
-                    self.t(
-                        "将重新校验已导入的副本。",
-                        "The imported copy will be verified again.",
-                    )
-                } else {
-                    self.t(
-                        "校验通过后会记住此目录。可在「资源管理」中解除关联。",
-                        "Saves this location after verification. Unlink it in Storage at any time.",
-                    )
-                },
-                152,
-                642,
-                564,
-                76,
-                21,
-                TEXT,
-            );
-            return;
-        }
-        let records = if cfg!(windows) {
-            self.t(
-                "检查以前用过的目录和 Windows 注册表，\n再查询 Steam 和 EA 的安装记录。",
-                "Check saved folders and the Windows registry, then Steam and EA installations.",
-            )
-        } else if cfg!(target_os = "macos") {
-            self.t(
-                "先检查以前用过的资源目录，\n再查询 Steam 和 EA 的安装记录。",
-                "Check saved folders, then look for games installed through Steam and EA.",
-            )
-        } else {
-            self.t(
-                "检查以前用过的目录和 Steam 游戏库。",
-                "Check saved folders and Steam libraries.",
-            )
-        };
-        let folders = if cfg!(any(windows, target_os = "macos")) {
-            self.t(
-                "查找常用游戏目录和系统索引，\n再检查桌面、下载、文档和解压目录。",
-                "Search game folders and the system index, then Desktop, Downloads and Documents.",
-            )
-        } else {
-            self.t(
-                "查找常用游戏目录，再检查桌面、下载、\n文档和解压目录。",
-                "Search game folders, Desktop, Downloads, Documents and unpacked files.",
-            )
-        };
-        let rows = [
-            (self.t("优先查找安装记录", "Installation records"), records),
-            (self.t("查找游戏文件", "Game files"), folders),
-            (
-                self.t("由你选择", "You decide"),
-                self.t(
-                    "仅在本机读取文件，不上传或修改。\n你可以随时取消扫描，自行选择要使用的目录。",
-                    "No files are changed or uploaded. Cancel at any time. You choose which folder to use.",
-                ),
-            ),
-        ];
-        for (i, (heading, note)) in rows.into_iter().enumerate() {
-            let y = 303 + i as i32 * 145;
-            if i != 0 {
-                c.rect(146, y - 24, 573, 1, RULE);
-            }
-            skin::step(c, 147, y - 5, i as i32 + 1);
-            label(c, heading, 210, y, 521, 26, false, GOLD);
-            label_wrap(c, note, 148, y + 44, 571, 74, 22, TEXT);
-        }
+        self.draw_guide(c);
     }
 
     fn button(&self, c: &mut Canvas, b: Button) {
@@ -914,21 +783,50 @@ impl Page {
             Action::Launch
                 | Action::Confirm
                 | Action::AllowScan
-                | Action::UseFound
+                | Action::Download
                 | Action::Mod(Mod::Play | Mod::InstallPlay | Mod::Import)
         );
+        let primary = primary
+            || matches!(b.id, Action::Play(id) if id == self.profile || self.guide.selected(ProfileId::Yuri).is_none());
         let kind = match b.id {
             Action::Field => Key::Field,
             Action::Remove | Action::Confirm | Action::Mod(Mod::Remove | Mod::Confirm) => {
                 Key::Destructive
             }
+            Action::Folder | Action::File | Action::SkipExpansion | Action::Cycle(_)
+                if self.discovery.active() =>
+            {
+                Key::Secondary
+            }
             _ if b.selected => Key::Selected,
             _ if primary => Key::Primary,
             _ => Key::Normal,
         };
-        let focus = matches!(self.discovery, Discovery::Prompt(Some(action)) if action == b.id)
+        let focus = (self.discovery.active() && self.guide.focus == Some(b.id))
             || (b.id == Action::Field && self.editing);
+        if b.id == Action::GetFiles && matches!(self.discovery, Discovery::Prompt) {
+            let width = line_width(&b.title, 23);
+            let left = x + w - width - 38;
+            let mid = y + h / 2 + i32::from(down);
+            let color = if hot || focus { LIGHT } else { GOLD };
+            label(c, &b.title, left, mid - 12, width + 4, 23, false, color);
+            c.rect(x + w - 28, mid - 1, 21, 2, color);
+            for i in 0..8 {
+                for sign in [-1, 1] {
+                    c.rect(x + w - 9 - i, mid + sign * i - 1, 2, 2, color);
+                }
+            }
+            if hot || focus {
+                c.rect(left, mid + 18, width, 1, color);
+            }
+            return;
+        }
         let ink = skin::key(c, b.rect, kind, hot, down, focus);
+        if b.id == Action::AllowScan {
+            for i in 0..10 {
+                c.rect(x + 22 + i, y + h / 2 - 10 + i, 1, 21 - 2 * i, ink);
+            }
+        }
         if b.id == Action::Field {
             let width = w - 40;
             let value = self.text();
@@ -968,8 +866,20 @@ impl Page {
             }
             return;
         }
-        let limit = w - if b.selected { 52 } else { 24 };
-        let max = if primary || tab { 25 } else { 22 };
+        let limit = w - if b.id == Action::AllowScan {
+            76
+        } else if b.selected {
+            52
+        } else {
+            24
+        };
+        let max = if b.id == Action::AllowScan {
+            30
+        } else if primary || tab {
+            25
+        } else {
+            22
+        };
         let size = fitted_size(&b.title, limit, max);
         label(
             c,
