@@ -222,7 +222,7 @@ fn disguise_bind(side: u8) -> UnitAbilityBind {
 }
 
 #[test]
-fn sensor_uncloaks_hostile_and_blocks_auto_until_seen() {
+fn sensor_enables_targeting_only_for_the_detecting_house() {
     let mut b = Battle::new(
         16,
         4,
@@ -253,7 +253,9 @@ fn sensor_uncloaks_hostile_and_blocks_auto_until_seen() {
     ));
     b.detection_set_power(SIDE_PLAYER, true);
     b.tick_detection();
-    assert!(!b.is_cloaked(2), "sensor must force-uncloak");
+    assert!(b.is_cloaked(2));
+    assert_eq!(b.mobile_opacity(2), 128);
+    assert!(!b.cloak_detected_by(4, ei));
     assert!(b.auto_target_visible(pi, ei));
 }
 
@@ -285,7 +287,11 @@ fn unpowered_building_sensor_does_not_pierce() {
     assert!(b.is_cloaked(2));
     b.detection_set_power(SIDE_PLAYER, true);
     b.detection_refresh_power(SIDE_PLAYER);
-    assert!(!b.is_cloaked(2));
+    assert!(b.is_cloaked(2));
+    assert!(b.cloak_detected_by(SIDE_PLAYER, 1));
+    b.detection_set_power(SIDE_PLAYER, false);
+    b.detection_refresh_power(SIDE_PLAYER);
+    assert!(!b.cloak_detected_by(SIDE_PLAYER, 1));
 }
 
 #[test]
@@ -712,7 +718,7 @@ fn outage_expiry_respects_low_grid_power() {
 }
 
 #[test]
-fn sensor_uncloaks_every_sub_cell_infantry_on_tile() {
+fn sensor_reveals_every_sub_cell_infantry_on_tile() {
     let mut b = Battle::new(
         12,
         2,
@@ -746,8 +752,10 @@ fn sensor_uncloaks_every_sub_cell_infantry_on_tile() {
     ));
     b.detection_set_power(SIDE_PLAYER, true);
     b.tick_detection();
-    assert!(!b.is_cloaked(2), "first sub-cell infantry must uncloak");
-    assert!(!b.is_cloaked(3), "second sub-cell infantry must uncloak");
+    for id in [2, 3] {
+        assert!(b.is_cloaked(id));
+        assert!(b.cloak_detected_by(SIDE_PLAYER, b.index_of(id).unwrap()));
+    }
 }
 
 #[test]
@@ -779,5 +787,74 @@ fn transfer_moves_the_sensor_disk_before_same_step_contact_queries() {
         );
         b.tick_detection();
         assert_eq!(b.sensor_count_at(SIDE_PLAYER, 5, 1), i16::from(other));
+    }
+}
+
+#[test]
+fn contact_is_private_and_only_entry_next_to_a_hostile_sensor_breaks_cloak() {
+    let mut b = Battle::new(
+        12,
+        5,
+        vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+            u(2, SIDE_ENEMY, KIND_INFANTRY, 2, 2),
+            u(3, 4, KIND_INFANTRY, 6, 1),
+            u(4, SIDE_ENEMY, KIND_INFANTRY, 4, 1),
+        ],
+        open(12, 5),
+    );
+    assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 1), (SIDE_ENEMY, 2), (4, 1)]));
+    for id in [2, 4] {
+        assert!(b.configure_abilities(id, cloak_bind()));
+    }
+    b.tick_abilities();
+    assert!(b.configure_sensors(
+        1,
+        SensorBind {
+            sensors: true,
+            sensor_range: 3,
+            ..Default::default()
+        }
+    ));
+    b.tick_detection();
+    assert!(b.cloak_detected_by(SIDE_PLAYER, 1));
+    assert!(!b.cloak_detected_by(4, 1));
+    assert!(!b.cloak_detected_by(SIDE_PLAYER, 3));
+    assert!(b.is_cloaked(2));
+    b.on_cell_entered(1, (2, 2), (2, 2));
+    assert!(b.is_cloaked(2));
+    b.on_cell_entered(1, (3, 2), (2, 2));
+    assert!(!b.is_cloaked(2));
+    assert_eq!(b.mobile_opacity(2), 255);
+    assert!(b.cloak_detected_by(4, 1));
+}
+
+#[test]
+fn a_sensor_disk_and_a_personal_detector_are_independent() {
+    for (personal, radius) in [(false, 5), (true, 0), (true, 5), (false, 0)] {
+        let mut b = Battle::new(
+            8,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 2, 2),
+            ],
+            open(8, 4),
+        );
+        assert!(b.configure_abilities(2, cloak_bind()));
+        b.tick_abilities();
+        assert!(b.configure_sensors(
+            1,
+            SensorBind {
+                sensors: personal,
+                sensor_range: radius,
+                ..Default::default()
+            }
+        ));
+        b.tick_detection();
+        assert_eq!(b.cloak_detected_by(SIDE_PLAYER, 1), radius > 0);
+        assert!(b.is_cloaked(2));
+        b.on_cell_entered(1, (3, 2), (2, 2));
+        assert_eq!(b.is_cloaked(2), !personal);
     }
 }

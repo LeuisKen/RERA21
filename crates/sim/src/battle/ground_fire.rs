@@ -42,11 +42,13 @@ impl Battle {
                     && self.index_of(id).is_some_and(|ui| {
                         self.player_controls_at(ui)
                             && !self.is_berserk(id)
-                            && self.can_engage_target(ui, ti)
+                            && self.can_designate_target(ui, ti, true)
                             && self.attack_order_allowed(ui, ti)
                             && self.tracked_target_visible(ui, ti)
-                            && self.hit_damage(ui, ti) > 0
-                            && self.agents[ui].special.capacity == 0
+                            // A control round follows object eligibility. Its
+                            // nominal damage need not inflict any HP loss.
+                            && (self.control_primary(&self.agents[ui])
+                                || self.hit_damage(ui, ti) > 0)
                             && !self.charge_weapon_vs(ui, ti)
                     })
             })
@@ -59,7 +61,7 @@ impl Battle {
             || a.motion.bridge_fall != 0
             || a.motion.descent.is_some()
             || a.special.engineer
-            || a.special.capacity > 0
+            || (self.control_primary(a) && self.is_controlled(u.id))
             || (a.mobility == MOBILITY_FLY && a.motion.jet == 0 && !self.deck_aircraft(u.id))
             || self.is_berserk(u.id)
             || self.factory_delivering(ui)
@@ -93,7 +95,10 @@ impl Battle {
                 },
             )
         };
-        if self.is_drain_weapon(u.id, slot) || self.warhead_effects(u.id, slot).ivan_bomb {
+        if !self.supports_payload(a, slot, &a.ballistics[usize::from(slot)])
+            || self.is_drain_weapon(u.id, slot)
+            || self.warhead_effects(u.id, slot).ivan_bomb
+        {
             return None;
         }
         self.bunker_weapon(ui, &mut weapon)
@@ -251,7 +256,14 @@ impl Battle {
         self.seek_ground_firing_cell(ui, self.ground_weapon_point(&gun, x, y), range, gun)
     }
 
-    pub(super) fn collect_ground_shot(&mut self, ui: usize, x: i32, y: i32) {
+    pub(super) fn collect_ground_shot(
+        &mut self,
+        ui: usize,
+        x: i32,
+        y: i32,
+        previous_action: (u32, u32),
+        previous_slot: Option<u8>,
+    ) {
         if self.agents[ui].cooldown != 0
             || !self.in_ground_range(ui, x, y)
             || (self.agents[ui].mobility == MOBILITY_FLY && !self.fixed_wing_can_fire(ui))
@@ -277,6 +289,13 @@ impl Battle {
             }
             if self.units[ui].kind == KIND_BASE
                 && !self.prepare_building_fire(ui, super::abilities::FireTarget::Ground(x, y), slot)
+            {
+                return;
+            }
+            // A fixed cell uses the same discharge stage as an object.
+            if self.units[ui].kind == super::KIND_INFANTRY
+                && self.agents[ui].mobility != MOBILITY_FLY
+                && !self.ground_infantry_ready(ui, 0, slot, previous_action, previous_slot)
             {
                 return;
             }

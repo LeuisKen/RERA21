@@ -844,6 +844,20 @@ impl Art {
                 );
             }
         }
+        for spark in session.visible_overload_sparks() {
+            if !self.effects.detail.admits(spark.damaging) {
+                continue;
+            }
+            let [x, y, z] = spark.position;
+            let (dx, dy) = crate::motion::project_leptons(f64::from(x), f64::from(y), f64::from(z));
+            let (x, y) = (556 + dx - cam.0, 480 + dy - cam.1);
+            if spark.light != 0 {
+                self.effects.bursts.paint_light(c, spark.light, (x, y));
+            } else {
+                let [r, g, b] = spark.color;
+                c.rect(x, y, 1, 1, [r, g, b, 255]);
+            }
+        }
     }
 
     pub(crate) fn paint_puffs(

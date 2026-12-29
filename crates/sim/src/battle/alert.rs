@@ -202,7 +202,7 @@ impl Battle {
             || self.units[i].hp <= 0
             || self.units[i].kind == KIND_BASE
             || self.agents[i].worker
-            || !self.has_weapon(i)
+            || !(self.agents[i].special.engineer || self.has_weapon(i))
         {
             return;
         }
@@ -210,6 +210,7 @@ impl Battle {
         self.cancel_garrison(&[id]);
         self.cancel_capture(&[id]);
         self.cancel_entry(&[id]);
+        self.leave_stance(i);
         self.begin_hunt(i);
     }
 
@@ -221,7 +222,8 @@ impl Battle {
         self.agents[i].firing_goal = None;
         self.agents[i].retaliate = false;
         self.agents[i].maneuver = Maneuver::None;
-        if self.timed_hunter(i) {
+        // Engineers visit the same Hunt mission with their capture scanner.
+        if self.agents[i].special.engineer || self.timed_hunter(i) {
             self.agents[i].scan.visit = self.tick.saturating_add(1);
             self.agents[i].order = Order::Idle;
             return;
@@ -348,7 +350,7 @@ impl Battle {
         if !self.has_weapon(ui) || self.agents[ui].worker {
             return None;
         }
-        if self.agents[ui].special.capacity > 0 && !self.control_can_auto_acquire(ui) {
+        if self.control_primary(&self.agents[ui]) && !self.control_can_auto_acquire(ui) {
             return None;
         }
         if self.is_berserk(self.units[ui].id) {

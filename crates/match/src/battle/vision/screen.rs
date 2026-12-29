@@ -295,19 +295,13 @@ impl ScreenSight {
                 }
                 true
             };
-            let local = super::super::sight_contributor(battle, shot.viewer);
-            if let Some(layers) = bank.as_deref_mut() {
-                if let Some(plane) = layers.get_mut(shot.viewer) {
-                    plane_fire(plane);
-                }
-                if local
-                    && shot.viewer != super::SIDE_PLAYER
-                    && let Some(plane) = layers.get_mut(super::SIDE_PLAYER)
-                {
-                    plane_fire(plane);
-                }
+            if let Some(plane) = bank
+                .as_deref_mut()
+                .and_then(|layers| layers.get_mut(shot.viewer))
+            {
+                plane_fire(plane);
             }
-            if local
+            if shot.viewer == super::SIDE_PLAYER
                 && plane_fire(world)
                 && let Some(layer) = screen.as_deref_mut()
                 && Self::paint::<true>(&mut layer.plane, layer.by_height, battle, source, z, None)

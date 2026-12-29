@@ -200,8 +200,6 @@ pub(super) struct Detection {
     cloaked_ids: Vec<u32>,
     /// Scratch id / side list reused across refresh passes.
     scratch: Vec<u32>,
-    /// Scratch side list for allied radar pulses.
-    scratch_sides: Vec<u8>,
     /// One-cell / radius occupant ids (spatial detect; no full-army walk).
     cell_scratch: Vec<u32>,
 }
@@ -222,7 +220,6 @@ impl Default for Detection {
             ability_probes: Vec::new(),
             cloaked_ids: Vec::new(),
             scratch: Vec::new(),
-            scratch_sides: Vec::new(),
             cell_scratch: Vec::new(),
         }
     }
@@ -339,11 +336,11 @@ impl Battle {
         };
         let u = self.units[ui];
         let is_building = u.kind == KIND_BASE;
-        let sensors = bind.sensors && bind.sensor_range > 0;
+        let sensors = bind.sensors;
         // Mobile units have personal recognition. Only a building registers
         // disguise coverage for its house, even if a mobile type has a range.
         let detect_disguise = is_building && bind.detect_disguise && bind.detect_disguise_range > 0;
-        let live = sensors || detect_disguise;
+        let live = sensors || bind.sensor_range > 0 || detect_disguise;
         if live {
             self.detection.forget_ability_probe(id);
         }
@@ -592,27 +589,15 @@ impl Battle {
         }
     }
 
-    /// Force-uncloak via abilities cloak state. Returns whether cloak was active.
+    /// Break cloak explicitly. Ordinary sensor coverage never calls this.
     pub fn detection_uncloak(&mut self, id: u32) -> bool {
-        let Some(ui) = self.index_of(id) else {
-            return false;
-        };
-        if ui >= self.abilities.rows.len() {
-            return false;
-        }
-        let was = self.abilities.rows[ui].cloak.uncloak();
-        if was {
-            self.abilities
-                .pulses
-                .push(super::abilities::AbilityPulse::CloakChanged { id, cloaked: false });
-        }
-        was
+        self.abilities_uncloak(id)
     }
 
     /// Advance sensor pierce, disguise detect sets, gap clocks and radar expiry. Call after [`Battle::tick_abilities`].
     pub fn tick_detection(&mut self) {
         self.sync_sensor_stamps();
-        self.uncloak_in_sensor_range();
+        self.refresh_cloak_contacts();
         self.tick_gaps();
         self.tick_radar_blackouts();
     }
@@ -624,17 +609,9 @@ impl Battle {
             .unwrap_or(0)
     }
 
-    /// Whether any allied (or same) house has a positive sensor count on the cell.
+    /// A sensor disk belongs to its owner, independently of shared sight.
     pub fn sensor_cell_covers(&self, viewer: u8, x: i32, y: i32) -> bool {
-        if self.sensor_count_at(viewer, x, y) > 0 {
-            return true;
-        }
-        for field in &self.detection.sensor_fields {
-            if field.side != viewer && self.allied(viewer, field.side) && field.get(x, y) > 0 {
-                return true;
-            }
-        }
-        false
+        self.sensor_count_at(viewer, x, y) > 0 || self.ability_probe_covers(viewer, x, y, false)
     }
 
     /// Object activation order for a complete shroud rebuild. The indexed
@@ -755,7 +732,7 @@ impl Battle {
             }
         }
         self.sync_sensor_stamps();
-        self.uncloak_in_sensor_range();
+        self.refresh_cloak_contacts();
     }
 
     /// Existing radar outages survive changes to the alliance graph.
@@ -822,22 +799,9 @@ impl Battle {
         if !row.cloak.active || viewer == target.side {
             return true;
         }
-        if row.cloak.needs_submerge {
-            // Allied hulls can be visible in a skirmish, but sonar coverage
-            // of a different house's hull belongs only to the observing side.
-            return (!self.campaign
-                && self.allied(viewer, target.side)
-                && self.allied(target.side, viewer))
-                || self.sensor_count_at(viewer, target.x, target.y) > 0
-                || self.ability_probe_covers(viewer, target.x, target.y, false);
-        }
-        if self.allied(viewer, target.side) {
-            return true;
-        }
-        if self.sensor_cell_covers(viewer, target.x, target.y) {
-            return true;
-        }
-        self.sensor_covers(viewer, target_ui)
+        let friendly = self.allied(viewer, target.side)
+            && (!row.cloak.needs_submerge || (!self.campaign && self.allied(target.side, viewer)));
+        friendly || self.sensor_cell_covers(viewer, target.x, target.y)
     }
 
     /// Live enemy contacts for this viewer. Check ownership and coverage again
@@ -963,19 +927,9 @@ impl Battle {
 }
 
 impl Battle {
-    fn uncloak_in_sensor_range(&mut self) {
-        // Detector-centric spatial query (baseline findTechnosAroundDetector),
-        // not cloaked-list × full sensor rescan.
-        self.detection.scratch.clear();
-        let sensor_n = self.detection.sensors.len();
-        for i in 0..sensor_n {
-            let sensor = self.detection.sensors[i];
-            if !sensor.sensors || sensor.sensor_range == 0 {
-                continue;
-            }
-            self.collect_cloak_hits_around(sensor);
-        }
-        // Ability-only detectors not already listed as explicit rows.
+    // Long-range detection changes visibility to one house only. Losing the
+    // last detector therefore needs no timer or change to the target.
+    fn refresh_cloak_contacts(&mut self) {
         self.detection.ability_probes.clear();
         self.detection.cloaked_ids.clear();
         let unit_n = self.units.len().min(self.abilities.rows.len());
@@ -987,7 +941,7 @@ impl Battle {
             }
             let d = row.detect;
             if u.hp <= 0
-                || !((d.sensors && d.sensor_range > 0)
+                || !(d.sensor_range > 0
                     || (u.kind == KIND_BASE && d.detect_disguise && d.detect_disguise_range > 0))
             {
                 continue;
@@ -1001,163 +955,51 @@ impl Battle {
                 continue;
             }
             self.detection.ability_probes.push(u.id);
-            if !d.sensors || d.sensor_range == 0 {
-                continue;
-            }
-            let fp = self.structure_size(u.id).unwrap_or((1, 1));
-            let sensor = SensorRow {
-                id: u.id,
-                sensors: true,
-                sensor_range: d.sensor_range,
-                detect_disguise: false,
-                detect_disguise_range: 0,
-                needs_power: u.kind == KIND_BASE,
-                footprint_w: fp.0.max(1),
-                footprint_h: fp.1.max(1),
-                stamp_x: u.x,
-                stamp_y: u.y,
-                stamped: false,
-                stamp_side: u.side,
-            };
-            self.collect_cloak_hits_around(sensor);
-        }
-        self.detection.scratch.sort_unstable();
-        self.detection.scratch.dedup();
-        let n = self.detection.scratch.len();
-        // scratch packs (id in low bits via sequential pairs?): store ids only;
-        // side recovered from unit after uncloak decision via sensor field / probe.
-        for i in 0..n {
-            let id = self.detection.scratch[i];
-            let Some(ti) = self.index_of(id) else {
-                continue;
-            };
-            if !self.is_cloaked(id) {
-                continue;
-            }
-            let t_side = self.units[ti].side;
-            let tx = self.units[ti].x;
-            let ty = self.units[ti].y;
-            let hit = self
-                .first_hostile_sensor_field(t_side, tx, ty)
-                .or_else(|| self.first_hostile_sensor(t_side, tx, ty));
-            if let Some(s_side) = hit {
-                let _ = self.detection_uncloak(id);
-                self.push_radar_pulse(RadarEventKind::GenericNonCombat, s_side, tx, ty);
-                self.collect_allied_sides(s_side);
-                let n_allies = self.detection.scratch_sides.len();
-                for i in 0..n_allies {
-                    let ally = self.detection.scratch_sides[i];
-                    self.push_radar_pulse(RadarEventKind::GenericNonCombat, ally, tx, ty);
-                }
-            }
         }
     }
 
-    /// Push cloaked hostile ids near `sensor` into `detection.scratch` via cell occupancy.
-    fn collect_cloak_hits_around(&mut self, sensor: SensorRow) {
-        let Some(si) = self.index_of(sensor.id) else {
+    /// A concealed mover passing a hostile detector at close quarters
+    /// actually breaks cloak. Standing in a detector disk does not.
+    pub(super) fn check_cloaked_entry(&mut self, ui: usize) {
+        let Some(row) = self.abilities.rows.get(ui) else {
             return;
         };
-        if self.units[si].hp <= 0 || !self.detector_powered(si, sensor.needs_power) {
+        if !row.cloak.active || row.cloak.needs_submerge {
             return;
         }
-        let s_side = self.units[si].side;
-        let sx = self.units[si].x;
-        let sy = self.units[si].y;
-        let range = i32::from(sensor.sensor_range);
-        let fw = sensor.footprint_w.max(1);
-        let fh = sensor.footprint_h.max(1);
-        let min_x = sx.saturating_sub(range).max(0);
-        let max_x = sx
-            .saturating_add(fw.saturating_sub(1))
-            .saturating_add(range)
-            .min(self.width.saturating_sub(1));
-        let min_y = sy.saturating_sub(range).max(0);
-        let max_y = sy
-            .saturating_add(fh.saturating_sub(1))
-            .saturating_add(range)
-            .min(self.height.saturating_sub(1));
-        if min_x > max_x || min_y > max_y {
-            return;
-        }
-        let mut cell_buf = core::mem::take(&mut self.detection.cell_scratch);
-        for y in min_y..=max_y {
-            for x in min_x..=max_x {
-                let d = min_chebyshev_footprint(sx, sy, (fw, fh), x, y);
-                if d > range {
+        let mover = self.units[ui];
+        let mut ids = core::mem::take(&mut self.detection.cell_scratch);
+        let mut exposed = false;
+        'neighbors: for y in mover.y - 1..=mover.y + 1 {
+            for x in mover.x - 1..=mover.x + 1 {
+                if (x, y) == (mover.x, mover.y) || self.cell_index(x, y).is_none() {
                     continue;
                 }
-                self.collect_layers_at_cell(x, y, &mut cell_buf);
-                for &id in &cell_buf {
-                    let Some(ti) = self.index_of(id) else {
+                self.collect_layers_at_cell(x, y, &mut ids);
+                for &id in &ids {
+                    let Some(i) = self.index_of(id) else {
                         continue;
                     };
-                    if self.units[ti].hp <= 0 || self.allied(s_side, self.units[ti].side) {
+                    if self.units[i].hp <= 0 || self.allied(mover.side, self.units[i].side) {
                         continue;
                     }
-                    // Detection of a submerged hull never resets its cloak
-                    // clock or announces its position to other viewers.
-                    let Some(row) = self.abilities.rows.get(ti) else {
-                        continue;
-                    };
-                    if !row.cloak.active || row.cloak.needs_submerge {
-                        continue;
-                    }
-                    if !self.detection.scratch.contains(&id) {
-                        self.detection.scratch.push(id);
+                    if self.abilities.rows.get(i).is_some_and(|r| r.detect.sensors)
+                        || self
+                            .detection
+                            .sensors
+                            .binary_search_by_key(&id, |r| r.id)
+                            .is_ok_and(|index| self.detection.sensors[index].sensors)
+                    {
+                        exposed = true;
+                        break 'neighbors;
                     }
                 }
             }
         }
-        self.detection.cell_scratch = cell_buf;
-    }
-
-    fn first_hostile_sensor_field(&self, t_side: u8, tx: i32, ty: i32) -> Option<u8> {
-        let mut best: Option<u8> = None;
-        for field in &self.detection.sensor_fields {
-            if self.allied(field.side, t_side) {
-                continue;
-            }
-            if field.get(tx, ty) > 0 {
-                let better = match best {
-                    None => true,
-                    Some(b) => field.side < b,
-                };
-                if better {
-                    best = Some(field.side);
-                }
-            }
+        self.detection.cell_scratch = ids;
+        if exposed {
+            self.detection_uncloak(mover.id);
         }
-        best
-    }
-
-    fn first_hostile_sensor(&self, t_side: u8, tx: i32, ty: i32) -> Option<u8> {
-        for sensor in self.iter_sensors() {
-            let Some(si) = self.index_of(sensor.id) else {
-                continue;
-            };
-            if self.units[si].hp <= 0 || !sensor.sensors {
-                continue;
-            }
-            let s_side = self.units[si].side;
-            if self.allied(s_side, t_side) {
-                continue;
-            }
-            if !self.detector_powered(si, sensor.needs_power) {
-                continue;
-            }
-            let d = min_chebyshev_footprint(
-                self.units[si].x,
-                self.units[si].y,
-                (sensor.footprint_w, sensor.footprint_h),
-                tx,
-                ty,
-            );
-            if d <= i32::from(sensor.sensor_range) {
-                return Some(s_side);
-            }
-        }
-        None
     }
 
     fn tick_gaps(&mut self) {
@@ -1355,7 +1197,7 @@ impl Battle {
                 true if unit.kind == KIND_BASE && profile.detect_disguise => {
                     u64::from(profile.detect_disguise_range)
                 }
-                false if profile.sensors => u64::from(profile.sensor_range),
+                false => u64::from(profile.sensor_range),
                 _ => return false,
             };
             let (w, h) = self.structure_size(id).unwrap_or((1, 1));
@@ -1363,40 +1205,6 @@ impl Battle {
             let dy = u64::from((unit.y + h / 2).abs_diff(y));
             dx < radius && dy < radius && dx * dx + dy * dy < radius * radius
         })
-    }
-
-    fn sensor_covers(&self, viewer: u8, target_ui: usize) -> bool {
-        let tx = self.units[target_ui].x;
-        let ty = self.units[target_ui].y;
-        for sensor in self.iter_sensors() {
-            if !sensor.sensors {
-                continue;
-            }
-            let Some(si) = self.index_of(sensor.id) else {
-                continue;
-            };
-            if self.units[si].hp <= 0 {
-                continue;
-            }
-            let s_side = self.units[si].side;
-            if s_side != viewer && !self.allied(viewer, s_side) {
-                continue;
-            }
-            if !self.detector_powered(si, sensor.needs_power) {
-                continue;
-            }
-            let d = min_chebyshev_footprint(
-                self.units[si].x,
-                self.units[si].y,
-                (sensor.footprint_w, sensor.footprint_h),
-                tx,
-                ty,
-            );
-            if d <= i32::from(sensor.sensor_range) {
-                return true;
-            }
-        }
-        false
     }
 
     /// Individual recognition does not require an area or reveal to other units.
@@ -1410,16 +1218,6 @@ impl Battle {
                 .sensors
                 .binary_search_by_key(&self.units[attacker].id, |r| r.id)
                 .is_ok_and(|i| self.detection.sensors[i].detect_disguise)
-    }
-
-    /// Fill `scratch_sides` with sides allied to `side` (excluding `side`).
-    fn collect_allied_sides(&mut self, side: u8) {
-        self.detection.scratch_sides.clear();
-        for ally in 0..=HOUSE_SIDE_MAX {
-            if ally != side && self.allied(side, ally) {
-                self.detection.scratch_sides.push(ally);
-            }
-        }
     }
 
     fn push_radar_pulse(&mut self, kind: RadarEventKind, side: u8, x: i32, y: i32) {
@@ -1443,46 +1241,6 @@ impl Battle {
         });
     }
 
-    /// Explicit sensor rows, then ability DetectProfile fallbacks not already listed.
-    fn iter_sensors(&self) -> impl Iterator<Item = SensorRow> + '_ {
-        let explicit = self.detection.sensors.iter().copied();
-        let from_abilities = self.units.iter().enumerate().filter_map(|(ui, u)| {
-            if u.hp <= 0 || ui >= self.abilities.rows.len() {
-                return None;
-            }
-            if self
-                .detection
-                .sensors
-                .binary_search_by_key(&u.id, |r| r.id)
-                .is_ok()
-            {
-                return None;
-            }
-            let d = self.abilities.rows[ui].detect;
-            let sensors = d.sensors && d.sensor_range > 0;
-            let detect_disguise = d.detect_disguise && d.detect_disguise_range > 0;
-            if !sensors && !detect_disguise {
-                return None;
-            }
-            let fp = self.structure_size(u.id).unwrap_or((1, 1));
-            Some(SensorRow {
-                id: u.id,
-                sensors,
-                sensor_range: d.sensor_range,
-                detect_disguise,
-                detect_disguise_range: d.detect_disguise_range,
-                needs_power: u.kind == KIND_BASE,
-                footprint_w: fp.0.max(1),
-                footprint_h: fp.1.max(1),
-                stamp_x: u.x,
-                stamp_y: u.y,
-                stamped: false,
-                stamp_side: u.side,
-            })
-        });
-        explicit.chain(from_abilities)
-    }
-
     /// Stamp both channels on changes only. Debit the old owner and position even
     /// when the source has already moved, changed sides or been removed.
     fn adjust_sensor_coverage(&mut self, row: SensorRow, delta: i16) {
@@ -1491,7 +1249,7 @@ impl Battle {
         for (fields, enabled, range) in [
             (
                 &mut self.detection.sensor_fields,
-                row.sensors,
+                row.sensor_range > 0,
                 row.sensor_range,
             ),
             (

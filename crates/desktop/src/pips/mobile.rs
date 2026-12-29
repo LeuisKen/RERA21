@@ -297,10 +297,15 @@ impl Pips {
     ) {
         for (seat, frame) in frames.enumerate() {
             let seat = seat as i32;
+            let anchor = (left.0 + 6 + seat * 4, left.1 - 2 + seat * 2);
+            if anchor.0 - self.sheet_w / 2 >= canvas.w as i32
+                || anchor.1 - self.sheet_h / 2 >= canvas.h as i32
+            {
+                break;
+            }
             if frame < self.layout.heal
                 && let Some(Some(pip)) = self.building_sheet.get(frame)
             {
-                let anchor = (left.0 + 6 + seat * 4, left.1 - 2 + seat * 2);
                 super::blit_centered_crop(canvas, pip, anchor, self.sheet_w, self.sheet_h);
             }
         }
@@ -453,13 +458,20 @@ impl Pips {
         ) else {
             return;
         };
-        let left = at.0 - border.img.w as i32 / 2;
+        let left = at.0 - border.img.w as i32 / 2 - empty.x;
+        if empty.img.w == 0 {
+            return;
+        }
         let row = filled.chain(std::iter::repeat(EMPTY)).take(slots);
         for (i, frame) in row.enumerate() {
+            let column = left + i as i32 * empty.img.w as i32;
+            if column >= canvas.w as i32 {
+                break;
+            }
             if frame < self.layout.round
                 && let Some(Some(pip)) = self.resource.get(frame)
             {
-                let x = left + i as i32 * empty.img.w as i32 + pip.x - empty.x;
+                let x = column + pip.x;
                 let y = at.1 + 6 + pip.y - empty.y;
                 canvas.blit(&pip.img, x, y);
             }

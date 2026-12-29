@@ -38,7 +38,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rera21_sim::battle::{
     Ballistics, BarracksDoor, CrateRules, InfantryDeploy, LocomotorKind, NavalProfile, Overload,
-    PowerupKind, PowerupWeight, Quarters, RadiationRules, Special, WallMaterial, WeaponSpec,
+    PowerupKind, PowerupWeight, Quarters, RadiationRules, SparkProfile, Special, WallMaterial,
+    WeaponSpec,
 };
 use rera21_sim::map::terrain::LandKind;
 
@@ -64,9 +65,6 @@ const DEFAULT_CONDITION_RED: u8 = 25;
 const DEFAULT_OCCUPY_RANGE_CELLS: i32 = 5;
 const VERSE_SLOTS: usize = 11;
 
-const DEFAULT_OVERLOAD_COUNT: [u16; 4] = [3, 6, 10, 50];
-const DEFAULT_OVERLOAD_DAMAGE: [u16; 4] = [0, 50, 100, 500];
-const DEFAULT_OVERLOAD_FRAMES: [u16; 4] = [30, 60, 60, 60];
 const DEFAULT_QUEUE_CAPACITY: usize = 30;
 const MIN_FOUNDATION: i32 = 1;
 /// Number of empty cells permitted between foundations when Adjacent is omitted.
@@ -148,6 +146,7 @@ pub struct Rules {
     by_id: BTreeMap<String, Techno>,
     /// CombatDamage Overload*= tables (Mastermind).
     pub overload: Overload,
+    pub(crate) controlled_animation: Option<String>,
     /// Infantry/vehicle queue slots: General.MaximumQueuedObjects + 1 (default 30).
     pub queue_capacity: usize,
     /// Non-flying VehicleTypes miners with valid Storage (lowercased id).
@@ -257,6 +256,7 @@ impl Default for Rules {
             powered_dim_256: 128,
             by_id: BTreeMap::new(),
             overload: Overload::default(),
+            controlled_animation: None,
             queue_capacity: DEFAULT_QUEUE_CAPACITY,
             miners: BTreeMap::new(),
             overlay_walls: Vec::new(),
@@ -398,7 +398,7 @@ impl Rules {
     }
 
     pub(crate) fn for_session(sections: &Sections, campaign: bool, base_game: bool) -> Self {
-        let lookup = SectionIndex::build(sections);
+        let lookup = SectionIndex::for_profile(sections, base_game);
         let mut mp = parse_mp_dialog(&lookup);
         mp.super_weapons |= campaign;
         let mut general = General::new(&lookup);
@@ -547,6 +547,11 @@ impl Rules {
                 * 256.0)
                 .round() as u16,
             overload: parse_overload(&lookup),
+            controlled_animation: lookup
+                .value("CombatDamage", "ControlledAnimationType")
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !eq_key(s, "<none>"))
+                .map(str::to_owned),
             queue_capacity: general.queue_capacity,
             miners: parse_miner_profiles(&lookup, general.chrono_harv_too_far),
             overlay_walls: overlays.walls,
@@ -1188,6 +1193,7 @@ pub struct Weapon {
 }
 
 pub(super) struct SectionIndex<'a> {
+    base_game: bool,
     /// lowercased section name → entries
     map: BTreeMap<String, &'a [(String, String)]>,
     /// One-based local ids in the same order as the presentation rows.
@@ -1203,6 +1209,10 @@ pub(super) struct SectionIndex<'a> {
 
 impl<'a> SectionIndex<'a> {
     fn build(sections: &'a Sections) -> Self {
+        Self::for_profile(sections, false)
+    }
+
+    fn for_profile(sections: &'a Sections, base_game: bool) -> Self {
         let mut map = BTreeMap::new();
         for (name, entries) in sections {
             if name.len() > MAX_NAME {
@@ -1288,6 +1298,7 @@ impl<'a> SectionIndex<'a> {
             *id = i as u32 + 1;
         }
         Self {
+            base_game,
             map,
             impact_ids,
             payload_ids,
@@ -1310,6 +1321,23 @@ impl<'a> SectionIndex<'a> {
             .rev()
             .find(|(k, _)| eq_key(k, key))
             .map(|(_, v)| v.as_str())
+    }
+
+    /// The expansion gives psychic damage an independent immunity flag.
+    fn psychic_immunities(&self, section: &str, structure: bool) -> (bool, bool) {
+        let control = parse_bool(
+            self.value(section, "ImmuneToPsionics").unwrap_or(""),
+            structure,
+        );
+        let damage = if self.base_game {
+            control
+        } else {
+            parse_bool(
+                self.value(section, "ImmuneToPsionicWeapons").unwrap_or(""),
+                false,
+            )
+        };
+        (control, damage)
     }
 
     /// Single numbered weapons also occur on vehicles without an IFV or
@@ -2342,19 +2370,18 @@ fn weapon_has_mind_control(lookup: &SectionIndex<'_>, raw: &str) -> bool {
 
 /// Mind-control capacity only when Primary warhead has MindControl=yes.
 fn parse_special(lookup: &SectionIndex<'_>, section: &str, kind: u8) -> Special {
+    let (immune, immune_psionic_weapons) =
+        lookup.psychic_immunities(section, kind == rera21_sim::battle::KIND_BASE);
     let mut special = Special {
-        // Structures resist mind control unless their rules lift the immunity.
-        immune: parse_bool(
-            lookup.value(section, "ImmuneToPsionics").unwrap_or(""),
-            kind == rera21_sim::battle::KIND_BASE,
-        ),
+        immune,
+        immune_psionic_weapons,
         powered: parse_bool(lookup.value(section, "Powered").unwrap_or(""), false),
         engineer: parse_bool(lookup.value(section, "Engineer").unwrap_or(""), false),
         capturable: parse_bool(lookup.value(section, "Capturable").unwrap_or(""), false),
         ..Default::default()
     };
 
-    let primary = lookup.value(section, "Primary").unwrap_or("").trim();
+    let primary = lookup.primary_name(section, false);
     if primary.is_empty() || eq_key(primary, "none") {
         return special;
     }
@@ -2364,8 +2391,14 @@ fn parse_special(lookup: &SectionIndex<'_>, section: &str, kind: u8) -> Special 
     {
         return special;
     }
+    // Classic controllers have one replaceable link regardless of weapon damage.
+    // Capacity belongs to the controller at creation, including after promotion.
+    if lookup.base_game {
+        special.capacity = 1;
+        return special;
+    }
     let damage = parse_i32_floor(lookup.value(&weapon, "Damage").unwrap_or("")).unwrap_or(0);
-    special.capacity = damage.clamp(1, i32::from(u8::MAX)) as u8;
+    special.capacity = damage.max(0) as u32;
     special.infinite = parse_bool(
         lookup.value(&weapon, "InfiniteMindControl").unwrap_or(""),
         false,
@@ -2373,22 +2406,78 @@ fn parse_special(lookup: &SectionIndex<'_>, section: &str, kind: u8) -> Special 
     special
 }
 
-/// CombatDamage OverloadCount / OverloadDamage / OverloadFrames → four u16 slots.
+/// Overload columns are independent lists of signed decimal integers.
 fn parse_overload(lookup: &SectionIndex<'_>) -> Overload {
-    Overload {
-        count: parse_u16_quad(
-            lookup.value("CombatDamage", "OverloadCount").unwrap_or(""),
-            DEFAULT_OVERLOAD_COUNT,
-        ),
-        damage: parse_u16_quad(
-            lookup.value("CombatDamage", "OverloadDamage").unwrap_or(""),
-            DEFAULT_OVERLOAD_DAMAGE,
-        ),
-        frames: parse_u16_quad(
-            lookup.value("CombatDamage", "OverloadFrames").unwrap_or(""),
-            DEFAULT_OVERLOAD_FRAMES,
-        ),
+    let column = |key| {
+        split_list(lookup.value("CombatDamage", key).unwrap_or_default())
+            .map(|token| token.parse::<i32>().unwrap_or(0))
+            .collect::<Vec<_>>()
+    };
+    let table = Overload::from_columns(
+        &column("OverloadCount"),
+        &column("OverloadDamage"),
+        &column("OverloadFrames"),
+    );
+    match parse_overload_sparks(lookup) {
+        Some(profile) => table.with_sparks(profile),
+        None => table,
     }
+}
+
+fn parse_overload_sparks(lookup: &SectionIndex<'_>) -> Option<SparkProfile> {
+    let system = lookup.value("CombatDamage", "DefaultSparkSystem")?.trim();
+    if !eq_key(lookup.value(system, "BehavesLike")?.trim(), "Spark") {
+        return None;
+    }
+    let kind = lookup.value(system, "HoldsWhat")?.trim();
+    let colors: Vec<_> = lookup
+        .value(kind, "ColorList")?
+        .split('(')
+        .skip(1)
+        .filter_map(|token| token.split_once(')'))
+        .map(|(rgb, _)| general::parse_rgb_triplet(rgb, [0; 3]))
+        .collect();
+    let rate = |value: &str| {
+        let raw = value.trim();
+        let factor = if raw.ends_with('%') {
+            10_000.
+        } else {
+            1_000_000.
+        };
+        Some((parse_number(raw.trim_end_matches('%'))? * factor).round() as u32)
+    };
+    let number = |section, key| lookup.value(section, key).and_then(parse_u16_clamped);
+    let cap = number(system, "ParticleCap")?;
+    let life = number(kind, "MaxEC")?;
+    if cap == 0 || life == 0 || colors.len() < 2 {
+        return None;
+    }
+    Some(SparkProfile {
+        cap,
+        life,
+        duration: number(system, "SparkSpawnFrames").unwrap_or(1),
+        probability: lookup
+            .value(system, "SpawnSparkPercentage")
+            .and_then(rate)
+            .unwrap_or(1_000_000),
+        gravity: number("AudioVisual", "Gravity").unwrap_or(6),
+        spread: ["XVelocity", "YVelocity", "ZVelocityRange"]
+            .map(|key| number(kind, key).unwrap_or_default()),
+        lift: lookup
+            .value(kind, "MinZVelocity")
+            .and_then(parse_i32_floor)
+            .unwrap_or_default(),
+        speed: lookup
+            .value(kind, "ColorSpeed")
+            .and_then(rate)
+            .unwrap_or_default(),
+        colors,
+        light: number(system, "LightSize").unwrap_or_default().min(63) as u8,
+        damaging: lookup
+            .value(kind, "Damage")
+            .and_then(parse_i32_floor)
+            .is_some_and(|n| n != 0),
+    })
 }
 
 /// `[CrateRules]` → sim [`CrateRules`].
@@ -2938,17 +3027,6 @@ fn parse_strict_u32_1_to_65535(raw: &str) -> Option<u32> {
     } else {
         None
     }
-}
-
-/// Comma list into four slots; missing / bad entries keep the matching default.
-fn parse_u16_quad(raw: &str, defaults: [u16; 4]) -> [u16; 4] {
-    let mut out = defaults;
-    for (i, part) in split_list(raw).take(4).enumerate() {
-        if let Some(v) = parse_u16_clamped(part) {
-            out[i] = v;
-        }
-    }
-    out
 }
 
 fn default_base_units() -> Vec<String> {

@@ -12,7 +12,7 @@ use super::support::Support;
 use super::{Battle, Rules, Unit, UnitMeta, advance_next_id, configure_techno};
 use crate::mission::{Arrival, Mission, WorldEffect};
 use crate::rules::WarheadProfile;
-use rera21_sim::battle::CampaignEvent;
+use rera21_sim::battle::{CampaignEvent, WarheadEffects};
 use rera21_sim::combat::debris::Blast;
 
 const KIND_INFANTRY: u8 = 0;
@@ -25,7 +25,7 @@ fn c4_warhead(rules: Option<&Rules>) -> Option<&WarheadProfile> {
 }
 
 /// Without a configured warhead, apply absolute damage at the point.
-fn scripted_blast(warhead: Option<&WarheadProfile>, damage: i32) -> (Blast, Option<u16>) {
+fn scripted_blast(warhead: Option<&WarheadProfile>, damage: i32) -> (Blast, WarheadEffects) {
     let mut blast = Blast {
         damage,
         verses: [1000; 11],
@@ -35,7 +35,7 @@ fn scripted_blast(warhead: Option<&WarheadProfile>, damage: i32) -> (Blast, Opti
         ..Blast::default()
     };
     let Some(warhead) = warhead else {
-        return (blast, None);
+        return (blast, WarheadEffects::default());
     };
     for (v, &value) in blast.verses.iter_mut().zip(&warhead.verses) {
         *v = value;
@@ -46,7 +46,7 @@ fn scripted_blast(warhead: Option<&WarheadProfile>, damage: i32) -> (Blast, Opti
     blast.wall = warhead.wall;
     blast.wall_absolute = warhead.wall_absolute_destroyer;
     blast.wood = warhead.wood;
-    (blast, Some(warhead.prone_damage_1000))
+    (blast, super::bindings::warhead_effects(warhead))
 }
 
 /// Disjoint live state borrowed for the duration of one trigger walk.
@@ -271,8 +271,8 @@ fn apply_with_sales(
                 finish_transfer(battle, mission, registered, &ids, &owner, side);
             }
             WorldEffect::Damage { x, y, amount } => {
-                let (blast, prone) = scripted_blast(c4_warhead(rules.as_deref()), amount);
-                battle.scenario_blast(x, y, blast, prone);
+                let (blast, effects) = scripted_blast(c4_warhead(rules.as_deref()), amount);
+                battle.scenario_blast(x, y, blast, effects);
             }
             WorldEffect::Create {
                 type_id,
@@ -441,8 +441,8 @@ fn detonate_warhead_action(
     let Some((damage, wh)) = rules.weapon_by_ordinal(weapon_id) else {
         return;
     };
-    let (blast, prone) = scripted_blast(Some(wh), damage);
-    battle.scenario_detonate(x, y, blast, prone);
+    let (blast, effects) = scripted_blast(Some(wh), damage);
+    battle.scenario_detonate(x, y, blast, effects);
 }
 
 /// Map trigger strike actions onto Support force-cast (bypasses charge / ownership).

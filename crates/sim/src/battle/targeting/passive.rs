@@ -643,6 +643,9 @@ impl Battle {
         a.motion.descent.is_some()
             || a.ingress_visit != 0
             || a.scan.foot_attack != FootAttack::Inactive
+            // Keep the overdue scan. The self-cell mission owns the weapon
+            // until the stance ends, including when its reload has finished.
+            || self.timed_area_deployed(ui)
     }
 
     pub(in crate::battle) fn stop_drive_mission(&mut self, i: usize) {
@@ -1129,7 +1132,7 @@ impl Battle {
         }
         if (!self.has_weapon(ui) && !self.mends(ui))
             || (a.no_passive && self.refuses_passive_acquire(ui))
-            || (a.special.capacity > 0 && !self.control_can_auto_acquire(ui))
+            || (self.control_primary(a) && !self.control_can_auto_acquire(ui))
         {
             return;
         }
@@ -1202,7 +1205,6 @@ impl Battle {
         }
         if !self.computer_controlled(ui)
             || !self.is_walking_infantry(ui)
-            || self.is_controlled(self.units[ui].id)
             || self.is_berserk(self.units[ui].id)
             || self.facility_contact(self.units[ui].id)
             || self.scenario_pending(self.units[ui].id)

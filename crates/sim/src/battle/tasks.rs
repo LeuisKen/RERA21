@@ -56,6 +56,11 @@ impl Battle {
         self.tick_cooldowns();
         self.tick_control();
         self.tick_abilities();
+        // Charged beams resolve against the opening positions. Infantry can
+        // react to the hit on their posture visit in this same step.
+        self.advance_projectiles();
+        let opening_wounds = self.combat_wounds().len();
+        self.abilities_on_combat_wounds();
 
         // --- targeting / AI / movement --------------------------------------
         // Auto-target uses prior-tick sensor stamps (movers have not stepped yet).
@@ -77,7 +82,9 @@ impl Battle {
         self.finish_factory_arrivals();
         self.tick_hovercraft();
         self.reposition_obscured_vehicles();
-        // Test the actual locomotor after a move or turn commits, not its order.
+        // Resolve movement damage before testing camouflage at the new position.
+        let early_wounds = self.combat_wounds().len();
+        self.reveal_wounds_since(opening_wounds);
         self.visit_disguises();
         // Perception after movers: restamp sensors / gap / psychic to new cells
         // before projectile & combat gates that read cloak / disguise / sensors.
@@ -92,7 +99,7 @@ impl Battle {
         self.replenish_rails();
         self.tick_bursts();
         self.tick_spin();
-        self.advance_projectiles();
+        self.resolve_landings();
         self.advance_wrecks();
         self.advance_sinking();
         self.tick_open_topped();
@@ -106,7 +113,7 @@ impl Battle {
         self.target_watch_ready = false;
         self.visit_live_gas();
         self.visit_projectiles(0);
-        self.abilities_on_combat_wounds();
+        self.reveal_wounds_since(early_wounds);
         // Turret step then body TurnTask step in one pass (see turn_turrets).
         self.turn_turrets();
         self.advance_fields();

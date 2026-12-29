@@ -2623,3 +2623,74 @@ fn garrison_issues_after_board_before_engineer_keeps_attack() {
         }) if ids == vec![1]
     ));
 }
+
+#[test]
+fn forced_control_of_an_enemy_keeps_cursor_command_and_feedback_together() {
+    use crate::cursor::Icon;
+    use rera21_match::battle::OrderFeedback;
+    for profile in ["ra2", "yuri"] {
+        let body = serde_json::json!({
+            "op": "start", "profileId": profile, "width": 12, "height": 8, "blocked": [],
+            "rules": {
+                "InfantryTypes": [["0","Caster"],["1","Troop"],["2","Immune"]],
+                "Caster": [["Strength","100"],["Primary","Link"],["Speed","4"]],
+                "Troop": [["Strength","100"]],
+                "Immune": [["Strength","100"],["ImmuneToPsionics","yes"]],
+                "Link": [["Damage","1"],["Range","5"],["ROF","30"],["Warhead","Control"]],
+                "Control": [["Verses","10%"],["MindControl","yes"]]
+            },
+            "types": {"1":"Caster", "2":"Troop", "3":"Immune"},
+            "units": [
+                {"id":1,"side":0,"kind":0,"x":2,"y":2,"hp":100},
+                {"id":2,"side":1,"kind":0,"x":4,"y":2,"hp":100},
+                {"id":3,"side":1,"kind":0,"x":4,"y":4,"hp":100}
+            ]
+        });
+        let mut session = BattleSession::new();
+        let state = session.handle(&serde_json::to_vec(&body).unwrap());
+        let BattleResponse::State { units, .. } = &state else {
+            panic!("state")
+        };
+        let mut input = Input {
+            selected: vec![1],
+            ..Default::default()
+        };
+        input.set_modifiers(false, true, false);
+        let target = units.iter().find(|u| u.id == 2).unwrap();
+        let immune = units.iter().find(|u| u.id == 3).unwrap();
+        let fire = input
+            .pointer_override(Some(target), &session, units, Some((4, 2)))
+            .unwrap();
+        assert_eq!(fire.icon(), Icon::AttackInRange);
+        assert_eq!(
+            input.pointer_override(Some(immune), &session, units, Some((4, 4))),
+            Some(PointerOverride::Fire(3, Icon::AttackInRange))
+        );
+        assert!(!session.can_attack(&[1], 3));
+        let poses = [pose(1, 100, 100), pose(2, 200, 200)];
+        input.down(200, 200);
+        let order = input
+            .release_with(
+                200,
+                200,
+                false,
+                true,
+                &state,
+                &poses,
+                Some((4, 2)),
+                Some(&session),
+            )
+            .unwrap();
+        assert!(matches!(&order, Request::ForceAttack { ids, target: 2 } if ids == &[1]));
+        assert!(matches!(
+            session.dispatch(order),
+            BattleResponse::State { .. }
+        ));
+        let pulses = session.drain_feedback();
+        assert!(
+            pulses
+                .iter()
+                .any(|p| p.target == 2 && p.kind == OrderFeedback::SpecialAttack)
+        );
+    }
+}

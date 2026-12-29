@@ -282,7 +282,11 @@ fn a_fighter_without_an_airfield_is_a_loss() {
         assert_eq!(b.order_move(&[1], 38, 25, false), 1);
         let mut damage = Vec::new();
         for _ in 0..300 {
+            let present = b.index_of(1).is_some();
             b.tick();
+            if campaign && present && b.index_of(1).is_none() {
+                assert_eq!(b.campaign_health_changes(), &[(1, 150, 0, 150, false)]);
+            }
             damage.extend_from_slice(b.campaign_health_changes());
             assert_eq!(
                 b.index_of(1).is_some(),

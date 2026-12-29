@@ -1038,7 +1038,7 @@ impl Battle {
         if host.hp <= 0
             || host.kind != KIND_TANK
             || !allowed
-            || self.transport_blocked_by_control(rider.id)
+            || self.engaged_in_control(rider.id)
             || p.size == 0
             || p.size > p.size_limit
         {
@@ -1466,7 +1466,7 @@ impl Battle {
         if self.transport_is_active_carrier(id) {
             return false;
         }
-        if self.transport_blocked_by_control(id) {
+        if self.engaged_in_control(id) {
             return false;
         }
         true
@@ -1579,14 +1579,6 @@ impl Battle {
                 self.begin_ingress(ui);
             }
         }
-    }
-
-    /// Controlled victims and units currently controlling others cannot board.
-    fn transport_blocked_by_control(&self, id: u32) -> bool {
-        if self.is_controlled(id) {
-            return true;
-        }
-        self.control_links().any(|(controller, _)| controller == id)
     }
 
     fn transport_is_active_carrier(&self, id: u32) -> bool {
@@ -2148,7 +2140,7 @@ impl Battle {
                     let rider = &self.transport.cargo[ci].agent;
                     // The transport bonus extends an assigned firing solution.
                     // New psychic contacts use the occupant's own guard radius.
-                    if payload.0 == 0 && rider.special.capacity != 0 {
+                    if payload.0 == 0 && self.control_primary(rider) {
                         let base = rider.spec.as_ref()?.range_256;
                         let guard = match rider.guard_range_256 {
                             0 => base,
@@ -2169,6 +2161,7 @@ impl Battle {
                 self.transport.cargo[ci].agent.order = Order::Idle;
                 continue;
             };
+            let control = slot == 0 && self.control_primary(&self.transport.cargo[ci].agent);
             let entry = &mut self.transport.cargo[ci];
             let target = self.units[vi].id;
             entry.agent.order = Order::Attack { target };
@@ -2195,12 +2188,10 @@ impl Battle {
             {
                 continue;
             }
-            if slot == 0 && entry.agent.special.capacity != 0 {
-                entry.agent.cooldown = weapon.rof;
-                entry.agent.order = Order::Idle;
-                let side = entry.unit.side;
-                self.disclose_fire(ui, vi, gun.concealed_fire);
-                self.rider_control(id, side, vi);
+            if control {
+                // Cargo firepower modifies HP damage, never control capacity.
+                let payload = ShotPayload::new(slot, gun, secondary_weapon(&weapon));
+                self.enqueue_rider_shot(ui, vi, ci, id, payload);
                 continue;
             }
             let mut weapon = weapon;
@@ -2263,19 +2254,21 @@ impl Battle {
                 }
                 _ => continue,
             };
-            if !super::weapon_can_hit(w, air, armor) {
+            if !self.supports_payload(&entry.agent, slot, ballistics) {
                 continue;
             }
-            if slot == 0
-                && entry.agent.special.capacity != 0
-                && !self.rider_can_control(
+            if slot == 0 && self.control_primary(&entry.agent) {
+                if !self.rider_can_control(
                     entry.unit.id,
                     entry.unit.side,
-                    entry.agent.special.capacity,
+                    self.owner_slot(entry.unit.side, entry.agent.house),
+                    &entry.agent,
                     vi,
-                )
-            {
-                return None;
+                ) {
+                    return None;
+                }
+            } else if !super::weapon_can_hit(w, air, armor) {
+                continue;
             }
             let mut gun = *ballistics;
             gun.mount = super::GunMount {

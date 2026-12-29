@@ -626,6 +626,20 @@ fn explicit_map_audio_overrides_replace_or_silence_the_base_cue() {
 }
 
 #[test]
+fn overload_warning_accepts_a_map_replacement_or_explicit_silence() {
+    let mut catalog = Catalog::default();
+    catalog.names.insert("alert".into(), 1);
+    catalog.names.insert("local".into(), 2);
+    let mut cues = Cues::default();
+    let key = "mastermindoverloaddeathsound";
+    for (sound, expected) in [("Alert", Some(1)), ("Local", Some(2)), ("<none>", None)] {
+        let text = format!("[AudioVisual]\nMasterMindOverloadDeathSound= {sound}\n");
+        cues.bind(&catalog, &Ini::parse(text.as_bytes()).unwrap());
+        assert_eq!(cues.general.get(key).copied(), expected);
+    }
+}
+
+#[test]
 #[ignore = "requires both profiles in RERA21_ASSETS"]
 fn mounted_contact_production_and_interface_sounds_reach_the_silent_mixer() {
     use rera21_match::battle::support::PowerCue;
@@ -680,6 +694,9 @@ fn mounted_contact_production_and_interface_sounds_reach_the_silent_mixer() {
             audio.loss(&mut hud, event, Some("MTNK"), None, &land, (0, 0));
             audio.advance(1500.);
         }
+        event.kind = CombatVisualKind::ControlOverload;
+        audio.loss(&mut hud, event, None, None, &land, (0, 0));
+        audio.advance(2000.);
         event.kind = CombatVisualKind::UnitCreated;
         audio.loss(&mut hud, event, Some("TestFactory"), None, &land, (0, 0));
         audio.advance(1500.);
@@ -727,6 +744,11 @@ fn mounted_contact_production_and_interface_sounds_reach_the_silent_mixer() {
         assert_eq!(count("MenuACBOpen"), 2, "{log}");
         assert_eq!(count("MenuACBClose"), 2, "{log}");
         assert_eq!(count("TankCrush"), usize::from(profile == "yuri"), "{log}");
+        assert_eq!(
+            count("MasterMindOverloadVoice"),
+            usize::from(profile == "yuri"),
+            "{log}"
+        );
         assert_eq!(count("BeaconPlaced"), 0);
         assert_eq!(count("EVA_UnitLost"), 0);
         assert!(

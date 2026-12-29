@@ -14,15 +14,14 @@ pub(super) fn draw_charges(
     snap: &Snapshot<'_>,
     poses: &[Pose],
     session: &BattleSession,
-    selected: &[u32],
 ) {
     let temporary = session
         .visible_control_markers()
-        .map(|(source, id, age)| (id, age, source, Attachment::Controlled));
+        .map(|(_, id, age)| (id, age, Attachment::Controlled));
     let permanent = session
         .visible_permanent_control()
-        .map(|(id, age)| (id, age, None, Attachment::Permanent));
-    for (id, age, source, attachment) in temporary.chain(permanent) {
+        .map(|(id, age)| (id, age, Attachment::Permanent));
+    for (id, age, attachment) in temporary.chain(permanent) {
         let Some(pose) = crate::input::pose_by_id(poses, id) else {
             continue;
         };
@@ -30,27 +29,19 @@ pub(super) fn draw_charges(
             continue;
         };
         let tid = super::unit_type_id_ref(unit);
-        let position = if unit.kind == KIND_BASE {
+        let floor = session.surface_position(id).map_or(0, |(p, _)| p[2]);
+        let z = floor.saturating_add_unsigned(unit.air_height);
+        let (ring_lift, _) = art.control_offsets(tid).lifts(z);
+        let (center, ring_lift) = if unit.kind == KIND_BASE {
             let (w, h, height) = art.building_shape(tid);
             (
-                pose.x + (w - h) * 15,
-                pose.y + (w + h - 2) * 15 / 2 - 15 * height,
+                (pose.x + (w - h) * 15, pose.y + (w + h - 2) * 15 / 2),
+                15 * height,
             )
         } else {
-            let floor = session.surface_position(id).map_or(0, |(p, _)| p[2]);
-            let z = floor.saturating_add_unsigned(unit.air_height);
-            (pose.x, pose.y - art.ring_lift(tid, z))
+            ((pose.x, pose.y), ring_lift)
         };
-        if let Some(source) = source
-            && (age < art.control_flash()
-                || selected.binary_search(&source).is_ok()
-                || selected.binary_search(&id).is_ok())
-            && let Some(origin) = crate::input::pose_by_id(poses, source)
-            && let Some(owner) = unit_by_id(snap.units, source)
-        {
-            let color = art.beam_house_rgb(owner.side);
-            super::beams::draw_control(c, (origin.x, origin.y - 15), (pose.x, pose.y), color, age);
-        }
+        let position = (center.0, center.1.saturating_sub(ring_lift));
         art.paint_attached(c, lib, id, age, position, attachment);
     }
     for (source, _) in session.visible_drains() {

@@ -328,6 +328,7 @@ pub(crate) struct BeamEntry {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BeamMount {
+    pub control_ports: [[i16; 3]; 5],
     pub sockets: [[Option<(i32, i32, i32)>; 2]; 2],
     pub fixed_pixels: [Option<[i16; 2]>; 2],
     pub turret: i32,
@@ -338,6 +339,7 @@ pub(crate) struct BeamMount {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BeamBag {
     mounts: HashMap<String, BeamMount>,
+    pub control_indices: HashMap<u32, usize>,
     light_by_color: [Option<[u8; 3]>; HOUSE_COLORS.len()],
     /// Active beams; capacity reused across frames (no per-frame alloc on steady load).
     pub entries: Vec<BeamEntry>,
@@ -489,7 +491,7 @@ impl Art {
         let palette = load_unit_palette(lib, &theater);
         let neutral_rgb = building::light_grey_rgb(&rules);
         let mut art = Self {
-            effects: effects::Effects::with_controls(&rules),
+            effects: effects::Effects::with_controls(&rules, profile),
             infantry_fire: Default::default(),
             vehicle_fire: Default::default(),
             recoil: Default::default(),
@@ -3525,11 +3527,11 @@ impl Art {
         if let Some(&mount) = self.beams.mounts.get(type_id) {
             return mount;
         }
+        let image = resolve_rules_image(&self.rules, type_id);
+        let section = resolve_art_section(&self.art_ini, &image, type_id);
         let fixed_pixels = if flag_yes(self.rules.get(type_id, "Turret")) {
             [None; 2]
         } else {
-            let image = resolve_rules_image(&self.rules, type_id);
-            let section = resolve_art_section(&self.art_ini, &image, type_id);
             ["PrimaryFirePixelOffset", "SecondaryFirePixelOffset"].map(|key| {
                 let raw = self
                     .rules
@@ -3540,9 +3542,25 @@ impl Art {
                 Some([x.trim().parse().ok()?, y.trim().parse().ok()?])
             })
         };
+        let sockets =
+            [false, true].map(|elite| [0, 1].map(|slot| self.fire_flh(type_id, slot, elite)));
+        let control_ports = [
+            "AlternateFLH0",
+            "AlternateFLH1",
+            "AlternateFLH2",
+            "AlternateFLH3",
+            "AlternateFLH4",
+        ]
+        .map(|key| {
+            let (f, l, h) = parse_fire_flh(self.art_ini.get(&section, key))
+                .or_else(|| parse_fire_flh(self.art_ini.get(type_id, key)))
+                .or(sockets[0][0])
+                .unwrap_or_default();
+            [f as i16, l as i16, h as i16]
+        });
         let mount = BeamMount {
-            sockets: [false, true]
-                .map(|elite| [0, 1].map(|slot| self.fire_flh(type_id, slot, elite))),
+            control_ports,
+            sockets,
             fixed_pixels,
             turret: self.turret_offset_leptons(type_id),
             turret_xy: ["TurretAnimX", "TurretAnimY"].map(|k| {

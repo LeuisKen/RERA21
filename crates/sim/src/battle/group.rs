@@ -192,7 +192,18 @@ impl Battle {
                     Fire
                 });
             }
-            if self.unit_mobile(ui) || self.infantry_holds_ground_at(ui) {
+            let mobile = self.unit_mobile(ui);
+            // An armed unit that cannot fire on the structure still gets a
+            // move order, including when its warhead cannot affect this armor.
+            if mobile
+                && tgt.kind == KIND_BASE
+                && self.armed(ui)
+                && (!neutral || self.control_primary(&self.agents[ui]))
+                && !self.infantry_holds_ground_at(ui)
+            {
+                return Some(Approach);
+            }
+            if mobile || self.infantry_holds_ground_at(ui) {
                 return Some(NoFire);
             }
         }
@@ -230,13 +241,38 @@ impl Battle {
         ai != ti
             && self.player_controls_at(ai)
             && t.hp > 0
-            && self.in_attack_range(ai, ti, super::chebyshev(a.x, a.y, t.x, t.y))
+            && self.designated_weapon_reaches(ai, ti, super::chebyshev(a.x, a.y, t.x, t.y))
     }
 
     /// A refused shot still brings the unit to a mobile target or to any
     /// object of a map owner.
     fn approaches_refused(&self, ti: usize) -> bool {
         self.units[ti].kind != KIND_BASE || self.units[ti].side == SIDE_NEUTRAL
+    }
+
+    /// A building click names its center cell. Choose a nearby reachable
+    /// destination before distributing the formation around that point.
+    fn approach_destination(&mut self, id: u32, ti: usize) -> Option<(i32, i32)> {
+        let target = self.units[ti];
+        if target.kind != KIND_BASE {
+            return Some((target.x, target.y));
+        }
+        let ui = self.index_of(id)?;
+        let mode = self.agents[ui].mobility;
+        let (w, h) = self.structure_size(target.id).unwrap_or((1, 1));
+        let center = (target.x + w / 2, target.y + h / 2);
+        if mode == super::MOBILITY_FLY || self.agents[ui].motion.jet != 0 {
+            return Some(center);
+        }
+        self.ensure_occupancy();
+        let u = self.units[ui];
+        let zone = self.island_id(u.x, u.y, self.unit_on_bridge(id), id);
+        let mover = self.ground_mover_at(id, mode, Some(ui));
+        self.nearby_ground_for(center, &mover, None, 1, self.tick, |_, x, y| {
+            let (_, deck) = self.move_surface_at(x, y, mode, Some((ui, mover)))?;
+            zone.is_none_or(|z| self.slot_in_zone((x, y), deck, z))
+                .then_some(deck)
+        })
     }
 
     /// Hover is read-only and does not run path finding or materialize ids.
@@ -308,11 +344,14 @@ impl Battle {
                 attacks.push(id);
                 false
             }
-            Some(Approach) if !self.infantry_holds_ground(id) => {
+            Some(Approach | NoFire) if self.infantry_holds_ground(id) => {
+                self.index_of(id).is_some_and(|ui| self.pack_timed_area(ui))
+            }
+            Some(Approach) => {
                 approaches.push(id);
                 false
             }
-            Some(NoFire) if self.approaches_refused(ti) && !self.infantry_holds_ground(id) => {
+            Some(NoFire) if self.approaches_refused(ti) => {
                 approaches.push(id);
                 false
             }
@@ -327,7 +366,10 @@ impl Battle {
                 ids.extend_from_slice(self.order_attack_now(&attacks, target));
             }
         }
-        if !approaches.is_empty() && self.order_move(&approaches, tgt.x, tgt.y, false) > 0 {
+        if let Some(&id) = approaches.first()
+            && let Some((x, y)) = self.approach_destination(id, ti)
+            && self.order_move(&approaches, x, y, false) > 0
+        {
             ids.extend_from_slice(&approaches);
         }
         ids

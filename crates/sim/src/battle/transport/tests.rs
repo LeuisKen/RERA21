@@ -2038,6 +2038,11 @@ fn open_controller_keeps_ownership_in_cargo_and_releases_when_removed() {
     assert!(b.board(&[(1, 1)], 3, 4, 1));
     fire_riders(&mut b);
     b.release_lost_control();
+    assert_eq!(b.shots().len(), 1);
+    assert_eq!((b.shots()[0].from, b.shots()[0].to), (1, 9));
+    assert_eq!(b.impacts().len(), 1);
+    assert_eq!((b.impacts()[0].from, b.impacts()[0].to), (1, 9));
+    assert!(b.hits().is_empty());
     assert_eq!(b.control_links().next(), Some((1, 9)));
     let victim = b.units[b.index_of(9).unwrap()];
     assert_eq!((victim.side, victim.hp), (SIDE_PLAYER, health));

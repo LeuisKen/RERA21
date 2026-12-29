@@ -169,6 +169,18 @@ fn weapon_disclosure_tracks_visible_target_without_disclosing_a_hidden_controlle
             Some((reveal.then_some(2), 1, 0))
         );
         assert_eq!(session.visible_control_links().count(), usize::from(reveal));
+        let mut ports = std::collections::HashMap::new();
+        let arc = session
+            .control_arcs(&[], Some(3), &mut ports)
+            .next()
+            .unwrap();
+        assert_eq!(arc.start.visible_id, reveal.then_some(2));
+        assert_eq!(arc.end.visible_id, Some(1));
+        assert_eq!(session.control_arcs(&[], None, &mut ports).count(), 0);
+        assert_eq!(session.control_arcs(&[], Some(0), &mut ports).count(), 0);
+        assert_eq!(session.control_arcs(&[1], Some(0), &mut ports).count(), 1);
+        assert_eq!(session.control_arcs(&[1], None, &mut ports).count(), 0);
+        assert_eq!(session.control_arcs(&[2], None, &mut ports).count(), 1);
         assert_eq!(
             session
                 .screen_sight

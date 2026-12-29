@@ -90,6 +90,7 @@ fn step(battle: &mut Battle) {
     battle.tick += 1;
     battle.tick_status();
     battle.advance_projectiles();
+    battle.resolve_landings();
     battle.visit_projectiles(0);
 }
 

@@ -717,6 +717,44 @@ fn burst_zero_or_one_keeps_weapon_rof() {
 }
 
 #[test]
+fn fire_once_clears_the_target_on_release_while_preserving_the_first_burst_delay() {
+    use crate::orders::{OrderFocus, OrderKind, OrderSpec};
+
+    for ground in [false, true] {
+        for once in [false, true] {
+            let mut b = Battle::new(
+                8,
+                4,
+                vec![
+                    u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
+                    u(2, SIDE_ENEMY, KIND_BASE, 3, 1),
+                ],
+                open_map(8, 4),
+            );
+            let mut gun = instant_burst(3, [5, 3, 0, 0, 0, 0, 0], [0; 16]);
+            gun.fire_once = once;
+            assert!(b.configure(1, gunner(10, 20)));
+            assert!(b.configure(2, unarmed()));
+            assert!(b.configure_ballistics(1, gun, Ballistics::default()));
+            if ground {
+                let shot =
+                    OrderSpec::immediate(OrderKind::ForceAttack, OrderFocus::Cell { x: 3, y: 2 });
+                assert_eq!(b.issue_player_orders(&[1], shot), 1);
+            } else {
+                b.attack(&[1], 2);
+            }
+            b.tick();
+            assert_eq!(b.shots().len(), 1);
+            assert_eq!(b.agents[0].order == Order::Idle, once);
+            assert_eq!(b.bursting(0), !once);
+            assert_eq!(b.agents[0].cooldown, 5);
+            b.tick();
+            assert_eq!(b.agents[0].cooldown, 4);
+        }
+    }
+}
+
+#[test]
 fn burst_three_fires_on_delay_then_restores_rof() {
     let mut b = Battle::new(
         4,
@@ -1037,7 +1075,7 @@ fn control_change_preserves_elapsed_reload_without_committing_a_second_salvo() {
     assert!(b.bursting(i));
     let timer = b.agents[i].cooldown;
     assert!(timer > 0 && timer < 22);
-    b.rider_control(2, SIDE_ENEMY, i);
+    b.transfer_control(2, SIDE_ENEMY, None, 1, i);
     b.check_bursts_in(i..i + 1);
     assert!(!b.bursting(i));
     assert_eq!(b.agents[i].cooldown, timer);
@@ -3849,6 +3887,7 @@ fn vehicle_area_deploy_rearms_between_visits_and_stop_cancels_it() {
     b.set_unload_ticks(27);
     assert!(b.configure(1, gunner(10, 20)));
     assert!(b.configure(2, unarmed()));
+    b.agents[0].ballistics[0].fire_once = true;
     b.configure_area_deploy(1, Some(0));
     assert!(b.toggle_stance(1));
     assert_eq!(b.agents[0].order, Order::AreaUnload);
@@ -3882,8 +3921,66 @@ fn vehicle_area_deploy_rearms_between_visits_and_stop_cancels_it() {
 }
 
 #[test]
+fn area_fire_uses_cell_centre_to_body_distance_at_the_spread_edge() {
+    let mut b = Battle::new(
+        10,
+        9,
+        vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 4, 4),
+            u(2, SIDE_ENEMY, KIND_INFANTRY, 7, 4),
+            u(3, SIDE_ENEMY, KIND_INFANTRY, 7, 4),
+            u(4, SIDE_ENEMY, KIND_INFANTRY, 7, 4),
+            u(5, SIDE_ENEMY, KIND_INFANTRY, 1, 5),
+            u(6, SIDE_ENEMY, KIND_INFANTRY, 6, 2),
+        ],
+        open_map(10, 9),
+    );
+    b.set_campaign(true);
+    assert!(b.configure(1, gunner(10, 45)));
+    for id in 2..=6 {
+        assert!(b.configure(
+            id,
+            UnitSpec {
+                speed: 4,
+                ..unarmed()
+            }
+        ));
+    }
+    for id in 1..=6 {
+        assert!(b.configure_locomotor(id, crate::battle::LocomotorKind::Foot));
+        assert!(b.configure_motion(id, 100));
+    }
+    let placements = [(1, 2), (2, 2), (3, 3), (4, 0), (5, 2), (6, 2)];
+    b.start_object_visits(&placements);
+    b.seed_infantry_spots(&placements);
+    assert_eq!(
+        b.surface_position(2).unwrap().0,
+        [7 * 256 + 64, 4 * 256 - 64, 0]
+    );
+    assert!(b.configure_ballistics(
+        1,
+        Ballistics {
+            spread_256: 3 * 256,
+            edge_1000: 1000,
+            ..Default::default()
+        },
+        Ballistics::default(),
+    ));
+    b.configure_area_deploy(1, Some(0));
+    let before = b.units.clone();
+    assert!(b.toggle_stance(1));
+    b.tick();
+    // Same cell, outer corner / inner corner / exact boundary. The last
+    // two bodies lie across the circle from their own cell centres.
+    for (id, loss) in [(2, 0), (3, 10), (4, 10), (5, 10), (6, 0)] {
+        let i = ai(&b, id);
+        assert_eq!(before[i].hp - b.units[i].hp, loss, "unit {id}");
+    }
+}
+
+#[test]
 fn area_discharge_is_centered_on_firer_and_uses_each_victims_armor() {
-    use super::super::control::WarheadEffects;
+    use super::super::control::{Special, WarheadEffects};
     for confusion in [false, true] {
         let mut b = Battle::new(
             10,
@@ -3894,11 +3991,12 @@ fn area_discharge_is_centered_on_firer_and_uses_each_victims_armor() {
                 u(3, SIDE_ENEMY, KIND_TANK, 4, 2),
                 u(4, SIDE_ENEMY, KIND_INFANTRY, 2, 3),
                 u(5, SIDE_ENEMY, KIND_INFANTRY, 7, 2),
+                u(6, SIDE_ENEMY, KIND_INFANTRY, 2, 1),
             ],
             open_map(10, 5),
         );
         b.configure(1, gunner(10, 45));
-        for id in 2..=5 {
+        for id in 2..=6 {
             b.configure(id, unarmed());
         }
         b.configure_status(
@@ -3908,6 +4006,14 @@ fn area_discharge_is_centered_on_firer_and_uses_each_victims_armor() {
                 ..Default::default()
             },
         );
+        // Unit 4 resists control and confusion. Unit 6 resists only pulse damage.
+        assert!(b.configure_special(
+            6,
+            Special {
+                immune_psionic_weapons: true,
+                ..Default::default()
+            }
+        ));
         b.configure_warhead(
             1,
             0,
@@ -3935,9 +4041,13 @@ fn area_discharge_is_centered_on_firer_and_uses_each_victims_armor() {
         assert_eq!((b.shots()[0].tx, b.shots()[0].ty), (2, 2));
         assert!(!b.can_toggle_stance(1));
         for unit in before {
-            let near = matches!(unit.id, 2 | 3);
-            assert_eq!(b.is_berserk(unit.id), near && confusion);
-            let loss = if near && !confusion { 10 } else { 0 };
+            let confused = confusion && matches!(unit.id, 2 | 3 | 6);
+            assert_eq!(b.is_berserk(unit.id), confused, "unit {}", unit.id);
+            let loss = if !confusion && matches!(unit.id, 2..=4) {
+                10
+            } else {
+                0
+            };
             assert_eq!(b.units[ai(&b, unit.id)].hp, unit.hp - loss);
         }
     }
@@ -4454,6 +4564,7 @@ fn bridge_projectile_uses_field_half_collapse_not_fixed_wipe() {
     ));
     // Aim at empty bridge cell via inaccurate? Direct flight aim at bridge.
     let flight = Flight {
+        control: false,
         particle_carrier: false,
         after_unit: 0,
         displaced: false,
@@ -5104,6 +5215,25 @@ fn launched_disk() -> Battle {
     battle.collect_shot(0, 2, 8, 4);
     assert!(battle.fire_shot(0, 0, 1));
     battle
+}
+
+#[test]
+fn disk_discharge_survives_the_unit_visit_and_only_reports_damage_once() {
+    let mut b = launched_disk();
+    b.set_campaign(true);
+    let hp = b.units[1].hp;
+    for _ in 0..17 {
+        b.tick();
+    }
+    assert_eq!(b.units[1].hp, hp - 37);
+    assert_eq!(b.combat_wounds().len(), 1);
+    assert_eq!(b.hits().len(), 1);
+    assert_eq!(b.campaign_health_changes().len(), 1);
+    assert!(b.pending_health_changes().is_empty());
+    b.tick();
+    assert!(b.combat_wounds().is_empty());
+    assert!(b.hits().is_empty());
+    assert!(b.campaign_health_changes().is_empty());
 }
 
 #[test]

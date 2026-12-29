@@ -801,9 +801,22 @@ impl Battle {
             Some(i) if self.campaign && self.units[i].side == side => self.declared_ally(ti, i),
             _ => self.allied(unit.side, side),
         };
-        if !allied && !self.status_immune_psionics(unit.id) {
+        if !allied {
+            self.apply_psychedelic(ti, duration, source.is_some());
+        }
+    }
+
+    /// An ownerless detonation bypasses the alliance check, never immunity.
+    pub(in crate::battle) fn apply_psychedelic(
+        &mut self,
+        ti: usize,
+        duration: i32,
+        has_source: bool,
+    ) {
+        let unit = self.units[ti];
+        if duration > 0 && unit.kind != KIND_BASE && !self.status_immune_psionics(unit.id) {
             self.status_berserk_start(ti, duration as u32);
-            self.fear_on_hit(ti, source.is_some());
+            self.fear_on_hit(ti, has_source);
         }
     }
 

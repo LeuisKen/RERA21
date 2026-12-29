@@ -14,6 +14,15 @@ use super::{
     SIDE_ENEMY, SIDE_PLAYER,
 };
 
+enum DirectHit {
+    Power {
+        firer_id: u32,
+        firer_side: u8,
+        ignore_defenses: bool,
+    },
+    Overload,
+}
+
 impl Battle {
     pub fn support_location(&self, ui: usize) -> Option<(i32, i32)> {
         let u = self.units.get(ui)?;
@@ -198,13 +207,42 @@ impl Battle {
         if self.winner.is_some() || amount <= 0 {
             return 0;
         }
-        if self.status_invulnerable(id) {
-            return 0;
-        }
         let Some(ui) = self.index_of(id) else {
             return 0;
         };
-        if self.units[ui].hp <= 0 || (!ignore_defenses && self.damage_immune(ui)) {
+        self.receive_direct_damage(
+            ui,
+            amount,
+            DirectHit::Power {
+                firer_id,
+                firer_side,
+                ignore_defenses,
+            },
+        )
+    }
+
+    /// The capture manager acts before projectile settlement, with no shooter.
+    pub(super) fn overload_damage(&mut self, ui: usize, raw: i32) {
+        let scaled = self.warhead_scale_damage(ui, raw);
+        let amount = self.veteran_armor_at(ui).absorb(scaled);
+        self.receive_direct_damage(ui, amount, DirectHit::Overload);
+    }
+
+    fn receive_direct_damage(&mut self, ui: usize, amount: i32, hit: DirectHit) -> i32 {
+        let (firer_id, firer_side, ignore_defenses) = match hit {
+            DirectHit::Power {
+                firer_id,
+                firer_side,
+                ignore_defenses,
+            } => (firer_id, firer_side, ignore_defenses),
+            DirectHit::Overload => (0, 0, false),
+        };
+        let id = self.units[ui].id;
+        if amount <= 0
+            || self.units[ui].hp <= 0
+            || self.status_invulnerable(id)
+            || (!ignore_defenses && self.damage_immune(ui))
+        {
             return 0;
         }
         let before = self.units[ui].hp;
@@ -230,7 +268,12 @@ impl Battle {
         self.push_combat_wound(id, firer_id, seat, dealt);
         // Immediate cloak / disguise reveal (SW may fire outside projectile drain).
         self.abilities_on_wound(ui, dealt);
-        self.observe_hit(ui, before, after, firer_id);
+        match hit {
+            DirectHit::Power { .. } => self.observe_hit(ui, before, after, firer_id),
+            DirectHit::Overload => {
+                self.push_campaign_health_change_pre_clear(id, ui, before, after, true);
+            }
+        }
         if before > 0 && after <= 0 {
             // Living→dead once; missing firer keeps attacker id 0 (source-free).
             self.record_combat_loss(id, firer_id, (firer_id != 0).then_some(seat));
@@ -316,6 +359,7 @@ impl Battle {
         if self.agents[ui].motion.air_height > 0
             || self.unit_on_bridge(id)
             || self.status_invulnerable(id)
+            || self.agents[ui].special.immune
             || self.status_immune_psionics(id)
             || self.is_carried(id)
             || self.units[ui].in_parasite_limbo()
@@ -323,20 +367,9 @@ impl Battle {
         {
             return false;
         }
-        // Drop any temporary mind-control link on this victim (keeps current side).
-        if self.is_controlled(id) {
-            self.detach_scenario_control(&[id]);
-        }
-        let batch = [id];
-        self.cancel_boarding(&batch);
-        self.cancel_capture(&batch);
-        self.cancel_garrison(&batch);
-        let Some(ui) = self.index_of(id) else {
-            return false;
-        };
-        self.clear_scenario_orders(ui);
+        self.release_controlled_target(id);
         let changed = self.units[ui].side != side;
-        self.assign_side(ui, side);
+        self.switch_control(ui, side, self.agents[ui].house);
         self.control.permanent.insert(id, self.tick);
         if changed {
             self.record_campaign_event(CampaignEvent::OwnerChanged { id });

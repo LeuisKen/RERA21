@@ -115,7 +115,7 @@ impl Battle {
             && !self.in_factory_exit(i)
             && self.unit_mobile(i)
             && self.has_weapon(i)
-            && (agent.special.capacity == 0 || self.control_can_auto_acquire(i))
+            && (!self.control_primary(agent) || self.control_can_auto_acquire(i))
             && (!self.is_deployed(id) || self.can_pack_for_mission(i)))
         .then_some(i)
     }
@@ -657,8 +657,10 @@ impl Battle {
             self.visit_area_unload(ui);
             return;
         }
-        if self.agents[ui].area_profile.is_some() {
-            self.visit_timed_area(ui);
+        if self.agents[ui].area_profile.is_some() && self.visit_timed_area(ui) {
+            // Completing the self-cell mission consumes this visit. A due
+            // sentry search resumes on the next mission dispatch.
+            return;
         }
         if self.agents[ui].stance.is_some() && self.visit_foot_deployment(ui) {
             // Unfolding holds the mission deadline. A sentry can still refresh
@@ -702,12 +704,17 @@ impl Battle {
         if deployed_gun {
             self.visit_infantry_discharge(ui);
         }
-        // A hunter with a firing position checks its weapon after its mission,
-        // before the next object's search. Units still closing distance need
-        // the post-movement pass to evaluate their new position.
-        if hunting
-            && self.agents[ui].firing_goal.is_none()
-            && matches!(self.agents[ui].order, Order::Attack { .. })
+        // A mobile controller on Guard rearms at its own weapon visit,
+        // before a later sentry schedules its next mission. The projectile
+        // still resolves in the impact pass. Infantry use their fire-up visit.
+        let agent = &self.agents[ui];
+        let guard_release = self.control_primary(agent)
+            && self.units[ui].kind != KIND_BASE
+            && self.units[ui].kind != super::KIND_INFANTRY
+            && matches!(agent.order, Order::Guard { .. });
+        // A hunter still closing distance needs the post-movement pass.
+        if agent.firing_goal.is_none()
+            && (guard_release || (hunting && matches!(agent.order, Order::Attack { .. })))
         {
             self.visit_weapon_release(ui);
         }

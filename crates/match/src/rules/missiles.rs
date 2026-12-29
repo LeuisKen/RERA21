@@ -247,6 +247,7 @@ pub(super) fn overlay_spawned_missile(
         let pitch = |key| (number(key).clamp(-1.0, 1.0) * 2048.0).round() as i16;
         let turn =
             (number("TurnRate") * 8192.0 / core::f64::consts::TAU).clamp(0.0, f64::from(u16::MAX));
+        let (immune_psionics, immune_psionic_weapons) = lookup.psychic_immunities(&spawn_id, false);
         ballistics.rocket = Some(rera21_sim::battle::RocketRules {
             type_key: 0,
             strength: lookup
@@ -259,10 +260,8 @@ pub(super) fn overlay_spawned_missile(
                 .and_then(parse_u16_clamped)
                 .unwrap_or(1),
             dont_score: parse_bool(lookup.value(&spawn_id, "DontScore").unwrap_or(""), false),
-            immune_psionics: parse_bool(
-                lookup.value(&spawn_id, "ImmuneToPsionics").unwrap_or(""),
-                false,
-            ),
+            immune_psionics,
+            immune_psionic_weapons,
             ignore_auto: super::is_explicit_no(lookup.value(&spawn_id, "LegalTarget"))
                 || super::is_explicit_yes(lookup.value(&spawn_id, "Insignificant")),
             height_gated: family == Family::CMisl,

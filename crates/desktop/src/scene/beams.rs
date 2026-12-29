@@ -244,31 +244,100 @@ fn draw_one(c: &mut Canvas, land: &Terrain, cam: (i32, i32), beam: &BeamEntry, n
     });
 }
 
-/// The capture link flashes on acquisition. The owner colour and a white
-/// highlight travel along the arc while either end remains selected.
-pub(super) fn draw_control(c: &mut Canvas, a: (i32, i32), b: (i32, i32), rgb: [u8; 3], age: u32) {
-    if a == b {
-        return;
+pub(super) fn draw_control_arcs(
+    c: &mut Canvas,
+    art: &mut Art,
+    cam: (i32, i32),
+    poses: &[crate::motion::Pose],
+    session: &rera21_match::battle::BattleSession,
+    selected: &[u32],
+    tick: u32,
+) {
+    let mut ports = std::mem::take(&mut art.beams.control_indices);
+    for arc in session.control_arcs(selected, art.control_link_frames(), &mut ports) {
+        let anchor = |point: &rera21_match::battle::ControlEndpoint<'_>| {
+            let (mut pos, facing) = if let Some(pose) = point
+                .visible_id
+                .and_then(|id| crate::input::pose_by_id(poses, id))
+            {
+                (
+                    (pose.x, pose.y),
+                    u16::from(pose.facing.wrapping_neg() & 7) * 1440,
+                )
+            } else {
+                let [x, y, z] = point.position;
+                (
+                    world_to_screen(
+                        cam,
+                        crate::motion::project_leptons(x.into(), y.into(), z.into()),
+                    ),
+                    0,
+                )
+            };
+            if point.building {
+                let (w, h, _) = art.building_shape(point.type_id);
+                pos.0 += (w - h) * 15;
+                pos.1 += (w + h - 2) * 15 / 2;
+            }
+            (pos, facing)
+        };
+        let (origin, facing) = anchor(&arc.start);
+        let (mut end, _) = anchor(&arc.end);
+        let mount = art.beam_mount(arc.start.type_id);
+        let gun = rera21_match::battle::GunMount {
+            flh: mount.control_ports[arc.port % mount.control_ports.len()],
+            pivot: mount.turret as i16,
+            building: arc.start.building,
+            turret_xy: mount.turret_xy,
+            ..Default::default()
+        };
+        let hull = arc.hull.unwrap_or(facing);
+        let [x, y, z] = gun.offset(arc.turret.unwrap_or(hull), hull);
+        let (dx, dy) = crate::motion::project_leptons(x.into(), y.into(), z.into());
+        let lift = art
+            .control_offsets(arc.end.type_id)
+            .lifts(arc.end.position[2])
+            .1;
+        end.1 = end.1.saturating_sub(lift);
+        draw_control(
+            c,
+            (origin.0 + dx, origin.1 + dy),
+            end,
+            art.beam_house_rgb(arc.side),
+            tick,
+        );
     }
-    let dx = b.0 - a.0;
-    let dy = b.1 - a.1;
-    let lift = ((i64::from(dx).pow(2) + i64::from(dy).pow(2)).isqrt() / 2) as i32;
+    art.beams.control_indices = ports;
+}
+
+/// A 32-segment parabola in world space. Separation changes its width,
+/// never its rise. The travelling highlight shares a phase across links.
+pub(super) fn draw_control(c: &mut Canvas, a: (i32, i32), b: (i32, i32), rgb: [u8; 3], phase: u32) {
+    let lift = crate::motion::height_pixels(512.);
     if !segment_may_show(c.field_size(), (a.0, a.1 - lift), b)
         && !segment_may_show(c.field_size(), a, (b.0, b.1 - lift))
     {
         return;
     }
     let mut last = a;
-    for i in 1..=64 {
+    for i in 1..=32 {
         let point = (
-            a.0 + dx * i / 64,
-            a.1 + dy * i / 64 - lift * i * (64 - i) / 1024,
+            a.0 + (b.0 - a.0) * i / 32,
+            a.1 + (b.1 - a.1) * i / 32 - crate::motion::height_pixels(f64::from(2 * i * (32 - i))),
         );
-        let pulse = (i as u32).wrapping_sub(age) & 63;
-        let k = pulse.abs_diff(32);
+        let pulse = (i as u32).wrapping_sub(phase) & 63;
+        let k = if pulse < 32 { pulse } else { 0 };
         let [r, g, b] = rgb.map(|v| (u32::from(v) + (255 - u32::from(v)) * k / 32) as u8);
         draw_line(c, last.0, last.1, point.0, point.1, [r, g, b, 255]);
         last = point;
+    }
+    let [r, g, blue] = rgb;
+    for (x, y) in [a, b] {
+        for dy in -2..=0 {
+            for dx in -2..=0 {
+                super::put_battlefield(c, x + dx, y + dy, [r, g, blue, 255]);
+            }
+        }
     }
 }
 

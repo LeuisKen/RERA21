@@ -29,6 +29,7 @@ pub struct RocketRules {
     pub sight: u16,
     pub dont_score: bool,
     pub immune_psionics: bool,
+    pub immune_psionic_weapons: bool,
     pub ignore_auto: bool,
     /// Vertical launchers use the ordinary height gate, even with a running motor.
     pub height_gated: bool,

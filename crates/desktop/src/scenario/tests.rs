@@ -373,6 +373,32 @@ fn map_system_sections_rebind_identifiers_but_keep_numeric_defaults() {
 }
 
 #[test]
+fn map_warhead_reload_resets_only_omitted_armor_multipliers() {
+    let base = ini_to_sections(
+        &Ini::parse(
+            b"[Warheads]\n0=Beam\n1=Blast\n2=Field\n\
+              [Beam]\nVerses=0%,1%\nMindControl=yes\n\
+              [Blast]\nVerses=10%\n[Field]\nVerses=15%\n[Other]\nVerses=20%\n",
+        )
+        .unwrap(),
+    );
+    let map = ini_to_sections(
+        &Ini::parse(b"[beam]\nBright=yes\n[Field]\nverses=50%\n[Other]\nBright=yes\n").unwrap(),
+    );
+    let rules = apply_map_rules_overlay(base, &map);
+    let field = |id, key| section_field(Some(&rules), id, key);
+    assert_eq!(
+        field("Beam", "Verses"),
+        Some("100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%")
+    );
+    assert_eq!(field("Beam", "MindControl"), Some("yes"));
+    assert_eq!(field("Beam", "Bright"), Some("yes"));
+    assert_eq!(field("Blast", "Verses"), Some("10%"));
+    assert_eq!(field("Field", "Verses"), Some("50%"));
+    assert_eq!(field("Other", "Verses"), Some("20%"));
+}
+
+#[test]
 fn blank_animation_overrides_preserve_the_loaded_values() {
     let mut entries = vec![
         ("DamageFireTypes".into(), "A,B".into()),

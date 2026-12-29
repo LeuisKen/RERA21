@@ -78,7 +78,8 @@ pub(in crate::battle) fn visible_at(
     };
     if let Some(v) = vision
         && !sight_contributor
-        && !v.is_explored(unit.x, unit.y)
+        && let Some((x, y)) = battle.sight_cell(index)
+        && !v.is_explored(x, y)
         && !battle.structure_size(unit.id).is_some_and(|(w, h)| {
             (0..h).any(|dy| (0..w).any(|dx| v.is_explored(unit.x + dx, unit.y + dy)))
         })
@@ -269,6 +270,58 @@ mod tests {
     }
 
     #[test]
+    fn ground_visibility_changes_on_arrival_not_reservation() {
+        use rera21_sim::battle::{KIND_TANK, LocomotorKind, TARGETS_ALL, UnitSpec};
+        for (kind, loco) in [
+            (KIND_INFANTRY, LocomotorKind::Foot),
+            (KIND_TANK, LocomotorKind::Drive),
+        ] {
+            let mut b = Battle::new(
+                16,
+                16,
+                vec![
+                    u(1, SIDE_PLAYER, kind, 1, 1),
+                    u(2, SIDE_ENEMY, KIND_BASE, 15, 15),
+                ],
+                vec![false; 256],
+            );
+            assert!(b.configure(
+                1,
+                UnitSpec {
+                    max_hp: 100,
+                    targets: TARGETS_ALL,
+                    range_256: 0,
+                    damage: 0,
+                    rof: 8,
+                    speed: 7,
+                    armor: 0,
+                    verses: [1000; 11],
+                    secondary: None
+                }
+            ));
+            assert!(b.configure_motion(1, 65));
+            assert!(b.configure_locomotor(1, loco));
+            let mut from = VisionState::new(16, 16);
+            let mut to = VisionState::new(16, 16);
+            from.explored.set(17, true);
+            to.explored.set(18, true);
+            b.move_to(&[1], 2, 1);
+            b.tick();
+            assert_eq!(b.units()[0].x, 2);
+            assert!(b.stride_ticks(1) > 1);
+            let seen =
+                |b: &Battle, layer: &VisionState| visible_at(b, 0, SIDE_ENEMY, Some(layer), false);
+            assert!(seen(&b, &from));
+            assert!(!seen(&b, &to));
+            for _ in 0..b.stride_ticks(1) {
+                b.tick();
+            }
+            assert!(!seen(&b, &from));
+            assert!(seen(&b, &to));
+        }
+    }
+
+    #[test]
     fn cloaked_enemy_hidden_until_sensor_counts() {
         let mut b = Battle::new(
             16,
@@ -305,7 +358,11 @@ mod tests {
         ));
         b.detection_set_power(SIDE_PLAYER, true);
         b.tick_detection();
-        assert!(!b.is_cloaked(2));
+        assert!(b.is_cloaked(2));
+        assert_eq!(b.mobile_opacity(2), 128);
         assert!(visible_at(&b, 1, SIDE_PLAYER, Some(&explored), false));
+        b.detection_set_power(SIDE_PLAYER, false);
+        b.detection_refresh_power(SIDE_PLAYER);
+        assert!(!visible_at(&b, 1, SIDE_PLAYER, Some(&explored), false));
     }
 }

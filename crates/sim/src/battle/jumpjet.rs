@@ -395,18 +395,17 @@ impl Battle {
         Some(open[phase as usize % count])
     }
 
-    // A pursuit already owns a navigation goal. Only a weapon that
-    // can fire from here needs a separate hover station on takeoff.
-    fn needs_hover_station(&self, ui: usize) -> bool {
+    /// Distinguish a lost contact from a live one requiring an approach.
+    fn hover_target_in_range(&self, ui: usize) -> Option<bool> {
         match self.agents[ui].order {
-            Order::AttackGround { x, y, .. } => self.in_ground_range(ui, x, y),
+            Order::AttackGround { x, y, .. } => Some(self.in_ground_range(ui, x, y)),
             Order::Attack { target } | Order::Guard { target } => {
-                self.index_of(target).is_some_and(|ti| {
-                    let (a, t) = (self.units[ui], self.units[ti]);
-                    t.hp > 0 && self.in_attack_range(ui, ti, super::chebyshev(a.x, a.y, t.x, t.y))
-                })
+                let ti = self.index_of(target)?;
+                let (a, t) = (self.units[ui], self.units[ti]);
+                (t.hp > 0)
+                    .then(|| self.in_attack_range(ui, ti, super::chebyshev(a.x, a.y, t.x, t.y)))
             }
-            _ => false,
+            _ => None,
         }
     }
 
@@ -1009,6 +1008,15 @@ impl Battle {
             && !profile.balloon_hover
             && (!agent.hunting || self.rotor_hunt_ticks.is_some());
         if !moving && height == 0 {
+            // A placed hunter can fire from its ground reservation. Acquiring
+            // an in-range target does not issue a navigation request.
+            if self.timed_jet_hunter(ui)
+                && profile.balloon_hover
+                && unit.kind == super::KIND_TANK
+                && self.hover_target_in_range(ui) != Some(false)
+            {
+                return true;
+            }
             // Acquisition only changes the target. Navigation belongs to
             // the mission visit that assigns the firing position.
             if matches!(agent.order, Order::Guard { .. })
@@ -1093,7 +1101,7 @@ impl Battle {
                 if attacking
                     && profile.hover_attack
                     && self.agents[ui].body.is_some()
-                    && self.needs_hover_station(ui)
+                    && self.hover_target_in_range(ui) == Some(true)
                 {
                     self.agents[ui].motion.guard_station =
                         self.open_hover_cell(ui).map(|(dx, dy)| HoverStation {

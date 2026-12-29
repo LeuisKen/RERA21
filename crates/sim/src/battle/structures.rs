@@ -592,6 +592,7 @@ impl Battle {
         let refresh = self.before_departure(ui);
         self.units[ui].hp = 0;
         self.cull_dead();
+        self.release_lost_control();
         self.set_base_refresh(unit.side, refresh);
         true
     }
@@ -651,6 +652,7 @@ impl Battle {
         }
         // Single cull prunes footprints and remaps occupancy for the whole batch.
         self.cull_dead();
+        self.release_lost_control();
         for (side, refresh) in departures {
             self.set_base_refresh(side, refresh);
         }

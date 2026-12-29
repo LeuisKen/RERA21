@@ -467,6 +467,18 @@ impl Battle {
         &self.order_ids
     }
 
+    /// Return the accepted selection and its response without cloning the IDs.
+    pub fn order_attack_with_feedback(&mut self, ids: &[u32], target: u32) -> (&[u32], bool) {
+        if self.order_attack(ids, target, false) == 0 {
+            return (&[], false);
+        }
+        let control = self
+            .order_ids
+            .iter()
+            .any(|&id| self.uses_control_weapon(id));
+        (&self.order_ids, control)
+    }
+
     pub fn order_attack(&mut self, ids: &[u32], target: u32, queued: bool) -> u32 {
         self.issue_player_orders(
             ids,

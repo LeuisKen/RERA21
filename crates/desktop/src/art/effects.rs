@@ -530,7 +530,7 @@ pub(super) struct Effects {
     bomb: Option<Option<Rc<Clip>>>,
     attached: [Option<Option<Rc<Clip>>>; 3],
     link_frames: Option<u32>,
-    ring_offsets: Box<[(String, i32)]>,
+    control_offsets: Box<[(String, ControlOffsets)]>,
     flicker: u32,
     chrono_source: Option<Option<(Rc<Clip>, usize, usize)>>,
     placements: Placements,
@@ -651,44 +651,81 @@ fn center(w: i32, h: i32) -> (i32, i32) {
     ((w - h) * 15, (w + h - 2) * 15 / 2)
 }
 
-const DEFAULT_RING_HEIGHT: i32 = 140;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ControlOffsets {
+    ring: i32,
+    link: i32,
+}
+
+impl Default for ControlOffsets {
+    fn default() -> Self {
+        Self {
+            ring: 140,
+            link: 70,
+        }
+    }
+}
+
+impl ControlOffsets {
+    /// Round absolute heights independently. These attachments are separate
+    /// from the selection bracket and from one another.
+    pub(crate) fn lifts(self, z: i32) -> (i32, i32) {
+        use crate::motion::height_pixels;
+        let base = height_pixels(f64::from(z));
+        let lift = |h: i32| height_pixels(f64::from(z) + f64::from(h)) - base;
+        (lift(self.ring), lift(self.link))
+    }
+}
 
 impl Effects {
-    pub(super) fn with_controls(rules: &Ini) -> Self {
+    pub(super) fn with_controls(rules: &Ini, profile: &str) -> Self {
         let mut offsets: Vec<_> = rules
             .sections()
             .filter_map(|(name, fields)| {
-                let (_, value) = fields
-                    .iter()
-                    .rev()
-                    .find(|(key, _)| key.eq_ignore_ascii_case("MindControlRingOffset"))?;
-                let height = value.trim().parse().ok()?;
-                (height != DEFAULT_RING_HEIGHT).then(|| (name.to_ascii_uppercase(), height))
+                let mut values = ControlOffsets::default();
+                for (key, raw) in fields {
+                    let field = if key.eq_ignore_ascii_case("MindControlRingOffset") {
+                        &mut values.ring
+                    } else if key.eq_ignore_ascii_case("LeptonMindControlOffset") {
+                        &mut values.link
+                    } else {
+                        continue;
+                    };
+                    if let Ok(n) = raw.trim().parse() {
+                        *field = n;
+                    }
+                }
+                (values != ControlOffsets::default()).then(|| (name.to_ascii_uppercase(), values))
             })
             .collect();
         offsets.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         Self {
-            ring_offsets: offsets.into_boxed_slice(),
+            // The base game displays links only for a selected controller.
+            // In the expansion a fresh capture or a selected captive also
+            // exposes the link, even with a zero-length capture flash.
+            link_frames: (!profile.eq_ignore_ascii_case(rera21_profiles::classic::RA2.id)).then(
+                || {
+                    rules
+                        .get("CombatDamage", "MindControlAttackLineFrames")
+                        .and_then(|s| s.trim().parse().ok())
+                        .unwrap_or(20)
+                },
+            ),
+            control_offsets: offsets.into_boxed_slice(),
             ..Self::default()
         }
-    }
-
-    fn ring_height(&self, kind: &str) -> i32 {
-        self.ring_offsets
-            .binary_search_by(|(id, _)| {
-                id.bytes().cmp(kind.bytes().map(|b| b.to_ascii_uppercase()))
-            })
-            .map_or(DEFAULT_RING_HEIGHT, |i| self.ring_offsets[i].1)
     }
 }
 
 impl Art {
-    /// Project both heights at the same subcell. The link and the health
-    /// strip have separate anchors and do not move with the ring.
-    pub(crate) fn ring_lift(&self, kind: &str, z: i32) -> i32 {
-        use crate::motion::height_pixels;
-        let top = f64::from(z) + f64::from(self.effects.ring_height(kind));
-        height_pixels(top) - height_pixels(f64::from(z))
+    pub(crate) fn control_offsets(&self, kind: &str) -> ControlOffsets {
+        let offsets = &self.effects.control_offsets;
+        offsets
+            .binary_search_by(|(id, _)| {
+                id.bytes().cmp(kind.bytes().map(|b| b.to_ascii_uppercase()))
+            })
+            .map(|i| offsets[i].1)
+            .unwrap_or_default()
     }
 
     pub(crate) fn enable_effect_report(&mut self) {
@@ -1307,13 +1344,8 @@ impl Art {
         fx.paint_markers(c, view, mission::Layer::Top);
     }
 
-    pub(crate) fn control_flash(&mut self) -> u32 {
-        *self.effects.link_frames.get_or_insert_with(|| {
-            self.rules
-                .get("CombatDamage", "MindControlAttackLineFrames")
-                .and_then(|s| s.trim().parse().ok())
-                .unwrap_or(20)
-        })
+    pub(crate) fn control_link_frames(&self) -> Option<u32> {
+        self.effects.link_frames
     }
 
     pub(crate) fn paint_attached(
@@ -1471,19 +1503,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn control_link_frames_follow_the_profile() {
+        use rera21_profiles::classic::{RA2, YURI};
+        let mut art = Art::bare_beams_host();
+        let ini = Ini::parse(b"[CombatDamage]\nMindControlAttackLineFrames=3\n").unwrap();
+        for (profile, expanded) in [(RA2.id, false), (YURI.id, true)] {
+            art.effects = Effects::with_controls(&ini, profile);
+            assert_eq!(art.control_link_frames(), expanded.then_some(3));
+        }
+    }
+
+    #[test]
     fn control_ring_uses_world_height_and_ignores_health_strip_adjustments() {
-        let mut ini = Ini::parse(b"[Tank]\nMindControlRingOffset=30\n[Other]\nPixelSelectionBracketDelta=9\n[Zero]\nMindControlRingOffset=0\n").unwrap();
+        let mut ini = Ini::parse(b"[Tank]\nMindControlRingOffset=30\nLeptonMindControlOffset=120\n[Other]\nPixelSelectionBracketDelta=9\n[Zero]\nMindControlRingOffset=0\n").unwrap();
         ini.merge(
-            &Ini::parse(b"[TANK]\nmindcontrolringoffset=348\nPixelSelectionBracketDelta=12\n")
+            &Ini::parse(b"[TANK]\nmindcontrolringoffset=348\nleptonmindcontroloffset=0\nPixelSelectionBracketDelta=12\n")
                 .unwrap(),
         );
         let mut art = Art::bare_beams_host();
-        art.effects = Effects::with_controls(&ini);
-        assert_eq!(art.ring_lift("tank", 208), 50);
-        assert_eq!(art.ring_lift("Other", 208), 20);
-        assert_eq!(art.ring_lift("ZERO", 208), 0);
+        art.effects = Effects::with_controls(&ini, rera21_profiles::classic::YURI.id);
+        assert_eq!(art.control_offsets("tank").lifts(208), (50, 0));
+        assert_eq!(art.control_offsets("Other").lifts(208), (20, 10));
+        assert_eq!(art.control_offsets("ZERO").lifts(208), (0, 10));
         assert_eq!(
-            art.ring_lift("Other", 624),
+            art.control_offsets("Other").lifts(624).0,
             crate::motion::height_pixels(764.) - crate::motion::height_pixels(624.)
         );
     }

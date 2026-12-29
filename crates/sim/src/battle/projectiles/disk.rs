@@ -84,16 +84,22 @@ impl Battle {
 
     pub(super) fn advance_disks(&mut self) {
         self.projectiles.disk_segments.clear();
-        let mut write = 0;
-        for read in 0..self.projectiles.disks.len() {
+        // Newer charges resolve first. Compact towards the end to preserve
+        // launch order for surviving beams without allocating a second list.
+        let len = self.projectiles.disks.len();
+        let mut write = len;
+        for read in (0..len).rev() {
             let mut charge = self.projectiles.disks[read];
             if self.tick >= charge.round.due_tick && !self.visit_disk(&mut charge) {
                 continue;
             }
+            write -= 1;
             self.projectiles.disks[write] = charge;
-            write += 1;
         }
-        self.projectiles.disks.truncate(write);
+        if write > 0 {
+            self.projectiles.disks.copy_within(write.., 0);
+            self.projectiles.disks.truncate(len - write);
+        }
     }
 
     fn visit_disk(&mut self, charge: &mut Charge) -> bool {

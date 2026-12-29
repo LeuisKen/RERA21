@@ -111,7 +111,8 @@ pub use airfield::{
 pub use bindings::{LocoBind, SensorBind, StatusBind, UnitAssembly};
 pub use control::status::GrapplePose;
 pub use control::{
-    CombatDamage, ControlChange, ControlLoad, Overload, Special, WarheadEffects, WarheadHitResult,
+    CombatDamage, ControlChange, ControlLoad, ControlOrders, Overload, SparkProfile, SparkSample,
+    Special, WarheadEffects, WarheadHitResult,
 };
 pub use detection::{RadarEventKind, RadarPulse};
 pub use drive::DriveSamples;
@@ -209,6 +210,7 @@ pub enum CombatVisualKind {
         previous_side: u8,
     },
     ControlReleased,
+    /// The controller's warning is heard once per episode.
     ControlOverload,
     /// A weapon returned hit points to this object.
     Restored,
@@ -2985,7 +2987,7 @@ impl Battle {
                 let local_guard = (side == SIDE_PLAYER || house_defense)
                     && (self.is_braced(ui)
                         || (self.units[ui].kind == KIND_BASE
-                            && (self.agents[ui].special.capacity > 0
+                            && (self.control_primary(&self.agents[ui])
                                 || self.agents[ui].spec.is_some()))
                         || self.player_bound_ground_guard(ui));
                 if !local_guard {
@@ -2996,7 +2998,7 @@ impl Battle {
                 continue;
             }
             // Finite mind-control slots: skip auto retarget when already full.
-            if self.agents[ui].special.capacity > 0 && !self.control_can_auto_acquire(ui) {
+            if self.control_primary(&self.agents[ui]) && !self.control_can_auto_acquire(ui) {
                 continue;
             }
             if self.schedule_building_visit(ui) {
@@ -3051,7 +3053,7 @@ impl Battle {
                 if !self.has_weapon(ei) {
                     continue;
                 }
-                if self.agents[ei].special.capacity > 0 && !self.control_can_auto_acquire(ei) {
+                if self.control_primary(&self.agents[ei]) && !self.control_can_auto_acquire(ei) {
                     continue;
                 }
                 if self.schedule_building_visit(ei) {
@@ -3097,7 +3099,7 @@ impl Battle {
             if !self.has_weapon(ei) {
                 continue;
             }
-            if self.agents[ei].special.capacity > 0 && !self.control_can_auto_acquire(ei) {
+            if self.control_primary(&self.agents[ei]) && !self.control_can_auto_acquire(ei) {
                 continue;
             }
             // Base AI: buildings stay local; only mobile combat units map-chase.
@@ -3133,7 +3135,7 @@ impl Battle {
                 self.agents[pi].retaliate = false;
                 continue;
             }
-            if self.agents[pi].special.capacity > 0 && !self.control_can_auto_acquire(pi) {
+            if self.control_primary(&self.agents[pi]) && !self.control_can_auto_acquire(pi) {
                 self.agents[pi].retaliate = false;
                 continue;
             }
@@ -3458,6 +3460,11 @@ impl Battle {
                 }
                 if let Some(target) = b.agents[ui].facility_ingress {
                     return b.facility_step(ui, target, &mut immediate_walk);
+                }
+                if let Some(target) = b.agents[ui].engineer_target
+                    && let Some(step) = b.service_approach_step(ui, target)
+                {
+                    return (Some(step), false);
                 }
                 match b.building_ingress_step(ui) {
                     Some(n) => (Some(n), true),
@@ -3849,6 +3856,11 @@ impl Battle {
             }
             return;
         }
+        // The timed area action owns the whole stance, including the interval
+        // after its pulse. The primary weapon resumes once the stance ends.
+        if self.timed_area_deployed(ui) {
+            return;
+        }
         // A walker answering a hit on a scripted march still has to plant
         // its feet. Weapons capable of firing on the move are unaffected.
         let a = &self.agents[ui];
@@ -3873,7 +3885,7 @@ impl Battle {
                     self.release_weapon_contact(ui);
                     return;
                 }
-                self.collect_ground_shot(ui, x, y);
+                self.collect_ground_shot(ui, x, y, previous_action, previous_slot);
                 return;
             }
             Order::Attack { target } | Order::Guard { target } | Order::Repair { target } => target,
@@ -3980,18 +3992,20 @@ impl Battle {
         if !self.turret_may_fire(ui, ti) || !self.body_may_fire(ui, ti) {
             return;
         }
-        // Mind-control primary: ownership transfer only — no damage / shot tracer.
-        if self.agents[ui].special.capacity > 0 {
-            let _ = self.control_fire(ui, ti);
-            return;
-        }
         // A designator requests aircraft. Its marker damage rounds to zero
         // and never participates in HP resolution.
         if self.agents[ui].wing_slots == 0 {
-            let (slot, damage) = self.slot_damage(ui, ti);
-            if damage <= 0 || self.stream_blocks_weapon(ui, slot) {
-                return;
-            }
+            // Control uses the primary's release action, even when positive
+            // armour effectiveness would round a nominal HP hit to zero.
+            let slot = if self.control_primary(&self.agents[ui]) {
+                0
+            } else {
+                let (slot, damage) = self.slot_damage(ui, ti);
+                if damage <= 0 || self.stream_blocks_weapon(ui, slot) {
+                    return;
+                }
+                slot
+            };
             if self.units[ui].kind == KIND_BASE
                 && !self.prepare_building_fire(ui, abilities::FireTarget::Unit(target), slot)
             {
@@ -4083,7 +4097,11 @@ impl Battle {
                 continue;
             }
             // A valid launch consumes the intent before direct-damage filtering.
-            if self.try_air_launch(ai, ti) || (!repair && self.hit_damage(ai, ti) <= 0) {
+            if self.try_air_launch(ai, ti)
+                || (!repair
+                    && !self.control_primary(&self.agents[ai])
+                    && self.hit_damage(ai, ti) <= 0)
+            {
                 continue;
             }
             if self.enqueue_shot(s, w, ai, ti) {
@@ -4675,7 +4693,7 @@ impl Battle {
         if self.parachuting_at(ui) || self.agents[ui].special.engineer {
             return false;
         }
-        if self.agents[ui].special.capacity > 0 {
+        if self.control_primary(&self.agents[ui]) {
             return true;
         }
         match self.agents[ui].spec.as_ref() {
@@ -4697,6 +4715,10 @@ impl Battle {
     /// already-launched projectiles are unaffected. Kind-2 units still inside buildup
     /// are gated the same way (alert / auto / manual).
     fn can_engage_target(&self, attacker: usize, target: usize) -> bool {
+        self.can_designate_target(attacker, target, false)
+    }
+
+    fn can_designate_target(&self, attacker: usize, target: usize, forced: bool) -> bool {
         if attacker >= self.units.len() || target >= self.units.len() {
             return false;
         }
@@ -4722,7 +4744,13 @@ impl Battle {
         if self.agents[attacker].special.engineer {
             return false;
         }
-        if self.agents[attacker].special.capacity > 0 {
+        if self.control_primary(&self.agents[attacker]) {
+            // A forced order can designate a compatible friendly or immune
+            // object. Acquisition and release still require a valid victim.
+            if forced && (self.same_owner(attacker, target) || self.agents[target].special.immune) {
+                return !self.is_controlled(self.units[attacker].id)
+                    && self.primary_can_hit_target(attacker, target);
+            }
             return self.control_eligible(attacker, target);
         }
         match self.agents[attacker].spec.as_ref() {
@@ -4764,6 +4792,10 @@ impl Battle {
     /// Air keeps the legacy AA primary→secondary path; land/sea prefs otherwise.
     fn select_engage_weapon(&self, ai: usize, ti: usize) -> Option<(u8, WeaponRef<'_>)> {
         let (slot, mut weapon, air) = self.select_base_weapon(ai, ti)?;
+        let agent = &self.agents[ai];
+        if !self.supports_payload(agent, slot, &agent.ballistics[usize::from(slot)]) {
+            return None;
+        }
         if self.abilities.rows[ai].psychedelic_slots & (1 << slot) != 0
             && self.status_immune_psionics(self.units[ti].id)
         {
@@ -4807,11 +4839,19 @@ impl Battle {
     }
 
     fn weapon_preference(&self, ai: usize, ti: usize, air: bool) -> naval::WeaponSlotPref {
+        self.agent_weapon_preference(&self.agents[ai], ti, air)
+    }
+
+    fn agent_weapon_preference(
+        &self,
+        attacker: &Agent,
+        ti: usize,
+        air: bool,
+    ) -> naval::WeaponSlotPref {
         if air {
             // Fast path: airborne targets ignore land/naval taboos.
             naval::WeaponSlotPref::Any
         } else if self.is_water_target(ti) {
-            let attacker = &self.agents[ai];
             let target = &self.agents[ti];
             // The anti-ship slot is a preference between viable warheads.
             // Armor immunity takes precedence over the target's hull type.
@@ -4837,7 +4877,7 @@ impl Battle {
             )
         } else {
             // Default land=0 → Any (same as legacy select_weapon).
-            naval::land_slot(self.agents[ai].naval.land)
+            naval::land_slot(attacker.naval.land)
         }
     }
 
@@ -4881,6 +4921,15 @@ impl Battle {
         if attacker >= self.units.len() || target >= self.units.len() {
             return false;
         }
+        if self.control_primary(&self.agents[attacker]) && !self.control_eligible(attacker, target)
+        {
+            return false;
+        }
+        self.designated_weapon_reaches(attacker, target, dist_cells)
+    }
+
+    /// Physical reach after the order has passed target designation.
+    fn designated_weapon_reaches(&self, attacker: usize, target: usize, dist_cells: i32) -> bool {
         if self.building_up(attacker) {
             return false;
         }
@@ -4888,10 +4937,7 @@ impl Battle {
             return false;
         }
         let agent = &self.agents[attacker];
-        let control = agent.special.capacity > 0;
-        if control && !self.control_eligible(attacker, target) {
-            return false;
-        }
+        let control = self.control_primary(agent);
         let Some(spec) = &agent.spec else {
             let gun = agent.ballistics[0];
             return dist_cells <= kind_stats(self.units[attacker].kind).range
@@ -4926,7 +4972,7 @@ impl Battle {
 
     fn selected_ballistics(&self, attacker: usize, target: usize) -> Option<&Ballistics> {
         let agent = &self.agents[attacker];
-        let slot = if agent.special.capacity == 0 && agent.spec.is_some() {
+        let slot = if !self.control_primary(agent) && agent.spec.is_some() {
             usize::from(self.select_engage_weapon(attacker, target)?.0)
         } else {
             0
