@@ -956,7 +956,7 @@ fn only_a_returning_truck_approaches_a_stocked_patch_under_a_vehicle() {
         let mut grid = Grid::default();
         grid.resize(12, 12);
         if river {
-            for row in grid.cells_mut().chunks_exact_mut(12) {
+            for row in grid.cells_mut().as_chunks_mut::<12>().0 {
                 row[5].land = LandKind::Water;
             }
         }
