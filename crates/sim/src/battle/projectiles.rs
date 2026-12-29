@@ -198,6 +198,8 @@ pub struct Ballistics {
     /// A vertical release uses the socket's XY and detonates above this height.
     /// It retains ordinary (non-artillery) target reach before release.
     pub drop_ceiling: Option<i32>,
+    /// Use the projected unit launch vector for a voxel payload.
+    pub voxel_drop: bool,
     pub instant: InstantAim,
     pub inviso: bool,
     /// Ordinary rounds iterate Cluster, including the default single burst.
@@ -236,6 +238,8 @@ pub struct Ballistics {
     pub concealed_fire: bool,
     /// No hull alignment required for this particular weapon slot.
     pub omni_fire: bool,
+    /// The weapon cannot release while its carrier is in transit.
+    pub stationary_fire: bool,
     /// A wave with zero ambient damage still travels and refracts the surface.
     pub sonic_damage: Option<i32>,
     /// The shot opens a spark, flame or rail stream at the muzzle.
@@ -254,6 +258,11 @@ pub struct Ballistics {
 }
 
 impl Ballistics {
+    pub(super) fn vertical_drop(&self) -> Option<i32> {
+        self.drop_ceiling
+            .filter(|_| self.launch_ticks == 0 && self.rocket.is_none())
+    }
+
     pub(super) fn predicts_damage(&self) -> bool {
         !self.uncertain_hit && self.sonic_damage.is_none()
     }
@@ -479,6 +488,8 @@ struct Flight {
     after_unit: u64,
     displaced: bool,
     boarding: bool,
+    /// A zero-flight contact resolved before the target's first drive visit.
+    rest_contact: bool,
     /// Row of a newly launched guided round, valid only during this visit.
     launch_row: Option<usize>,
     effect_prefix: u64,
@@ -1240,8 +1251,7 @@ impl Battle {
         } = payload;
         let boarding = ballistics.limbo_launch
             && rider.is_none()
-            && self.warhead_effects(self.units[ai].id, slot).parasite
-            && ti.is_some_and(|i| self.units[i].kind == super::KIND_INFANTRY);
+            && self.warhead_effects(self.units[ai].id, slot).parasite;
         if boarding && ti.is_none_or(|i| !self.parasite_target_ok(i)) {
             return false;
         }
@@ -1470,9 +1480,7 @@ impl Battle {
         }
 
         // launch_ticks > 0 (spawned missiles): aim at launch-time ground cell like style 1.
-        let drop_ceiling = ballistics
-            .drop_ceiling
-            .filter(|_| ballistics.launch_ticks == 0 && ballistics.rocket.is_none());
+        let drop_ceiling = ballistics.vertical_drop();
         let style = if ballistics.launch_ticks > 0 || drop_ceiling.is_some() {
             1
         } else {
@@ -1496,8 +1504,19 @@ impl Battle {
                     && self.units[i].kind == super::KIND_BASE
             })
             .map(|i| self.object_center_256(i));
+        let mut at_rest = false;
         if let Some(point) = foundation {
             [aim_x, aim_y] = lead::cell(point);
+        } else if ballistic
+            && ballistics.turn == 0
+            && scattered.is_none()
+            && !impact.inaccurate
+            && let Some(start) = ti.and_then(|i| self.pre_departure_cell(ai, i))
+        {
+            at_rest = true;
+            [aim_x, aim_y] = start;
+            let tracer = &mut self.shot_buf[index];
+            [tracer.tx, tracer.ty] = start;
         }
 
         // SubjectToWalls: clip path onto the first living wall; detonate there.
@@ -1535,8 +1554,34 @@ impl Battle {
             [flight_aim_x, flight_aim_y] = lead::cell(origin);
             collision = ImpactCollision::None;
             effect.target_air_height = 0;
-            let (shell, estimate) =
-                self.vertical_launch(origin, ballistics.gravity, ballistics.speed_256);
+            let launch = if ballistics.voxel_drop {
+                let target = ti.map_or_else(
+                    || self.missile_target(None, aim_x, aim_y),
+                    |i| self.object_center_256(i),
+                );
+                guidance::drop_vector(
+                    i64::from(target[0]) - i64::from(origin[0]),
+                    i64::from(target[1]) - i64::from(origin[1]),
+                )
+            } else {
+                guidance::DropVector::default()
+            };
+            let (mut shell, estimate) = self.vertical_launch(
+                origin,
+                ballistics.gravity,
+                ballistics.speed_256,
+                launch,
+                impact.inaccurate,
+            );
+            // A grounded mount below the surface still integrates its
+            // horizontal launch step before the first terrain contact.
+            if ballistics.voxel_drop && origin[2] < self.shell_floor(origin) {
+                let speed = i64::from(launch.speed) + i64::from(ballistics.gravity);
+                let [vx, vy] = launch
+                    .direction
+                    .map(|d| (d * speed).div_euclid(guidance::SCALE) as i32);
+                shell.step = [vx, vy, 0, 0];
+            }
             let next = origin[2]
                 .saturating_add(shell.step[2])
                 .saturating_sub(shell.step[3]);
@@ -1732,6 +1777,7 @@ impl Battle {
             control,
             particle_carrier: ballistics.fire_profile != 0,
             boarding,
+            rest_contact: at_rest && !delayed && collision != ImpactCollision::Wall,
             rocket,
             launch_row: missile.map(|_| output),
             after_unit: self.order_bank.next_activation.saturating_sub(1),
@@ -1822,7 +1868,11 @@ impl Battle {
             self.emit_wave(round, ai, ti, ballistics.gravity);
         } else {
             if boarding {
-                self.start_boarding(ai, to_id);
+                self.start_boarding(
+                    ai,
+                    to_id,
+                    ti.is_some_and(|i| self.units[i].kind == super::KIND_INFANTRY),
+                );
             }
             self.projectiles.flights.push(record);
         }
@@ -2811,8 +2861,8 @@ impl Battle {
         self.collect_spread_candidates(flight, impact_x, impact_y);
         // During a stride the reserved cell can be one cell ahead of the
         // target. A confirmed physical contact still receives full damage.
-        if homing_alive
-            && (flight.missile.is_some() || flight.live_shell())
+        if (flight.rest_contact
+            || (homing_alive && (flight.missile.is_some() || flight.live_shell())))
             && self
                 .index_of(flight.to_id)
                 .is_some_and(|i| self.units[i].kind != super::KIND_BASE)
@@ -2915,6 +2965,7 @@ impl Battle {
                 self.psychedelic_hit(flight.firer_side, source, vi, duration);
                 continue;
             }
+            self.parasite_host_damage(victim_id, flight.from_id, raw);
             let amount = scatter::damage(raw, dist_256, flight.spread_256, flight.edge_1000, verse);
             let mut applied = self.warhead_damage(vi, amount, effects.psychic_damage);
             if applied == 0 {
@@ -3061,6 +3112,9 @@ impl Battle {
         let ti = self.index_of(flight.to_id)?;
         if self.units[ti].hp <= 0 {
             return None;
+        }
+        if flight.rest_contact {
+            return Some((flight.to_id, 0));
         }
         match flight.style {
             1 if flight.live_shell() => return homing_alive.then_some((flight.to_id, 0)),
@@ -3340,7 +3394,15 @@ impl Battle {
 
     fn splash_eligible(&self, flight: &Flight, vi: usize, psychedelic: bool) -> bool {
         let victim = self.units[vi];
-        if victim.id == flight.from_id || self.damage_immune(vi) {
+        // Launch immunity does not follow a dropped payload. Its own
+        // carrier is subject to the same blast and alliance rules.
+        if (victim.id == flight.from_id
+            && !flight
+                .shell
+                .and_then(|s| s.lead)
+                .is_some_and(|t| t.vertical_speed.is_some()))
+            || self.damage_immune(vi)
+        {
             return false;
         }
         // Fire-time firer_side + Battle::allied: no FF unless affects_allies
@@ -3377,8 +3439,15 @@ impl Battle {
         let Some(ti) = self.index_of(flight.to_id) else {
             return;
         };
-        let idle = matches!(self.agents[ti].order, Order::Idle);
-        if !idle && self.agents[ti].motion.jet == 0 {
+        let sentry = &self.agents[ti];
+        let idle = matches!(sentry.order, Order::Idle);
+        // An area patrol can already be closing on its attacker. Taking a
+        // hit turns that passive contact into a reply, even to the same unit.
+        let answering = matches!(sentry.order, Order::Guard { target } if target == flight.from_id)
+            && self.is_area_watch(ti)
+            && self.fixed_ground_drive(ti)
+            && sentry.maneuver == super::maneuvers::Maneuver::None;
+        if !idle && !answering && sentry.motion.jet == 0 {
             return;
         }
         let Some(ai) = self.retaliation_source(ti, flight.from_id, flight.firer_side) else {
@@ -3388,7 +3457,7 @@ impl Battle {
             return;
         }
         let attacker_id = flight.from_id;
-        if !idle {
+        if !idle && !answering {
             self.answer_hover_fire(ti, attacker_id);
             return;
         }
@@ -3398,11 +3467,16 @@ impl Battle {
         if holding && !self.fires_from_here(ti, ai) {
             return;
         }
-        if holding || (self.base_ai && !self.campaign) {
+        if holding || (!answering && self.base_ai && !self.campaign) {
             self.agents[ti].order = Order::Guard {
                 target: attacker_id,
             };
         } else {
+            if answering {
+                self.stop_ground_track(ti);
+                self.agents[ti].firing_goal = None;
+                self.agents[ti].motion.track.retry = None;
+            }
             self.begin_counterattack(ti, attacker_id);
         }
         // No search would keep these contacts for the unit under fire.
@@ -3664,6 +3738,7 @@ impl Battle {
                 control: false,
                 particle_carrier: false,
                 boarding: false,
+                rest_contact: false,
                 launch_row: None,
                 after_unit: self.order_bank.next_activation.saturating_sub(1),
                 displaced: false,
@@ -3746,6 +3821,7 @@ impl Battle {
                 control: false,
                 particle_carrier: false,
                 boarding: false,
+                rest_contact: false,
                 launch_row: None,
                 after_unit: self.order_bank.next_activation.saturating_sub(1),
                 displaced: false,
