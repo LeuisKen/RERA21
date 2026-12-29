@@ -68,16 +68,19 @@ impl Battle {
         }
     }
 
+    pub(in crate::battle) fn has_passing_detour(&self, id: u32) -> bool {
+        self.ground_path
+            .detours
+            .get(&id)
+            .is_some_and(|plan| plan.pass_retry.is_some())
+    }
+
     pub(super) fn detour_move(&self, i: usize, start: Point, goal: Point) -> bool {
         self.is_ground_drive(i)
             && !self.is_ship_drive(i)
             && (start.0.abs_diff(goal.0).max(start.1.abs_diff(goal.1)) >= MIN_DISTANCE
                 || self.probing_pass()
-                || self
-                    .ground_path
-                    .detours
-                    .get(&self.units[i].id)
-                    .is_some_and(|plan| plan.pass_retry.is_some()))
+                || self.has_passing_detour(self.units[i].id))
             && (self.units[i].x, self.units[i].y) == start
             && matches!(self.agents[i].order, Order::Move { x, y } if (x, y) == goal)
     }
@@ -119,7 +122,6 @@ impl Battle {
             if !upper || cells.len() < 2 {
                 return;
             }
-            self.ground_path.routes.remove(&mover.id);
             Some(Crossing {
                 through: mover.through,
                 remaining: self.ground_path.g[end],
@@ -128,6 +130,9 @@ impl Battle {
         } else {
             None
         };
+        // A successful search replaces the previous plan for this mover.
+        // Never let a retained approach shadow a newer passing route.
+        self.ground_path.routes.remove(&mover.id);
         self.ground_path.detours.insert(
             mover.id,
             Plan {

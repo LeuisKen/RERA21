@@ -830,7 +830,9 @@ impl Battle {
             }
             self.ground_path.discard_detour(id);
         }
-        if retain && let Some(step) = self.retained_ground_step(start, goal, &mover) {
+        if (retain || (self.has_traffic_route(id) && self.probing_ground_traffic()))
+            && let Some(step) = self.retained_ground_step(start, goal, &mover)
+        {
             return Some(step);
         }
         if dual
@@ -1534,6 +1536,11 @@ impl Battle {
         if (corridor.is_some() && (!found || !self.probing_pass())) || (span.is_some() && !found) {
             if found {
                 return self.retain_ground_route(start_node, found_node, dual, mover);
+            }
+            // The optional refinement already has a validated straight
+            // route to use if its restricted search runs out of openings.
+            if corridor.is_some() && self.probing_ground_traffic() {
+                return None;
             }
             // Live blockers can seal the entire corridor. Search the full
             // terrain graph before considering a best-effort destination.

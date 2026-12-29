@@ -2302,6 +2302,7 @@ impl Battle {
         }
         self.stamp_rockets(&mut mix);
         self.stamp_detours(&mut mix);
+        self.stamp_traffic_routes(&mut mix);
         self.stamp_allowances(&mut mix);
         if let Some(grid) = self.terrain_grid() {
             for piece in grid.objects() {
@@ -2551,6 +2552,9 @@ impl Battle {
             self.cancel_unloading(&ids);
         }
         for &id in &ids {
+            if self.has_traffic_route(id) || self.has_passing_detour(id) {
+                self.ground_path.discard_route(id);
+            }
             if let Some(i) = self.index_of(id) {
                 self.agents[i].garrison_target = None;
                 self.agents[i].ingress_visit = 0;
@@ -3555,6 +3559,9 @@ impl Battle {
                     && !self.loco_facing_blocks(ui, dx, dy)
                 {
                     self.retry_blocked_pass(uid);
+                    self.with_path_playable_gate(restrict, |b| {
+                        b.replan_traffic_handoff(ui, (gx, gy));
+                    });
                     self.wait_for_leader(ui);
                     continue;
                 }
@@ -3715,7 +3722,10 @@ impl Battle {
                 if station.is_none() {
                     self.note_turret_body_step(ui, dx, dy);
                 }
-                if walk.is_some() || self.agents[ui].facility_ingress.is_some() {
+                if walk.is_some()
+                    || self.agents[ui].facility_ingress.is_some()
+                    || self.has_traffic_route(uid)
+                {
                     self.consume_ground_step(ui);
                 }
                 self.agents[ui].move_cooldown = match walk {

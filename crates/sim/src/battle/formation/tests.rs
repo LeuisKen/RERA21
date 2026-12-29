@@ -245,6 +245,160 @@ fn drive_mixed_column_does_not_steal_a_pending_bend() {
     assert!(stops.iter().all(|&t| t > 0));
 }
 
+fn diagonal_pair(x: i32, y: i32, leader_speed: u16) -> Battle {
+    let mut b = squad(&[(KIND_TANK, x - 1, y - 1), (KIND_TANK, x, y)]);
+    b.set_path_delays(8, 60);
+    for (id, speed) in [(1, 7), (2, leader_speed)] {
+        let i = b.index_of(id).unwrap();
+        b.agents[i].spec.as_mut().unwrap().speed = speed;
+        assert!(b.configure_body_turn(id, 225));
+        assert!(b.seed_body_yaw(id, 96));
+    }
+    assert_eq!(b.order_move(&[2, 1], x + 10, y + 10, false), 2);
+    b
+}
+
+#[test]
+fn drive_column_refines_the_blocked_step_only_where_the_line_leaves_its_sectors() {
+    // Moving the same order one cell shifts the first bend to a later handoff.
+    for (x, first_bend, arrival) in [(49, 29, 166), (50, 69, 161)] {
+        let mut b = diagonal_pair(x, 68, 7);
+        let i = b.index_of(1).unwrap();
+        let goal = goal(&b, 1);
+        let mut turn = None;
+        for tick in 1..=arrival {
+            b.tick();
+            let u = b.units[i];
+            if b.agents[i].motion.track.bending() {
+                turn.get_or_insert(tick);
+            }
+            assert!(!b.claimed_bend_exit(i, (u.x, u.y)));
+            assert_eq!(
+                (u.x, u.y) == goal && b.agents[i].move_cooldown == 0,
+                tick == arrival
+            );
+        }
+        assert_eq!(turn, Some(first_bend));
+        assert!(!b.has_traffic_route(1));
+    }
+}
+
+#[test]
+fn drive_column_refinement_respects_playable_area() {
+    let mut b = diagonal_pair(49, 68, 7);
+    let mut playable = vec![true; b.cell_count()];
+    // The direct line is playable, but the adjacent turn is outside the map.
+    let edge = b.cell_index(51, 68).unwrap();
+    playable[edge] = false;
+    assert!(b.reopen_playable(playable));
+    for _ in 0..28 {
+        b.tick();
+    }
+    assert!(!b.has_traffic_route(1));
+    let goal = goal(&b, 1);
+    for _ in 0..220 {
+        b.tick();
+        assert_eq!(b.occ[edge], 0);
+    }
+    let u = b.units[b.index_of(1).unwrap()];
+    assert_eq!((u.x, u.y), goal);
+}
+
+#[test]
+fn drive_column_only_drops_the_route_when_replacing_the_active_order() {
+    let mut b = diagonal_pair(49, 68, 7);
+    for _ in 0..28 {
+        b.tick();
+    }
+    assert!(b.has_traffic_route(1));
+    assert_eq!(b.order_move(&[1], -1, 44, false), 0);
+    assert!(b.has_traffic_route(1));
+    assert_eq!(b.order_move(&[1], 30, 44, true), 1);
+    assert!(b.has_traffic_route(1));
+    assert_eq!(b.order_move(&[1], 50, 44, false), 1);
+    assert!(!b.has_traffic_route(1));
+    for _ in 0..300 {
+        b.tick();
+    }
+    let u = b.units[b.index_of(1).unwrap()];
+    assert_eq!((u.x, u.y), (50, 44));
+}
+
+#[test]
+fn drive_column_retains_only_the_new_plan_when_overtaking() {
+    // A pair catches a slower vehicle while following a diagonal route.
+    let mut b = squad(&[
+        (KIND_TANK, 39, 38),
+        (KIND_TANK, 40, 39),
+        (KIND_TANK, 42, 41),
+    ]);
+    b.set_path_delays(8, 60);
+    for (id, speed) in [(1, 7), (2, 7), (3, 6)] {
+        let i = b.index_of(id).unwrap();
+        b.agents[i].spec.as_mut().unwrap().speed = speed;
+        assert!(b.configure_body_turn(id, 225));
+        assert!(b.seed_body_yaw(id, 96));
+    }
+    assert_eq!(b.order_move(&[2, 1], 65, 64, false), 2);
+    assert_eq!(b.order_move(&[3], 70, 69, false), 1);
+    let mut followed = false;
+    let mut passed = false;
+    for _ in 0..480 {
+        b.tick();
+        if b.has_passing_detour(2) {
+            assert!(!b.has_traffic_route(2));
+            if followed {
+                passed = true;
+                break;
+            }
+        }
+        followed |= b.has_traffic_route(2);
+    }
+    assert!(passed);
+    assert_eq!(b.order_move(&[2], 14, 17, false), 1);
+    assert!(!b.has_passing_detour(2));
+}
+
+#[test]
+fn drive_column_route_survives_the_wait_but_not_stop() {
+    let mut b = diagonal_pair(49, 68, 7);
+    for _ in 0..28 {
+        b.tick();
+    }
+    assert!(b.has_traffic_route(1));
+    let mut other = diagonal_pair(49, 68, 7);
+    for _ in 0..28 {
+        other.tick();
+    }
+    assert_eq!(b.sync_stamp(), other.sync_stamp());
+    other.ground_path.discard_route(1);
+    assert_ne!(b.save_stamp(), other.save_stamp());
+    assert_ne!(b.sync_stamp(), other.sync_stamp());
+    assert_eq!(b.order_stop(&[1]), 1);
+    assert!(!b.has_traffic_route(1));
+    for _ in 0..50 {
+        b.tick();
+    }
+    let u = b.units[b.index_of(1).unwrap()];
+    assert_eq!((u.x, u.y), (50, 69));
+}
+
+#[test]
+fn drive_cannot_commit_a_turn_over_a_moving_peer() {
+    let mut b = diagonal_pair(49, 48, 6);
+    let goals = [goal(&b, 1), goal(&b, 2)];
+    for _ in 0..300 {
+        b.tick();
+        for (i, u) in b.units.iter().enumerate() {
+            assert!(!b.claimed_bend_exit(i, (u.x, u.y)));
+            assert_eq!(b.occ[b.cell_index(u.x, u.y).unwrap()], i as u32 + 1);
+        }
+    }
+    for (u, goal) in b.units.iter().zip(goals) {
+        assert_eq!((u.x, u.y), goal);
+    }
+}
+
 #[test]
 fn drive_detours_after_an_unmoving_leader_and_stop_cancels_the_wait() {
     for stop in [false, true] {
