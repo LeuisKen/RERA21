@@ -233,6 +233,8 @@ impl LayerCel<'_> {
 pub struct StructurePose<'a> {
     /// Age and length of the construction, from `BattleSession::buildup`.
     pub buildup: Option<(u32, u32)>,
+    /// Gate travel measured from the closed position.
+    pub gate: Option<(u32, u32)>,
     pub damage: BuildingDamage,
     /// A garrison selects the occupied body and the `*Garrisoned` layers.
     pub occupied: bool,
@@ -375,6 +377,22 @@ struct TurretPose {
 }
 
 impl BuildingPlan {
+    fn body_frame(&self, pose: &StructurePose<'_>) -> usize {
+        let Some((position, travel)) = pose.gate else {
+            return pose.damage.frame(self.body_frames, pose.occupied);
+        };
+        let stages = self.gate_stages.min(self.body_frames).max(1);
+        let frame = (u64::from(position) * stages as u64 / u64::from(travel.max(1))) as usize;
+        let frame = frame.min(stages - 1);
+        // The damage sequence starts after the spare cel of the intact run.
+        let damaged = stages + 1 + frame;
+        if pose.damage.body && damaged < self.body_frames {
+            damaged
+        } else {
+            frame
+        }
+    }
+
     fn doors(&self, door: DoorPose) -> Option<&FactoryDoorLayers> {
         if door.roof { &self.roof } else { &self.door }.as_ref()
     }
@@ -499,6 +517,7 @@ pub(super) struct BuildingPlan {
     body_shp: String,
     body_shadow: usize,
     body_frames: usize,
+    gate_stages: usize,
     /// Optional BibShape apron; drawn by `building_bib`, not the body composite.
     bib: Option<BibLayer>,
     /// Buildup name from art; default Shadow=yes even without a subsection.
@@ -1041,7 +1060,7 @@ fn composite_key(
         if let Some(frame) = prod_frame {
             key.push_str(&format!("|ProductionAnim:{frame}"));
         }
-        let body_frame = pose.damage.frame(plan.body_frames, occupied);
+        let body_frame = plan.body_frame(pose);
         key.push_str(&format!("|body:{body_frame}"));
     }
     key
@@ -1092,7 +1111,7 @@ fn render_building(
     // Ground factory doors are drawn via `factory_door`, not this composite.
     // Roof factory doors are not drawn here.
     let mut parts: Vec<LayerBlit> = Vec::new();
-    let frame = pose.damage.frame(plan.body_frames, occupied);
+    let frame = plan.body_frame(pose);
     let body = cached_layer_blit(
         art,
         lib,
@@ -1626,6 +1645,7 @@ fn load_building_plan(
         body_shp,
         body_shadow,
         body_frames,
+        gate_stages: gate_stages(section),
         bib,
         buildup,
         production,
@@ -2097,6 +2117,13 @@ fn normalized_interval(rate: u32, speed: u32) -> u32 {
     super::normalized_delay(900u32.checked_div(rate).unwrap_or(0), speed)
 }
 
+fn gate_stages(section: Option<&[(String, String)]>) -> usize {
+    section_get(section, "GateStages")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(9)
+        .max(1)
+}
+
 fn resolve_buildup_variant(
     lib: &Library,
     art_ini: &Ini,
@@ -2122,11 +2149,7 @@ fn resolve_buildup_variant(
         shadow_start
     };
     let count = if gate {
-        section_get(section, "GateStages")
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(9)
-            .saturating_add(1)
-            .min(body)
+        gate_stages(section).saturating_add(1).min(body)
     } else {
         body
     };

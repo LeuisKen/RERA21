@@ -897,6 +897,7 @@ fn sample_plan(rate: u32, count: usize) -> BuildingPlan {
         body_shp: "body.shp".into(),
         body_shadow: 0,
         body_frames: 2,
+        gate_stages: 9,
         bib: None,
         buildup: Some(AnimVariant {
             ground_sort: None,
@@ -2702,4 +2703,27 @@ pub(super) fn bib_fixture_lib(extra: &[(&str, &[u8])]) -> (BibFixtureRoot, Libra
 
     let lib = Library::open(std::slice::from_ref(&root), "ra2").expect("open bib fixture");
     (BibFixtureRoot { path: root }, lib)
+}
+
+#[test]
+fn gate_body_and_cache_use_the_live_stage_and_matching_damage_bank() {
+    let mut plan = sample_plan(1, 1);
+    plan.body_frames = 20;
+    let mut pose = StructurePose {
+        gate: Some((0, 39)),
+        ..Default::default()
+    };
+    let key = |pose: &StructurePose<'_>| building_cache_key("ARM", 0, 1, pose, &plan);
+    let closed = key(&pose);
+    for (t, frame) in [(0, 0), (4, 0), (5, 1), (20, 4), (39, 8)] {
+        pose.gate = Some((t, 39));
+        assert_eq!(plan.body_frame(&pose), frame);
+        assert_eq!(key(&pose) == closed, frame == 0);
+    }
+    pose.damage = BuildingDamage::resolve(2, 5, (0.5, 0.25), || None);
+    assert_eq!(plan.body_frame(&pose), 18);
+    plan.gate_stages = 6;
+    assert_eq!(plan.body_frame(&pose), 12);
+    plan.body_frames = 6;
+    assert_eq!(plan.body_frame(&pose), 5);
 }

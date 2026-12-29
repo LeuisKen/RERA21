@@ -218,3 +218,56 @@ fn changes_after_preview_and_cancelled_install_never_publish() {
     assert!(mods::entries(&base).unwrap().is_empty());
     assert!(rules.is_file());
 }
+
+#[test]
+fn mod_dependencies_use_the_selected_game_and_its_paired_archives() {
+    use crate::asset_setup::store;
+    let temp = tempdir().unwrap();
+    let base = temp.path().join("settings");
+    let ra = temp.path().join("base");
+    let md = temp.path().join("expansion");
+    let folder = temp.path().join("mod");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("rulesmd.ini"), b"[Unit]\nCost=2").unwrap();
+    for (id, path) in [(ProfileId::Ra2, &ra), (ProfileId::Yuri, &md)] {
+        source(path, id);
+        store::prepare(
+            &base,
+            id,
+            store::Request::Link(path.clone()),
+            &store::Progress::default(),
+        )
+        .unwrap()
+        .commit(&base)
+        .unwrap();
+    }
+    let ra = ra.canonicalize().unwrap();
+    let md = md.canonicalize().unwrap();
+    let mut page = manager(&base, std::slice::from_ref(&ra));
+    page.entries = store::entries(&base).unwrap();
+    page.show_mods();
+    page.choose(&folder);
+    finish(&mut page);
+    assert!(page.slot(ProfileId::Yuri).ready);
+    assert_eq!(review(&page).profile, ProfileId::Yuri);
+    click(&mut page, 987, 866);
+    let Some(Outcome::PlayMod(ProfileId::Yuri, roots, Some(_), lib)) = finish(&mut page) else {
+        panic!("{:?}", page.status);
+    };
+    assert_eq!(lib.read("rulesmd.ini").unwrap(), b"[Unit]\nCost=2");
+    assert_eq!(roots, [md, ra.clone()]);
+    drop(lib);
+    let mut page = Page::new(ProfileId::Yuri, &roots, true, None);
+    page.base = Some(base.clone());
+    page.entries = store::entries(&base).unwrap();
+    page.show_mods();
+    assert_eq!(page.mod_roots(ProfileId::Ra2), [ra]);
+    page.activate(Action::Tab(Tab::Storage));
+    click(&mut page, 300, 400);
+    click(&mut page, 490, 674);
+    click(&mut page, 942, 863);
+    assert!(page.return_roots.is_empty());
+    page.show_mods();
+    assert!(!page.slot(ProfileId::Yuri).ready);
+    assert!(page.mod_roots(ProfileId::Yuri).is_empty());
+}

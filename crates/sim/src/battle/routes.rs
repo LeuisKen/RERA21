@@ -50,6 +50,7 @@ impl Battle {
         }
         oi >= self.units.len()
             || (self.units[oi].id != id
+                && !self.gate_route(oi, id)
                 && !self.vehicle_lane(oi, cell, id)
                 && !self
                     .index_of(id)

@@ -452,7 +452,7 @@ impl Game {
                 }
                 return;
             }
-            Outcome::Start(profile, path, lib) => (profile, vec![path], None, lib),
+            Outcome::Start(profile, roots, lib) => (profile, roots, None, lib),
             Outcome::PlayMod(profile, roots, entry, lib) => {
                 (profile, roots, entry.map(|e| e.digest), lib)
             }
@@ -565,7 +565,7 @@ impl Game {
                 return;
             }
             self.mouse_scroll.stop();
-            if zone == PressOrigin::Field {
+            if matches!(zone, PressOrigin::Field | PressOrigin::Bar) {
                 self.hud.clear_hover_tip_state();
             }
         }
@@ -2915,6 +2915,9 @@ impl Game {
             speed,
             self.land.as_ref().unwrap(),
             cam,
+            self.bar
+                .as_ref()
+                .and_then(|bar| bar.tip_at(self.input.hover.0, self.input.hover.1)),
             field_target,
             SidebarReadout::for_seat(observer, self.show_clock, elapsed),
             self.session.as_ref().zip(self.art.as_ref()),

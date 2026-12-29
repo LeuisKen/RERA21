@@ -65,6 +65,7 @@ impl Battle {
         self.stamp_infantry_ends(&mut state);
         self.stamp_deck_flights(&mut state);
         self.stamp_attitudes(&mut state);
+        self.stamp_gates(&mut state);
         state.finish()
     }
 }

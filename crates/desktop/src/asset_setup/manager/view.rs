@@ -258,8 +258,7 @@ impl Page {
     }
 
     fn has_base(&self, profile: ProfileId) -> bool {
-        (self.mods.original == profile && !self.return_roots.is_empty())
-            || self.entries.iter().any(|e| e.profile == profile)
+        (self.mods.original == profile && !self.return_roots.is_empty()) || self.slot(profile).ready
     }
 
     fn summary(&self, entry: &Entry) -> String {

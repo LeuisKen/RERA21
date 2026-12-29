@@ -322,6 +322,22 @@ impl Page {
             return controls;
         }
         if self.tab == super::Tab::Storage {
+            self.profile_options((148, 370, 716, 60), 12, |profile, rect, name| {
+                let slot = self.slot(profile);
+                let state = if slot.ready {
+                    self.t("已挂载", "Ready")
+                } else if slot.index.is_some() {
+                    self.t("缺少文件", "Check files")
+                } else {
+                    self.t("添加", "Add")
+                };
+                add(
+                    Profile(profile),
+                    rect,
+                    &format!("{name} · {state}"),
+                    slot.index.is_some() && self.profile == profile,
+                );
+            });
             if item.is_some() {
                 if self.index > 0 {
                     add(
@@ -350,13 +366,25 @@ impl Page {
                     },
                     false,
                 );
-                add(Launch, primary, self.t("使用并启动", "Use and play"), false);
+                let name = self.profile_name(self.profile);
+                let label = if self.zh {
+                    format!("启动{name}")
+                } else {
+                    format!("Play {name}")
+                };
+                add(Launch, primary, &label, false);
             }
             return controls;
         }
         self.profile_options((392, 374, 740, 58), 12, |profile, rect, title| {
             add(Profile(profile), rect, title, self.profile == profile);
         });
+        add(
+            Mount,
+            (610, 832, 180, 70),
+            self.t("仅挂载", "Mount only"),
+            false,
+        );
         add(Field, FIELD, "", self.editing);
         add(Paste, (978, 510, 154, 68), self.t("粘贴", "Paste"), false);
         if self.tab == super::Tab::Local {
@@ -476,8 +504,15 @@ impl Page {
             Discovery::Idle if storage => (
                 self.t("资源管理", "Storage"),
                 self.t(
-                    "切换游戏资源，检查文件或移除不再使用的副本。",
-                    "Switch game data, verify files or remove an imported copy.",
+                    "选择游戏版本后点击启动。两个版本可以共用同一目录，也可以分别挂载。",
+                    "Select a game and press Play. Both games can share one folder or use separate folders.",
+                ),
+            ),
+            Discovery::Idle if self.profile == ProfileId::Yuri => (
+                self.t("游戏资源", "Game data"),
+                self.t(
+                    "尤里的复仇需要红色警戒 2。若资源分开放，请先挂载红色警戒 2，再挂载尤里的复仇。",
+                    "Yuri’s Revenge requires Red Alert 2. For separate folders, mount Red Alert 2 first.",
                 ),
             ),
             Discovery::Idle => (
@@ -542,34 +577,68 @@ impl Page {
                 text(
                     c,
                     &format!(
-                        "{:02} / {:02}     {}     ·     {:.1} MiB",
+                        "{}     ·     {:02} / {:02}     {}     ·     {:.1} MiB",
+                        self.profile_name(self.profile),
                         self.index + 1,
                         self.entries.len(),
                         kind,
                         e.bytes as f64 / 1048576.0
                     ),
                     148,
-                    387,
-                    726,
-                    22,
+                    456,
+                    984,
+                    24,
                     GOLD,
                 );
-                let name = self.profile_name(e.profile);
-                text(c, name, 148, 459, 984, 35, GOLD);
                 if let Some(base) = &self.base
                     && let Ok(path) = e.path(base)
                 {
-                    label_wrap(c, &path.to_string_lossy(), 148, 519, 984, 72, 21, TEXT);
+                    label_wrap(c, &path.to_string_lossy(), 148, 500, 984, 62, 21, TEXT);
                 }
                 text(
                     c,
-                    &e.profile.required().join("    /    "),
+                    &self.profile.required().join("    /    "),
                     148,
-                    595,
+                    562,
                     986,
                     20,
                     DIM,
                 );
+                let hint =
+                    if self.slot(ProfileId::Ra2).index == Some(self.index)
+                        && self.slot(ProfileId::Yuri).index == Some(self.index)
+                    {
+                        self.t(
+                            "两个版本共用此来源。移除后会同时影响两个版本。",
+                            "Both games share this source. Removing it affects both games.",
+                        )
+                    } else if self.slot(ProfileId::Yuri).paired
+                        && self.slot(ProfileId::Ra2).index == Some(self.index)
+                    {
+                        self.t("尤里的复仇依赖此来源。移除后需重新挂载基础资源。",
+                        "Yuri’s Revenge uses this source. If removed, mount a replacement to play.")
+                    } else if self.slot(self.profile).index != Some(self.index) {
+                        self.t(
+                            "这是历史来源。启动后将优先使用此来源。",
+                            "Play to use this saved location by default.",
+                        )
+                    } else if !self.slot(self.profile).ready {
+                        self.t(
+                            "文件不完整。点击“校验文件”查看详情。",
+                            "Incomplete installation. Select Verify files for details.",
+                        )
+                    } else if self.slot(self.profile).paired {
+                        self.t(
+                            "已配对上方红色警戒 2 的基础资源。",
+                            "Paired with the mounted Red Alert 2 files.",
+                        )
+                    } else {
+                        self.t(
+                            "此目录包含当前版本所需的全部基础文件。",
+                            "This folder contains all required files for this game.",
+                        )
+                    };
+                text(c, hint, 148, 599, 984, 20, TEXT);
                 if self.confirm {
                     text(
                         c,

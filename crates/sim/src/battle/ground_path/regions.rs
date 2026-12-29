@@ -16,14 +16,15 @@ struct Bounds {
     bottom: i32,
 }
 
-/// Movers that share a plane. Every structure is a wall in the plane without
-/// an owner. An armed unit under orders breaks through hostile structures, so
-/// its plane belongs to one owner.
+/// Movers sharing a plane must agree about which foundations they can
+/// cross. Armed units can breach hostile structures. Even unarmed units
+/// need a house-specific plane when the map has gates.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct PlaneKey {
     gate: bool,
     class: u8,
-    breach: Option<(u8, Option<u32>)>,
+    owner: Option<(u8, Option<u32>)>,
+    breach: bool,
 }
 
 #[derive(Default)]
@@ -69,21 +70,26 @@ impl Battle {
             MOBILITY_AMPHIBIOUS => 1,
             _ => 0,
         };
-        let owner = mover.breach.checked_sub(1);
-        let breach = owner.map(|ui| {
-            let ui = ui as usize;
-            (self.units[ui].side, self.controlling_house(ui))
-        });
+        let owner = if mover.breach != 0 {
+            Some((mover.breach - 1) as usize)
+        } else if !self.gates.is_empty() {
+            self.index_of(mover.id)
+        } else {
+            None
+        }
+        .map(|ui| (self.units[ui].side, self.controlling_house(ui)));
         self.ground_path.regions.slot(PlaneKey {
             gate: self.path_playable_gate,
             class,
-            breach,
+            owner,
+            breach: mover.breach != 0,
         })
     }
 
     fn potential_surface(&self, cell: usize, mover: &MoverFacts) -> bool {
         if let Some(index) = self.layer_mark(cell, mover.mode).checked_sub(1)
             && self.units[index as usize].kind == crate::battle::KIND_BASE
+            && !self.gate_route(index as usize, mover.id)
             && !self.has_driveway(index as usize)
             && self.obstacle_at(cell, &mover.any_breach()).is_none()
         {

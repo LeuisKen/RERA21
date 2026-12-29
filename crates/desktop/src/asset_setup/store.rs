@@ -13,6 +13,8 @@ use std::{
 };
 use tempfile::{NamedTempFile, TempDir};
 
+pub(super) const MISSING_BASE: &str = "Mount Red Alert 2 first. Missing ";
+
 pub(super) type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -50,6 +52,33 @@ impl Entry {
             }
             _ => Err("Invalid game data location".into()),
         }
+    }
+
+    fn verify(&self, base: &Path, progress: &Progress) -> Result<()> {
+        if let Source::Import {
+            crc, additional, ..
+        } = &self.source
+        {
+            self.check_owner(base)?;
+            let root = self.path(base)?;
+            for (i, name) in self.files()?.into_iter().enumerate() {
+                let path = root.join(name);
+                if !fs::symlink_metadata(&path)?.is_file() {
+                    return Err(format!("Invalid imported file: {name}").into());
+                }
+                let (_, hash) =
+                    install::stream(File::open(path)?, io::sink(), LIMIT, |n| progress.add(n))?;
+                let expected = if i < self.profile.required().len() {
+                    crc.get(i)
+                } else {
+                    additional.get(name)
+                };
+                if expected != Some(&hash) {
+                    return Err(format!("Checksum mismatch: {name}").into());
+                }
+            }
+        }
+        Ok(())
     }
 
     fn files(&self) -> Result<Vec<&str>> {
@@ -111,7 +140,7 @@ pub(super) fn location() -> Option<PathBuf> {
     crate::settings::directory().map(|p| p.join("game-data"))
 }
 
-// Most recently used first. A profile-specific launcher only reads its own entries.
+// Most recently selected source first within each profile.
 pub(super) fn entries(base: &Path) -> Result<Vec<Entry>> {
     let path = base.join("sources.json");
     if !path.try_exists()? {
@@ -120,19 +149,91 @@ pub(super) fn entries(base: &Path) -> Result<Vec<Entry>> {
     read_json(&path)
 }
 
-pub(crate) fn saved(profile: Option<&str>) -> Option<(ProfileId, PathBuf)> {
+// A combined install can serve both modes with one receipt. An explicitly
+// selected source always has priority over the other mode's embedded files.
+pub(super) fn selected(base: &Path, list: &[Entry], profile: ProfileId) -> Option<usize> {
+    list.iter().position(|e| e.profile == profile).or_else(|| {
+        list.iter().position(|e| {
+            (!e.managed() || e.check_owner(base).is_ok())
+                && e.path(base).is_ok_and(|root| {
+                    missing(&root, profile.required()).is_ok_and(|names| names.is_empty())
+                })
+        })
+    })
+}
+
+fn missing(root: &Path, names: &'static [&'static str]) -> Result<Vec<&'static str>> {
+    let (game, _) = install::layout(root, names)?;
+    let mut missing = names.to_vec();
+    for file in fs::read_dir(game)? {
+        let name = file?.file_name();
+        missing.retain(|key| !name.eq_ignore_ascii_case(key));
+        if missing.is_empty() {
+            break;
+        }
+    }
+    Ok(missing)
+}
+
+// The expansion is the first layer. Resolve its dependency only from the
+// registered base game, never from arbitrary sibling folders or a MOD.
+fn roots_for(
+    base: &Path,
+    list: &[Entry],
+    profile: ProfileId,
+    root: PathBuf,
+    verify: Option<&Progress>,
+) -> Result<Vec<PathBuf>> {
+    if profile.base().is_empty() {
+        return Ok(vec![root]);
+    }
+    let absent = missing(&root, profile.base())?;
+    if absent.is_empty() {
+        let (dir, _) = install::layout(&root, profile.base())?;
+        install::check_directory(&dir, profile.base())?;
+        return Ok(vec![root]);
+    }
+    let Some(companion) = selected(base, list, ProfileId::Ra2).map(|i| &list[i]) else {
+        return Err(format!("{MISSING_BASE}{}", absent.join(", ")).into());
+    };
+    let dependency = companion.path(base)?;
+    if let Some(progress) = verify {
+        companion.verify(base, progress)?;
+    } else if companion.managed() {
+        companion.check_owner(base)?;
+    }
+    let (game, _) = install::layout(&dependency, profile.base())?;
+    install::check_directory(&game, profile.base())?;
+    Ok(vec![root, dependency])
+}
+
+pub(super) fn registered_roots(
+    base: &Path,
+    list: &[Entry],
+    profile: ProfileId,
+    item: &Entry,
+) -> Result<Vec<PathBuf>> {
+    if item.managed() {
+        item.check_owner(base)?;
+    }
+    let root = item.path(base)?;
+    let (game, _) = install::layout(&root, profile.required())?;
+    install::check_directory(&game, profile.required())?;
+    roots_for(base, list, profile, root, None)
+}
+
+pub(crate) fn saved(profile: Option<&str>) -> Option<(ProfileId, Vec<PathBuf>)> {
     saved_in(&location()?, profile)
 }
 
-pub(super) fn saved_in(base: &Path, profile: Option<&str>) -> Option<(ProfileId, PathBuf)> {
-    let item = entries(base)
-        .ok()?
-        .into_iter()
-        .find(|e| profile.is_none_or(|name| name == e.profile.name()))?;
-    if item.managed() {
-        item.check_owner(base).ok()?;
-    }
-    Some((item.profile, item.path(base).ok()?))
+pub(super) fn saved_in(base: &Path, profile: Option<&str>) -> Option<(ProfileId, Vec<PathBuf>)> {
+    let list = entries(base).ok()?;
+    let id = match profile {
+        Some(name) => ProfileId::parse(name)?,
+        None => list.first()?.profile,
+    };
+    let item = list.get(selected(base, &list, id)?)?;
+    Some((id, registered_roots(base, &list, id, item).ok()?))
 }
 
 fn write_list(base: &Path, list: &[Entry]) -> Result<()> {
@@ -215,7 +316,7 @@ pub(super) enum Request {
 
 pub(super) struct Prepared {
     pub entry: Entry,
-    pub path: PathBuf,
+    pub roots: Vec<PathBuf>,
     pub library: Library,
     staging: Option<TempDir>,
 }
@@ -223,16 +324,20 @@ pub(super) struct Prepared {
 impl Prepared {
     // Only the foreground UI can publish a completed job. Dropping a cancelled
     // or rejected job also drops its unpublished directory.
-    pub fn commit(mut self, base: &Path) -> Result<(ProfileId, PathBuf, Library)> {
-        let mut list = entries(base)?;
-        list.retain(|e| e.profile != self.entry.profile || e.source != self.entry.source);
-        let profile = self.entry.profile;
-        list.insert(0, self.entry);
-        write_list(base, &list)?;
+    pub fn commit(mut self, base: &Path) -> Result<(ProfileId, Vec<PathBuf>, Library)> {
+        let profile = self.library.profile();
+        // Launching the other mode of a shared install must not change the
+        // preferred source for the mode that owns its receipt.
+        if profile == self.entry.profile {
+            let mut list = entries(base)?;
+            list.retain(|e| e.profile != self.entry.profile || e.source != self.entry.source);
+            list.insert(0, self.entry);
+            write_list(base, &list)?;
+        }
         if let Some(dir) = self.staging.take() {
             let _ = dir.keep();
         }
-        Ok((profile, self.path, self.library))
+        Ok((profile, self.roots, self.library))
     }
 }
 
@@ -243,6 +348,7 @@ pub(super) fn prepare(
     progress: &Progress,
 ) -> Result<Prepared> {
     let mut staging = None;
+    let list = entries(base)?;
     let names = profile.required();
     let mut entry = match request {
         Request::Link(path) => Entry {
@@ -251,32 +357,7 @@ pub(super) fn prepare(
             bytes: 0,
         },
         Request::Existing(e) => {
-            if e.profile != profile {
-                return Err("Wrong game profile".into());
-            }
-            if let Source::Import {
-                crc, additional, ..
-            } = &e.source
-            {
-                e.check_owner(base)?;
-                let root = e.path(base)?;
-                for (i, name) in e.files()?.into_iter().enumerate() {
-                    let path = root.join(name);
-                    if !fs::symlink_metadata(&path)?.is_file() {
-                        return Err(format!("Invalid imported file: {name}").into());
-                    }
-                    let (_, hash) =
-                        install::stream(File::open(path)?, io::sink(), LIMIT, |n| progress.add(n))?;
-                    let expected = if i < names.len() {
-                        crc.get(i)
-                    } else {
-                        additional.get(name)
-                    };
-                    if expected != Some(&hash) {
-                        return Err(format!("Checksum mismatch: {name}").into());
-                    }
-                }
-            }
+            e.verify(base, progress)?;
             e
         }
         req => {
@@ -313,7 +394,8 @@ pub(super) fn prepare(
                 names,
                 &profile.import_archives(),
                 |staged| {
-                    let lib = Library::open(&[staged.to_owned()], profile.name())?;
+                    let roots = roots_for(base, &list, profile, staged.to_owned(), None)?;
+                    let lib = Library::open(&roots, profile.name())?;
                     Ok(crate::menu::campaign_catalog::loose_missions(&lib))
                 },
                 |n| progress.add(n),
@@ -337,17 +419,20 @@ pub(super) fn prepare(
     if let Source::Import { additional, .. } = &entry.source {
         files.extend(additional.keys().map(|name| path.join(name)));
     }
-    entry.bytes = files
-        .iter()
-        .try_fold(0, |n, p| fs::metadata(p).map(|meta| n + meta.len()))?;
-    let library = Library::open(std::slice::from_ref(&path), profile.name())?;
+    if entry.profile == profile && (!entry.managed() || staging.is_some()) {
+        entry.bytes = files
+            .iter()
+            .try_fold(0, |n, p| fs::metadata(p).map(|meta| n + meta.len()))?;
+    }
+    let roots = roots_for(base, &list, profile, path, Some(progress))?;
+    let library = Library::open(&roots, profile.name())?;
     if let Some(dir) = &staging {
         let receipt = File::create_new(dir.path().join("receipt.json"))?;
         serde_json::to_writer(receipt, &entry)?;
     }
     Ok(Prepared {
         entry,
-        path,
+        roots,
         library,
         staging,
     })

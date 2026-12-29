@@ -228,10 +228,19 @@ fn draws_real_chrome_and_maps_hits_to_keys() {
         Command::GuardObject,
         Command::PlanningMode,
     ];
+    let tips = [
+        "tip:team01",
+        "tip:team02",
+        "tip:typeselect",
+        "tip:deploy",
+        "tip:guard",
+        "tip:planningmode",
+    ];
     for (i, key) in expected.iter().enumerate() {
         let x = first + (i as i32) * BTN_W + BTN_W / 2;
         let y = BAR_Y0 + BTN_H / 2;
         assert_eq!(bar.hit(x, y), Some(*key), "slot {i}");
+        assert_eq!(bar.tip_at(x, y).unwrap().0, tips[i]);
     }
 
     // Decorative strip / outside battle width: no command.
@@ -256,14 +265,19 @@ fn draws_real_chrome_and_maps_hits_to_keys() {
     assert!(!bar.same_control((start - 1, thumb.1), thumb));
     assert!(!bar.same_control(thumb, (first, thumb.1)));
     assert!(bar.same_control(thumb, (start, thumb.1)));
+    assert_eq!(bar.tip_at(thumb.0, thumb.1).unwrap().0, "tip:thumbopen");
     assert_eq!(bar.toggle_thumb(thumb), Some(false));
+    assert_eq!(bar.tip_at(closed.0, closed.1).unwrap().0, "tip:thumbclosed");
     assert_eq!(bar.hit(first, thumb.1), None);
+    assert_eq!(bar.tip_at(first, thumb.1), None);
     assert_eq!(bar.toggle_thumb(thumb), None);
     assert_eq!(bar.toggle_thumb(closed), Some(true));
     assert_eq!(bar.hit(first, thumb.1), Some(expected[0]));
     bar.disable();
+    assert_eq!(bar.tip_at(closed.0, closed.1), None);
     assert_eq!(bar.toggle_thumb(closed), None);
     assert_eq!(bar.hit(first, thumb.1), None);
+    assert_eq!(bar.tip_at(first, thumb.1), None);
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -298,6 +312,10 @@ fn skips_missing_button_without_shifting_fake_hits() {
     assert_eq!(
         bar.hit(CAP_W + BTN_W + BTN_W / 2, BAR_Y0 + 1),
         Some(Command::TypeSelect)
+    );
+    assert_eq!(
+        bar.tip_at(CAP_W + BTN_W + BTN_W / 2, BAR_Y0 + 1).unwrap().0,
+        "tip:typeselect"
     );
     assert!(bar.hit(CAP_W + 2 * BTN_W + BTN_W / 2, BAR_Y0 + 1).is_none());
 

@@ -115,6 +115,7 @@ fn open_lib(root: &Path, profile: &str, media: &[(&str, &[u8])]) -> Library {
         write_bytes(&root.join("ra2.mix"), &ra2);
         write_bytes(&root.join("multi.mix"), &td_mix(&[("m.ini", b"M")]));
     } else {
+        super::super::tests::write_ra2_base(root);
         let ra2md = td_mix(&[
             ("cachemd.mix", nested.as_slice()),
             ("ntrlmd.mix", nested.as_slice()),

@@ -184,6 +184,7 @@ struct Search<'a> {
     progress: &'a Progress,
     found: Vec<Candidate>,
     accepted: HashSet<PathBuf>,
+    mounted_base: bool,
 }
 
 impl<'a> Search<'a> {
@@ -192,6 +193,7 @@ impl<'a> Search<'a> {
             progress,
             found: Vec::new(),
             accepted: HashSet::new(),
+            mounted_base: false,
         }
     }
 
@@ -219,6 +221,11 @@ impl<'a> Search<'a> {
             self.progress.partial.store(true, Relaxed);
             return;
         };
+        self.mounted_base = store::selected(base, &entries, ProfileId::Ra2)
+            .map(|i| &entries[i])
+            .is_some_and(|entry| {
+                store::registered_roots(base, &entries, ProfileId::Ra2, entry).is_ok()
+            });
         for entry in entries {
             if self.cancelled() {
                 return;
@@ -371,7 +378,7 @@ impl<'a> Search<'a> {
         }
         // Offer the explicitly traversed package, not just its game subfolder.
         // Never widen an indexed hit or a selected game folder to its parent.
-        let data = if has_base {
+        let data = if has_base || (self.mounted_base && has_expansion) {
             path
         } else if maps
             && let Some(game) = game.as_deref()
@@ -385,11 +392,13 @@ impl<'a> Search<'a> {
         let Ok(key) = fs::canonicalize(data) else {
             return;
         };
-        if self.accepted.contains(&key) || check_directory(data, base).is_err() {
+        if self.accepted.contains(&key) {
             return;
         }
-        let ra2 = managed.as_ref().is_none_or(|e| e.profile == ProfileId::Ra2);
-        let yuri = has_expansion
+        let complete_base = check_directory(data, base).is_ok();
+        let ra2 = complete_base && managed.as_ref().is_none_or(|e| e.profile == ProfileId::Ra2);
+        let yuri = (complete_base || self.mounted_base)
+            && has_expansion
             && !self.cancelled()
             && managed
                 .as_ref()

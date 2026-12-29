@@ -53,7 +53,14 @@ fn temp_root(label: &str) -> PathBuf {
     dir
 }
 
+pub(super) fn write_ra2_base(root: &Path) {
+    for &name in crate::library::ProfileId::Ra2.required() {
+        write_bytes(&root.join(name), &td_mix(&[("base.ini", b"B")]));
+    }
+}
+
 fn open_yuri_lib(root: &Path) -> Library {
+    write_ra2_base(root);
     let nested = td_mix(&[("inside.bin", b"N")]);
     let ra2md = td_mix(&[
         ("cachemd.mix", nested.as_slice()),
@@ -1141,6 +1148,7 @@ fn load_ready_cleared_allows_start_again_after_failed_hand_off() {
 #[test]
 fn gallery_opens_disables_missing_and_returns() {
     let root = temp_root("gallery-nav");
+    write_ra2_base(&root);
     // Synthetic presence only — never real media.
     let nested = td_mix(&[("inside.bin", b"N")]);
     let ra2md = td_mix(&[
@@ -1197,6 +1205,7 @@ fn gallery_opens_disables_missing_and_returns() {
 #[test]
 fn gallery_list_keeps_rail_without_left_status_and_stops_backdrop_for_credits() {
     let root = temp_root("gallery-credits-ui");
+    write_ra2_base(&root);
     let nested = td_mix(&[("inside.bin", b"N")]);
     let ra2md = td_mix(&[
         ("cachemd.mix", nested.as_slice()),

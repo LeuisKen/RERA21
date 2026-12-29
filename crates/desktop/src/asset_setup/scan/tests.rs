@@ -87,6 +87,7 @@ fn record(base: &Path, request: store::Request) -> PathBuf {
         .commit(base)
         .unwrap()
         .1
+        .remove(0)
 }
 
 #[test]
@@ -219,4 +220,29 @@ fn split_package_preserves_the_authorized_boundary_on_scan_and_reopen() {
     let hits = scan.finish();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].path, parent);
+}
+
+#[test]
+fn finds_an_expansion_only_with_a_previously_mounted_base() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let base = root.join("config");
+    let ra = root.join("base");
+    let md = root.join("expansion");
+    source(&ra, ProfileId::Ra2);
+    source(&md, ProfileId::Yuri);
+    let scan = || {
+        let progress = Progress::default();
+        let mut search = Search::new(&progress);
+        search.history(Some(&base));
+        search.walk([md.clone()], Origin::Index, 0);
+        search.finish()
+    };
+    assert!(scan().is_empty());
+    record(&base, store::Request::Link(ra.clone()));
+    let hits = scan();
+    assert_eq!(hits.len(), 2);
+    assert!(hits[1].yuri && !hits[1].ra2);
+    fs::remove_file(ra.join("RA2.MIX")).unwrap();
+    assert!(scan().is_empty());
 }

@@ -1674,3 +1674,137 @@ fn walking_attack_keeps_its_crossing_until_a_local_blockage_or_bridge_loss() {
     assert!(b.field_destroy_bridge_at(30, 10));
     assert!(!b.ground_path.detours.contains_key(&1));
 }
+
+fn gate_corridor(kind: u8, owner: u8) -> Battle {
+    use crate::map::terrain::Grid;
+    let mut floor = open_map(7, 7);
+    for x in [0, 1, 5, 6] {
+        floor[cell(7, x, 3)] = true;
+    }
+    let mut b = Battle::new(
+        7,
+        7,
+        vec![u(1, SIDE_PLAYER, kind, 3, 2), u(2, owner, KIND_BASE, 2, 3)],
+        floor,
+    );
+    b.set_campaign(true);
+    let mut grid = Grid::default();
+    grid.resize(7, 7);
+    assert!(b.bind_terrain(grid));
+    assert!(b.reserve_structure(2, 3, 1));
+    b.set_gate(2, 4, 3);
+    b
+}
+
+#[test]
+fn gate_crossing_waits_preserves_the_footprint_and_closes_after_clearance() {
+    use super::super::SIDE_ALLY;
+    for (kind, owner) in [(KIND_INFANTRY, SIDE_PLAYER), (KIND_TANK, SIDE_ALLY)] {
+        let mut b = gate_corridor(kind, owner);
+        b.move_to(&[1], 3, 4);
+        for _ in 0..4 {
+            b.tick();
+            assert_eq!(b.units()[0].y, 2);
+        }
+        for _ in 0..20 {
+            b.tick();
+            if b.units()[0].y == 3 {
+                break;
+            }
+        }
+        assert_eq!(b.units()[0].y, 3);
+        assert_eq!(b.gate_position(2), Some((4, 4)));
+        b.stop(&[1]);
+        b.rebuild_occupancy();
+        for _ in 0..12 {
+            b.tick();
+        }
+        let x = b.units()[0].x;
+        assert_eq!(b.occ[cell(7, x, 3)], 1);
+        assert!(b.structure_on_cell(x, 3));
+        assert_eq!(b.gate_position(2), Some((4, 4)));
+        b.move_to(&[1], 3, 4);
+        for _ in 0..30 {
+            b.tick();
+        }
+        assert_eq!(b.units()[0].y, 4);
+        assert_eq!(b.occ[cell(7, x, 3)], 2);
+        assert_eq!(b.gate_position(2), Some((0, 4)));
+    }
+}
+
+#[test]
+fn gate_requests_follow_the_live_owners_directed_alliance() {
+    let mut b = gate_corridor(KIND_INFANTRY, SIDE_PLAYER);
+    let c = cell(7, 3, 3);
+    b.configure_mission_houses(None, [(5, 7)]);
+    b.assign_mission_house(1, 5);
+    b.assign_mission_house(2, 7);
+    assert!(!b.gate_route(1, 1));
+    assert_eq!(b.request_gate(0, c), Some(false));
+    b.visit_gate(1);
+    assert_eq!(b.gate_position(2), Some((0, 4)));
+    b.assign_mission_house(1, 7);
+    b.assign_mission_house(2, 5);
+    assert!(b.gate_route(1, 1));
+    assert!(!b.walk_cell_open(c, false, 1, SIDE_PLAYER));
+    assert_eq!(b.request_gate(0, c), Some(false));
+    for _ in 0..4 {
+        b.visit_gate(1);
+    }
+    b.set_house_alliance(5, 7, false);
+    assert_eq!(b.request_gate(0, c), Some(true));
+    for _ in 0..4 {
+        b.visit_gate(1);
+    }
+    assert_eq!(b.gate_position(2), Some((3, 4)));
+    assert!(!b.gate_route(1, 1));
+    b.assign_mission_house(2, 7);
+    assert_eq!(b.request_gate(0, c), Some(false));
+    b.visit_gate(1);
+    assert_eq!(b.gate_position(2), Some((4, 4)));
+}
+
+#[test]
+fn gate_stop_cancels_entry_and_removal_frees_the_corridor() {
+    let mut b = gate_corridor(KIND_INFANTRY, SIDE_PLAYER);
+    b.move_to(&[1], 3, 4);
+    b.tick();
+    b.tick();
+    assert_eq!(b.gate_position(2), Some((1, 4)));
+    b.stop(&[1]);
+    for _ in 0..16 {
+        b.tick();
+    }
+    assert_eq!(b.units()[0].y, 2);
+    assert_eq!(b.gate_position(2), Some((0, 4)));
+    b.move_to(&[1], 3, 4);
+    b.tick();
+    assert!(b.remove_structure(2));
+    assert_eq!(b.gate_position(2), None);
+    for _ in 0..24 {
+        b.tick();
+    }
+    assert_eq!(b.units()[0].y, 4);
+}
+
+#[test]
+fn gate_completion_reopens_a_corridor_cached_during_construction() {
+    let mut b = gate_corridor(KIND_INFANTRY, SIDE_PLAYER);
+    assert!(b.begin_buildup_for(2, 3));
+    let start = cell(7, 3, 2);
+    let goal = cell(7, 3, 4);
+    let walker = b.ground_mover_at(1, super::MOBILITY_LAND, Some(0));
+    b.label_surface(start, &walker);
+    assert!(b.no_surface_progress(start, goal, &walker, false));
+    for _ in 0..3 {
+        b.tick();
+    }
+    b.label_surface(start, &walker);
+    assert!(!b.no_surface_progress(start, goal, &walker, false));
+    b.move_to(&[1], 3, 4);
+    for _ in 0..24 {
+        b.tick();
+    }
+    assert_eq!(b.units()[0].y, 4);
+}

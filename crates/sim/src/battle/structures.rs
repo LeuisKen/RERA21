@@ -1167,6 +1167,7 @@ impl Battle {
     pub(super) fn clear_structure_record(&mut self, id: u32) {
         if let Some(si) = self.structures.iter().position(|s| s.id == id) {
             self.structures.remove(si);
+            self.gates.remove(&id);
             self.flow.invalidate();
         }
     }
@@ -1187,6 +1188,8 @@ impl Battle {
                 .unwrap_or(false)
         });
         if self.structures.len() != before {
+            self.gates
+                .retain(|id, _| self.structures.binary_search_by_key(id, |s| s.id).is_ok());
             self.flow.invalidate();
         }
         self.prune_dead_factory_aprons();
@@ -1348,6 +1351,12 @@ impl Battle {
                     // Bases stay on the ground layer even if mobility were wrong.
                     let cur = self.occ.get(c).copied().unwrap_or(0);
                     if cur != 0 && cur != mark {
+                        // A crossing unit can have a lower id than the gate.
+                        if self.gates.contains_key(&id) {
+                            self.occ_covered.insert(c, mark);
+                            dx += 1;
+                            continue;
+                        }
                         self.occ_covered.insert(c, cur);
                     }
                     self.set_layer_mark(c, MOBILITY_LAND, mark);
