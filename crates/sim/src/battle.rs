@@ -2258,6 +2258,9 @@ impl Battle {
                 mix(until.get());
                 mix(target);
             }
+            if let Some((dx, dy)) = a.way.arrival_turn {
+                mix(u32::from(u16::from_le_bytes([dx as u8, dy as u8])));
+            }
             if let Some(until) = a.way.traffic_until {
                 mix(until.get());
             }
@@ -2558,12 +2561,17 @@ impl Battle {
             if let Some(i) = self.index_of(id) {
                 self.agents[i].garrison_target = None;
                 self.agents[i].ingress_visit = 0;
-                self.agents[i].sleeping = false;
+                // Stop cancels navigation. An idle sleeper has no navigation
+                // to cancel and keeps its mission until given a new one.
+                if !stopping || self.agents[i].order != Order::Idle {
+                    self.agents[i].sleeping = false;
+                }
                 self.agents[i].hunting = false;
                 self.agents[i].landing_search = false;
                 self.agents[i].firing_goal = None;
                 self.agents[i].motion.track.retry = None;
                 self.agents[i].way.traffic_until = None;
+                self.agents[i].way.arrival_turn = None;
                 self.agents[i].motion.parked_guard = false;
                 self.agents[i].motion.guard_station = None;
                 self.agents[i].motion.mining_approach = 0;
@@ -2787,6 +2795,8 @@ impl Battle {
         for k in 0..n {
             let id = self.order_ids[k];
             if let Some(i) = self.index_of(id) {
+                // A scripted mission replacement explicitly releases Sleep.
+                self.agents[i].sleeping = false;
                 turret::cancel_body_turning(&mut self.agents[i].body);
                 self.agents[i].order = Order::Idle;
                 self.agents[i].retaliate = false;
@@ -3560,23 +3570,34 @@ impl Battle {
                 {
                     // A turn in place can outlast the opening chosen at
                     // handoff. Recheck the route on the first blocked visit.
-                    if self.occ[cell] != 0
+                    let turned = self.occ[cell] != 0
                         && self.agents[ui].way.traffic_until.is_none()
-                        && self.agents[ui].motion.track.handoff_tick < self.tick
-                        && self.has_traffic_route(uid)
-                    {
+                        && self.agents[ui].motion.track.handoff_tick < self.tick;
+                    if turned && self.has_traffic_route(uid) {
                         self.ground_path.discard_route(uid);
                     }
-                    self.retry_blocked_pass(uid);
+                    let retry = self.retry_blocked_pass(uid) && turned;
                     self.with_path_playable_gate(restrict, |b| {
-                        b.replan_traffic_handoff(ui, (gx, gy));
+                        b.replan_traffic_handoff(ui, (gx, gy), retry);
                     });
                     self.wait_for_leader(ui);
+                    continue;
+                }
+                if self.agents[ui].way.arrival_turn.is_some()
+                    && self.finish_blocked_turn(ui, (dx, dy), (gx, gy))
+                {
                     continue;
                 }
                 // DriveLocomotor: hold the cell until the bound hull faces the step.
                 // Hovering sentries can strafe while facing their target.
                 if station.is_none() && !self.prepare_drive_step(ui, dx, dy) {
+                    if self.following_ground_step() == Some((gx, gy))
+                        && self.fixed_ground_drive(ui)
+                        && self.directed_move(ui)
+                        && !self.unit_on_bridge(uid)
+                    {
+                        self.agents[ui].way.arrival_turn = Some((dx as i8, dy as i8));
+                    }
                     self.defer_blocked_approach(ui, (gx, gy));
                     continue;
                 }
@@ -3724,6 +3745,7 @@ impl Battle {
                 self.units[ui].x = nx;
                 self.units[ui].y = ny;
                 self.agents[ui].way.traffic_until = None;
+                self.agents[ui].way.arrival_turn = None;
                 // Claim destination sub-cell before on_cell_entered (path tiles sync).
                 if infantry {
                     let _ = self.infantry_claim_at(uid, nx, ny, walk.map(|leg| leg.spot));
@@ -3800,13 +3822,30 @@ impl Battle {
                 let dist = chebyshev(ux, uy, gx, gy);
                 let driving = self.is_ground_drive(ui);
                 if driving && self.wait_for_friendly_traffic(ui, gx, gy) {
-                    continue;
+                    // A search with no path head must respect the same
+                    // traffic deadline as a blocked first step.
+                    if !self.directed_move(ui) {
+                        continue;
+                    }
+                    if self.may_wait_for_leader(ui) {
+                        self.wait_for_leader(ui);
+                        continue;
+                    }
                 }
                 let near = if driving {
                     self.drive_can_settle(ui, gx, gy)
                 } else {
                     dist <= 4
                 };
+                if !near
+                    && ordered
+                    && self.fixed_ground_drive(ui)
+                    && self.with_path_playable_gate(restrict, |b| {
+                        b.request_drive_clearance(ui, (gx, gy))
+                    })
+                {
+                    continue;
+                }
                 // Near plain Move sealed by unit formation: retarget to a better
                 // reachable empty cell so the next tick uses ordinary pathing.
                 // Terrain seals / already-on-open yield None and fall through.
@@ -4568,6 +4607,7 @@ impl Battle {
                 vehicle_column::Probe::Firing(ui) => self.firing_traffic(ui, oi as usize),
                 vehicle_column::Probe::Move(ui) => self.move_traffic(ui, oi as usize),
                 vehicle_column::Probe::Entry(_)
+                | vehicle_column::Probe::Clearance(_)
                 | vehicle_column::Probe::Passing
                 | vehicle_column::Probe::Overtake { .. } => false,
             }

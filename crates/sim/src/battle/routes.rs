@@ -50,6 +50,7 @@ impl Battle {
                 Probe::Entry(ui) | Probe::Overtake { ui, .. } => {
                     self.units[ui].id == id && self.column_traffic(ui, oi)
                 }
+                Probe::Clearance(ui) => self.units[ui].id == id && self.friendly_roadblock(ui, oi),
                 Probe::Passing => false,
             };
             if clear {

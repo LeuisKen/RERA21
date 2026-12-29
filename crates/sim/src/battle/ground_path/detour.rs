@@ -149,7 +149,7 @@ impl Battle {
         );
     }
 
-    pub(in crate::battle) fn retry_blocked_pass(&mut self, id: u32) {
+    pub(in crate::battle) fn retry_blocked_pass(&mut self, id: u32) -> bool {
         if self
             .ground_path
             .detours
@@ -158,7 +158,9 @@ impl Battle {
             .is_some_and(|retry| self.tick >= retry)
         {
             self.ground_path.discard_detour(id);
+            return true;
         }
+        false
     }
 
     /// A distant reservation must not divert a walker at the other bank.

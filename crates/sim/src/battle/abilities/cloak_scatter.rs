@@ -27,49 +27,59 @@ impl Battle {
     /// Becoming invisible gives a computer vehicle a destination, without
     /// issuing a new mission or resetting its existing Guard search clock.
     pub(in crate::battle) fn scatter_after_cloak(&mut self, i: usize) {
-        let u = self.units[i];
-        let a = &self.agents[i];
-        if u.kind != KIND_TANK
-            || !self.computer_controlled(i)
-            || a.sleeping
-            || a.hunting
-            || self.is_sticky_watch(i)
-            || a.order != Order::Idle
-            || a.maneuver != Maneuver::None
-            || a.mobility == MOBILITY_FLY
-            || a.motion.kind == LocomotorKind::Chrono as u8
-            || a.move_cooldown != 0
-            || a.ground_handoff
-            || self.guard_unavailable(i)
-            || !self.unit_mobile(i)
-            || !self.body_turn_idle(u.id)
-            || self.is_deployed(u.id)
-            || self.changing_deployment(i)
-            || self.factory_delivering(i)
-            || self.facility_contact(u.id)
-            || self.boarding_destination(u.id).is_some()
-            || self.unit_order_depth(u.id) != 0
-            || (a.worker && a.ground_guard.is_none())
-        {
+        if !self.computer_controlled(i) || !self.displace_guard_vehicle(i) {
             return;
         }
-
-        self.ensure_occupancy();
-        let Some((x, y)) =
-            self.nearby_ground_destination(i, self.tick.saturating_sub(1), |_, _| true)
-        else {
-            return;
-        };
-        let a = &mut self.agents[i];
-        a.order = Order::Move { x, y };
-        a.maneuver = Maneuver::GuardMove;
-        a.path_outside = false;
         // A dive completes after the ordinary movement pass. Admit the
         // new track now so its pivot starts on this simulation step.
         if self.is_ship_drive(i) && self.agents[i].naval.dive_enabled() {
             self.resolve_movers(i..i + 1, false);
             self.invalidate_targeting_index();
         }
+    }
+
+    pub(in crate::battle) fn guard_can_displace(&self, i: usize) -> bool {
+        let u = self.units[i];
+        let a = &self.agents[i];
+        u.kind == KIND_TANK
+            && !a.sleeping
+            && !a.hunting
+            && !self.is_sticky_watch(i)
+            && a.order == Order::Idle
+            && a.maneuver == Maneuver::None
+            && a.mobility != MOBILITY_FLY
+            && a.motion.kind != LocomotorKind::Chrono as u8
+            && a.move_cooldown == 0
+            && !a.ground_handoff
+            && !self.guard_unavailable(i)
+            && self.unit_mobile(i)
+            && self.body_turn_idle(u.id)
+            && !self.is_deployed(u.id)
+            && !self.changing_deployment(i)
+            && !self.factory_delivering(i)
+            && !self.facility_contact(u.id)
+            && self.boarding_destination(u.id).is_none()
+            && self.unit_order_depth(u.id) == 0
+            && (!a.worker || a.ground_guard.is_some())
+    }
+
+    /// Give an idle vehicle a nearby destination without replacing its
+    /// guard duty, resetting its search clock or spending scenario randomness.
+    pub(in crate::battle) fn displace_guard_vehicle(&mut self, i: usize) -> bool {
+        if !self.guard_can_displace(i) {
+            return false;
+        }
+        self.ensure_occupancy();
+        let Some((x, y)) =
+            self.nearby_ground_destination(i, self.tick.saturating_sub(1), |_, _| true)
+        else {
+            return false;
+        };
+        let a = &mut self.agents[i];
+        a.order = Order::Move { x, y };
+        a.maneuver = Maneuver::GuardMove;
+        a.path_outside = false;
+        true
     }
 }
 

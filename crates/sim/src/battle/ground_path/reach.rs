@@ -72,6 +72,8 @@ pub(in crate::battle) struct Way {
     /// A stalled vehicle may be followed only until this deadline. A new
     /// order or a successful step starts a fresh wait.
     pub(in crate::battle) traffic_until: Option<core::num::NonZeroU32>,
+    /// First edge of a two-cell arrival while the chassis is pivoting.
+    pub(in crate::battle) arrival_turn: Option<(i8, i8)>,
     /// The move specifies the top road of a span, not its underpass.
     pub(in crate::battle) road: bool,
     allowance: Allowance,
@@ -299,6 +301,7 @@ impl Battle {
     pub(in crate::battle) fn renew_way(&mut self, ui: usize) {
         let tick = self.tick;
         let way = &mut self.agents[ui].way;
+        way.arrival_turn = None;
         way.checked = None;
         way.obstacle = None;
         way.queued = None;

@@ -778,6 +778,24 @@ impl Battle {
         Some(self.surface_position_at(self.index_of(id)?))
     }
 
+    /// Clocks are spent at the start of the tick. A vehicle whose turn
+    /// is pending still opens the sectors at its previous track sample.
+    pub(super) fn pending_drive_cell(&self, i: usize) -> Option<(i32, i32)> {
+        let a = &self.agents[i];
+        if a.ground_handoff || !a.motion.track_clock || !self.fixed_ground_drive(i) {
+            return None;
+        }
+        let u = self.units[i];
+        let (x, y) = self.travel_samples_with(i, |track, step, age, _| {
+            track.sample(step, age.saturating_sub(1))
+        })?[0]
+            .offset;
+        Some((
+            u.x + (i32::from(x) + 128).div_euclid(256),
+            u.y + (i32::from(y) + 128).div_euclid(256),
+        ))
+    }
+
     pub(super) fn surface_position_at(&self, i: usize) -> ([i32; 3], bool) {
         let u = self.units[i];
         let TravelSample { offset, contact } = self.surface_sample(i);

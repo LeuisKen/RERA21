@@ -382,6 +382,14 @@ impl Battle {
         self.ground_path.following
     }
 
+    /// A new destination on the first edge invalidates the old exit.
+    pub(super) fn drop_ground_lookahead(&mut self, id: u32) {
+        self.ground_path.following = None;
+        self.ground_path.next_floor = None;
+        self.ground_path.discard_route(id);
+        self.ground_path.discard_detour(id);
+    }
+
     /// Test one admitted ground edge. Two sloped cells can share a floor
     /// even when their base levels differ. A low span replaces that floor.
     fn drive_floor_joins(&self, from: usize, to: usize, (dx, dy): (i32, i32)) -> bool {
@@ -1306,6 +1314,78 @@ impl Battle {
         true
     }
 
+    /// If ordinary navigation cannot leave the current pocket, search
+    /// again with stationary friendly vehicles as movable obstacles. This
+    /// pass may request a departure, never enter an occupied cell.
+    pub(super) fn request_drive_clearance(&mut self, ui: usize, goal: (i32, i32)) -> bool {
+        let u = self.units[ui];
+        // A timed-out queue is already searching for a clear detour.
+        // Do not send idle neighbours aside to extend that same queue.
+        if self.unit_on_bridge(u.id) || !self.may_wait_for_leader(ui) {
+            return false;
+        }
+        let Some(from) = self.cell_index(u.x, u.y) else {
+            return false;
+        };
+        let mover = self.ground_mover_at(u.id, self.agents[ui].mobility, Some(ui));
+        let mut obstructed = false;
+        let mut can_yield = false;
+        for (dx, dy) in NEIGH8 {
+            let Some(to) = self.cell_index(u.x + dx, u.y + dy) else {
+                continue;
+            };
+            if self.ground_edge_arrive(from, to, false, &mover).is_some() {
+                return false;
+            }
+            if let Some(mark) = self.occ[to].checked_sub(1)
+                && self.friendly_roadblock(ui, mark as usize)
+            {
+                obstructed = true;
+                can_yield |= self.guard_can_displace(mark as usize);
+            }
+        }
+        if !can_yield {
+            return obstructed;
+        }
+        self.column_probe = Some(super::vehicle_column::Probe::Clearance(ui));
+        self.ground_path
+            .begin_facts(self.cell_count(), self.terrain_grid().is_some());
+        let step = self.ground_astar_step((u.x, u.y), goal, &mover, false, None);
+        self.column_probe = None;
+        let Some(cell) = step.and_then(|(x, y)| self.cell_index(x, y)) else {
+            return false;
+        };
+        if self.ground_path.last_arrive_bridge {
+            return false;
+        }
+        let Some(mark) = self.occ[cell].checked_sub(1) else {
+            return false;
+        };
+        if !self.friendly_roadblock(ui, mark as usize) {
+            return false;
+        }
+        // Only an accepted request starts a moving-traffic wait. A
+        // stationary guard may resume duty at any later visit.
+        if self.displace_guard_vehicle(mark as usize) {
+            self.wait_for_leader(ui);
+        }
+        true
+    }
+
+    pub(super) fn friendly_roadblock(&self, ui: usize, oi: usize) -> bool {
+        oi != ui
+            && self.units.get(oi).is_some_and(|other| {
+                other.hp > 0
+                    && self.is_ground_drive(oi)
+                    && !self.unit_on_bridge(other.id)
+                    && self.allied(self.units[ui].side, other.side)
+                    && self.agents[oi].move_cooldown == 0
+                    && !self.agents[oi].ground_handoff
+                    && !self.agents[oi].body.is_some_and(|body| body.turning)
+                    && !matches!(self.agents[oi].order, Order::Move { .. })
+            })
+    }
+
     fn ground_astar_step(
         &mut self,
         start: (i32, i32),
@@ -1473,7 +1553,7 @@ impl Battle {
                             if old <= g {
                                 continue;
                             }
-                            let step = self.overtake_cost(
+                            let step = self.traffic_cost(
                                 ni,
                                 (nx, ny),
                                 want_bridge,
@@ -1516,7 +1596,7 @@ impl Battle {
                                 continue;
                             }
                             let Some(ng) = g.checked_add(
-                                self.overtake_cost(ni, (nx, ny), want_bridge, terrain_cost(speed))
+                                self.traffic_cost(ni, (nx, ny), want_bridge, terrain_cost(speed))
                                     + bias,
                             ) else {
                                 continue;

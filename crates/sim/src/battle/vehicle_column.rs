@@ -8,6 +8,7 @@ pub(super) enum Probe {
     Firing(usize),
     Move(usize),
     Passing,
+    Clearance(usize),
     Overtake { ui: usize, oi: usize, span: i32 },
 }
 
@@ -120,7 +121,7 @@ impl Battle {
         } else if a.firing_goal.is_some() {
             Some(Probe::Firing(ui))
         } else if a.maneuver == Maneuver::None
-            && a.way.traffic_until.is_none_or(|end| self.tick < end.get())
+            && self.may_wait_for_leader(ui)
             && self.directed_move(ui)
             && !self.column_drives.contains_key(&self.units[ui].id)
         {
@@ -180,6 +181,13 @@ impl Battle {
         let Order::Move { x: tx, y: ty } = peer.order else {
             return ordinary;
         };
+        // A vehicle leaving the selected step at an angle isn't a lead
+        // vehicle on our lane. Keep the route and wait for it to clear.
+        if (dx, dy) != ((tx - other.x).signum(), (ty - other.y).signum())
+            && self.traffic_step_to(u.id, cell)
+        {
+            return None;
+        }
         if !self.fixed_ground_drive(ui)
             || !self.fixed_ground_drive(oi)
             || self.unit_on_bridge(other.id)
@@ -231,7 +239,20 @@ impl Battle {
     /// and traffic within two cells each toggle the same extra penalty,
     /// so an overlap cancels that surcharge. The leader itself pays once.
     #[inline]
-    pub(super) fn overtake_cost(&self, cell: usize, at: (i32, i32), upper: bool, base: u32) -> u32 {
+    pub(super) fn traffic_cost(&self, cell: usize, at: (i32, i32), upper: bool, base: u32) -> u32 {
+        // A stationary friendly vehicle is more expensive to displace
+        // than one already driving away. Only charge the occupied layer.
+        if let Some(Probe::Clearance(ui)) = self.column_probe {
+            return if !upper
+                && self.occ[cell]
+                    .checked_sub(1)
+                    .is_some_and(|mark| self.friendly_roadblock(ui, mark as usize))
+            {
+                base * 8
+            } else {
+                base
+            };
+        }
         let Some(Probe::Overtake { ui, oi, span }) = self.column_probe else {
             return base;
         };
@@ -284,11 +305,23 @@ impl Battle {
                     + dy * (other.y - i32::from(peer.motion.from_y))
                     > 0;
         };
-        // A departing peer on our destination can leave at an angle.
+        // A peer on the goal or the next planned step may leave at an angle.
         // Align while waiting, and still check the live mark before entry.
         let way = ((tx - other.x).signum(), (ty - other.y).signum());
-        ((dx, dy) == way || ((other.x, other.y) == (x, y) && dx * way.0 + dy * way.1 > 0))
+        ((dx, dy) == way
+            || (dx * way.0 + dy * way.1 > 0
+                && ((other.x, other.y) == (x, y)
+                    || self
+                        .cell_index(other.x, other.y)
+                        .is_some_and(|cell| self.traffic_step_to(u.id, cell)))))
             && dx * (other.x - u.x) + dy * (other.y - u.y) > 0
+    }
+
+    pub(super) fn may_wait_for_leader(&self, ui: usize) -> bool {
+        self.agents[ui]
+            .way
+            .traffic_until
+            .is_none_or(|end| self.tick < end.get())
     }
 
     pub(super) fn wait_for_leader(&mut self, ui: usize) {

@@ -214,7 +214,16 @@ fn drive_a_passing_vehicle_keeps_its_bend_exit_until_handoff() {
 
 #[test]
 fn drive_mixed_column_does_not_steal_a_pending_bend() {
-    let mut layout = [(KIND_TANK, 44, 68); 6];
+    for (row, expected) in [
+        (68, [202, 214, 119, 198, 201, 122]),
+        (67, [202, 254, 119, 198, 226, 122]),
+    ] {
+        check_mixed_column(row, expected);
+    }
+}
+
+fn check_mixed_column(row: i32, expected: [u32; 6]) {
+    let mut layout = [(KIND_TANK, 44, row); 6];
     for (i, (_, x, _)) in layout.iter_mut().enumerate() {
         *x += i as i32;
     }
@@ -227,7 +236,7 @@ fn drive_mixed_column_does_not_steal_a_pending_bend() {
         assert!(b.configure_body_turn(id, 225));
         assert!(b.seed_body_yaw(id, 64));
     }
-    assert_eq!(b.order_move(&ids, 62, 68, false), 6);
+    assert_eq!(b.order_move(&ids, 62, row, false), 6);
     let goals = ids.map(|id| goal(&b, id));
     let mut stops = [0; 6];
     for tick in 1..=300 {
@@ -236,12 +245,17 @@ fn drive_mixed_column_does_not_steal_a_pending_bend() {
             let i = b.index_of(id).unwrap();
             let u = b.units[i];
             assert!(!b.claimed_bend_exit(i, (u.x, u.y)), "tick {tick} unit {id}");
+            if row == 67 && k == 1 && (180..=187).contains(&tick) {
+                // The peer leaves this path at an angle. Keep the next
+                // diagonal step, but wait for the mark to actually clear.
+                assert_eq!((u.x, u.y), if tick < 187 { (60, 66) } else { (61, 67) });
+            }
             if stops[k] == 0 && b.agents[i].move_cooldown == 0 && (u.x, u.y) == goals[k] {
                 stops[k] = tick;
             }
         }
     }
-    assert_eq!(stops, [202, 214, 119, 198, 201, 122]);
+    assert_eq!(stops, expected);
 }
 
 #[test]
@@ -270,8 +284,8 @@ fn drive_overtake_penalties_are_local_to_the_projected_lane_and_layer() {
         ((15, 10), 1),
     ] {
         let cell = b.cell_index(at.0, at.1).unwrap();
-        assert_eq!(b.overtake_cost(cell, at, false, 1), cost);
-        assert_eq!(b.overtake_cost(cell, at, true, 1), 1);
+        assert_eq!(b.traffic_cost(cell, at, false, 1), cost);
+        assert_eq!(b.traffic_cost(cell, at, true, 1), 1);
     }
 }
 
@@ -347,6 +361,7 @@ fn drive_column_rechecks_the_next_cell_after_turning_in_place() {
     assert_eq!(b.order_move(&ids, 58, 77, false), 6);
     let goals = ids.map(|id| goal(&b, id));
     let follower = b.index_of(2).unwrap();
+    let mut stops = [0; 6];
     for tick in 1..=260 {
         b.tick();
         let u = b.units[follower];
@@ -355,11 +370,19 @@ fn drive_column_rechecks_the_next_cell_after_turning_in_place() {
             116 => assert_eq!((u.x, u.y), (53, 72)),
             _ => {}
         }
+        for (k, id) in ids.into_iter().enumerate() {
+            let i = b.index_of(id).unwrap();
+            let u = b.units[i];
+            if tick == 132 && k == 2 {
+                // Waiting for the bend exit changed the second leg of the turn.
+                assert_eq!((u.x, u.y), (54, 73));
+            }
+            if stops[k] == 0 && b.agents[i].move_cooldown == 0 && (u.x, u.y) == goals[k] {
+                stops[k] = tick;
+            }
+        }
     }
-    for (id, end) in ids.into_iter().zip(goals) {
-        let u = b.units[b.index_of(id).unwrap()];
-        assert_eq!((u.x, u.y), end);
-    }
+    assert_eq!(stops, [161, 174, 229, 181, 206, 207]);
 }
 
 fn diagonal_pair(x: i32, y: i32, leader_speed: u16) -> Battle {
@@ -513,6 +536,37 @@ fn drive_cannot_commit_a_turn_over_a_moving_peer() {
     }
     for (u, goal) in b.units.iter().zip(goals) {
         assert_eq!((u.x, u.y), goal);
+    }
+}
+
+#[test]
+fn drive_trapped_neighbours_cannot_keep_each_other_moving_forever() {
+    let mut layout = vec![(KIND_TANK, 4, 4), (KIND_TANK, 5, 4)];
+    for x in 3..=6 {
+        for y in 3..=5 {
+            if y != 4 || !matches!(x, 4 | 5) {
+                layout.push((KIND_TANK, x, y));
+            }
+        }
+    }
+    for delay in [3, 8] {
+        let mut b = squad(&layout);
+        b.set_path_delays(2, delay);
+        b.set_drive_stop_radius(3 * 256);
+        assert_eq!(b.order_move(&[1], 6, 6, false), 1);
+        assert_eq!(b.order_move(&[2], 3, 6, false), 1);
+        for _ in 0..delay {
+            b.tick();
+            assert!(!b.order_idle(1));
+            assert!(!b.order_idle(2));
+        }
+        b.tick();
+        for id in [1, 2] {
+            assert!(b.order_idle(id));
+        }
+        assert_eq!(b.order_move(&[1], 14, 4, false), 1);
+        b.tick();
+        assert!(!b.order_idle(1));
     }
 }
 
@@ -765,5 +819,92 @@ fn ray_length_never_truncates_a_large_selection() {
     for id in ids {
         let (x, y) = goal(&b, id);
         assert!(x.abs_diff(72) <= REACH as u32 && y.abs_diff(65) <= REACH as u32);
+    }
+}
+
+#[test]
+fn drive_column_replans_from_the_last_visited_position() {
+    let mut b = squad(&[
+        (KIND_TANK, 62, 60),
+        (KIND_TANK, 61, 61),
+        (KIND_TANK, 60, 62),
+        (KIND_TANK, 59, 63),
+        (KIND_TANK, 58, 64),
+        (KIND_TANK, 57, 65),
+    ]);
+    b.set_path_delays(8, 60);
+    let ids = [6, 5, 4, 3, 2, 1];
+    for id in ids {
+        let i = b.index_of(id).unwrap();
+        b.agents[i].spec.as_mut().unwrap().speed = 7;
+        assert!(b.configure_body_turn(id, 225));
+        assert!(b.seed_body_yaw(id, 160));
+    }
+    assert_eq!(b.order_move(&ids, 47, 75, false), 6);
+    let goals = ids.map(|id| goal(&b, id));
+    let mut stops = [0; 6];
+    for tick in 1..=260 {
+        b.tick();
+        if tick == 147 {
+            // The leader was still on its old cell during the third
+            // vehicle's search. Its next bend goes through the west exit.
+            let i = b.index_of(4).unwrap();
+            assert!(b.agents[i].motion.track.bending());
+        }
+        for (k, id) in ids.into_iter().enumerate() {
+            let i = b.index_of(id).unwrap();
+            let u = b.units[i];
+            assert!(!b.claimed_bend_exit(i, (u.x, u.y)));
+            if stops[k] == 0 && b.agents[i].move_cooldown == 0 && (u.x, u.y) == goals[k] {
+                stops[k] = tick;
+            }
+        }
+    }
+    assert_eq!(stops, [174, 188, 239, 195, 191, 196]);
+}
+
+#[test]
+fn drive_rechecks_the_exit_after_turning_toward_a_free_corner() {
+    for (extra_y, height, radius, expected) in [
+        (0, 2, 576, (20, 20)),
+        (0, 2, 384, (21, 21)),
+        (1, 2, 576, (21, 21)),
+        (1, 2, 640, (20, 20)),
+        (1, 0, 576, (20, 20)),
+    ] {
+        let mut b = squad(&[
+            (KIND_TANK, 20, 20),
+            (KIND_TANK, 23, 20 + extra_y),
+            (KIND_TANK, 20, 19),
+            (KIND_TANK, 21, 19),
+            (KIND_TANK, 22, 19),
+            (KIND_TANK, 21, 20),
+        ]);
+        let mut grid = Grid::default();
+        grid.resize(96, 96);
+        for y in 0..96 {
+            for x in 0..96 {
+                grid.get_mut(x, y).unwrap().z = height;
+            }
+        }
+        assert!(b.bind_terrain(grid));
+        b.set_drive_stop_radius(radius);
+        assert!(b.configure_body_turn(1, 225));
+        assert!(b.seed_body_yaw(1, 224));
+        assert_eq!(b.order_move(&[1], 22, 20 + extra_y, false), 1);
+        b.tick();
+        assert_eq!(b.agents[0].way.arrival_turn, Some((1, 1)));
+        assert_eq!(b.order_move(&[2], 22, 20 + extra_y, false), 1);
+        for _ in 0..120 {
+            b.tick();
+        }
+        assert_eq!((b.units[1].x, b.units[1].y), (22, 20 + extra_y));
+        assert_eq!(
+            (b.units[0].x, b.units[0].y),
+            expected,
+            "dy={extra_y} height={height} radius={radius}"
+        );
+        assert!(b.order_idle(1));
+        assert!(b.agents[0].way.arrival_turn.is_none());
     }
 }
