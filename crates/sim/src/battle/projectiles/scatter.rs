@@ -103,8 +103,12 @@ fn displace(
 
 /// Truncate the radial falloff before multiplying by the victim's armour factor.
 pub(super) fn damage(base: i32, dist: u32, spread: u16, edge: u16, verse: i32) -> i32 {
+    mul_millipercent(falloff(base, dist, spread, edge), verse)
+}
+
+pub(super) fn falloff(base: i32, dist: u32, spread: u16, edge: u16) -> i32 {
     if spread == 0 || dist == 0 {
-        return mul_millipercent(base, verse);
+        return base;
     }
     let span = u32::from(spread);
     if dist > span {
@@ -112,7 +116,7 @@ pub(super) fn damage(base: i32, dist: u32, spread: u16, edge: u16, verse: i32) -
     }
     let scale = i64::from(span - dist) * 1000 + i64::from(dist) * i64::from(edge);
     let reduced = i64::from(base) * scale / (i64::from(span) * 1000);
-    mul_millipercent(reduced.clamp(0, i64::from(i32::MAX)) as i32, verse)
+    reduced.clamp(0, i64::from(i32::MAX)) as i32
 }
 
 #[cfg(test)]

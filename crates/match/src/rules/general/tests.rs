@@ -39,6 +39,18 @@ fn sections(entries: &[(&str, &[(&str, &str)])]) -> Sections {
 }
 
 #[test]
+fn aircraft_release_sight_has_a_default_and_accepts_explicit_zero() {
+    assert_eq!(General::default().attacking_aircraft_sight_range, 5);
+    for (raw, expected) in [("2", 2), ("0", 0), ("invalid", 5), ("-1", 0)] {
+        let rules = Rules::new(&sections(&[(
+            "General",
+            &[("AttackingAircraftSightRange", raw)],
+        )]));
+        assert_eq!(rules.general.attacking_aircraft_sight_range, expected);
+    }
+}
+
+#[test]
 fn capture_conditions_are_ordered_and_use_the_authoritative_roll() {
     let rules = Rules::new(&sections(&[(
         "General",

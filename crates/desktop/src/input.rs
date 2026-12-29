@@ -87,9 +87,8 @@ impl FieldPress {
 pub(crate) enum TargetAction {
     Command(Request),
     Group(crate::cursor::Icon),
-    Attack,
+    Attack(crate::cursor::Icon),
     Rescue,
-    Sabotage,
     Garrison,
     Boarding,
     Select,
@@ -101,13 +100,23 @@ pub(crate) enum TargetAction {
 }
 
 impl TargetAction {
+    fn attack_icon(session: &BattleSession, ids: &[u32], target: u32) -> crate::cursor::Icon {
+        use crate::cursor::Icon;
+        use rera21_match::battle::MemberAction;
+        match session.attack_pointer(ids, target) {
+            Some(MemberAction::Sabotage) => Icon::Demolish,
+            Some(MemberAction::Airstrike) => Icon::Airstrike,
+            _ => Icon::Attack,
+        }
+    }
+
     pub(crate) fn icon(&self) -> crate::cursor::Icon {
         use crate::cursor::Icon;
         match self {
-            Self::Attack | Self::Rescue => Icon::Attack,
+            Self::Rescue => Icon::Attack,
             Self::Command(Request::PlantCharge { .. }) => Icon::Dynamite,
             Self::Command(Request::DisarmCharge { .. }) => Icon::Disarm,
-            Self::Sabotage | Self::Command(Request::Demolish { .. }) => Icon::Demolish,
+            Self::Command(Request::Demolish { .. }) => Icon::Demolish,
             Self::Command(Request::EngineerRepair { .. } | Request::RepairTarget { .. }) => {
                 Icon::EngineerRepair
             }
@@ -115,7 +124,7 @@ impl TargetAction {
                 Request::Unload { .. } | Request::Deploy { .. } | Request::SetPrimary { .. },
             ) => Icon::Deploy,
             Self::Boarding | Self::Garrison | Self::Command(_) => Icon::Enter,
-            Self::Group(icon) | Self::Blocked(icon) => *icon,
+            Self::Attack(icon) | Self::Group(icon) | Self::Blocked(icon) => *icon,
             Self::Select | Self::Inspect => Icon::Select,
             Self::Ground => Icon::Move,
             Self::Beside => Icon::Blocked,
@@ -545,13 +554,10 @@ impl Input {
     /// Order for a point of the small map, which already names the unit and the
     /// cell. The small map does not select, deploy, unload, build, repair or
     /// sell, and it does not aim powers that need an exact spot.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn order_on_map(
         &mut self,
         unit: Option<u32>,
         cell: Option<(i32, i32)>,
-        shift: bool,
-        ctrl: bool,
         state: &BattleResponse,
         session: &BattleSession,
     ) -> Option<Request> {
@@ -602,6 +608,7 @@ impl Input {
                     catalog: catalog.as_slice(),
                     session: Some(session),
                 };
+                let PointerModifiers { shift, ctrl, .. } = self.modifiers;
                 self.handle_click(target, shift, ctrl, &world, cell)
                     .filter(small_map_gives)
             }
@@ -681,14 +688,14 @@ impl Input {
                 use rera21_match::battle::MemberAction::*;
                 return TargetAction::Group(match action {
                     Fire => Icon::Attack,
-                    Sabotage => Icon::Demolish,
+                    Airstrike => Icon::Airstrike,
                     NoFire | Approach => Icon::Blocked,
                     NoEnter if session.engineer_service_site(ids, t.id) => Icon::Repair(false),
                     NoEnter => Icon::NoEnter,
                     Repair => Icon::EngineerRepair,
                     Plant => Icon::Dynamite,
                     Disarm => Icon::Disarm,
-                    Demolish => Icon::Demolish,
+                    Demolish | Sabotage => Icon::Demolish,
                     Occupy | Capture | Infiltrate => Icon::Enter,
                 });
             }
@@ -732,6 +739,9 @@ impl Input {
             if civilian {
                 use rera21_match::battle::MemberAction;
                 match session.group_pointer(ids, t.id) {
+                    Some(MemberAction::Airstrike) => {
+                        return TargetAction::Group(crate::cursor::Icon::Airstrike);
+                    }
                     Some(MemberAction::Sabotage) => {
                         return TargetAction::Group(crate::cursor::Icon::Demolish);
                     }
@@ -780,10 +790,7 @@ impl Input {
                 }
             }
             if self.is_hostile(t.side) && session.can_attack(ids, t.id) {
-                if session.demolition_approach(ids, t.id) {
-                    return TargetAction::Sabotage;
-                }
-                return TargetAction::Attack;
+                return TargetAction::Attack(TargetAction::attack_icon(session, ids, t.id));
             }
             if let [id] = ids
                 && self.is_hostile(t.side)
@@ -874,10 +881,10 @@ impl Input {
         if ctrl && !shift {
             if let Some(t) = target {
                 if session.can_force_attack(ids, t.id) {
-                    let icon = if session.demolition_approach(ids, t.id) {
-                        crate::cursor::Icon::Demolish
-                    } else {
-                        crate::cursor::Icon::attack(session.attack_in_reach(ids, t.id))
+                    use crate::cursor::Icon;
+                    let icon = match TargetAction::attack_icon(session, ids, t.id) {
+                        Icon::Attack => Icon::attack(session.attack_in_reach(ids, t.id)),
+                        icon => icon,
                     };
                     return Some(Fire(t.id, icon));
                 }
@@ -986,7 +993,7 @@ impl Input {
                                 target: t.id,
                             });
                         }
-                        TargetAction::Attack | TargetAction::Sabotage => {
+                        TargetAction::Attack(_) => {
                             return Some(Request::Attack {
                                 ids: self.selected.clone(),
                                 target: t.id,

@@ -311,6 +311,7 @@ fn a_miss_leaves_the_host_reserved_until_the_original_approach_expires() {
     let mut battle = vehicle_pair();
     launch(&mut battle);
     let flight = battle.projectiles.flights.remove(0);
+    battle.projectiles.boarding_flights.clear();
     battle.boarding_contact(flight, false);
     assert!(!battle.units[0].in_parasite_limbo());
     assert!(!battle.is_infested(2));
@@ -321,4 +322,55 @@ fn a_miss_leaves_the_host_reserved_until_the_original_approach_expires() {
     assert!(!battle.can_launch_parasite(0, 1, 0));
     step(&mut battle);
     assert!(battle.can_launch_parasite(0, 1, 0));
+}
+
+#[test]
+fn a_jump_breaks_boarding_in_flight_and_during_the_landing_handoff() {
+    for travel in [0, 5, 10] {
+        let mut battle = vehicle_pair();
+        launch(&mut battle);
+        for _ in 0..travel {
+            step(&mut battle);
+        }
+        assert!(battle.units[0].in_parasite_limbo());
+        assert!(battle.power_relocate(2, 6, 2));
+        for _ in travel..20 {
+            step(&mut battle);
+        }
+        assert!(!battle.is_infested(2));
+        assert_eq!(battle.units[1].hp, 125);
+        assert_eq!((battle.units[0].x, battle.units[0].y), (2, 2));
+        assert_eq!(battle.layer_mark(16, crate::battle::MOBILITY_LAND), 1);
+        assert!(battle.parasite_target_ok(1));
+    }
+}
+
+#[test]
+fn a_lost_contact_in_the_landing_queue_changes_the_sync_stamp() {
+    let mut battle = vehicle_pair();
+    launch(&mut battle);
+    for _ in 0..10 {
+        step(&mut battle);
+    }
+    let contact = battle.sync_stamp();
+    battle.break_boarding_lock(battle.units[1]);
+    assert_ne!(contact, battle.sync_stamp());
+}
+
+#[test]
+fn detached_boarder_stamps_its_destination_and_return_position() {
+    let mut battle = vehicle_pair();
+    launch(&mut battle);
+    assert_eq!(battle.projectiles.boarding_flights, [0]);
+    battle.break_boarding_lock(battle.units[1]);
+    let stamp = battle.sync_stamp();
+    battle.projectiles.flights[0].aim_y += 1;
+    assert_ne!(stamp, battle.sync_stamp());
+    battle.projectiles.flights[0].aim_y -= 1;
+    battle.projectiles.flights[0].from_x += 1;
+    assert_ne!(stamp, battle.sync_stamp());
+    for _ in 0..20 {
+        step(&mut battle);
+    }
+    assert!(battle.projectiles.boarding_flights.is_empty());
 }

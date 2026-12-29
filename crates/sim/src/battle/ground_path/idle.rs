@@ -140,6 +140,21 @@ impl Battle {
         frame: u32,
         surface: impl Fn(usize, i32, i32) -> Option<bool>,
     ) -> Option<(i32, i32)> {
+        self.nearby_projected_cell((x, y), level, first_ring, frame, |cell, x, y| {
+            surface(cell, x, y).is_some_and(|deck| self.ground_cell_ok_at(cell, deck, mover))
+        })
+    }
+
+    /// Search the projected terrain in ring order. The caller supplies the
+    /// movement and occupancy policy for the layer that will receive the unit.
+    pub(in crate::battle) fn nearby_projected_cell(
+        &self,
+        (x, y): (i32, i32),
+        level: Option<u16>,
+        first_ring: i32,
+        frame: u32,
+        allowed: impl Fn(usize, i32, i32) -> bool,
+    ) -> Option<(i32, i32)> {
         self.cell_index(x, y)?;
         let grid = self.terrain_grid();
         // The nearby-cell search chooses from the first ring with visible
@@ -157,9 +172,6 @@ impl Battle {
                 if !self.cell_playable(tx, ty) {
                     continue;
                 }
-                let Some(deck) = surface(cell, tx, ty) else {
-                    continue;
-                };
                 let projection = if let Some(grid) = grid {
                     let Some(tile) = grid.get(tx, ty) else {
                         continue;
@@ -178,7 +190,7 @@ impl Battle {
                     }
                     None
                 };
-                if !self.ground_cell_ok_at(cell, deck, mover) {
+                if !allowed(cell, tx, ty) {
                     continue;
                 }
                 if projection.is_some_and(|(grid, z)| self.covered_ground(grid, tx, ty, z)) {

@@ -862,3 +862,158 @@ fn passive_healing_keeps_the_parasite_but_protection_and_recycling_remove_it() {
     assert!(!b.is_infested(2));
     assert_eq!(b.units[0].hp, 0);
 }
+
+#[test]
+fn worker_recall_sheds_the_passenger_only_after_a_successful_jump() {
+    for reload in [5, 60] {
+        let mut b = infested_vehicle(reload);
+        b.agents[1].worker = true;
+        let hp = b.units[1].hp;
+        let passenger_hp = b.units[0].hp;
+        b.tick = 11;
+        for (x, y) in [(3, 2), (5, 2), (-1, 2)] {
+            assert!(!b.recall_worker(2, x, y));
+            assert!(b.is_infested(2));
+            assert!(b.units[0].in_parasite_limbo());
+        }
+        assert!(b.recall_worker(2, 6, 2));
+        assert!(!b.is_infested(2));
+        assert!(b.parasite_target_ok(1));
+        assert_eq!(b.units[0].hp, passenger_hp);
+        assert_eq!((b.units[0].x, b.units[0].y), (3, 2));
+        assert_eq!((b.units[1].x, b.units[1].y), (6, 2));
+        assert_eq!(b.layer_mark(19, MOBILITY_LAND), 1);
+        assert_eq!(b.layer_mark(22, MOBILITY_LAND), 2);
+        assert_eq!(b.reentry_age_at(0), Some(0));
+        for _ in 0..3 * reload {
+            assert!(b.grip_blocks_action(0));
+            b.tick += 1;
+            b.tick_status();
+            assert_eq!(b.units[1].hp, hp);
+        }
+        assert!(!b.grip_blocks_action(0));
+        assert!(b.power_relocate(1, 1, 0));
+        assert_eq!(b.layer_mark(19, MOBILITY_LAND), 0);
+    }
+}
+
+#[test]
+fn a_due_bite_waits_for_the_recall_result_but_not_an_extra_tick() {
+    for (recalling, destination, jumps) in [(true, 6, true), (true, 5, false), (false, 5, false)] {
+        let mut b = infested_vehicle(2);
+        b.agents[1].worker = true;
+        let hp = b.units[1].hp;
+        b.prepare_recall_bites(|_| true);
+        b.tick += 1;
+        b.tick_status();
+        b.finish_recall_bites();
+        assert_eq!(b.units[1].hp, hp);
+
+        b.prepare_recall_bites(|id| recalling && id == 2);
+        b.tick += 1;
+        b.tick_status();
+        assert_eq!(b.units[1].hp, hp - if recalling { 0 } else { 12 });
+        if recalling {
+            assert_eq!(b.recall_worker(2, destination, 2), jumps);
+        }
+        b.finish_recall_bites();
+        b.finish_recall_bites();
+        assert_eq!(b.units[1].hp, hp - if jumps { 0 } else { 12 });
+        assert_eq!(b.is_infested(2), !jumps);
+        for offset in 1..=2 {
+            b.tick += 1;
+            b.tick_status();
+            let bites = if jumps { 0 } else { 1 + i32::from(offset == 2) };
+            assert_eq!(b.units[1].hp, hp - bites * 12);
+        }
+    }
+}
+
+#[test]
+fn chrono_locomotion_preserves_suppression_and_skips_cancelled_or_empty_moves() {
+    use crate::battle::{ChronoRules, LocoStep, LocomotorKind};
+    for suppressed in [false, true] {
+        let mut b = infested_vehicle(60);
+        let rules = ChronoRules::default();
+        assert!(b.configure_locomotor(2, LocomotorKind::Chrono));
+        assert_eq!(b.chrono_move_to(2, 7, 1, rules, true), LocoStep::Done);
+        assert_eq!(b.chrono_move_to(2, 3, 2, rules, false), LocoStep::Done);
+        assert_eq!(b.chrono_move_to(2, -1, 1, rules, false), LocoStep::Held);
+        assert!(b.is_infested(2));
+        if suppressed {
+            b.parasite_host_damage(2, 3, 6);
+        }
+        assert_eq!(
+            b.chrono_move_to(2, 4, 2, rules, false),
+            LocoStep::Teleported { x: 4, y: 2 }
+        );
+        assert_eq!(b.units[0].hp <= 0, suppressed);
+        assert!(!b.is_infested(2));
+        assert_eq!(b.layer_mark(19, MOBILITY_LAND), u32::from(!suppressed));
+        assert_eq!(b.layer_mark(20, MOBILITY_LAND), 2);
+    }
+}
+
+#[test]
+fn a_field_keeps_the_land_passenger_and_delivers_an_overdue_bite_at_arrival() {
+    let mut b = infested_vehicle(3);
+    let hp = b.units[1].hp;
+    b.hold_chrono(2, 9);
+    assert!(b.power_arm_invulnerable(2, 9));
+    for _ in 1..=8 {
+        b.tick += 1;
+        b.tick_status();
+        assert_eq!(b.units[1].hp, hp);
+        assert!(b.is_infested(2));
+    }
+    assert!(b.power_clear_invulnerable(2));
+    assert_eq!(b.settle_chrono(2, 6, 2, None), None);
+    assert_eq!((b.units[1].x, b.units[1].y), (6, 2));
+    assert!(b.is_infested(2));
+    assert_eq!(b.units[1].hp, hp - 12);
+    for offset in 1..=3 {
+        b.tick += 1;
+        b.tick_status();
+        assert_eq!(b.units[1].hp, hp - if offset == 3 { 24 } else { 12 });
+    }
+}
+
+#[test]
+fn an_attached_actor_cannot_be_warped_independently() {
+    let mut b = infested_vehicle(60);
+    b.set_campaign(true);
+    assert!(!b.chrono_eligible(1));
+    assert!(!b.power_relocate(1, 1, 1));
+    assert!(b.scenario_teleport(&[1], 1, 1).is_empty());
+    assert!(b.is_infested(2));
+    assert!(b.units[0].in_parasite_limbo());
+}
+
+#[test]
+fn a_recovering_boarder_can_acquire_a_new_host_without_moving_or_firing() {
+    use crate::battle::Order;
+
+    let mut b = infested_vehicle(60);
+    b.abilities.rows[0].guard_area = true;
+    b.units[2].side = SIDE_ENEMY;
+    assert!(!b.can_engage_target(0, 2));
+    assert!(b.power_relocate(2, 7, 4));
+    assert!(b.grip_blocks_action(0));
+    b.visit_ground_guard(0);
+    assert_eq!(b.agents[0].order, Order::Guard { target: 3 });
+    assert!(!b.unit_mobile(0));
+    b.collect_actor_shot(0);
+    assert!(b.shot_buf.is_empty());
+    b.tick = b.agents[0].disabled_until;
+    assert!(b.unit_mobile(0));
+    assert!(b.can_engage_target(0, 2));
+}
+
+#[test]
+fn a_recovery_deadline_is_observable_even_after_the_link_expires() {
+    let mut b = infested_vehicle(5);
+    assert!(b.power_relocate(2, 6, 2));
+    let recovering = b.sync_stamp();
+    b.agents[0].disabled_until += 1;
+    assert_ne!(recovering, b.sync_stamp());
+}

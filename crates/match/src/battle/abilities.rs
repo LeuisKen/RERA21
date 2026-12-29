@@ -798,7 +798,7 @@ impl SessionAbilities {
 }
 
 /// Where the type of an aircraft lets it end a flight.
-fn landing(rules: &Rules, techno: &Techno, profile: &AbilityProfile) -> Landing {
+pub(super) fn landing(rules: &Rules, techno: &Techno, profile: &AbilityProfile) -> Landing {
     if profile.airport_bound || rules.is_pad_aircraft(&techno.id) {
         Landing::Airfield
     } else if profile.landable {

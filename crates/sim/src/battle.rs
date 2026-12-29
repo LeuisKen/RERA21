@@ -136,8 +136,8 @@ pub use motion::loco::{
 pub use naval::NavalProfile;
 pub use orders::{AllianceIntent, OrderBank, OrderEffect};
 pub use projectiles::{
-    Ballistics, DamageCue, FireSight, FragmentEffect, FragmentSample, GunMount, ImpactTiming,
-    InstantAim, MissileSample, RocketRules, RoundHold, slope_change,
+    AircraftSight, Ballistics, DamageCue, FireSight, FragmentEffect, FragmentSample, GunMount,
+    ImpactTiming, InstantAim, MissileSample, RocketRules, RoundHold, slope_change,
 };
 pub use projectiles::{
     CrashPayload, FieldSpan, FireConfig, FireParticleSample, FireProfile, SonicSpan,
@@ -790,6 +790,8 @@ struct Agent {
     walk_visited: bool,
     /// Exclusive simulation deadline. Movement resets must not shorten a warp.
     warp_until: u32,
+    /// A field has reserved this unit but has not yet placed it.
+    chrono_source: bool,
     sphere_recovery: u32,
     /// A grip holds the hull. A sonic ejection disables the attacker instead.
     gripped: bool,
@@ -938,6 +940,7 @@ fn idle_agent() -> Agent {
         move_cooldown: 0,
         walk_visited: false,
         warp_until: 0,
+        chrono_source: false,
         sphere_recovery: 0,
         gripped: false,
         disabled_until: 0,
@@ -2768,12 +2771,7 @@ impl Battle {
 
     /// A demolition approach is still an attack command for a mixed squad.
     pub fn approaches_for_demolition(&self, id: u32, target: u32) -> bool {
-        let (Some(i), Some(t)) = (self.index_of(id), self.index_of(target)) else {
-            return false;
-        };
-        self.player_controls_at(i)
-            && self.units[t].hp > 0
-            && (self.c4_pair(i, t) || self.sabotage_weapon(i, t))
+        self.attack_pointer(&[id], target) == Some(MemberAction::Sabotage)
     }
 
     /// Read-only explicit living-player Move / Attack target.
@@ -4021,20 +4019,19 @@ impl Battle {
         if !self.turret_may_fire(ui, ti) || !self.body_may_fire(ui, ti) {
             return;
         }
-        // A designator requests aircraft. Its marker damage rounds to zero
-        // and never participates in HP resolution.
-        if self.agents[ui].wing_slots == 0 {
-            // Control uses the primary's release action, even when positive
-            // armour effectiveness would round a nominal HP hit to zero.
-            let slot = if self.control_primary(&self.agents[ui]) {
-                0
-            } else {
-                let (slot, damage) = self.slot_damage(ui, ti);
-                if damage <= 0 || self.stream_blocks_weapon(ui, slot) {
-                    return;
-                }
-                slot
-            };
+        // Only the launch slot bypasses the normal action and damage gates.
+        // A unit carrying a marker still fires its gun on its own action frame.
+        let agent = &self.agents[ui];
+        let control = self.control_primary(agent);
+        let (slot, damage) = if control {
+            (0, 0)
+        } else {
+            self.slot_damage(ui, ti)
+        };
+        if agent.wing_slots & (1 << slot) == 0 {
+            if !control && (damage <= 0 || self.stream_blocks_weapon(ui, slot)) {
+                return;
+            }
             if self.units[ui].kind == KIND_BASE
                 && !self.prepare_building_fire(ui, abilities::FireTarget::Unit(target), slot)
             {
@@ -4054,7 +4051,7 @@ impl Battle {
         if flight_infantry && !self.flight_infantry_ready(ui, target, previous_action) {
             return;
         }
-        self.collect_shot(ui, self.units[ti].id, self.units[ti].x, self.units[ti].y);
+        self.collect_weapon_shot(ui, slot, target, self.units[ti].x, self.units[ti].y);
     }
 
     fn fire_collected_shots(&mut self, prior: usize) {
@@ -4765,7 +4762,7 @@ impl Battle {
         if self.units[target].in_parasite_limbo()
             || self.parachuting_at(attacker)
             || self.bunker_vehicle_link(target).is_some()
-            || self.grip_blocks_action(attacker)
+            || self.grip_blocks_tracking(attacker)
             || self.agents[attacker].motion.bridge_fall != 0
             || self.carried_by_magnet(self.units[attacker].id)
             || self.agents[target].motion.bridge_fall != 0
@@ -4865,8 +4862,21 @@ impl Battle {
             naval::WeaponSlotPref::Secondary
         } else if self.abilities.rows[ai].electric_charger {
             naval::WeaponSlotPref::Primary
-        } else if self.units[ti].kind == KIND_BASE && self.agents[ai].ballistics[1].designate {
-            naval::WeaponSlotPref::Secondary
+        } else if self.agents[ai].ballistics[1].designate {
+            // A secondary airstrike replaces direct fire only against a
+            // demolition target that does not gather its own resources.
+            let target = &self.agents[ti];
+            if self.units[ti].kind == KIND_BASE
+                && target.can_c4
+                && !target
+                    .quarters
+                    .as_ref()
+                    .is_some_and(|q| q.gathering_destination)
+            {
+                naval::WeaponSlotPref::Secondary
+            } else {
+                naval::WeaponSlotPref::Primary
+            }
         } else if self.units[ti].kind == KIND_BASE && self.is_drain_weapon(self.units[ai].id, 1) {
             if self.drainable_target(ti) {
                 naval::WeaponSlotPref::Secondary
@@ -5053,6 +5063,25 @@ impl Battle {
         weapon_below_minimum(minimum, dist_cells)
     }
 
+    /// A building that explicitly rejects demolition takes at least one
+    /// point from a positive hit that its armor would otherwise round away.
+    fn armor_damage(&self, ti: usize, raw: i32, verse: i32) -> i32 {
+        let amount = mul_millipercent(raw, verse);
+        if amount == 0
+            && raw > 0
+            && verse > 0
+            && self.units[ti].kind == KIND_BASE
+            && self.agents[ti]
+                .quarters
+                .as_ref()
+                .is_some_and(|q| q.resists_demolition)
+        {
+            1
+        } else {
+            amount
+        }
+    }
+
     fn hit_damage(&self, ai: usize, ti: usize) -> i32 {
         self.slot_damage(ai, ti).1
     }
@@ -5071,7 +5100,10 @@ impl Battle {
             if self.agents[ai].ballistics[usize::from(slot)].fire_profile != 0 {
                 return (slot, weapon.damage);
             }
-            (slot, mul_millipercent(weapon.damage, weapon.verses[armor]))
+            (
+                slot,
+                self.armor_damage(ti, weapon.damage, weapon.verses[armor]),
+            )
         } else {
             (0, kind_stats(self.units[ai].kind).damage)
         };

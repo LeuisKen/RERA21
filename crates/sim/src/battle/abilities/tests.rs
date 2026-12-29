@@ -1078,3 +1078,43 @@ fn a_control_payload_without_a_manager_neither_captures_nor_deals_slot_damage() 
     assert_eq!(b.units[3].hp, hp);
     assert!(!b.is_controlled(4));
 }
+
+#[test]
+fn chrono_source_protection_skips_healing_without_resetting_the_pulse() {
+    let unit = Unit {
+        id: 1,
+        side: SIDE_PLAYER,
+        x: 0,
+        y: 0,
+        kind: KIND_TANK,
+        hp: 10,
+    };
+    let mut b = Battle::new(4, 1, vec![unit], open_map(4, 1));
+    b.set_campaign(true);
+    let mut globals = AbilityGlobals::default();
+    globals.repair.self_heal_period = 3;
+    b.set_ability_globals(globals);
+    assert!(b.configure_abilities(
+        1,
+        UnitAbilityBind {
+            self_healing: true,
+            ..UnitAbilityBind::default()
+        }
+    ));
+    b.hold_chrono(1, 9);
+    assert!(b.power_arm_invulnerable(1, 9));
+    for tick in 1..=7 {
+        b.tick = tick;
+        if tick == 5 {
+            assert!(b.power_clear_invulnerable(1));
+            assert_eq!(b.settle_chrono(1, 2, 0, Some(4)), None);
+            assert_eq!(b.units[0].x, 2);
+            b.apply_curtain(1, 10, false);
+        }
+        assert!(b.in_chrono_transition(1));
+        assert!(b.status_invulnerable(1));
+        assert_eq!(b.chrono_source_held(0), tick < 5);
+        b.tick_self_heal();
+        assert_eq!(b.units[0].hp, 10 + i32::from(tick == 7));
+    }
+}

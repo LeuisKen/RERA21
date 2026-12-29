@@ -915,6 +915,305 @@ fn distant_live_returner_never_becomes_an_unearned_replacement() {
     assert!(unit_alive(&battle, 9));
 }
 
+fn strike_rules(trainable: &str, team: &str) -> Rules {
+    Rules::new(&strike_sections(trainable, team))
+}
+
+fn strike_sections(trainable: &str, team: &str) -> Sections {
+    sections(&[
+        ("General", &[("VeteranRatio", "3"), ("FlightLevel", "600")]),
+        ("VehicleTypes", &[("0", "CARRIER"), ("1", "TARGET")]),
+        ("AircraftTypes", &[("0", "Fighter")]),
+        (
+            "CARRIER",
+            &[
+                ("Strength", "400"),
+                ("Cost", "100"),
+                ("Primary", "Spot"),
+                ("AirstrikeTeam", team),
+                ("AirstrikeTeamType", "Fighter"),
+                ("AirstrikeRechargeTime", "30"),
+            ],
+        ),
+        ("TARGET", &[("Cost", "300"), ("Strength", "200")]),
+        (
+            "Spot",
+            &[
+                ("Damage", "1"),
+                ("Range", "16"),
+                ("ROF", "4"),
+                ("Warhead", "Marker"),
+            ],
+        ),
+        ("Marker", &[("Airstrike", "yes")]),
+        (
+            "Fighter",
+            &[
+                ("Spawned", "yes"),
+                ("Ammo", "1"),
+                ("Trainable", trainable),
+                ("Cost", "100"),
+                ("Strength", "120"),
+                ("Speed", "16"),
+                ("Primary", "Missile"),
+            ],
+        ),
+        (
+            "Missile",
+            &[
+                ("Damage", "300"),
+                ("Range", "4"),
+                ("Projectile", "Invisible"),
+            ],
+        ),
+        ("Invisible", &[("AG", "yes")]),
+    ])
+}
+
+#[test]
+fn airstrike_stop_after_release_preserves_the_entire_salvo_in_flight() {
+    use crate::battle::support::Support;
+    use rera21_sim::battle::AirliftStage;
+
+    let mut ini = strike_sections("no", "1");
+    ini.get_mut("Missile").unwrap().extend([
+        ("Burst".into(), "2".into()),
+        ("ROF".into(), "10".into()),
+        ("Speed".into(), "70".into()),
+    ]);
+    ini.get_mut("Invisible")
+        .unwrap()
+        .extend([("Arm".into(), "2".into()), ("ROT".into(), "100".into())]);
+    let rules = Rules::new(&ini);
+    let (mut battle, mut meta, mut next) = battle_host_target();
+    for (id, name) in [(1, "CARRIER"), (2, "TARGET")] {
+        assert!(configure_techno(&mut battle, id, rules.get(name).unwrap()));
+        assert!(battle.configure_guard(id, 0, true));
+    }
+    let support = Support::default();
+    let mut wings = Wings::default();
+    let plane = next;
+    battle.attack(&[1], 2);
+    let mut fired = false;
+    for _ in 0..180 {
+        battle.tick_with_environment(|world| wings.refresh_formations(world));
+        wings.strike_tick(&mut battle, Some(&rules), &support, &mut meta, &mut next);
+        let rounds = battle.shots().iter().filter(|s| s.from == plane).count();
+        if rounds > 0 {
+            assert!(!fired);
+            assert_eq!(rounds, 2);
+            assert_eq!(battle.aircraft_ammo(plane), Some((0, 1)));
+            // Releasing the last round still leaves the aircraft in its attack arc.
+            assert_eq!(battle.airlift_stage(plane), Some(AirliftStage::Inbound));
+            assert!(unit_alive(&battle, 2));
+            battle.stop(&[1]);
+            fired = true;
+        } else if fired {
+            assert_eq!(wings.designated_targets().next(), None);
+            if !unit_alive(&battle, 2) {
+                break;
+            }
+        }
+    }
+    assert!(fired);
+    assert!(!unit_alive(&battle, 2));
+    assert_eq!(next, plane + 1);
+}
+
+#[test]
+fn airstrike_kill_counts_for_the_house_and_only_trains_the_firing_plane() {
+    use crate::battle::{abilities::SessionAbilities, support::Support};
+    use rera21_sim::battle::{CampaignEvent, VeteranLevel};
+
+    for (trainable, rank) in [("no", VeteranLevel::None), ("yes", VeteranLevel::Veteran)] {
+        // Either unit could earn a whole rank from this kill. The sortie
+        // link schedules departure but does not redirect the reward.
+        let rules = strike_rules(trainable, "1");
+        let (mut battle, mut meta, mut next) = battle_host_target();
+        battle.set_campaign(true);
+        for (id, name) in [(1, "CARRIER"), (2, "TARGET")] {
+            assert!(configure_techno(&mut battle, id, rules.get(name).unwrap()));
+        }
+        let mut abilities = SessionAbilities::new(Some(&rules), &mut battle, &meta);
+        let mut wings = Wings::default();
+        let support = Support::default();
+        let plane = next;
+        battle.attack(&[1], 2);
+        for _ in 0..160 {
+            battle.tick();
+            if !unit_alive(&battle, 2) {
+                break;
+            }
+            wings.strike_tick(&mut battle, Some(&rules), &support, &mut meta, &mut next);
+            for id in wings.launched.drain(..) {
+                assert!(abilities.bind_unit(&mut battle, &meta, Some(&rules), id, 0));
+            }
+        }
+        assert_eq!(battle.sortie_home(plane), Some(1));
+        assert!(
+            battle
+                .campaign_events()
+                .contains(&CampaignEvent::Destroyed {
+                    id: 2,
+                    attacker: plane,
+                })
+        );
+        assert_eq!(battle.mission_kills(), 1);
+        assert_eq!(battle.veteran_level(1), Some(VeteranLevel::None));
+        assert_eq!(battle.veteran_level(plane), Some(rank));
+    }
+}
+
+#[test]
+fn airstrike_recall_and_redesignation_reuse_the_armed_plane() {
+    use crate::battle::support::Support;
+    use rera21_sim::battle::{AirliftStage, OrderTarget};
+
+    let rules = strike_rules("no", "1");
+    let support = Support::default();
+    // No follow-up, assignment to another target, and a new flare after Stop.
+    for (stop, redirect) in [
+        (true, None),
+        (false, Some(3)),
+        (true, Some(2)),
+        (true, Some(3)),
+    ] {
+        let (mut battle, mut meta, mut next) = battle_host_target();
+        let other = Unit {
+            id: next,
+            x: 7,
+            ..battle.units()[1]
+        };
+        assert!(battle.reinforce(other));
+        next += 1;
+        for (id, name) in [(1, "CARRIER"), (2, "TARGET"), (3, "TARGET")] {
+            assert!(configure_techno(&mut battle, id, rules.get(name).unwrap()));
+            assert!(battle.configure_guard(id, 0, true));
+        }
+        let plane = next;
+        let mut wings = Wings::default();
+        let mut step = |battle: &mut Battle, wings: &mut Wings| {
+            battle.tick_with_environment(|world| wings.refresh_formations(world));
+            wings.strike_tick(battle, Some(&rules), &support, &mut meta, &mut next);
+        };
+        battle.attack(&[1], 2);
+        for _ in 0..22 {
+            step(&mut battle, &mut wings);
+        }
+        assert_eq!(wings.designated_targets().next(), Some((1, 2)));
+        assert_eq!(battle.aircraft_ammo(plane), Some((1, 1)));
+        if stop {
+            battle.stop(&[1]);
+            step(&mut battle, &mut wings);
+            assert_eq!(wings.designated_targets().next(), None);
+            assert_eq!(battle.airlift_stage(plane), Some(AirliftStage::Departing));
+        }
+        if let Some(target) = redirect {
+            battle.attack(&[1], target);
+            for _ in 0..12 {
+                step(&mut battle, &mut wings);
+                if wings.designated_targets().next() == Some((1, target)) {
+                    break;
+                }
+            }
+            assert_eq!(wings.designated_targets().next(), Some((1, target)));
+            assert_eq!(battle.airlift_stage(plane), Some(AirliftStage::Inbound));
+            assert_eq!(
+                battle.player_order_target(plane),
+                Some(OrderTarget::Attack { target })
+            );
+        }
+        for _ in 0..200 {
+            step(&mut battle, &mut wings);
+            if !unit_alive(&battle, plane) {
+                break;
+            }
+        }
+        assert!(!unit_alive(&battle, plane));
+        assert_eq!(next, plane + 1);
+        assert_eq!(unit_alive(&battle, 2), redirect != Some(2));
+        assert_eq!(unit_alive(&battle, 3), redirect != Some(3));
+    }
+}
+
+fn airborne_pair(rules: &Rules) -> (Battle, Wings, HashMap<u32, UnitMeta>, u32) {
+    let support = crate::battle::support::Support::default();
+    let (mut battle, mut meta, mut next) = battle_host_target();
+    battle.set_campaign(true);
+    for (id, name) in [(1, "CARRIER"), (2, "TARGET")] {
+        assert!(configure_techno(&mut battle, id, rules.get(name).unwrap()));
+        assert!(battle.configure_guard(id, 0, true));
+    }
+    let mut wings = Wings::default();
+    battle.attack(&[1], 2);
+    for _ in 0..10 {
+        battle.tick_with_environment(|world| wings.refresh_formations(world));
+        wings.strike_tick(&mut battle, Some(rules), &support, &mut meta, &mut next);
+    }
+    assert_eq!(wings.strikes[&1].planes, [3, 4]);
+    // Formation members share an entry but fly their own attack runs.
+    assert_ne!(
+        (unit_pos(&battle, 3), battle.aircraft_offset_256(3)),
+        (unit_pos(&battle, 4), battle.aircraft_offset_256(4))
+    );
+    (battle, wings, meta, next)
+}
+
+#[test]
+fn airstrike_rejected_or_uneven_team_retires_without_a_stale_marker() {
+    use rera21_sim::battle::AirliftStage;
+    let rules = strike_rules("no", "2");
+    for uneven in [false, true] {
+        let (mut battle, mut wings, _, _) = airborne_pair(&rules);
+        let call = wings.strikes.get_mut(&1).unwrap();
+        if uneven {
+            // One formation member has already discharged its load.
+            battle.recall_airstrike(4, call.edge, true);
+        } else {
+            // The second plane can no longer take orders from this house.
+            assert_eq!(battle.scenario_transfer(&[4], 1), [4]);
+        }
+        call.retask(&mut battle, 1, 2);
+        assert_eq!(wings.designated_targets().next(), None);
+        for id in [3, 4] {
+            assert_eq!(battle.airlift_stage(id), Some(AirliftStage::Departing));
+            assert_eq!(battle.aircraft_ammo(id), Some((u16::from(!uneven), 1)));
+        }
+    }
+}
+
+#[test]
+fn airstrike_same_target_recharge_starts_with_the_last_loss() {
+    let rules = strike_rules("no", "2");
+    let support = crate::battle::support::Support::default();
+    let (mut battle, mut wings, mut meta, mut next) = airborne_pair(&rules);
+    let mut step = |battle: &mut Battle, wings: &mut Wings| {
+        battle.tick_with_environment(|world| wings.refresh_formations(world));
+        wings.strike_tick(battle, Some(&rules), &support, &mut meta, &mut next);
+    };
+    battle.scenario_destroy(&[3]);
+    for _ in 0..10 {
+        step(&mut battle, &mut wings);
+    }
+    assert_eq!(wings.strikes[&1].planes, [4]);
+    battle.scenario_destroy(&[4]);
+    step(&mut battle, &mut wings);
+    let last_loss = battle.tick_count();
+    assert_eq!(wings.strikes[&1].returned_at, last_loss);
+    let recharge = rules.get("CARRIER").unwrap().wing.as_ref().unwrap().reload;
+    while battle.tick_count() + 1 < last_loss + u32::from(recharge) {
+        step(&mut battle, &mut wings);
+        assert!(wings.strikes[&1].planes.is_empty());
+    }
+    for _ in 0..20 {
+        step(&mut battle, &mut wings);
+        if !wings.strikes[&1].planes.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(wings.strikes[&1].planes, [5, 6]);
+}
+
 #[test]
 fn launch_request_spawns_all_ready_pads_once() {
     let ini = sections(&[

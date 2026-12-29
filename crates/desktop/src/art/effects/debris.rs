@@ -16,9 +16,11 @@ pub(super) struct Debris {
     flying: Vec<Fragment>,
 }
 
+// Preserve the simulation's slot order, including missing assets. Decode
+// only the chosen slots through the shared clip and fragment caches.
 struct Plan {
-    explosions: Vec<Option<Rc<Clip>>>,
-    pieces: Vec<Option<Rc<Part>>>,
+    explosions: Vec<Option<String>>,
+    pieces: Vec<String>,
 }
 
 enum Body {
@@ -333,17 +335,14 @@ impl Art {
 
     pub(super) fn note_metallic(&mut self, lib: &Library, event: CombatVisual, loss: &Loss) {
         if self.effects.debris.metallic.is_none() {
-            let pieces = metallic_debris(&self.rules)
-                .iter()
-                .map(|name| self.fragment_art(lib, name))
-                .collect();
+            let pieces = metallic_debris(&self.rules);
             self.effects.debris.metallic = Some(Rc::new(Plan {
                 explosions: Vec::new(),
                 pieces,
             }));
         }
         if let Some(plan) = self.effects.debris.metallic.clone() {
-            self.queue_combat_loss(&plan, event, loss);
+            self.queue_combat_loss(lib, &plan, event, loss);
         }
     }
 
@@ -383,18 +382,17 @@ impl Art {
         Some(Part { body })
     }
 
-    fn loss_plan(&mut self, lib: &Library, tid: &str) -> Rc<Plan> {
+    fn loss_plan(&mut self, tid: &str) -> Rc<Plan> {
         if let Some(plan) = self.effects.debris.plans.get(tid) {
             return Rc::clone(plan);
         }
-        let explosions = list(&self.rules, tid, "Explosion")
-            .iter()
+        let explosions = names(self.rules.get(tid, "Explosion"))
             .map(|name| {
-                if self.effects.debris.bindings.bound(name) {
-                    self.clip(lib, name)
-                } else {
-                    None
-                }
+                self.effects
+                    .debris
+                    .bindings
+                    .bound(name)
+                    .then(|| name.to_owned())
             })
             .collect();
         let pieces = if number(&self.rules, tid, "MaxDebris", 0.) == 0.
@@ -403,9 +401,6 @@ impl Art {
             Vec::new()
         } else {
             debris_names(&self.rules, tid)
-                .iter()
-                .map(|name| self.fragment_art(lib, name))
-                .collect()
         };
         let plan = Rc::new(Plan { explosions, pieces });
         self.effects
@@ -422,24 +417,28 @@ impl Art {
         tid: &str,
         loss: &Loss,
     ) -> Option<Rc<Clip>> {
-        let plan = self.loss_plan(lib, tid);
-        self.queue_combat_loss(&plan, event, loss)
+        let plan = self.loss_plan(tid);
+        self.queue_combat_loss(lib, &plan, event, loss)
     }
 
     fn queue_combat_loss(
         &mut self,
+        lib: &Library,
         plan: &Plan,
         event: CombatVisual,
         loss: &Loss,
     ) -> Option<Rc<Clip>> {
-        let debris = &mut self.effects.debris;
         // Missing artwork must never change which simulated object is drawn.
         for (slot, &(index, _)) in loss.pieces.iter().enumerate() {
-            let Some(Some(part)) = plan.pieces.get(index) else {
+            let Some(part) = plan
+                .pieces
+                .get(index)
+                .and_then(|name| self.fragment_art(lib, name))
+            else {
                 continue;
             };
-            debris.flying.push(Fragment {
-                part: Rc::clone(part),
+            self.effects.debris.flying.push(Fragment {
+                part,
                 event,
                 id: loss.first_piece_id + slot as u64,
                 sample: None,
@@ -447,22 +446,26 @@ impl Art {
         }
         if !loss.bursts.is_empty() {
             for burst in &loss.bursts {
-                let Some(Some(clip)) = plan.explosions.get(burst.index) else {
+                let Some(clip) = self.loss_explosion(lib, plan, burst.index) else {
                     continue;
                 };
                 self.effects.victims.push(super::Playing {
                     event,
-                    clip: Rc::clone(clip),
                     origin: Some(burst.position),
                     animation_id: burst.animation_id,
                     animation_age: 0,
                     interval: clip.playback_interval(self.animation_speed),
                     delay: burst.delay,
+                    clip,
                 });
             }
             return None;
         }
-        loss.explosion.and_then(|i| plan.explosions.get(i)?.clone())
+        self.loss_explosion(lib, plan, loss.explosion?)
+    }
+
+    fn loss_explosion(&mut self, lib: &Library, plan: &Plan, index: usize) -> Option<Rc<Clip>> {
+        self.clip(lib, plan.explosions.get(index)?.as_deref()?)
     }
 
     pub(crate) fn sync_fragments(&mut self, mut sample: impl FnMut(u64) -> Option<FragmentSample>) {

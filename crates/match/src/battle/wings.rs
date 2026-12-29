@@ -59,17 +59,87 @@ pub(super) struct Wings {
 }
 
 struct Strike {
-    target: u32,
+    /// Cancelling a designation does not release the airborne team.
+    target: Option<u32>,
     edge: (i32, i32),
-    planes: Vec<AttackRun>,
-    recharge: u16,
-    ready_at: u32,
+    planes: Vec<u32>,
+    /// The last aircraft to leave starts the same-target recharge.
+    returned_at: u32,
 }
 
-struct AttackRun {
-    id: u32,
-    rounds: u8,
-    departing: bool,
+impl Strike {
+    fn recall(&mut self, battle: &mut Battle) {
+        self.target = None;
+        // A team that already spent a load cannot split into two attacks.
+        let empty = self
+            .planes
+            .iter()
+            .any(|&id| matches!(battle.aircraft_ammo(id), Some((0, _))));
+        for &id in &self.planes {
+            battle.recall_airstrike(id, self.edge, empty);
+        }
+    }
+
+    fn advance(
+        &mut self,
+        battle: &mut Battle,
+        meta: &mut HashMap<u32, UnitMeta>,
+        host: u32,
+    ) -> bool {
+        let active = !self.planes.is_empty();
+        self.planes.retain(|&id| {
+            let alive = unit_alive(battle, id);
+            if !alive || battle.airstrike_exited(id) {
+                if alive {
+                    battle.dock_sorties(&[id]);
+                }
+                meta.remove(&id);
+                return false;
+            }
+            if battle.airstrike_run_complete(id) {
+                battle.withdraw_airstrike(id, self.edge);
+            }
+            true
+        });
+        if active && self.planes.is_empty() {
+            self.returned_at = battle.tick_count();
+        }
+        if let Some(target) = self.target
+            && (!battle.wing_order_active(host, target)
+                || !host_usable(battle, host)
+                || !target_attackable(battle, host, target))
+        {
+            self.recall(battle);
+        }
+        self.target.is_some() || !self.planes.is_empty()
+    }
+
+    /// Only a fresh flare can reassign an airborne team. Keep its airframes,
+    /// ammunition, velocity and position while steering to the new approach.
+    fn retask(&mut self, battle: &mut Battle, host: u32, target: u32) {
+        let Some((&first, rest)) = self.planes.split_first() else {
+            return;
+        };
+        let Some((ammo, _)) = battle.aircraft_ammo(first) else {
+            self.recall(battle);
+            return;
+        };
+        // An empty team keeps the designation while awaiting replacement.
+        // A rejected assignment must not leave a marker or a partial attack.
+        if rest
+            .iter()
+            .any(|&id| battle.aircraft_ammo(id).map(|a| a.0) != Some(ammo))
+            || (ammo != 0
+                && !self
+                    .planes
+                    .iter()
+                    .all(|&id| battle.redirect_airstrike(id, host, target)))
+        {
+            self.recall(battle);
+            return;
+        }
+        self.target = Some(target);
+    }
 }
 
 struct Carrier {
@@ -113,9 +183,16 @@ struct Airborne {
 }
 
 impl Wings {
-    /// Resolve the carrier's formation command before aircraft movement.
+    /// Resolve pending orders before aircraft move or release ordnance.
     /// Weapons and completed berth transfers still settle after combat.
-    pub(super) fn refresh_formations(&self, battle: &mut Battle) {
+    pub(super) fn refresh_formations(&mut self, battle: &mut Battle) {
+        for (&host, call) in &mut self.strikes {
+            if let Some(target) = call.target
+                && !battle.wing_order_active(host, target)
+            {
+                call.recall(battle);
+            }
+        }
         let tick = battle.tick_count();
         if self.carriers.is_empty() || hangar_visit(tick) != tick {
             return;
@@ -143,12 +220,9 @@ impl Wings {
     }
 
     pub(super) fn designated_targets(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
-        self.strikes.iter().filter_map(|(&host, call)| {
-            call.planes
-                .iter()
-                .any(|p| !p.departing)
-                .then_some((host, call.target))
-        })
+        self.strikes
+            .iter()
+            .filter_map(|(&host, call)| call.target.map(|target| (host, target)))
     }
 
     pub(super) fn strike_tick(
@@ -163,51 +237,20 @@ impl Wings {
             return;
         }
         let now = battle.tick_count();
-        if !self.strikes.is_empty() {
-            index_discharges(&mut self.discharged, battle.shots());
-        }
-        self.strikes.retain(|&host, call| {
-            let valid = target_attackable(battle, host, call.target) && host_usable(battle, host);
-            let active = !call.planes.is_empty();
-            call.planes.retain_mut(|p| {
-                if !unit_alive(battle, p.id) {
-                    meta.remove(&p.id);
-                    return false;
-                }
-                let spent = shots_from_count(battle.shots(), &self.discharged, p.id);
-                p.rounds = p.rounds.saturating_sub(spent.min(255) as u8);
-                if !p.departing && (!valid || p.rounds == 0) {
-                    p.departing = battle.withdraw_airstrike(p.id, call.edge);
-                }
-                if p.departing && battle.airstrike_exited(p.id) {
-                    battle.dock_sorties(&[p.id]);
-                    meta.remove(&p.id);
-                    return false;
-                }
-                true
-            });
-            if active && call.planes.is_empty() {
-                call.ready_at = now.saturating_add(u32::from(call.recharge));
-            }
-            !call.planes.is_empty() || now < call.ready_at
-        });
+        self.strikes
+            .retain(|&host, call| call.advance(battle, meta, host));
         let Some(rules) = rules else { return };
         for i in 0..battle.air_launches().len() {
             let AirLaunch { host, target } = battle.air_launches()[i];
-            if self.strikes.contains_key(&host) {
-                continue;
-            }
-            let Some(id) = meta.get(&host).and_then(|m| m.type_id.as_deref()) else {
-                continue;
-            };
-            let Some(wing) = rules.get(id).and_then(|t| t.wing.as_ref()) else {
+            let Some(wing) = wing_rules(Some(rules), meta, host) else {
                 continue;
             };
             let Some(strike) = &wing.strike else { continue };
             let Some(side) = unit_side(battle, host) else {
                 continue;
             };
-            if !target_attackable(battle, host, target) {
+            if target == 0 || !host_usable(battle, host) || !target_attackable(battle, host, target)
+            {
                 continue;
             }
             let (aircraft, count, recharge) =
@@ -220,63 +263,70 @@ impl Wings {
                 } else {
                     (&wing.aircraft, wing.count, wing.reload)
                 };
-            let Some(plane) = rules.get(aircraft) else {
+            if let Some(call) = self.strikes.get_mut(&host) {
+                if !call.planes.is_empty() {
+                    if call.target != Some(target) {
+                        call.retask(battle, host, target);
+                    }
+                    continue;
+                }
+                if call.target == Some(target)
+                    && now.saturating_sub(call.returned_at) < u32::from(recharge)
+                {
+                    continue;
+                }
+            }
+            let Some(plane) = rules.get(aircraft).filter(|p| p.primary.is_some()) else {
                 continue;
             };
-            let Some(payload) = plane.primary.as_ref() else {
-                continue;
-            };
-            let Some(aim) = unit_pos(battle, target) else {
-                continue;
-            };
+            let abilities = rules.abilities(plane.index);
+            let (initial_ammo, ammo) = abilities
+                .filter(|p| p.ammo != 0)
+                .map_or((1, 1), |p| (p.initial_ammo, p.ammo));
             let profile = rera21_sim::battle::FixedWingProfile {
-                landing: Default::default(),
-                attitude: rules
-                    .abilities(plane.index)
-                    .map_or(Default::default(), |p| p.flight_attitude),
+                landing: abilities.map_or(Default::default(), |p| {
+                    super::abilities::landing(rules, plane, p)
+                }),
+                attitude: abilities.map_or(Default::default(), |p| p.flight_attitude),
                 speed: plane.speed,
-                turn_step32: rules
-                    .abilities(plane.index)
-                    .map_or(0, |p| p.aircraft_turn_step32),
+                turn_step32: abilities.map_or(0, |p| p.aircraft_turn_step32),
                 flight_level: rules.flight_level_of(plane),
-                initial_ammo: 1,
-                ammo: 1,
+                initial_ammo,
+                ammo,
                 reload_ticks: 0,
-                attack_rate_ticks: 0,
-                slowdown_distance: 0,
+                attack_rate_ticks: abilities.map_or(0, |p| p.aircraft_attack_rate_ticks),
+                slowdown_distance: abilities.map_or(0, |p| p.aircraft_slowdown_distance),
             };
-            let rounds = payload.ballistics.burst.max(1);
-            let edge = support.sortie_edge(battle, side);
-            let mut planes = Vec::new();
+            let edge = battle
+                .airstrike_edge(host)
+                .unwrap_or_else(|| support.sortie_edge(battle, side));
+            let Some(entry) = battle.airstrike_entry(edge) else {
+                continue;
+            };
+            let mut planes = Vec::with_capacity(usize::from(count));
             for _ in 0..count {
                 let live = &mut LiveBattle::new(battle, rules, meta, next_id);
-                let Some(id) = spawn_craft(live, aircraft, side, edge, None) else {
+                let Some(id) = spawn_craft(live, aircraft, side, entry, Departure::Strike(host))
+                else {
                     break;
                 };
-                if !battle.start_airlift(id, Some(host), aim, profile)
-                    || !battle.sortie_attack(id, host, target)
-                {
+                if !battle.start_airstrike(id, host, target, profile, planes.is_empty()) {
                     battle.dock_sorties(&[id]);
                     meta.remove(&id);
                     break;
                 }
-                battle.configure_craft(id, 1, 1, plane.naval.crashable);
+                battle.configure_craft(id, initial_ammo, ammo, plane.naval.crashable);
                 self.launched.push(id);
-                planes.push(AttackRun {
-                    id,
-                    rounds,
-                    departing: false,
-                });
+                planes.push(id);
             }
             if !planes.is_empty() {
                 self.strikes.insert(
                     host,
                     Strike {
-                        target,
+                        target: Some(target),
                         edge,
                         planes,
-                        recharge,
-                        ready_at: now,
+                        returned_at: 0,
                     },
                 );
             }
@@ -580,12 +630,16 @@ impl Wings {
             .as_ref()
             .map_or(1, |gun| if gun.ballistics.turn == 1 { 5 } else { 1 });
         let stage = catalog.missile_staging_for(aircraft);
-        let deck_host = (flight.flight_level > 0 && stage.is_none()).then_some(launch.host);
+        let departure = if flight.flight_level > 0 && stage.is_none() {
+            Departure::Deck(launch.host)
+        } else {
+            Departure::Free
+        };
 
         // Commit the head only after a successful launch. Retrying a rejected
         // order here would attempt the same aircraft forever in a single tick.
         while let Some(ammo) = carrier.hangar.front().copied().filter(|&a| a > 0) {
-            let Some(craft) = spawn_craft(live, aircraft, side, host_pos, deck_host) else {
+            let Some(craft) = spawn_craft(live, aircraft, side, host_pos, departure) else {
                 break;
             };
             // Bind before Attack so a failed engage still has sortie_home for dock.
@@ -929,12 +983,19 @@ fn wing_rules<'a>(
     rules?.get(type_id)?.wing.as_ref()
 }
 
+#[derive(Clone, Copy)]
+enum Departure {
+    Free,
+    Deck(u32),
+    Strike(u32),
+}
+
 fn spawn_craft(
     live: &mut LiveBattle<'_>,
     aircraft: &str,
     side: u8,
     at: (i32, i32),
-    deck_host: Option<u32>,
+    departure: Departure,
 ) -> Option<u32> {
     let rules = live.rules;
     let techno = rules.get(aircraft)?;
@@ -951,9 +1012,13 @@ fn spawn_craft(
         hp,
         kind: techno.kind.min(2),
     };
-    let placed = match deck_host {
-        Some(host) => live.battle.place_deck_flight(unit, host),
-        None => live.battle.reinforce_as(unit, MOBILITY_FLY),
+    let placed = match departure {
+        Departure::Strike(host) => {
+            live.battle
+                .place_airstrike(unit, host, rules.flight_level_of(techno))
+        }
+        Departure::Deck(host) => live.battle.place_deck_flight(unit, host),
+        Departure::Free => live.battle.reinforce_as(unit, MOBILITY_FLY),
     };
     if !placed {
         return None;

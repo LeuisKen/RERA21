@@ -38,6 +38,7 @@ impl Battle {
         self.target_watch_ready = false;
         self.shot_buf.clear();
         self.projectiles.disclosures.clear();
+        self.projectiles.aircraft_sight.clear();
         self.combat_visuals.clear();
         self.advance_infantry_ends();
         self.losses.clear();

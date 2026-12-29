@@ -26,6 +26,40 @@ impl Battle {
             || (ai != ti && !self.units[ai].in_parasite_limbo() && self.parasite_target_ok(ti))
     }
 
+    pub(in crate::battle) fn stamp_boarder_landings(&self, stamp: &mut crate::battle::SyncStamp) {
+        if self.projectiles.landings.is_empty() {
+            return;
+        }
+        stamp.word(self.projectiles.landings.len() as u32);
+        for landing in &self.projectiles.landings {
+            stamp.word(landing.from);
+            stamp.word(landing.host);
+            stamp.word(landing.launched);
+            stamp.point(landing.origin);
+            stamp.word(landing.damage as u32);
+            stamp.word(u32::from(landing.slot));
+            stamp.word(u32::from(landing.connected));
+        }
+    }
+
+    /// A jumping host leaves the round on course for its old cell. This
+    /// also covers the handoff between projectile contact and the next visit.
+    pub(in crate::battle) fn break_boarding_lock(&mut self, host: crate::battle::Unit) {
+        for &pos in &self.projectiles.boarding_flights {
+            let flight = &mut self.projectiles.flights[pos];
+            debug_assert!(flight.boarding);
+            if flight.to_id == host.id {
+                flight.to_id = 0;
+                (flight.aim_x, flight.aim_y) = (host.x, host.y);
+            }
+        }
+        for landing in &mut self.projectiles.landings {
+            if landing.host == host.id {
+                landing.connected = false;
+            }
+        }
+    }
+
     pub(super) fn boarding_contact(&mut self, flight: Flight, hit: bool) {
         // A proximity fuse can trigger over the launch-time aim point.
         // Boarding follows the original live host, never a cell occupant.
@@ -113,28 +147,11 @@ impl Battle {
         // A lost lock returns to the release site. Never displace another
         // occupant or search for an unrelated host at the impact coordinate.
         let (x, y) = destination;
-        let Some(cell) = self.cell_index(x, y) else {
+        if !replaced && !self.passable_for(x, y, source.id)
+            || !self.occupy_boarder_site(ai, destination, deck, spot)
+        {
             self.units[ai].hp = 0;
             return;
-        };
-        if !replaced && !self.passable_for(x, y, source.id) {
-            self.units[ai].hp = 0;
-            return;
-        }
-        self.write_bridge_flag(ai, deck);
-        if source.kind == KIND_INFANTRY && self.infantry_claim_at(source.id, x, y, spot).is_none() {
-            self.units[ai].hp = 0;
-            return;
-        }
-        (self.units[ai].x, self.units[ai].y) = destination;
-        let mode = self.unit_occ_mode(ai);
-        if deck && self.high_deck_at(cell) {
-            let lane = self.deck_traffic.entry(cell).or_default();
-            if lane.id == 0 {
-                lane.id = source.id;
-            }
-        } else if self.layer_mark(cell, mode) == 0 {
-            self.set_layer_mark(cell, mode, ai as u32 + 1);
         }
         if let Some(yaw) = facing {
             self.set_landed_heading(ai, yaw);
@@ -146,6 +163,36 @@ impl Battle {
             self.on_cell_entered(ai, landing.origin, destination);
             self.pickup_on_landing(ai);
         }
+    }
+
+    /// Restore the correct layer immediately, without rebuilding the map or
+    /// reseeding unrelated infantry when a passenger re-enters the field.
+    pub(in crate::battle) fn occupy_boarder_site(
+        &mut self,
+        ai: usize,
+        (x, y): (i32, i32),
+        deck: bool,
+        spot: Option<u8>,
+    ) -> bool {
+        let Some(cell) = self.cell_index(x, y) else {
+            return false;
+        };
+        let source = self.units[ai];
+        self.write_bridge_flag(ai, deck);
+        if source.kind == KIND_INFANTRY && self.infantry_claim_at(source.id, x, y, spot).is_none() {
+            return false;
+        }
+        (self.units[ai].x, self.units[ai].y) = (x, y);
+        let mode = self.unit_occ_mode(ai);
+        if deck && self.high_deck_at(cell) {
+            let lane = self.deck_traffic.entry(cell).or_default();
+            if lane.id == 0 {
+                lane.id = source.id;
+            }
+        } else if self.layer_mark(cell, mode) == 0 {
+            self.set_layer_mark(cell, mode, ai as u32 + 1);
+        }
+        true
     }
 }
 

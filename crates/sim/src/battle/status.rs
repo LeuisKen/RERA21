@@ -34,6 +34,13 @@ const PARASITE_LIMBO: (i32, i32) = (i32::MIN, i32::MIN);
 const BOARDING_WINDOW: u32 = 20;
 const FORCED_RELEASE_TICKS: u32 = 50;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Release {
+    Normal,
+    Forced,
+    Jump { landing: (i32, i32) },
+}
+
 impl Unit {
     /// A launched or attached actor keeps its ID for the effect that owns it,
     /// but has no position for a new shot, repair or pursuit.
@@ -51,6 +58,8 @@ impl Unit {
 pub(super) struct Status {
     berserk: Vec<Berserk>,
     parasites: Vec<Parasite>,
+    /// Sorted host ids waiting for this step's refinery visit.
+    recall_bites: Vec<u32>,
     splashes: u32,
     water: Vec<super::super::WakeSample>,
     /// Attacker → current temporal victim.
@@ -462,6 +471,16 @@ impl Battle {
         entries
             .binary_search_by_key(&id, |e| e.id)
             .is_ok_and(|i| entries[i].ticks_left > 0)
+    }
+
+    /// A dislodged swimmer remains paralyzed. A land boarder can
+    /// already track a new host while movement and firing recover.
+    #[inline]
+    pub(in crate::battle) fn grip_blocks_tracking(&self, i: usize) -> bool {
+        let a = &self.agents[i];
+        a.gripped
+            || self.units[i].in_parasite_limbo()
+            || (a.naval.naval && self.tick < a.disabled_until)
     }
 
     #[inline]
@@ -1399,7 +1418,7 @@ impl Battle {
             .iter()
             .position(|e| e.host == id || e.parasite == id)
         {
-            self.uninfest_at(i, false);
+            self.uninfest_at(i, Release::Normal);
         }
         self.temporal_forget(id);
         // Death / cull of a charged unit: explode before the row is dropped.
@@ -1527,7 +1546,7 @@ impl Battle {
         while let Some(link) = self.control.status.parasites.get(i) {
             let dead = |id| self.index_of(id).is_none_or(|j| self.units[j].hp <= 0);
             if dead(link.host) || (link.parasite != 0 && dead(link.parasite)) {
-                self.uninfest_at(i, false);
+                self.uninfest_at(i, Release::Normal);
             } else {
                 i += 1;
             }
@@ -1607,6 +1626,7 @@ impl Battle {
     }
 
     pub(super) fn stamp_parasites(&self, stamp: &mut super::super::SyncStamp) {
+        self.stamp_boarder_landings(stamp);
         let links = &self.control.status.parasites;
         if links.is_empty() {
             return;
@@ -1647,7 +1667,7 @@ impl Battle {
                 continue;
             };
             if self.units[hi].hp <= 0 {
-                self.uninfest_at(i, false);
+                self.uninfest_at(i, Release::Normal);
                 continue;
             }
             let Some(pi) = self.index_of(row.parasite) else {
@@ -1655,10 +1675,18 @@ impl Battle {
                 continue;
             };
             if self.units[pi].hp <= 0 {
-                self.uninfest_at(i, false);
+                self.uninfest_at(i, Release::Normal);
                 continue;
             }
-            if self.visit_parasite(i, pi, hi, false) {
+            if (row.cooldown == 0
+                && self
+                    .control
+                    .status
+                    .recall_bites
+                    .binary_search(&row.host)
+                    .is_ok())
+                || self.visit_parasite(i, pi, hi, false)
+            {
                 i += 1;
             }
         }
@@ -1669,6 +1697,11 @@ impl Battle {
     fn visit_parasite(&mut self, i: usize, pi: usize, hi: usize, landing: bool) -> bool {
         let row = self.control.status.parasites[i];
         if row.visits != 0 && row.updated_at == self.tick {
+            return true;
+        }
+        // A protected source still counts down. Keep an overdue bite
+        // pending for arrival, without consuming effects or random draws.
+        if row.cooldown == 0 && self.chrono_source_held(hi) {
             return true;
         }
         let active = &mut self.control.status.parasites[i];
@@ -1771,7 +1804,7 @@ impl Battle {
                     });
                     let organic = b.abilities.rows.get(hi).is_some_and(|r| r.organic);
                     let _ = b.abilities_note_kill(row.parasite, row.host, organic);
-                    b.uninfest_at(i, false);
+                    b.uninfest_at(i, Release::Normal);
                 });
                 return false;
             }
@@ -1797,10 +1830,74 @@ impl Battle {
     fn force_uninfest(&mut self, index: usize) {
         self.control.status.parasites[index].suppressed_until =
             self.tick.saturating_add(FORCED_RELEASE_TICKS);
-        self.uninfest_at(index, false);
+        self.uninfest_at(index, Release::Forced);
     }
 
-    fn uninfest_at(&mut self, index: usize, sonic: bool) {
+    /// A returning worker can leave before its passenger's turn. Only defer
+    /// mature pulses on an active recall visit, never the reload clock.
+    pub fn prepare_recall_bites(&mut self, recalling: impl Fn(u32) -> bool) {
+        let status = &mut self.control.status;
+        status.recall_bites.clear();
+        status
+            .recall_bites
+            .extend(status.parasites.iter().filter_map(|link| {
+                (link.parasite != 0
+                    && link.cooldown == 0
+                    && !link.bite.paralyzes
+                    && recalling(link.host))
+                .then_some(link.host)
+            }));
+    }
+
+    /// A committed recall removed the link. A blocked or cancelled one
+    /// still takes its damage on the same step, in stable host order.
+    pub fn finish_recall_bites(&mut self) {
+        for i in 0..self.control.status.recall_bites.len() {
+            let host = self.control.status.recall_bites[i];
+            if let Some(hi) = self.index_of(host) {
+                self.resume_transferred_parasite(hi);
+            }
+        }
+        self.control.status.recall_bites.clear();
+    }
+
+    /// Settlement follows the ordinary status pass. Only a bite deferred
+    /// in that pass can be due again on the arrival step.
+    pub(in crate::battle) fn resume_transferred_parasite(&mut self, hi: usize) {
+        let host = self.units[hi];
+        let Some(i) = self.infested_index(host.id) else {
+            return;
+        };
+        let row = self.control.status.parasites[i];
+        if host.hp > 0
+            && row.cooldown == 0
+            && row.updated_at != self.tick
+            && let Some(pi) = self.index_of(row.parasite)
+        {
+            self.visit_parasite(i, pi, hi, false);
+        }
+    }
+
+    /// A self-propelled jump sheds its passenger at the departing pose.
+    /// Do not apply repair suppression or reset an existing suppression timer.
+    pub(in crate::battle) fn leave_parasite_behind(&mut self, host: u32, landing: (i32, i32)) {
+        if let Some(i) = self.infested_index(host) {
+            self.uninfest_at(i, Release::Jump { landing });
+        }
+    }
+
+    /// A two-point field releases naval grips when it takes its source
+    /// snapshot. Land passengers stay attached through the transfer.
+    pub(in crate::battle) fn release_naval_grip(&mut self, host: u32) {
+        if let Some(i) = self.infested_index(host)
+            && let Some(pi) = self.index_of(self.control.status.parasites[i].parasite)
+            && self.agents[pi].naval.naval
+        {
+            self.uninfest_at(i, Release::Forced);
+        }
+    }
+
+    fn uninfest_at(&mut self, index: usize, cause: Release) {
         use super::super::turret::DriveTurn;
         let link = self.control.status.parasites.remove(index);
         let Some(hi) = self.index_of(link.host) else {
@@ -1829,11 +1926,14 @@ impl Battle {
         let first = (side.wrapping_add(4096) >> 13) as usize;
         let (x, y) = (self.units[hi].x, self.units[hi].y);
         self.ensure_occupancy();
-        if self.units[hi].hp <= 0 {
-            // Culling normally frees this cell later in the same step.
+        let vacating = self.units[hi].hp <= 0 || matches!(cause, Release::Jump { .. });
+        if vacating {
             self.occ_clear_unit_cells(hi);
         }
-        let free = |(cx, cy)| self.in_bounds(cx, cy) && self.passable_for(cx, cy, link.parasite);
+        let free = |cell: (i32, i32)| {
+            !matches!(cause, Release::Jump { landing } if landing == cell)
+                && self.passable_for(cell.0, cell.1, link.parasite)
+        };
         const DIR: [(i32, i32); 8] = [
             (0, -1),
             (1, -1),
@@ -1844,24 +1944,32 @@ impl Battle {
             (-1, 0),
             (-1, -1),
         ];
-        let destination = if self.units[hi].hp <= 0 && free((x, y)) {
+        let destination = if vacating && free((x, y)) {
             Some((x, y))
         } else {
             (0..8)
                 .map(|j| DIR[(first + j) % 8])
                 .map(|(dx, dy)| (x + dx, y + dy))
                 .find(|&cell| free(cell))
-                .or_else(|| self.nearest_open_toward(x, y, link.parasite))
+                .or_else(|| {
+                    super::super::rings::Rings::new(x, y, self.width, self.height)
+                        .find(|&cell| free(cell))
+                })
         };
         let Some(cell) = destination else {
             self.units[pi].hp = 0;
             return;
         };
-        (self.units[pi].x, self.units[pi].y) = cell;
-        self.occ_dirty = true;
-        // A parasite replacing a destroyed vehicle inherits the body's
-        // heading. A live host ejects it to the side instead.
-        if self.units[hi].hp <= 0 && !self.agents[pi].naval.naval {
+        let mode = self.agents[pi].mobility;
+        let deck = self
+            .move_surface(cell.0, cell.1, mode, Some(link.parasite))
+            .is_some_and(|(_, deck)| deck);
+        if !self.occupy_boarder_site(pi, cell, deck, self.unit_sub_cell(link.parasite)) {
+            self.units[pi].hp = 0;
+            return;
+        }
+        // A land passenger taking the vacated spot inherits the body heading.
+        if vacating && !self.agents[pi].naval.naval {
             let rounded = heading.wrapping_add(128) & 0xff00;
             self.set_landed_heading(pi, DriveTurn::yaw_from_raw(rounded));
         } else {
@@ -1871,7 +1979,9 @@ impl Battle {
         self.agents[pi].reentered = core::num::NonZeroU32::new(self.tick);
         self.emerge(link.parasite);
         self.resume_after_boarding(pi);
-        if sonic && link.bite.paralyzes {
+        // A forced exit from a living host has its own recovery, measured
+        // in primary reloads. Losing the host in combat does not impose it.
+        if cause != Release::Normal {
             let rof = self.agents[pi].spec.map_or(0, |spec| spec.rof);
             self.agents[pi].disabled_until = self.tick.saturating_add(u32::from(rof) * 3);
         }
@@ -2629,7 +2739,7 @@ impl Battle {
         if links[i].parasite == 0 {
             return false;
         }
-        self.uninfest_at(i, true);
+        self.uninfest_at(i, Release::Forced);
         if ai < self.agents.len()
             && matches!(self.agents[ai].order,
             Order::Attack { target } | Order::Guard { target } if target == host)

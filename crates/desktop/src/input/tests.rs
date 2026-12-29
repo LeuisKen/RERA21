@@ -898,7 +898,7 @@ fn the_small_map_gives_orders_but_does_not_select() {
             selected: selected.to_vec(),
             ..Default::default()
         };
-        let request = input.order_on_map(unit, Some((x, y)), false, false, state, &session);
+        let request = input.order_on_map(unit, Some((x, y)), state, &session);
         request.map(|r| format!("{r:?}"))
     };
     let expect = |r: Request| Some(format!("{r:?}"));
@@ -984,7 +984,7 @@ fn the_small_map_does_not_deploy_the_selected_unit() {
         input.target_action(&units[0], &session, None),
         TargetAction::Command(Request::Deploy { id: 1 })
     ));
-    let order = input.order_on_map(Some(1), Some((6, 6)), false, false, &state, &session);
+    let order = input.order_on_map(Some(1), Some((6, 6)), &state, &session);
     assert!(order.is_none(), "{order:?}");
 }
 
@@ -1949,6 +1949,112 @@ fn neutral_shelter_with_health(hp: i32) -> (BattleSession, BattleResponse) {
 }
 
 #[test]
+fn airstrike_pointer_preserves_attack_and_force_fire_requests() {
+    use crate::cursor::Icon;
+    use rera21_match::battle::OrderTarget;
+    let enemy = (false, false);
+    let force_enemy = (false, true);
+    let force_own = (true, true);
+    let neither = ("no", "no");
+    for (cursor, can_c4, range, (own, force), roles, expected) in [
+        ("yes", "yes", "5", enemy, neither, Icon::Airstrike),
+        ("yes", "yes", "1", enemy, neither, Icon::Airstrike),
+        ("no", "yes", "5", enemy, neither, Icon::Attack),
+        ("yes", "no", "5", enemy, neither, Icon::Attack),
+        ("yes", "yes", "5", force_enemy, neither, Icon::Airstrike),
+        ("yes", "yes", "5", force_own, neither, Icon::Airstrike),
+        ("no", "yes", "5", force_own, neither, Icon::AttackInRange),
+        ("yes", "yes", "5", enemy, ("yes", "no"), Icon::Airstrike),
+        ("yes", "yes", "5", enemy, ("no", "yes"), Icon::Airstrike),
+        ("yes", "yes", "5", enemy, ("yes", "yes"), Icon::Attack),
+    ] {
+        let mut body = shelter_body(400);
+        body["profileId"] = serde_json::json!("yuri");
+        body["units"][2]["side"] = serde_json::json!(if own { 0 } else { 1 });
+        body["units"][1]["x"] = serde_json::json!(2);
+        body["units"][1]["y"] = serde_json::json!(4);
+        body["rules"]["GI"] = serde_json::json!([
+            ["Strength", "125"],
+            ["Sight", "8"],
+            ["Speed", "4"],
+            ["Primary", "M1Carbine"],
+            ["Secondary", "Beacon"],
+            ["AirstrikeTeam", "1"],
+            ["AirstrikeTeamType", "Fighter"]
+        ]);
+        body["rules"]["AircraftTypes"] = serde_json::json!([["0", "Fighter"]]);
+        body["rules"]["Fighter"] = serde_json::json!([
+            ["Strength", "100"],
+            ["Spawned", "yes"],
+            ["Speed", "12"],
+            ["Primary", "105mm"]
+        ]);
+        body["rules"]["CIVH"] = serde_json::json!([
+            ["Strength", "400"],
+            ["Armor", "wood"],
+            ["CanC4", can_c4],
+            ["ResourceDestination", roles.0],
+            ["ResourceGatherer", roles.1]
+        ]);
+        body["rules"]["Beacon"] = serde_json::json!([
+            ["Damage", "1"],
+            ["Range", range],
+            ["ROF", "60"],
+            ["Warhead", "Signal"],
+            ["MigAttackCursor", cursor]
+        ]);
+        body["rules"]["Signal"] = serde_json::json!([
+            ["Airstrike", "yes"],
+            ["Verses", "0%,0%,0%,0%,0%,0%,1%,1%,1%,0%,0%"]
+        ]);
+        let mut session = BattleSession::new();
+        let state = session.handle(&serde_json::to_vec(&body).unwrap());
+        let BattleResponse::State { units, .. } = &state else {
+            panic!("{state:?}")
+        };
+        let mut input = Input {
+            selected: vec![1],
+            ..Default::default()
+        };
+        let building = units.iter().find(|u| u.id == 3).unwrap();
+        let tank = units.iter().find(|u| u.id == 2).unwrap();
+        assert_eq!(
+            input.target_action(tank, &session, None).icon(),
+            Icon::Attack
+        );
+        let cell = Some((4, 2));
+        if force {
+            input.set_modifiers(false, true, false);
+            assert_eq!(
+                input.pointer_override(Some(building), &session, units, cell),
+                Some(PointerOverride::Fire(3, expected))
+            );
+        } else {
+            assert_eq!(
+                input.target_action(building, &session, None).icon(),
+                expected
+            );
+        }
+        let order = input.order_on_map(Some(3), cell, &state, &session).unwrap();
+        let marker = can_c4 == "yes" && roles != ("yes", "yes");
+        assert_eq!(session.attack_slot(1, &order), Some(u8::from(marker)));
+        if force {
+            assert!(matches!(&order, Request::ForceAttack { ids, target: 3 } if ids == &[1]));
+        } else {
+            assert!(matches!(&order, Request::Attack { ids, target: 3 } if ids == &[1]));
+        }
+        assert!(matches!(
+            session.dispatch(order),
+            BattleResponse::State { .. }
+        ));
+        assert_eq!(
+            session.player_order_target(1),
+            Some(OrderTarget::Attack { target: 3 })
+        );
+    }
+}
+
+#[test]
 fn hostile_bridge_hut_separates_service_approach_and_weapons() {
     use crate::cursor::Icon;
     let mut body = shelter_body(400);
@@ -1986,7 +2092,7 @@ fn hostile_bridge_hut_separates_service_approach_and_weapons() {
                 Icon::Repair(false)
             );
         } else {
-            assert!(matches!(action, TargetAction::Attack));
+            assert!(matches!(action, TargetAction::Attack(Icon::Attack)));
         }
     }
 }

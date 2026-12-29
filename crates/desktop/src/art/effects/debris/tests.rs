@@ -150,10 +150,14 @@ fn loss_registry_and_art_bind_before_rolls_without_renumbering() {
 fn structure_bursts_keep_delays_positions_and_simulation_clocks() {
     use rera21_match::battle::debris::BuildingBurst;
     let mut art = Art::bare_beams_host();
+    let lib = Library::empty(crate::library::ProfileId::Yuri);
     let plan = Plan {
-        explosions: vec![None, Some(marker("Blast"))],
+        explosions: vec![None, Some("Blast".into()), Some("Unused".into())],
         pieces: vec![],
     };
+    art.effects
+        .clips
+        .insert("Blast".into(), Some(marker("Blast")));
     let burst = BuildingBurst {
         index: 1,
         position: [91, 22, 0],
@@ -173,7 +177,7 @@ fn structure_bursts_keep_delays_positions_and_simulation_clocks() {
         ..Loss::default()
     };
     let e = event();
-    assert!(art.queue_combat_loss(&plan, e, &loss).is_none());
+    assert!(art.queue_combat_loss(&lib, &plan, e, &loss).is_none());
     assert_eq!(art.effects.victims.len(), 1);
     for (age, visible) in [(0, None), (2, None), (3, Some(0)), (3, Some(0))] {
         art.sync_impact_clocks(|id| (id == 12).then_some(age));
@@ -188,16 +192,22 @@ fn structure_bursts_keep_delays_positions_and_simulation_clocks() {
 
 #[test]
 fn missing_art_does_not_renumber_flights_and_redraw_never_advances_them() {
+    let lib = Library::empty(crate::library::ProfileId::Yuri);
     let plan = Plan {
-        explosions: vec![None, Some(marker("Blast"))],
-        pieces: vec![
-            None,
-            Some(Rc::new(Part {
-                body: Body::Voxel("Wheel".to_owned()),
-            })),
-        ],
+        explosions: vec![None, Some("Blast".into()), Some("Unused".into())],
+        pieces: vec!["Missing".into(), "Wheel".into(), "Unused".into()],
     };
     let mut art = Art::bare_beams_host();
+    art.effects
+        .clips
+        .insert("Blast".into(), Some(marker("Blast")));
+    art.effects.debris.parts.insert("Missing".into(), None);
+    art.effects.debris.parts.insert(
+        "Wheel".into(),
+        Some(Rc::new(Part {
+            body: Body::Voxel("Wheel".to_owned()),
+        })),
+    );
     let e = event();
     let loss = Loss {
         pieces: vec![(0, Motion::default()), (1, Motion::default())],
@@ -205,8 +215,10 @@ fn missing_art_does_not_renumber_flights_and_redraw_never_advances_them() {
         first_piece_id: 31,
         ..Loss::default()
     };
-    let blast = art.queue_combat_loss(&plan, e, &loss).unwrap();
+    let blast = art.queue_combat_loss(&lib, &plan, e, &loss).unwrap();
     assert_eq!(blast.name, "Blast");
+    assert!(!art.effects.clips.contains_key("Unused"));
+    assert!(!art.effects.debris.parts.contains_key("Unused"));
     assert_eq!(art.effects.debris.flying.len(), 1);
     for age in [0, 1, 1, 5] {
         let sample = FragmentSample {
@@ -426,7 +438,9 @@ fn check_tank_debris(profile: &str) {
     art.enable_effect_report();
     art.rules = crate::art::load_ini_chain(&lib, lib.rules_ini_names());
     art.art_ini = crate::art::load_ini_chain(&lib, lib.art_ini_names());
-    let plan = art.loss_plan(&lib, "MTNK");
+    let plan = art.loss_plan("MTNK");
+    assert!(art.effects.debris.parts.is_empty());
+    assert!(art.effects.clips.is_empty());
     let profile = Art::combat_loss_profile(
         &art.rules,
         &art.art_ini,
@@ -445,12 +459,14 @@ fn check_tank_debris(profile: &str) {
     assert_eq!(debris_names(&art.rules, "MTNK"), slots);
     assert_eq!(profile.materials.len(), slots.len());
     for (material, piece) in profile.materials.iter().zip(&plan.pieces) {
-        assert_eq!(material.stationary, piece.is_none());
+        assert_eq!(material.stationary, art.fragment_art(&lib, piece).is_none());
     }
     assert_eq!(profile.explosions_ticks.len(), 5);
     assert_eq!(plan.explosions.len(), 5);
     assert_eq!(plan.pieces.len(), slots.len());
     for (piece, name) in plan.pieces.iter().zip(slots) {
+        assert_eq!(piece, name);
+        let piece = art.fragment_art(&lib, piece);
         if name == "D" {
             assert!(piece.is_none());
         } else {
@@ -527,12 +543,7 @@ fn check_tank_debris(profile: &str) {
     let (blasts, trails) = report.split_at(16);
     for (target, &(id, name, ..)) in (1..=16).zip(blasts) {
         assert_eq!(id, target);
-        assert!(
-            plan.explosions
-                .iter()
-                .flatten()
-                .any(|clip| clip.name == name)
-        );
+        assert!(plan.explosions.iter().flatten().any(|slot| slot == name));
     }
     assert!(!expected.is_empty());
     assert_eq!(expected.len(), trails.len());

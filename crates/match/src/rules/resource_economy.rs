@@ -23,10 +23,10 @@ pub(super) struct ResourceEconomyTables {
 /// Scan indexed technos for resource flags; capture ordered economy name lists.
 pub(super) fn build_tables(
     lookup: &SectionIndex<'_>,
-    by_id: &BTreeMap<String, Techno>,
+    by_id: &mut BTreeMap<String, Techno>,
 ) -> ResourceEconomyTables {
     let mut flags = BTreeMap::new();
-    for techno in by_id.values() {
+    for techno in by_id.values_mut() {
         let section = techno.id.as_str();
         let destination = parse_bool(
             lookup.value(section, "ResourceDestination").unwrap_or(""),
@@ -36,6 +36,7 @@ pub(super) fn build_tables(
             lookup.value(section, "ResourceGatherer").unwrap_or(""),
             false,
         );
+        techno.quarters.gathering_destination = destination && gatherer;
         if destination || gatherer {
             flags.insert(
                 techno.index,

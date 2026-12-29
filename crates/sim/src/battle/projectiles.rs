@@ -180,6 +180,8 @@ pub struct Ballistics {
     pub terrain_fire: bool,
     /// Infantry object attacks can advertise demolition while still firing a weapon.
     pub sabotage_cursor: bool,
+    /// Infantry use the airstrike pointer on eligible buildings.
+    pub mig_attack_cursor: bool,
     /// Measure from the firer's cell centre while retaining the target's actual position.
     pub cell_rangefinding: bool,
     /// Ground infantry action frames before a contact weapon is released.
@@ -366,6 +368,7 @@ pub type MuzzleClocks = alloc::boxed::Box<[Option<(u32, u32)>]>;
 pub(super) struct Projectiles {
     payloads: Vec<super::WarheadEffects>,
     pub(super) disclosures: Vec<FireSight>,
+    pub(super) aircraft_sight: Vec<AircraftSight>,
     /// Only vehicles with an active stride or turn need a pre-movement pose.
     drive_targets: Vec<lead::DriveTarget>,
     bridge_strength: Option<u16>,
@@ -373,6 +376,8 @@ pub(super) struct Projectiles {
     campaign_reload: Option<(VeteranRate, VeteranRate)>,
     burst_tails: BTreeMap<u32, BurstTail>,
     flights: Vec<Flight>,
+    /// Sorted positions of live boarding rounds, rebuilt during compaction.
+    boarding_flights: Vec<usize>,
     disks: Vec<disk::Charge>,
     disk_segments: Vec<(Shot, [[i32; 3]; 2])>,
     landings: Vec<boarding::Landing>,
@@ -446,6 +451,13 @@ struct BoundDrain {
 }
 
 impl Projectiles {
+    fn push_round(&mut self, flight: Flight) {
+        if flight.boarding {
+            self.boarding_flights.push(self.flights.len());
+        }
+        self.flights.push(flight);
+    }
+
     pub(super) fn has_following_object(&self, actor: u64) -> bool {
         self.flights.last().is_some_and(|r| r.after_unit >= actor)
             || self
@@ -545,6 +557,15 @@ struct Flight {
     rad_radius_256: u16,
 }
 
+/// Release-time aircraft and aim cells, with absolute heights in leptons.
+/// The firing commander observes the aircraft independently of enemy disclosure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AircraftSight {
+    pub viewer: u8,
+    pub origin: [i32; 3],
+    pub target: [i32; 3],
+}
+
 /// Location and viewer fixed at discharge, before any ownership or damage effect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FireSight {
@@ -606,6 +627,10 @@ impl Battle {
         self.projectile_effects(shot.payload_id, shot.from_id, shot.slot)
     }
 
+    pub fn aircraft_sight(&self) -> &[AircraftSight] {
+        &self.projectiles.aircraft_sight
+    }
+
     pub fn fire_sight(&self) -> &[FireSight] {
         &self.projectiles.disclosures
     }
@@ -625,6 +650,10 @@ impl Battle {
             stamp.word(flight.to_id);
             stamp.word(flight.due_tick);
             stamp.word(flight.payload_id);
+            if flight.boarding {
+                stamp.point((flight.aim_x, flight.aim_y));
+                stamp.point((flight.from_x, flight.from_y));
+            }
             if flight.particle_carrier || flight.control {
                 stamp.word(u32::from(flight.particle_carrier) | (u32::from(flight.control) << 1));
             }
@@ -821,6 +850,26 @@ impl Battle {
         }
     }
 
+    fn simultaneous_salvo(&self, id: u32, gun: &Ballistics) -> bool {
+        gun.burst > 1 && !gun.fire_once && !gun.fixed_rearm() && self.fixed_wing_salvo(id)
+    }
+
+    /// Reserve consecutive requests before dispatch compacts the shot buffer.
+    /// Every round gets its own muzzle, trajectory and impact record.
+    pub(super) fn collect_weapon_shot(&mut self, ui: usize, slot: u8, to: u32, x: i32, y: i32) {
+        let agent = &self.agents[ui];
+        let gun = &agent.ballistics[usize::from(slot)];
+        let rounds =
+            if agent.mobility == MOBILITY_FLY && self.simultaneous_salvo(self.units[ui].id, gun) {
+                gun.burst
+            } else {
+                1
+            };
+        for _ in 0..rounds {
+            self.collect_shot(ui, to, x, y);
+        }
+    }
+
     /// Whether unit index `ui` still owes shots in a committed burst volley.
     pub(super) fn bursting(&self, ui: usize) -> bool {
         self.agents.get(ui).is_some_and(|a| a.burst.left > 0)
@@ -930,6 +979,12 @@ impl Battle {
             return;
         }
         self.ensure_occupancy();
+        let entries = &mut self.projectiles.boarding_flights;
+        if start == 0 {
+            entries.clear();
+        } else {
+            entries.truncate(entries.partition_point(|&pos| pos < start));
+        }
         let mut read = start;
         let mut write = start;
         let mut skipped = 0usize;
@@ -1046,6 +1101,9 @@ impl Battle {
             }
             match course {
                 guidance::Course::Flying => {
+                    if flight.boarding {
+                        self.projectiles.boarding_flights.push(write);
+                    }
                     self.projectiles.flights[write] = flight;
                     write += 1;
                 }
@@ -1840,7 +1898,7 @@ impl Battle {
             // The carrier still participates in the ordered visit pass. Its
             // expiry can hold the following system, but it cannot detonate.
             self.shot_buf[index].effect.damage = 0;
-            self.projectiles.flights.push(Flight {
+            self.projectiles.push_round(Flight {
                 damage: 0,
                 ..record
             });
@@ -1874,7 +1932,7 @@ impl Battle {
                     ti.is_some_and(|i| self.units[i].kind == super::KIND_INFANTRY),
                 );
             }
-            self.projectiles.flights.push(record);
+            self.projectiles.push_round(record);
         }
         if ballistics.magnetic {
             self.open_field(from_id, to_id, cell);
@@ -2302,6 +2360,11 @@ impl Battle {
                 return 0;
             }
             return self.full_rearm(unit_id, rider, reload);
+        }
+        // Keep the burst index for alternating mounts. Only the last round
+        // starts a reload. No gap timer or random draw occurs within a salvo.
+        if rider.is_none() && self.simultaneous_salvo(unit_id, ballistics) {
+            return 0;
         }
         let index = usize::from(burst.index);
         let configured = if index < burst.delays.len() {
@@ -2809,7 +2872,8 @@ impl Battle {
                 self.apply_psychedelic(vi, duration, false);
                 continue;
             }
-            let amount = scatter::damage(raw, distance, flight.spread_256, flight.edge_1000, verse);
+            let reduced = scatter::falloff(raw, distance, flight.spread_256, flight.edge_1000);
+            let amount = self.armor_damage(vi, reduced, verse);
             let applied = self.warhead_damage(vi, amount, effects.psychic_damage);
             if applied > 0 {
                 hits.push((id, applied));
@@ -2966,7 +3030,8 @@ impl Battle {
                 continue;
             }
             self.parasite_host_damage(victim_id, flight.from_id, raw);
-            let amount = scatter::damage(raw, dist_256, flight.spread_256, flight.edge_1000, verse);
+            let reduced = scatter::falloff(raw, dist_256, flight.spread_256, flight.edge_1000);
+            let amount = self.armor_damage(vi, reduced, verse);
             let mut applied = self.warhead_damage(vi, amount, effects.psychic_damage);
             if applied == 0 {
                 continue;

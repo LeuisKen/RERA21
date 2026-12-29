@@ -63,27 +63,56 @@ impl Battle {
         f.previous_position = [u.x * CELL, u.y * CELL, f.height as i32];
         f.approach = Some((target.0 * CELL, target.1 * CELL));
         f.course = Heading::default();
-        if profile.ammo != 0 {
-            // An armed pass enters the map already pointing at the designated target.
-            f.course
-                .set(approach_heading(target.0 - u.x, target.1 - u.y), 0);
-        }
         f.mount = f.course;
         self.agents[i].motion.air_height = f.height;
         self.agents[i].order = Order::Idle;
         true
     }
 
-    pub(in crate::battle) fn is_airlift(&self, id: u32) -> bool {
+    /// The first aircraft takes the formation entry mission. Following
+    /// aircraft commence their queued attack as they enter the column.
+    pub fn start_airstrike(
+        &mut self,
+        id: u32,
+        host: u32,
+        target: u32,
+        profile: FixedWingProfile,
+        lead: bool,
+    ) -> bool {
+        let Some(ti) = self.index_of(target) else {
+            return false;
+        };
+        let unit = self.units[ti];
+        if !self.start_airlift(id, Some(host), (unit.x, unit.y), profile)
+            || !self.sortie_attack(id, host, target)
+        {
+            return false;
+        }
+        let f = &mut self.airfield.aircraft.get_mut(&id).unwrap().state;
+        f.strike = true;
+        f.approach = None;
+        if !lead {
+            f.leg = Leg::Outbound;
+        }
+        true
+    }
+
+    pub fn airstrike_run_complete(&self, id: u32) -> bool {
         self.airfield
             .aircraft
             .get(&id)
-            .is_some_and(|a| matches!(a.state.leg, Leg::Airlift(_)))
+            .is_some_and(|a| a.state.strike && matches!(a.state.leg, Leg::Egress { remaining: 0 }))
+    }
+
+    pub(in crate::battle) fn is_airlift(&self, id: u32) -> bool {
+        self.airlift_stage(id).is_some()
     }
 
     pub fn airlift_stage(&self, id: u32) -> Option<AirliftStage> {
-        match self.airfield.aircraft.get(&id)?.state.leg {
+        let f = &self.airfield.aircraft.get(&id)?.state;
+        match f.leg {
             Leg::Airlift(stage) => Some(stage),
+            _ if f.strike => Some(AirliftStage::Inbound),
             _ => None,
         }
     }
@@ -131,16 +160,57 @@ impl Battle {
         );
     }
 
+    /// A fresh designation can recall a returning team before it leaves
+    /// the map. Retain its position, speed and payload across the turn.
+    pub fn redirect_airstrike(&mut self, id: u32, host: u32, target: u32) -> bool {
+        if !self
+            .airfield
+            .aircraft
+            .get(&id)
+            .is_some_and(|a| a.state.strike)
+            || self.sortie_home(id) != Some(host)
+            || self.airstrike_exited(id)
+            || !matches!(self.aircraft_ammo(id), Some((1.., _)))
+            || !self.sortie_attack(id, host, target)
+        {
+            return false;
+        }
+        let f = &mut self.airfield.aircraft.get_mut(&id).unwrap().state;
+        f.leg = Leg::Outbound;
+        f.approach = None;
+        f.target = 0;
+        true
+    }
+
+    /// When a member has spent its payload, the entire recalled team
+    /// must leave empty. Missiles already in flight continue independently.
+    pub fn recall_airstrike(&mut self, id: u32, exit: (i32, i32), empty: bool) {
+        if !self.withdraw_airstrike(id, exit) || !empty {
+            return;
+        }
+        if let Some(aircraft) = self.airfield.aircraft.get_mut(&id) {
+            aircraft.state.ammo = 0;
+        }
+        if let Some(i) = self.index_of(id) {
+            self.agents[i].naval.ammo = 0;
+        }
+    }
+
     /// An airstrike breaks off when its load has been released or the
     /// designation is lost. It has no runway or pad on the battlefield.
     pub fn withdraw_airstrike(&mut self, id: u32, exit: (i32, i32)) -> bool {
-        let Some(i) = self.index_of(id) else {
-            return false;
-        };
         let Some(stage) = self.airlift_stage(id) else {
             return false;
         };
+        if stage == AirliftStage::Departing {
+            return true;
+        }
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
         self.agents[i].order = Order::Idle;
+        // Each retreat picks a fresh waypoint on the current owner's edge.
+        let exit = self.airstrike_edge(id).unwrap_or(exit);
         self.airlift_waypoint(id, stage, AirliftStage::Departing, exit);
         true
     }
@@ -173,7 +243,7 @@ impl Battle {
             return;
         };
         let f = &mut a.state;
-        if f.leg != Leg::Airlift(from) {
+        if f.leg != Leg::Airlift(from) && !(f.strike && from == AirliftStage::Inbound) {
             return;
         }
         let dx = (end.0 - u.x) * CELL - i32::from(f.offset.0);
@@ -284,16 +354,11 @@ impl Battle {
         {
             f.approach = None;
         } else if let Some(cell) = next
-            && ((x, y) == (unit.x, unit.y) || self.layer_mark(cell, MOBILITY_FLY) == 0)
+            && (rule.ammo != 0
+                || (x, y) == (unit.x, unit.y)
+                || self.layer_mark(cell, MOBILITY_FLY) == 0)
+            && self.move_airframe_column(i, x, y)
         {
-            if (x, y) != (unit.x, unit.y) {
-                let old = self.cell_index(unit.x, unit.y).unwrap();
-                let mark = i as u32 + 1;
-                self.occ_vacate_ground(old, MOBILITY_FLY, mark);
-                self.set_layer_mark(cell, MOBILITY_FLY, mark);
-                self.units[i].x = x;
-                self.units[i].y = y;
-            }
             f.offset = ((nx - x * CELL) as i16, (ny - y * CELL) as i16);
             f.delta = (dx as i16, dy as i16);
         } else {

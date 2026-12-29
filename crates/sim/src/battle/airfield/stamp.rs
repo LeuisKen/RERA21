@@ -56,6 +56,7 @@ impl Flight {
         let (leg, timer) = phase(self.leg);
         stamp.word(leg);
         stamp.word(timer);
+        stamp.word(u32::from(self.strike));
         stamp.word(self.enter_check);
         stamp.word(self.target);
         stamp.word(self.aim.into());

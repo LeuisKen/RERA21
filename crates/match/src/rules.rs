@@ -456,7 +456,7 @@ impl Rules {
         }
         let factory_tables = factory_lane::build_tables(&lookup, &by_id);
         let ally_anchors = collect_ally_anchors(&lookup, &by_id);
-        let resource_tables = resource_economy::build_tables(&lookup, &by_id);
+        let resource_tables = resource_economy::build_tables(&lookup, &mut by_id);
         let ability_tables = abilities::build_tables(&lookup, &by_id);
         let mut death_payloads = BTreeMap::new();
         for unit in by_id.values() {
@@ -1675,7 +1675,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
     let unsellable = is_explicit_yes(lookup.value(section, "Unsellable"));
     let c4_delay = parse_c4_delay(lookup, section, kind);
     let close_range = kind == 0 && is_explicit_yes(lookup.value(section, "CloseRange"));
-    let can_c4 = parse_can_c4(lookup, section, kind);
+    let can_c4 = kind == 2 && !quarters.resists_demolition && demolition_site(lookup, section);
     let guard_range_256 = parse_guard_range(lookup.value(section, "GuardRange").unwrap_or(""));
     let air_range_bonus_256 = lookup
         .value(section, "AirRangeBonus")
@@ -2032,6 +2032,8 @@ fn parse_quarters(
 
     // Buildings: CanBeOccupied + MaxNumberOccupants in 1..=255.
     if kind == 2 {
+        quarters.resists_demolition =
+            !parse_bool(lookup.value(section, "CanC4").unwrap_or(""), true);
         if parse_bool(lookup.value(section, "Armory").unwrap_or(""), false) {
             // A negative initial magazine permits one admission before the
             // decrement clamps it to zero. Training does not reload like a weapon.
@@ -3436,18 +3438,11 @@ fn parse_c4_delay(lookup: &SectionIndex<'_>, section: &str, kind: u8) -> Option<
 }
 
 /// An immune bridge hut routes sabotage to its span. Explicit CanC4 still wins.
-fn parse_can_c4(lookup: &SectionIndex<'_>, section: &str, kind: u8) -> bool {
-    if kind != 2 {
-        return false;
-    }
-    if is_explicit_yes(lookup.value(section, "Wall"))
-        || is_explicit_yes(lookup.value(section, "InvisibleInGame"))
-        || (is_explicit_yes(lookup.value(section, "Immune"))
-            && !is_explicit_yes(lookup.value(section, "BridgeRepairHut")))
-    {
-        return false;
-    }
-    parse_bool(lookup.value(section, "CanC4").unwrap_or(""), true)
+fn demolition_site(lookup: &SectionIndex<'_>, section: &str) -> bool {
+    !is_explicit_yes(lookup.value(section, "Wall"))
+        && !is_explicit_yes(lookup.value(section, "InvisibleInGame"))
+        && (!is_explicit_yes(lookup.value(section, "Immune"))
+            || is_explicit_yes(lookup.value(section, "BridgeRepairHut")))
 }
 
 /// Buildings only: `Foundation=WxH` within map dimension bounds. Units / malformed → None.

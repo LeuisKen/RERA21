@@ -709,6 +709,8 @@ pub struct General {
     pub missile_safety_altitude: i32,
     /// Height per ten percent increase to normal sight. Zero disables the bonus.
     pub leptons_per_sight_increase: u32,
+    /// Permanent observation radius in cells around an aircraft firing a weapon.
+    pub attacking_aircraft_sight_range: u16,
     /// Simulation ticks, converted once from fractional rule minutes.
     pub cloak_delay: u16,
     pub cloaking_stages: u16,
@@ -814,6 +816,7 @@ impl Default for General {
             flight_level: 0,
             missile_safety_altitude: rera21_sim::battle::Battle::DEFAULT_MISSILE_SAFETY_ALTITUDE,
             leptons_per_sight_increase: 0,
+            attacking_aircraft_sight_range: 5,
             cloak_delay: 0,
             cloaking_stages: 9,
             close_enough_256: 576,
@@ -1071,6 +1074,10 @@ impl General {
             g.refund_percent_1000,
             1000,
         );
+        g.attacking_aircraft_sight_range = lookup
+            .value("General", "AttackingAircraftSightRange")
+            .and_then(parse_u16_clamped)
+            .unwrap_or(g.attacking_aircraft_sight_range);
         g.leptons_per_sight_increase = lookup
             .value("General", "LeptonsPerSightIncrease")
             .and_then(super::parse_u32_clamped)
