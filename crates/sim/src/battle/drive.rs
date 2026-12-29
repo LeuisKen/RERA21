@@ -461,7 +461,12 @@ impl Battle {
                 self.cell_index(at.0 + i32::from(entry.0), at.1 + i32::from(entry.1))
             && let Some(mark) = self.occ[ahead].checked_sub(1)
             && self.agents.get(mark as usize).is_some_and(|a| {
-                a.move_cooldown != 0 || (self.tick != 0 && a.motion.track.handoff_tick == self.tick)
+                a.move_cooldown != 0
+                    || (self.tick != 0 && a.motion.track.handoff_tick == self.tick)
+                    || (self.tick != 0
+                        && self.agents[ui].motion.track.handoff_tick == self.tick
+                        && self.same_owner(ui, mark as usize)
+                        && self.directed_move(ui))
             })
             && self.is_ground_drive(mark as usize)
             && !self.unit_on_bridge(u.id)

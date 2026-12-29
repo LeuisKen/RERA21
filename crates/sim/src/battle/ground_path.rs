@@ -882,7 +882,9 @@ impl Battle {
             }
             mover.strict_goal |= !island_sealed && ui.is_some_and(|ui| self.follows_order(ui));
         }
-        if let Some((step, on_bridge)) = self.ground_clear_line(start, goal, &mover) {
+        if !self.probing_overtake()
+            && let Some((step, on_bridge)) = self.ground_clear_line(start, goal, &mover)
+        {
             self.ground_path.last_arrive_bridge = on_bridge;
             self.ground_path.route = Some((0, 0));
             return Some(step);
@@ -899,7 +901,26 @@ impl Battle {
             self.ground_path.last_arrive_bridge = false;
             return Some(step);
         }
-        let corridor = if (retain || self.probing_pass()) && !self.unit_on_bridge(id) {
+        // A vehicle may park across the original lane while we wait. Keep
+        // the new route past it, including the turn back into our lane.
+        let holding = best_effort
+            && !mover.deck_goal
+            && self.probing_ground_traffic()
+            && ui.is_some_and(|ui| {
+                let dx = (goal.0 - start.0).signum();
+                let dy = (goal.1 - start.1).signum();
+                (self.agents[ui].way.traffic_until.is_some()
+                    || self.agents[ui].motion.track.handoff_tick == self.tick)
+                    && self
+                        .cell_index(start.0 + dx, start.1 + dy)
+                        .and_then(|cell| self.occ[cell].checked_sub(1))
+                        .is_some_and(|mark| {
+                            self.same_owner(ui, mark as usize)
+                                && self.is_ground_drive(mark as usize)
+                                && !self.column_traffic(ui, mark as usize)
+                        })
+            });
+        let corridor = if (holding || retain || self.probing_pass()) && !self.unit_on_bridge(id) {
             self.flat_corridor(start, goal, &mover)
         } else {
             None
@@ -1452,7 +1473,12 @@ impl Battle {
                             if old <= g {
                                 continue;
                             }
-                            let step = terrain_cost(self.ground_path.fact_speed[node]) + bias;
+                            let step = self.overtake_cost(
+                                ni,
+                                (nx, ny),
+                                want_bridge,
+                                terrain_cost(self.ground_path.fact_speed[node]),
+                            ) + bias;
                             let ng = g.saturating_add(step);
                             if ng >= old {
                                 continue;
@@ -1489,7 +1515,10 @@ impl Battle {
                             if !standable {
                                 continue;
                             }
-                            let Some(ng) = g.checked_add(terrain_cost(speed) + bias) else {
+                            let Some(ng) = g.checked_add(
+                                self.overtake_cost(ni, (nx, ny), want_bridge, terrain_cost(speed))
+                                    + bias,
+                            ) else {
                                 continue;
                             };
                             ng
@@ -1539,7 +1568,7 @@ impl Battle {
             }
             // The optional refinement already has a validated straight
             // route to use if its restricted search runs out of openings.
-            if corridor.is_some() && self.probing_ground_traffic() {
+            if corridor.is_some() && self.probing_ground_traffic() && !best_effort {
                 return None;
             }
             // Live blockers can seal the entire corridor. Search the full
@@ -1918,7 +1947,7 @@ impl Battle {
         // A passing lane may rejoin with one diagonal at the far end.
         // Bounding by the actual minimum stride count keeps equally short
         // routes from cutting straight back in front of moving traffic.
-        let h = if self.probing_pass() {
+        let h = if self.probing_pass() && !self.probing_overtake() {
             nxy.0
                 .abs_diff(goal.0)
                 .max(nxy.1.abs_diff(goal.1))

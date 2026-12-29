@@ -8,6 +8,7 @@ pub(super) enum Probe {
     Firing(usize),
     Move(usize),
     Passing,
+    Overtake { ui: usize, oi: usize, span: i32 },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -123,42 +124,45 @@ impl Battle {
             && self.directed_move(ui)
             && !self.column_drives.contains_key(&self.units[ui].id)
         {
-            if self.caught_a_leader(ui) {
-                Some(Probe::Passing)
-            } else {
-                Some(Probe::Move(ui))
-            }
+            Some(self.passing_probe(ui).unwrap_or(Probe::Move(ui)))
         } else {
             None
         }
     }
 
     pub(super) fn probing_pass(&self) -> bool {
-        matches!(self.column_probe, Some(Probe::Passing))
+        matches!(
+            self.column_probe,
+            Some(Probe::Passing | Probe::Overtake { .. })
+        )
     }
 
-    /// At the end of a stride a slower vehicle may still be driving
-    /// *into* the next square. Replan around that live reservation.
-    /// A parked hull with a pending order still belongs to the queue.
-    fn caught_a_leader(&self, ui: usize) -> bool {
+    pub(super) fn probing_overtake(&self) -> bool {
+        matches!(self.column_probe, Some(Probe::Overtake { .. }))
+    }
+
+    /// Start a pass on a blocked handoff after the hull is facing the step.
+    /// A peer just starting a stride still belongs to the departure queue.
+    fn passing_probe(&self, ui: usize) -> Option<Probe> {
         let a = &self.agents[ui];
-        if self.tick == 0 || a.motion.track.handoff_tick != self.tick {
-            return false;
+        let u = self.units[ui];
+        if self.tick == 0 || a.motion.track.handoff_tick != self.tick || self.unit_on_bridge(u.id) {
+            return None;
         }
         let Order::Move { x, y } = a.order else {
-            return false;
+            return None;
         };
-        let u = self.units[ui];
-        let Some(mark) = self
-            .cell_index(u.x + (x - u.x).signum(), u.y + (y - u.y).signum())
-            .and_then(|cell| self.occ[cell].checked_sub(1))
-        else {
-            return false;
-        };
-        let oi = mark as usize;
-        if !self.move_traffic(ui, oi) || self.unit_on_bridge(u.id) {
-            return false;
+        let dx = (x - u.x).signum();
+        let dy = (y - u.y).signum();
+        if self.loco_facing_blocks(ui, dx, dy) {
+            return None;
         }
+        let cell = self.cell_index(u.x + dx, u.y + dy)?;
+        let oi = self.occ[cell].checked_sub(1)? as usize;
+        if !self.move_traffic(ui, oi) {
+            return None;
+        }
+        let other = self.units[oi];
         let peer = &self.agents[oi];
         let m = &peer.motion;
         let pending = u16::from(oi > ui && !peer.ground_handoff);
@@ -166,9 +170,91 @@ impl Battle {
             .stride
             .saturating_sub(peer.move_cooldown)
             .saturating_sub(pending);
-        m.track_clock
+        let caught = m.track_clock
             && (peer.move_cooldown != 0 || (pending != 0 && m.track.handoff_tick == self.tick))
-            && !m.track.at_origin(elapsed)
+            && !m.track.at_origin(elapsed);
+        let ordinary = caught.then_some(Probe::Passing);
+        if !caught && (peer.move_cooldown != 0 || peer.way.traffic_until.is_none()) {
+            return None;
+        }
+        let Order::Move { x: tx, y: ty } = peer.order else {
+            return ordinary;
+        };
+        if !self.fixed_ground_drive(ui)
+            || !self.fixed_ground_drive(oi)
+            || self.unit_on_bridge(other.id)
+            || a.spec.map_or(0, |s| s.speed) <= peer.spec.map_or(0, |s| s.speed)
+            || self.has_traffic_route(other.id)
+            || self.has_passing_detour(other.id)
+            || m.track.bending()
+            || (other.x - i32::from(m.from_x), other.y - i32::from(m.from_y)) != (dx, dy)
+        {
+            return ordinary;
+        }
+        // Only extend a verified straight stride. An existing turn or detour
+        // invalidates that projection. Stop at the first untraversable edge.
+        let span = (tx - other.x).abs().max((ty - other.y).abs());
+        if span < 2 || (other.x + dx * span, other.y + dy * span) != (tx, ty) {
+            return ordinary;
+        }
+        let mover = self.ground_mover_at(other.id, peer.mobility, Some(oi));
+        let mut from = cell;
+        let mut steps = 0;
+        const PATH_PREFIX: i32 = 24;
+        for n in 1..=span.min(PATH_PREFIX) {
+            let Some(to) = self.cell_index(other.x + n * dx, other.y + n * dy) else {
+                break;
+            };
+            if self.high_deck_at(to)
+                || (self.ground_edge_arrive(from, to, false, &mover) != Some(false)
+                    && !self.occ[to]
+                        .checked_sub(1)
+                        .is_some_and(|mark| self.column_traffic(oi, mark as usize)))
+            {
+                break;
+            }
+            from = to;
+            steps = n;
+        }
+        if steps >= 2 {
+            Some(Probe::Overtake {
+                ui,
+                oi,
+                span: steps,
+            })
+        } else {
+            ordinary
+        }
+    }
+
+    /// A moving obstruction costs four free edges. The leader's route
+    /// and traffic within two cells each toggle the same extra penalty,
+    /// so an overlap cancels that surcharge. The leader itself pays once.
+    #[inline]
+    pub(super) fn overtake_cost(&self, cell: usize, at: (i32, i32), upper: bool, base: u32) -> u32 {
+        let Some(Probe::Overtake { ui, oi, span }) = self.column_probe else {
+            return base;
+        };
+        // The projected lane and bend exits belong to the ground layer.
+        if upper {
+            return base;
+        }
+        let peer = self.units[oi];
+        let me = self.units[ui];
+        let (dx, dy) = (at.0 - peer.x, at.1 - peer.y);
+        let r = dx.abs().max(dy.abs());
+        let on_path = r > 0 && r <= span && (dx, dy) == ((peer.x - me.x) * r, (peer.y - me.y) * r);
+        let marked = self.occ[cell]
+            .checked_sub(1)
+            .is_some_and(|index| self.column_traffic(ui, index as usize))
+            || self.claimed_bend_exit(ui, at);
+        let near = marked && r <= 2;
+        let cost = if marked { base * 4 } else { base };
+        if (on_path ^ near) && r != 0 {
+            cost * 4
+        } else {
+            cost
+        }
     }
 
     /// A vehicle can already have a destination before its first turn or
@@ -178,16 +264,30 @@ impl Battle {
         if !self.column_traffic(ui, oi) || !self.is_ground_drive(oi) || !self.unit_mobile(oi) {
             return false;
         }
-        let (Order::Move { x, y }, Order::Move { x: tx, y: ty }) =
-            (self.agents[ui].order, self.agents[oi].order)
-        else {
+        let Order::Move { x, y } = self.agents[ui].order else {
             return false;
         };
         let u = self.units[ui];
         let other = self.units[oi];
         let dx = (x - u.x).signum();
         let dy = (y - u.y).signum();
-        (dx, dy) == ((tx - other.x).signum(), (ty - other.y).signum())
+        let peer = &self.agents[oi];
+        // A terminal reservation becomes idle before its last track
+        // sample. Keep yielding while the peer is still driving away.
+        let Order::Move { x: tx, y: ty } = peer.order else {
+            return matches!(peer.order, Order::Idle)
+                && self.fixed_ground_drive(oi)
+                && peer.motion.track_clock
+                && peer.move_cooldown != 0
+                && (other.x, other.y) == (u.x + dx, u.y + dy)
+                && dx * (other.x - i32::from(peer.motion.from_x))
+                    + dy * (other.y - i32::from(peer.motion.from_y))
+                    > 0;
+        };
+        // A departing peer on our destination can leave at an angle.
+        // Align while waiting, and still check the live mark before entry.
+        let way = ((tx - other.x).signum(), (ty - other.y).signum());
+        ((dx, dy) == way || ((other.x, other.y) == (x, y) && dx * way.0 + dy * way.1 > 0))
             && dx * (other.x - u.x) + dy * (other.y - u.y) > 0
     }
 

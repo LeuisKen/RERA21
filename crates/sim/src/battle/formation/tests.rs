@@ -241,8 +241,125 @@ fn drive_mixed_column_does_not_steal_a_pending_bend() {
             }
         }
     }
-    assert_eq!([stops[2], stops[5]], [119, 122]);
-    assert!(stops.iter().all(|&t| t > 0));
+    assert_eq!(stops, [202, 214, 119, 198, 201, 122]);
+}
+
+#[test]
+fn drive_overtake_penalties_are_local_to_the_projected_lane_and_layer() {
+    use crate::battle::vehicle_column::Probe;
+    let mut b = squad(&[
+        (KIND_TANK, 10, 10),
+        (KIND_TANK, 11, 10),
+        (KIND_TANK, 12, 10),
+        (KIND_TANK, 12, 11),
+    ]);
+    for id in 2..=4 {
+        assert_eq!(b.order_move(&[id], 20, 10, false), 1);
+    }
+    b.ensure_occupancy();
+    b.column_probe = Some(Probe::Overtake {
+        ui: 0,
+        oi: 1,
+        span: 3,
+    });
+    for (at, cost) in [
+        ((11, 10), 4),
+        ((12, 10), 4),
+        ((12, 11), 16),
+        ((14, 10), 4),
+        ((15, 10), 1),
+    ] {
+        let cell = b.cell_index(at.0, at.1).unwrap();
+        assert_eq!(b.overtake_cost(cell, at, false, 1), cost);
+        assert_eq!(b.overtake_cost(cell, at, true, 1), 1);
+    }
+}
+
+#[test]
+fn drive_turn_to_departing_goal_recovers_when_its_occupant_changes_orders() {
+    for change in 0..3 {
+        let mut b = squad(&[(KIND_TANK, 50, 69), (KIND_TANK, 50, 68)]);
+        b.set_path_delays(8, 60);
+        for id in [1, 2] {
+            let i = b.index_of(id).unwrap();
+            b.agents[i].spec.as_mut().unwrap().speed = 7;
+            assert!(b.configure_body_turn(id, 225));
+            assert!(b.seed_body_yaw(id, 64));
+        }
+        assert_eq!(b.order_move(&[2], 51, 69, false), 1);
+        assert_eq!(b.order_move(&[1], 53, 69, false), 1);
+        let mut stepped = None;
+        for t in 1..=180 {
+            if t == 3 {
+                match change {
+                    1 => {
+                        assert_eq!(b.order_stop(&[1]), 1);
+                    }
+                    2 => {
+                        assert_eq!(b.order_move(&[1], 48, 72, false), 1);
+                    }
+                    _ => {}
+                }
+            }
+            b.tick();
+            for (i, u) in b.units.iter().enumerate() {
+                assert_eq!(b.occ[b.cell_index(u.x, u.y).unwrap()], i as u32 + 1);
+                assert!(!b.claimed_bend_exit(i, (u.x, u.y)));
+            }
+            if (b.units[1].x, b.units[1].y) == (51, 69) {
+                stepped.get_or_insert(t);
+            }
+        }
+        assert!(b.order_idle(2));
+        match change {
+            0 => assert_eq!(stepped, Some(10)),
+            1 => assert_eq!(stepped, None),
+            _ => assert!(stepped.is_some()),
+        }
+        // A cancelled departure cannot leave a wait on the next order.
+        assert_eq!(b.order_move(&[2], 55, 65, false), 1);
+        assert!(b.agents[1].way.traffic_until.is_none());
+        for _ in 0..180 {
+            b.tick();
+        }
+        assert_eq!((b.units[1].x, b.units[1].y), (55, 65));
+    }
+}
+
+#[test]
+fn drive_column_rechecks_the_next_cell_after_turning_in_place() {
+    let mut b = squad(&[
+        (KIND_TANK, 44, 63),
+        (KIND_TANK, 45, 64),
+        (KIND_TANK, 46, 65),
+        (KIND_TANK, 47, 66),
+        (KIND_TANK, 48, 67),
+        (KIND_TANK, 49, 68),
+    ]);
+    b.set_path_delays(8, 60);
+    let ids = [6, 5, 4, 3, 2, 1];
+    for id in ids {
+        let i = b.index_of(id).unwrap();
+        b.agents[i].spec.as_mut().unwrap().speed = 7;
+        assert!(b.configure_body_turn(id, 225));
+        assert!(b.seed_body_yaw(id, 96));
+    }
+    assert_eq!(b.order_move(&ids, 58, 77, false), 6);
+    let goals = ids.map(|id| goal(&b, id));
+    let follower = b.index_of(2).unwrap();
+    for tick in 1..=260 {
+        b.tick();
+        let u = b.units[follower];
+        match tick {
+            109..=115 => assert_eq!((u.x, u.y), (52, 71)),
+            116 => assert_eq!((u.x, u.y), (53, 72)),
+            _ => {}
+        }
+    }
+    for (id, end) in ids.into_iter().zip(goals) {
+        let u = b.units[b.index_of(id).unwrap()];
+        assert_eq!((u.x, u.y), end);
+    }
 }
 
 fn diagonal_pair(x: i32, y: i32, leader_speed: u16) -> Battle {

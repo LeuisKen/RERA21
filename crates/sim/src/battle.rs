@@ -3558,6 +3558,15 @@ impl Battle {
                     && self.following_blocked(ui, cell, (dx, dy))
                     && !self.loco_facing_blocks(ui, dx, dy)
                 {
+                    // A turn in place can outlast the opening chosen at
+                    // handoff. Recheck the route on the first blocked visit.
+                    if self.occ[cell] != 0
+                        && self.agents[ui].way.traffic_until.is_none()
+                        && self.agents[ui].motion.track.handoff_tick < self.tick
+                        && self.has_traffic_route(uid)
+                    {
+                        self.ground_path.discard_route(uid);
+                    }
                     self.retry_blocked_pass(uid);
                     self.with_path_playable_gate(restrict, |b| {
                         b.replan_traffic_handoff(ui, (gx, gy));
@@ -4558,7 +4567,9 @@ impl Battle {
             && match probe {
                 vehicle_column::Probe::Firing(ui) => self.firing_traffic(ui, oi as usize),
                 vehicle_column::Probe::Move(ui) => self.move_traffic(ui, oi as usize),
-                vehicle_column::Probe::Entry(_) | vehicle_column::Probe::Passing => false,
+                vehicle_column::Probe::Entry(_)
+                | vehicle_column::Probe::Passing
+                | vehicle_column::Probe::Overtake { .. } => false,
             }
         {
             return self.ground_step((sx, sy), (gx, gy), self_id);
