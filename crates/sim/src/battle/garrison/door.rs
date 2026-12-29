@@ -1,11 +1,11 @@
 //! Shared garrison exit geometry for normal unload and cancelled ingress.
 //!
-//! The emergency door is chosen once, before releasing any passengers.
+//! Choose the threshold once, before releasing any passengers.
 
+use super::super::ground_path::MoverFacts;
 use super::super::{Battle, KIND_BASE, MOBILITY_LAND};
 
-/// Fixed footprints cannot serve as exits. A mobile blocker, in contrast,
-/// keeps the same door reserved while the evacuation waits for it to clear.
+/// Anchor for cancelled ingress, independent of any temporary traffic.
 pub(super) fn preferred_door(
     battle: &Battle,
     bx: i32,
@@ -32,22 +32,15 @@ pub(super) fn preferred_door(
     })
 }
 
-/// Whether `mode` can stand on `(x, y)` right now (terrain + empty layer).
-pub(super) fn door_clear(battle: &Battle, x: i32, y: i32, mode: u8) -> bool {
-    battle.terrain_passable(x, y, mode)
-        && battle
-            .cell_index(x, y)
-            .is_some_and(|i| battle.layer_mark(i, mode) == 0)
-}
-
-/// First clear threshold for an urgent exit, starting at the south corner.
+/// The first walker chooses a threshold for the whole party. A friendly
+/// infantry group can share it when a walking position is still available.
 pub(super) fn first_free_ring(
-    battle: &mut Battle,
+    battle: &Battle,
     bx: i32,
     by: i32,
     w: i32,
     h: i32,
-    mode: u8,
+    mover: &MoverFacts,
 ) -> Option<(i32, i32)> {
     // From the south corner try the two near walls, then both far walls.
     let east = bx.saturating_add(w);
@@ -62,8 +55,10 @@ pub(super) fn first_free_ring(
         .chain((by..south).map(|y| (west, y)))
         .find(|&(x, y)| {
             battle.cell_playable(x, y)
-                && door_clear(battle, x, y, mode)
-                && battle.infantry_sub_free_at(x, y)
+                && battle.field_wall(x, y).is_none()
+                && battle
+                    .cell_index(x, y)
+                    .is_some_and(|cell| battle.ground_cell_ok_at(cell, false, mover))
         })
 }
 

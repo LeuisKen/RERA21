@@ -181,19 +181,36 @@ impl BattleSession {
         y: i32,
         force: bool,
     ) -> BattleResponse {
-        let Some((target, require_terrain_fire)) = self.terrain_target(&ids, x, y, force) else {
+        // Resolve a wall as scenery, not as an object. Members without a
+        // suitable warhead approach the cell just as they do for an object.
+        let object = if !force && self.wall_at(x, y) {
+            if !matches!(
+                self.scenery_action(&ids, x, y, false),
+                Some(super::SceneryAction::Attack { .. })
+            ) {
+                return BattleResponse::error("invalid_request");
+            }
+            None
+        } else if let Some(object) = self.terrain_target(&ids, x, y, force) {
+            Some(object)
+        } else {
             return BattleResponse::error("invalid_request");
         };
         let battle = self.battle.as_mut().expect("terrain target in live battle");
-        if !player_owned(battle, &ids) {
+        if !super::valid_ids_len(&ids) || !player_owned(battle, &ids) {
             return BattleResponse::error("invalid_request");
         }
         if ids.len() > 1 {
             let mut approaches = Vec::new();
             ids.retain(|&id| {
-                if battle.can_player_attack(&[id], target)
-                    && (!require_terrain_fire || battle.terrain_fire_at(id, target))
-                {
+                let can_attack = match object {
+                    Some((target, require_terrain_fire)) => {
+                        battle.can_player_attack(&[id], target)
+                            && (!require_terrain_fire || battle.terrain_fire_at(id, target))
+                    }
+                    None => battle.wall_attack_reach(&[id], x, y).is_some(),
+                };
+                if can_attack {
                     return true;
                 }
                 if unit_by_sorted_id(battle.units(), id).is_some_and(|u| u.kind != KIND_BASE) {
@@ -208,7 +225,10 @@ impl BattleSession {
                 }
             }
         }
-        self.attack_units(&ids, target, true)
+        match object {
+            Some((target, _)) => self.attack_units(&ids, target, true),
+            None => self.force_attack(ids, super::OrderFocus::Cell { x, y }),
+        }
     }
 
     /// Only a committed order can name a concealed endpoint. A normal unit

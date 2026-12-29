@@ -950,6 +950,14 @@ pub(crate) fn resolve_weapon(
     } else {
         damage
     };
+    let launcher = host
+        .filter(|_| parse_bool(lookup.value(&name, "Spawner").unwrap_or(""), false))
+        .map(|_| {
+            (
+                parse_bool(lookup.value(&warhead, "Wall").unwrap_or(""), false),
+                parse_bool(lookup.value(&warhead, "Wood").unwrap_or(""), false),
+            )
+        });
     let mut weapon = Weapon {
         radiation: super::parse_rad_hit(lookup, &name),
         flak_scatter_256: flak_scatter(lookup, &name, &ballistics),
@@ -982,6 +990,7 @@ pub(crate) fn resolve_weapon(
         .copied()
         .unwrap_or_default();
     let flag = |key| parse_bool(lookup.value(&weapon.warhead, key).unwrap_or(""), false);
+    weapon.ballistics.launcher_wall = launcher;
     weapon.ballistics.wall = flag("Wall");
     weapon.ballistics.wood = flag("Wood");
     weapon.ballistics.wall_absolute = flag("WallAbsoluteDestroyer");

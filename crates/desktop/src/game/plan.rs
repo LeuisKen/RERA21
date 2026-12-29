@@ -228,7 +228,7 @@ impl Plan {
         let Some(session) = session else {
             return Ok(());
         };
-        let step = match PlannedOrder::from_request(request) {
+        let step = match session.plan_order(request) {
             Ok(step) => step,
             Err(request) => {
                 let command = match request {

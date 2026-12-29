@@ -1081,3 +1081,61 @@ fn report_and_pick_share_deck_lifted_screen_feet() {
     // Pick/hit boxes consume the same lifted feet as report.
     assert_eq!((poses[0].x, poses[0].y), (sx, sy));
 }
+
+#[test]
+fn orders_distinguish_move_rings_from_object_flashes_and_silent_cells() {
+    let session = BattleSession::new();
+    let cue = |request| OrderCue::from_request(&request, &session);
+    for order in [
+        Request::Move {
+            ids: vec![1, 2],
+            x: 5,
+            y: 7,
+        },
+        Request::AttackMove {
+            ids: vec![1],
+            x: 5,
+            y: 7,
+        },
+    ] {
+        assert_eq!(cue(order), OrderCue::Move(5, 7));
+    }
+    for order in [
+        Request::Gather {
+            ids: vec![1],
+            x: 5,
+            y: 7,
+        },
+        Request::AttackGround {
+            ids: vec![1],
+            x: 5,
+            y: 7,
+        },
+        Request::GuardArea {
+            ids: vec![1],
+            x: 5,
+            y: 7,
+        },
+    ] {
+        assert_eq!(cue(order), OrderCue::None);
+    }
+    for order in [
+        Request::Attack {
+            ids: vec![1],
+            target: 2,
+        },
+        Request::Escort {
+            ids: vec![1],
+            target: 2,
+        },
+    ] {
+        assert_eq!(cue(order), OrderCue::Attack(2));
+    }
+    assert_eq!(
+        cue(Request::Garrison {
+            ids: vec![1],
+            target: 2
+        }),
+        OrderCue::Enter(2)
+    );
+}

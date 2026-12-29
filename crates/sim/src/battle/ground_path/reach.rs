@@ -69,6 +69,9 @@ impl Contact {
 #[derive(Clone, Debug, Default)]
 pub(in crate::battle) struct Way {
     pub(super) goal: Option<Cell>,
+    /// A stalled vehicle may be followed only until this deadline. A new
+    /// order or a successful step starts a fresh wait.
+    pub(in crate::battle) traffic_until: Option<core::num::NonZeroU32>,
     /// The move specifies the top road of a span, not its underpass.
     pub(in crate::battle) road: bool,
     allowance: Allowance,
@@ -302,16 +305,14 @@ impl Battle {
         way.allowance.resume(tick);
     }
 
-    /// A move that the player ordered, as opposed to a short move of the
-    /// unit's own accord, the errand of a miner, a passenger or an entrant,
-    /// a script or a computer player's move.
-    pub(in crate::battle) fn follows_order(&self, ui: usize) -> bool {
+    /// A ground order can include a worker driven by hand. A passenger,
+    /// service approach or scripted repositioning has its own controller.
+    pub(in crate::battle) fn directed_move(&self, ui: usize) -> bool {
         let a = &self.agents[ui];
         let id = self.units[ui].id;
         matches!(a.order, Order::Move { x, y } if a.way.goal == Some((x, y)))
             && self.player_controls_at(ui)
             && !a.path_outside
-            && !a.worker
             && matches!(
                 a.maneuver,
                 Maneuver::None | Maneuver::WalkMove | Maneuver::Advance { .. }
@@ -321,6 +322,11 @@ impl Battle {
             && a.facility_ingress.is_none()
             && !self.entry_pending_unit(id)
             && !self.transport_pending_passenger(id)
+    }
+
+    /// Workers keep their own approach and never initiate a breach.
+    pub(in crate::battle) fn follows_order(&self, ui: usize) -> bool {
+        !self.agents[ui].worker && self.directed_move(ui)
     }
 
     /// Only a player's approach may interrupt its attack to clear a path.

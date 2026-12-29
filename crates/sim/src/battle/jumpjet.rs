@@ -1042,9 +1042,10 @@ impl Battle {
                     || agent.motion.parked_guard
                     || (profile.balloon_hover
                         && agent.ground_guard.is_some()
+                        && !agent.scan.hover_stopped
                         && !agent.hunting
                         && !(self.hover_patrol(ui) && agent.firing_goal.is_some()))
-                    || (rotor && profile.deploy_to_land))
+                    || (rotor && profile.deploy_to_land && !agent.scan.hover_stopped))
             {
                 self.agents[ui].motion.jet_leg.departure = None;
                 return true;

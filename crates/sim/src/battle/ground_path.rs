@@ -897,7 +897,7 @@ impl Battle {
             self.ground_path.last_arrive_bridge = false;
             return Some(step);
         }
-        let corridor = if retain && !self.unit_on_bridge(id) {
+        let corridor = if (retain || self.probing_pass()) && !self.unit_on_bridge(id) {
             self.flat_corridor(start, goal, &mover)
         } else {
             None
@@ -1531,7 +1531,7 @@ impl Battle {
                 }
             }
         }
-        if corridor.is_some() || (span.is_some() && !found) {
+        if (corridor.is_some() && (!found || !self.probing_pass())) || (span.is_some() && !found) {
             if found {
                 return self.retain_ground_route(start_node, found_node, dual, mover);
             }
@@ -1579,8 +1579,9 @@ impl Battle {
             && mover.facility == 0
             && !mover.lone
             && !mover.infantry
-            && expanded >= detour::MIN_EXPANDED
-            && self.ground_path.g[end_node] > h0.saturating_add(detour::MIN_EXTRA_COST)
+            && (self.probing_pass()
+                || (expanded >= detour::MIN_EXPANDED
+                    && self.ground_path.g[end_node] > h0.saturating_add(detour::MIN_EXTRA_COST)))
             && let Some(i) = self.index_of(mover.id)
             && self.detour_move(i, start, goal)
         {
@@ -1907,7 +1908,17 @@ impl Battle {
             self.bfs_parent[next_node] = cur as i32;
         }
         self.ground_path.g[next_node] = ng;
-        let h = remaining_cost(nxy, goal);
+        // A passing lane may rejoin with one diagonal at the far end.
+        // Bounding by the actual minimum stride count keeps equally short
+        // routes from cutting straight back in front of moving traffic.
+        let h = if self.probing_pass() {
+            nxy.0
+                .abs_diff(goal.0)
+                .max(nxy.1.abs_diff(goal.1))
+                .saturating_mul(CELL_COST)
+        } else {
+            remaining_cost(nxy, goal)
+        };
         if h < *best_h {
             *best_h = h;
             *best_node = next_node;

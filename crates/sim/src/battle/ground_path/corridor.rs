@@ -212,7 +212,8 @@ impl Battle {
         // A reservation blocks a stride, but it is the registered position
         // which opens neighbouring sectors. A moving unit may still be
         // in the cell behind the reserved head.
-        self.near_corridor_object((x, y), mover)
+        !self.probing_pass()
+            && self.near_corridor_object((x, y), mover)
             && self.route_floor((x, y), i, mover) == Some((lane.floor, lane.speed))
     }
 

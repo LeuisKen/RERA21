@@ -192,6 +192,9 @@ pub struct Ballistics {
     pub subject_to_elevation: bool,
     pub subject_to_cliffs: bool,
     pub subject_to_walls: bool,
+    /// A launcher chooses wall targets using its own warhead. The spawned
+    /// payload retains its separate Wall and Wood flags for the actual hit.
+    pub launcher_wall: Option<(bool, bool)>,
     pub wall: bool,
     pub wall_absolute: bool,
     pub wood: bool,
@@ -1281,11 +1284,11 @@ impl Battle {
         {
             return self.surface_position_at(i).0;
         }
-        let mut point = self.ground_aim_point(x, y);
         if collision == ImpactCollision::OnBridge {
-            point[2] = self.missile_target(target, x, y)[2];
+            self.cell_aim_point(x, y)
+        } else {
+            self.ground_aim_point(x, y)
         }
-        point
     }
 
     fn launch_payload(&mut self, launch: Launch, payload: ShotPayload) -> bool {
@@ -1578,7 +1581,16 @@ impl Battle {
         }
 
         // SubjectToWalls: clip path onto the first living wall; detonate there.
-        let mut collision = if ti.is_some() && self.unit_on_bridge(to_id) && scattered.is_none() {
+        let deck = if ti.is_none() && area_deck.is_none() && drop_ceiling.is_none() {
+            self.terrain_grid()
+                .and_then(|grid| grid.get(aim_x, aim_y))
+                .filter(|c| c.is_high_bridge())
+        } else {
+            None
+        };
+        let mut collision = if scattered.is_none()
+            && (deck.is_some() || (ti.is_some() && self.unit_on_bridge(to_id)))
+        {
             ImpactCollision::OnBridge
         } else {
             ImpactCollision::None
@@ -1596,6 +1608,12 @@ impl Battle {
         }
 
         let mut effect = effect;
+        let deck_contact = deck
+            .filter(|_| collision == ImpactCollision::OnBridge)
+            .map(|tile| {
+                effect.target_air_height = u32::from(tile.bridge_elev) * super::LEVEL_HEIGHT;
+                [aim_x * 256, aim_y * 256, tile.surface_z(true, 0, 0)]
+            });
         let mut travelling = None;
         let guided = (style == 2 && ballistics.turn != 0 && powered).then(|| {
             let victim = ti.filter(|_| collision != ImpactCollision::Wall);
@@ -1815,7 +1833,7 @@ impl Battle {
         // Instant AreaFire detonates at the centre of the firing cell.
         // Supplying a physical contact lets the spread pass measure each
         // body's actual position, even within a stack or mid-stride.
-        let mut contact_point = scattered;
+        let mut contact_point = scattered.or(deck_contact);
         if let Some(deck) = area_deck
             && !delayed
             && contact_point.is_none()
@@ -2760,7 +2778,7 @@ impl Battle {
             from_y: y,
             aim_x: x,
             aim_y: y,
-            contact_point: Some(self.missile_target(None, x, y)),
+            contact_point: Some(self.cell_aim_point(x, y)),
             targets: TARGETS_ALL,
             damage: blast.damage,
             verses: blast.verses,
@@ -3228,6 +3246,21 @@ impl Battle {
         Some((flight.to_id, dist))
     }
 
+    /// A blast chooses just one traffic layer. At the midpoint it still
+    /// belongs to the underpass, even if its radius extends above the deck.
+    fn blast_on_deck(
+        flight: &Flight,
+        tile: Option<&crate::map::terrain::Cell>,
+        point: Option<[i32; 3]>,
+    ) -> bool {
+        tile.is_some_and(|cell| {
+            cell.is_high_bridge()
+                && point.map_or(flight.collision == ImpactCollision::OnBridge, |p| {
+                    p[2] > cell.surface_z(false, 0, 0) + 2 * super::LEVEL_HEIGHT as i32
+                })
+        })
+    }
+
     fn collect_spread_candidates(&mut self, flight: &Flight, impact_x: i32, impact_y: i32) {
         let radius_cells = spread_scan_radius(flight.spread_256);
         if radius_cells == 0 && flight.contact_point.is_none() {
@@ -3245,8 +3278,7 @@ impl Battle {
             point,
             // Truncate CellSpread + 0.99 in 256-fixed cells.
             radius: (u32::from(flight.spread_256) + 253) / 256,
-            upper: tile.is_some_and(|c| c.is_high_bridge())
-                && height.map_or(flight.collision == ImpactCollision::OnBridge, |h| h > 128),
+            upper: Self::blast_on_deck(flight, tile, point),
             raised: height.is_some_and(|h| h > 0),
             wave: false,
         };
@@ -3638,8 +3670,9 @@ impl Battle {
         self.projectiles.bridge_strength = Some(if enabled { strength.max(1) } else { 0 });
     }
 
-    pub(super) fn bridge_damage_enabled(&self) -> bool {
-        self.projectiles.bridge_strength != Some(0)
+    fn reaches_bridge_height(deck_z: i32, impact_z: i32) -> bool {
+        let level = super::LEVEL_HEIGHT as i32;
+        impact_z > deck_z - 2 * level && impact_z <= deck_z + level
     }
 
     fn admits_bridge_hit(&mut self, flight: &Flight, x: i32, y: i32) -> bool {
@@ -3662,7 +3695,7 @@ impl Battle {
                     || cell.surface_z(flight.collision == ImpactCollision::OnBridge, 0, 0),
                     |p| p[2],
                 );
-            if impact_z <= deck_z - 208 || impact_z > deck_z + 104 {
+            if !Self::reaches_bridge_height(deck_z, impact_z) {
                 return false;
             }
         }
@@ -3682,18 +3715,12 @@ impl Battle {
         if grid.objects().is_empty() {
             return;
         }
-        let point = flight
-            .missile
-            .map(|m| m.position)
-            .or(flight.contact_point)
-            .unwrap_or_else(|| self.missile_target(None, x, y));
-        let floor = self.missile_target(None, x, y);
-        if grid.get(x, y).is_some_and(|c| c.is_high_bridge())
-            && (flight.collision == ImpactCollision::OnBridge
-                || point[2] > floor[2].saturating_add(128))
-        {
+        let contact = flight.missile.map(|m| m.position).or(flight.contact_point);
+        if Self::blast_on_deck(flight, grid.get(x, y), contact) {
             return;
         }
+        let floor = self.missile_target(None, x, y);
+        let point = contact.unwrap_or(floor);
         let radius = (i32::from(flight.spread_256) + 253) / 256;
         let mut opened = false;
         for cy in y.saturating_sub(radius)..=y.saturating_add(radius) {

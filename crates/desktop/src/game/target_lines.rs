@@ -152,6 +152,8 @@ impl TargetLines {
                 | Request::AttackTerrain { .. }
                 | Request::Stop { .. }
                 | Request::AttackMove { .. }
+                | Request::GuardArea { .. }
+                | Request::Escort { .. }
                 | Request::Guard { .. }
                 | Request::Scatter { .. }
                 | Request::Deploy { .. }

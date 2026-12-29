@@ -164,6 +164,12 @@ impl Bend {
 }
 
 impl Track {
+    /// Motion between samples is visual only. The first paid sample moves
+    /// the vehicle clear of the previous cell for following traffic.
+    pub(super) fn at_origin(self, elapsed: u16) -> bool {
+        self.bend.is_none() && self.budget(elapsed) <= 7
+    }
+
     /// The current leg keeps its own payment even when the final cell has
     /// already been reserved and the next leg's momentum was cleared.
     pub(super) fn speed(&self) -> u16 {
@@ -376,6 +382,40 @@ impl Battle {
         }
     }
 
+    /// The first half of a rolling turn holds the next square as well.
+    /// Its owner still occupies the corner, at most one step away. No
+    /// additional map mark is needed when the turn completes or is cancelled.
+    pub(super) fn claimed_bend_exit(&self, ui: usize, (x, y): (i32, i32)) -> bool {
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let Some(mark) = self
+                    .cell_index(x - dx, y - dy)
+                    .and_then(|cell| self.occ[cell].checked_sub(1))
+                else {
+                    continue;
+                };
+                let oi = mark as usize;
+                if oi != ui
+                    && let Some(peer) = self.agents.get(oi)
+                    && let Some(turn) = peer.motion.track.bend
+                    && !turn.second
+                    && turn.exit == (dx as i8, dy as i8)
+                    && (peer.move_cooldown != 0 || peer.motion.track.handoff_tick == self.tick)
+                    && self.units[oi].hp > 0
+                    && self.same_owner(ui, oi)
+                    && self.is_ground_drive(oi)
+                    && !self.unit_on_bridge(self.units[oi].id)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub(super) fn admit_drive_bend(&mut self, ui: usize, at: (i32, i32)) {
         if !(self.fixed_ground_drive(ui) || self.is_ship_drive(ui))
             || !(matches!(self.agents[ui].order, Order::Move { .. })
@@ -393,6 +433,10 @@ impl Battle {
         let Some(next) = self.following_ground_step() else {
             return;
         };
+        if self.fixed_ground_drive(ui) && self.directed_move(ui) && self.claimed_bend_exit(ui, next)
+        {
+            return;
+        }
         let u = &self.units[ui];
         let entry = ((at.0 - u.x) as i8, (at.1 - u.y) as i8);
         let exit = ((next.0 - at.0) as i8, (next.1 - at.1) as i8);

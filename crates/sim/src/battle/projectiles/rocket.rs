@@ -635,7 +635,16 @@ impl Battle {
         if intercepted {
             flight.targets = super::TARGETS_ALL;
         }
-        let floor = self.ground_aim_point(flight.aim_x, flight.aim_y)[2];
+        // A rocket above a crossing can hit the span even when its blast
+        // cannot reach the riverbed. A burst below the deck still uses the floor.
+        let floor = self
+            .terrain_grid()
+            .and_then(|grid| grid.get(flight.aim_x, flight.aim_y))
+            .map_or(0, |cell| {
+                let deck = cell.is_high_bridge()
+                    && Self::reaches_bridge_height(cell.surface_z(true, 0, 0), nose[2]);
+                cell.surface_z(deck, 0, 0)
+            });
         if nose[2].saturating_sub(floor) > i32::from(flight.spread_256) {
             flight.wall = false;
             flight.wall_absolute = false;

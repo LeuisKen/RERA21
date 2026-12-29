@@ -1120,7 +1120,8 @@ fn drive_route_and_pace_use_the_same_surface_class() {
     assert_eq!(b.ground_step((0, 0), (2, 0), 1), Some((1, 1)));
     speeds.set(LandKind::Rough, SpeedClass::Wheel, 1500);
     b.terrain_grid_mut().unwrap().set_land_speeds(speeds);
-    assert_eq!(b.drive_track_pace(0, 20), 30);
+    assert_eq!(b.tile_speed_permille(0), 1500);
+    assert_eq!(b.drive_track_pace(0, 20), 20);
     assert!(b.island_id(1, 0, false, 1).is_some());
     speeds.set(LandKind::Rough, SpeedClass::Wheel, 0);
     b.terrain_grid_mut().unwrap().set_land_speeds(speeds);

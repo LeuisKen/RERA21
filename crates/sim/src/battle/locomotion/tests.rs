@@ -19,6 +19,37 @@ fn open_map(w: i32, h: i32) -> alloc::vec::Vec<bool> {
 }
 
 #[test]
+fn drive_rounds_the_land_rate_before_multiplying_the_rated_speed() {
+    use crate::map::terrain::{Grid, LandSpeeds};
+
+    let mut b = Battle::new(
+        2,
+        2,
+        vec![u(1, SIDE_PLAYER, KIND_TANK, 1, 1)],
+        open_map(2, 2),
+    );
+    let mut grid = Grid::default();
+    grid.resize(2, 2);
+    let mut rates = LandSpeeds::default();
+    rates.set(LandKind::Tiberium, SpeedClass::Track, 700);
+    grid.set_land_speeds(rates);
+    assert!(b.bind_terrain(grid));
+    assert!(b.configure_locomotor(1, LocomotorKind::Drive));
+    assert!(b.configure_motion(1, 65));
+    for (speed, clear, ore) in [(4, 10, 6), (6, 15, 10), (7, 17, 11), (8, 20, 13)] {
+        b.set_mineral_present(1, 1, true);
+        assert_eq!(b.ground_track_pace(0, speed), ore);
+        b.set_mineral_present(1, 1, false);
+        assert_eq!(b.ground_track_pace(0, speed), clear);
+    }
+    // Rates above and below their decimal values, plus an exact power of two.
+    for (rate, expected) in [(300, 6), (500, 10), (900, 17), (1500, 20)] {
+        let (n, d) = drive_rate(rate);
+        assert_eq!(20 * n / d, expected);
+    }
+}
+
+#[test]
 fn can_crush_gates_match_baseline() {
     let src = CrushProfile {
         crusher: true,

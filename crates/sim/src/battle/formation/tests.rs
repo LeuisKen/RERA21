@@ -64,6 +64,238 @@ fn goal(b: &Battle, id: u32) -> Cell {
 }
 
 #[test]
+fn drive_column_keeps_its_lane_and_reserves_each_slot_in_visit_order() {
+    for rear_first in [true, false] {
+        let mut layout = [(KIND_TANK, 8, 10); 6];
+        for (i, (_, x, _)) in layout.iter_mut().enumerate() {
+            *x += if rear_first { i } else { 5 - i } as i32;
+        }
+        let mut b = squad(&layout);
+        let mut ids = [1, 2, 3, 4, 5, 6];
+        if rear_first {
+            ids.reverse();
+        }
+        for id in ids {
+            let i = b.index_of(id).unwrap();
+            b.agents[i].spec.as_mut().unwrap().speed = 7;
+            assert!(b.configure_body_turn(id, 360));
+            assert!(b.seed_body_yaw(id, 64));
+        }
+        assert_eq!(b.order_move(&ids, 26, 10, false), 6);
+        let goals = ids.map(|id| goal(&b, id));
+        let mut started = [0; 6];
+        let mut stopped = [0; 6];
+        for tick in 1..=180 {
+            b.tick();
+            let mut previous = i32::MAX;
+            for (n, id) in ids.into_iter().enumerate() {
+                let i = b.index_of(id).unwrap();
+                let u = b.units[i];
+                assert_eq!(u.y, 10);
+                assert!(u.x < previous);
+                previous = u.x;
+                let cell = b.cell_index(u.x, u.y).unwrap();
+                assert_eq!(b.occ[cell], i as u32 + 1);
+                if started[n] == 0 && u.x != layout[i].1 {
+                    started[n] = tick;
+                }
+                if stopped[n] == 0 && (u.x, u.y) == goals[n] && b.agents[i].move_cooldown == 0 {
+                    stopped[n] = tick;
+                }
+            }
+        }
+        assert_eq!(
+            started,
+            if rear_first {
+                [1, 2, 3, 4, 5, 6]
+            } else {
+                [1; 6]
+            }
+        );
+        if rear_first {
+            assert_eq!(stopped, [154, 156, 157, 158, 160, 161]);
+        } else {
+            assert!(stopped.iter().all(|t| (154..=161).contains(t)));
+        }
+    }
+}
+
+#[test]
+fn drive_following_a_slower_vehicle_retains_the_passing_turn() {
+    for (dx, dy, yaw) in [(1, 0, 64), (-1, 0, 192), (0, 1, 128), (0, -1, 0)] {
+        for (x, y) in [(49, 68), (50, 69)] {
+            let mut b = squad(&[(KIND_TANK, x - dx, y - dy), (KIND_TANK, x, y)]);
+            for (i, speed) in [7, 6].into_iter().enumerate() {
+                let id = i as u32 + 1;
+                b.agents[i].spec.as_mut().unwrap().speed = speed;
+                assert!(b.configure_body_turn(id, 225));
+                assert!(b.seed_body_yaw(id, yaw));
+            }
+            assert_eq!(b.order_move(&[2, 1], x + 11 * dx, y + 11 * dy, false), 2);
+            let goals = [1, 2].map(|id| goal(&b, id));
+            for tick in 1..=260 {
+                b.tick();
+                let [rear, front] = [b.units[0], b.units[1]];
+                assert_ne!((rear.x, rear.y), (front.x, front.y));
+                if (2..18).contains(&tick) {
+                    assert_eq!((rear.x, rear.y), (x, y));
+                }
+                if tick == 18 {
+                    // Stay in the same two-cell corridor when either side is open.
+                    let lane = if dx != 0 {
+                        (x + dx, y ^ 1)
+                    } else {
+                        (x ^ 1, y + dy)
+                    };
+                    assert_eq!((rear.x, rear.y), lane, "direction {dx} {dy}");
+                }
+            }
+            for (u, expected) in b.units.iter().zip(goals) {
+                assert_eq!((u.x, u.y), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn drive_a_passing_vehicle_keeps_its_bend_exit_until_handoff() {
+    for rear_first in [true, false] {
+        let mut layout = [
+            (KIND_TANK, 47, 68),
+            (KIND_TANK, 48, 68),
+            (KIND_TANK, 49, 68),
+        ];
+        if !rear_first {
+            layout.reverse();
+        }
+        let mut b = squad(&layout);
+        b.set_path_delays(8, 60);
+        let mut ids = [1, 2, 3];
+        if rear_first {
+            ids.reverse();
+        }
+        for (id, speed) in ids.into_iter().zip([6, 7, 10]) {
+            let i = b.index_of(id).unwrap();
+            b.agents[i].spec.as_mut().unwrap().speed = speed;
+            assert!(b.configure_body_turn(id, 225));
+            assert!(b.seed_body_yaw(id, 64));
+        }
+        assert_eq!(b.order_move(&ids, 63, 68, false), 3);
+        let goals = ids.map(|id| goal(&b, id));
+        let middle = b.index_of(ids[1]).unwrap();
+        let rear = b.index_of(ids[2]).unwrap();
+        let pass = if rear_first { 16 } else { 14 };
+        let resume = if rear_first { 26 } else { 25 };
+        for tick in 1..=300 {
+            b.tick();
+            for (i, u) in b.units.iter().enumerate() {
+                assert!(!b.claimed_bend_exit(i, (u.x, u.y)));
+            }
+            // The rear vehicle has taken the bend before the middle
+            // one completes its pivot. The latter has to search again.
+            if tick == pass {
+                assert_eq!((b.units[rear].x, b.units[rear].y), (49, 69));
+                assert!(b.claimed_bend_exit(middle, (50, 69)));
+            }
+            if (pass..resume).contains(&tick) {
+                assert_eq!((b.units[middle].x, b.units[middle].y), (49, 68));
+            }
+            if tick == resume {
+                assert_eq!((b.units[middle].x, b.units[middle].y), (50, 68));
+                assert_eq!((b.units[rear].x, b.units[rear].y), (50, 69));
+            }
+        }
+        for (id, expected) in ids.into_iter().zip(goals) {
+            let u = b.units[b.index_of(id).unwrap()];
+            assert_eq!((u.x, u.y), expected);
+        }
+    }
+}
+
+#[test]
+fn drive_mixed_column_does_not_steal_a_pending_bend() {
+    let mut layout = [(KIND_TANK, 44, 68); 6];
+    for (i, (_, x, _)) in layout.iter_mut().enumerate() {
+        *x += i as i32;
+    }
+    let mut b = squad(&layout);
+    b.set_path_delays(8, 60);
+    let ids = [6, 5, 4, 3, 2, 1];
+    for (id, speed) in ids.into_iter().zip([6, 7, 10, 6, 7, 10]) {
+        let i = b.index_of(id).unwrap();
+        b.agents[i].spec.as_mut().unwrap().speed = speed;
+        assert!(b.configure_body_turn(id, 225));
+        assert!(b.seed_body_yaw(id, 64));
+    }
+    assert_eq!(b.order_move(&ids, 62, 68, false), 6);
+    let goals = ids.map(|id| goal(&b, id));
+    let mut stops = [0; 6];
+    for tick in 1..=300 {
+        b.tick();
+        for (k, id) in ids.into_iter().enumerate() {
+            let i = b.index_of(id).unwrap();
+            let u = b.units[i];
+            assert!(!b.claimed_bend_exit(i, (u.x, u.y)), "tick {tick} unit {id}");
+            if stops[k] == 0 && b.agents[i].move_cooldown == 0 && (u.x, u.y) == goals[k] {
+                stops[k] = tick;
+            }
+        }
+    }
+    assert_eq!([stops[2], stops[5]], [119, 122]);
+    assert!(stops.iter().all(|&t| t > 0));
+}
+
+#[test]
+fn drive_detours_after_an_unmoving_leader_and_stop_cancels_the_wait() {
+    for stop in [false, true] {
+        let mut b = squad(&[(KIND_TANK, 2, 2), (KIND_TANK, 3, 2)]);
+        b.set_path_delays(2, 4);
+        assert_eq!(b.order_move(&[1, 2], 14, 2, false), 2);
+        // Leave the leader's destination intact without advancing its drive.
+        for tick in 1..=4 {
+            b.tick = tick;
+            b.resolve_movers(0..1, false);
+            assert_eq!((b.units[0].x, b.units[0].y), (2, 2));
+        }
+        let stamp = b.sync_stamp();
+        let deadline = b.agents[0].way.traffic_until.take();
+        assert_ne!(stamp, b.sync_stamp());
+        b.agents[0].way.traffic_until = deadline;
+        if stop {
+            assert_eq!(b.order_stop(&[1]), 1);
+        }
+        b.tick = 5;
+        b.resolve_movers(0..1, false);
+        assert!(b.agents[0].way.traffic_until.is_none());
+        if stop {
+            assert_eq!((b.units[0].x, b.units[0].y), (2, 2));
+        } else {
+            assert_ne!(b.units[0].y, 2);
+        }
+        assert_eq!((b.units[1].x, b.units[1].y), (3, 2));
+    }
+}
+
+#[test]
+fn drive_probe_never_grants_a_lease_or_waits_on_a_stopped_or_oncoming_vehicle() {
+    let mut b = squad(&[(KIND_TANK, 2, 2), (KIND_TANK, 3, 2)]);
+    assert_eq!(b.order_move(&[1, 2], 14, 2, false), 2);
+    let cell = b.cell_index(3, 2).unwrap();
+    b.column_probe = b.drive_probe(0);
+    assert!(!b.route_layer_blocked(cell, MOBILITY_LAND, 1));
+    assert!(!b.passable_for(3, 2, 1));
+    b.agents[1].order = Order::Move { x: 1, y: 2 };
+    assert!(b.route_layer_blocked(cell, MOBILITY_LAND, 1));
+    b.column_probe = None;
+    assert_eq!(b.order_stop(&[2]), 1);
+    b.column_probe = b.drive_probe(0);
+    assert!(b.route_layer_blocked(cell, MOBILITY_LAND, 1));
+    b.agents[1].order = Order::Move { x: 15, y: 2 };
+    b.units[1].side = crate::battle::SIDE_ENEMY;
+    assert!(b.route_layer_blocked(cell, MOBILITY_LAND, 1));
+}
+
+#[test]
 fn walkers_share_a_goal_until_all_three_spots_are_reserved() {
     let mut b = squad(&[
         (KIND_INFANTRY, 7, 8),
@@ -186,6 +418,22 @@ fn a_pair_uses_the_later_center_tie_and_single_moves_stay_exact() {
     assert_eq!(goal(&b, 1), (16, 16));
     assert_eq!(b.order_attack_move(&[1, 2], 20, 20, false), 2);
     assert_eq!(goal(&b, 1), (20, 20));
+}
+
+#[test]
+fn queued_guards_keep_selection_ties_and_recheck_members_when_ready() {
+    let mut b = squad(&[(KIND_TANK, 2, 2), (KIND_TANK, 8, 2), (KIND_TANK, 9, 2)]);
+    assert_eq!(b.order_guard_area(&[2, 3, 1, 2], 16, 16, true), 3);
+    assert_eq!(b.order_guard_area(&[2, 1, 2], 16, 16, true), 2);
+    assert_eq!(b.unit_order_depth(2), 2);
+    b.units[2].side = crate::battle::SIDE_ENEMY;
+    b.tick_order_queues();
+    assert_eq!(goal(&b, 1), (16, 16));
+    assert_eq!(goal(&b, 2), (17, 16));
+    assert_eq!(b.agents[2].order, Order::Idle);
+    assert_eq!(b.unit_order_depth(3), 0);
+    assert_eq!(b.unit_order_depth(1), 1);
+    assert_eq!(b.unit_order_depth(2), 1);
 }
 
 #[test]

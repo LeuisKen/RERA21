@@ -488,8 +488,8 @@ impl Motion {
         out
     }
 
-    /// A weapon returned hit points to this unit. A new dose restarts the flash.
-    pub fn note_restored(&mut self, id: u32, tick: u32) {
+    /// Order acknowledgements and repairs share the object flash clock.
+    pub fn flash_object(&mut self, id: u32, tick: u32) {
         if let Some(track) = self.tracks.get_mut(&id) {
             track.flash_start = Some(tick);
         }

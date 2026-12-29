@@ -38,12 +38,13 @@ fn crossing(high: bool) -> Battle {
 }
 
 #[test]
-fn low_span_sabotage_leaves_both_ramps_and_can_only_fire_once() {
+fn low_span_sabotage_leaves_both_ramps_and_accepts_a_repeat_order() {
     let mut b = crossing(false);
     b.configure_bridge_damage(true, 1500);
     assert!(b.can_sabotage_span(1, 3));
     b.sabotage_bridge(1, 3);
-    assert!(!b.can_sabotage_span(1, 3));
+    assert!(b.can_sabotage_span(1, 3));
+    b.sabotage_bridge(1, 3);
     assert!(b.field_bridge_overlay(3, 3).unwrap().2);
     assert!(!b.field_bridge_overlay(4, 3).unwrap().2);
     assert!(b.field_bridge_overlay(5, 3).unwrap().2);
@@ -243,4 +244,143 @@ fn large_bridge_sets_reuse_slots_after_damage() {
         assert_eq!(bridges.upsert(3090, 0, wood, 50, false), Some(1030));
         assert_eq!(bridges.pieces().len(), 1152);
     }
+}
+
+#[test]
+fn two_breaks_preserve_a_low_crossing_between_them_and_its_passengers() {
+    use crate::battle::{KIND_TANK, SIDE_PLAYER, Unit};
+    for (high, x_axis, first, middle, last) in [
+        (false, true, 94, 74, 92),
+        (false, false, 96, 83, 98),
+        (false, true, 225, 205, 223),
+        (false, false, 227, 214, 229),
+        (true, true, 24, 24, 24),
+    ] {
+        let xy = |n| if x_axis { (n, 4) } else { (4, n) };
+        let (x, y) = xy(7);
+        let mut b = Battle::new(
+            16,
+            16,
+            alloc::vec![Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                kind: KIND_TANK,
+                x,
+                y,
+                hp: 100,
+            }],
+            alloc::vec![false; 256],
+        );
+        let mut grid = Grid::default();
+        grid.resize(16, 16);
+        let mut cells = Vec::new();
+        for n in 3..=12 {
+            let (x, y) = xy(n);
+            grid.get_mut(x, y).unwrap().land = LandKind::Water;
+            let id = match n {
+                3 => first,
+                12 => last,
+                _ => middle,
+            };
+            cells.push((x, y, id, u8::from(!high)));
+        }
+        assert!(b.bind_terrain(grid));
+        b.field_seed_bridges(&cells, 1500);
+        assert!(b.set_loco_bridge(1, true));
+        for n in [4, 11] {
+            let (x, y) = xy(n);
+            assert!(!b.field_damage_bridge_cell(x, y));
+            assert!(b.field_damage_bridge_cell(x, y));
+        }
+        for n in 5..=10 {
+            let (x, y) = xy(n);
+            assert_eq!(b.field_bridge_overlay(x, y).unwrap().2, !high);
+            assert_eq!(
+                b.terrain_grid().unwrap().get(x, y).unwrap().has_bridge(),
+                !high
+            );
+        }
+        assert_eq!(b.unit_on_bridge(1), !high);
+        if !high {
+            assert_eq!(b.units[0].hp, 100);
+            let (x, y) = xy(1);
+            assert_eq!(b.field_repair_bridge(x, y, 1500), 2);
+            assert!(b.field_bridge_pieces().iter().all(BridgePiece::alive));
+        }
+    }
+}
+
+#[test]
+fn low_hut_breaks_four_central_rows_towards_the_far_end_and_skips_existing_gaps() {
+    for (hut, expected) in [(1, 7..=10), (13, 4..=7)] {
+        let mut b = Battle::new(15, 7, Vec::new(), alloc::vec![false; 105]);
+        let mut cells = alloc::vec![(3, 3, 94, 1), (11, 3, 92, 1)];
+        cells.extend((4..11).map(|x| (x, 3, 74, 1)));
+        b.field_seed_bridges(&cells, 1500);
+        assert!(b.field_destroy_bridge_at(7, 3));
+        assert!(b.can_sabotage_span(hut, 3));
+        b.sabotage_bridge(hut, 3);
+        for x in 3..=11 {
+            assert_eq!(
+                b.field_bridge_overlay(x, 3).unwrap().2,
+                !expected.contains(&x)
+            );
+        }
+        assert_eq!(b.field_repair_bridge(hut, 3, 1500), 4);
+
+        // A pre-existing gap can leave a single unsupported row just
+        // outside the charge radius.
+        let isolated = if hut == 1 { 6 } else { 8 };
+        assert!(b.field_destroy_bridge_at(if hut == 1 { 5 } else { 9 }, 3));
+        b.sabotage_bridge(hut, 3);
+        assert!(!b.field_bridge_overlay(isolated, 3).unwrap().2);
+        assert_eq!(b.field_repair_bridge(hut, 3, 1500), 6);
+    }
+}
+
+#[test]
+fn two_low_rows_remain_until_a_single_further_hit_on_a_torn_edge() {
+    let mut b = Battle::new(12, 7, Vec::new(), alloc::vec![false; 84]);
+    b.field_seed_bridges(
+        &[
+            (2, 3, 94, 1),
+            (3, 3, 74, 1),
+            (4, 3, 74, 1),
+            (5, 3, 74, 1),
+            (6, 3, 74, 1),
+            (7, 3, 92, 1),
+        ],
+        1500,
+    );
+    assert!(b.field_destroy_bridge_at(3, 3));
+    assert!(b.field_destroy_bridge_at(6, 3));
+    assert!(b.field_bridge_overlay(4, 3).unwrap().2);
+    assert!(b.field_bridge_overlay(5, 3).unwrap().2);
+    assert!(b.field_damage_bridge_cell(4, 3));
+    assert!(!b.field_bridge_overlay(5, 3).unwrap().2);
+    assert_eq!(b.field_repair_bridge(1, 3, 1500), 4);
+}
+
+#[test]
+fn an_isolated_low_row_falls_even_between_two_independent_breaks() {
+    let mut b = Battle::new(12, 7, Vec::new(), alloc::vec![false; 84]);
+    let mut grid = Grid::default();
+    grid.resize(12, 7);
+    assert!(b.bind_terrain(grid));
+    b.field_seed_bridges(
+        &[
+            (2, 3, 94, 1),
+            (3, 3, 74, 1),
+            (4, 3, 74, 1),
+            (5, 3, 74, 1),
+            (6, 3, 92, 1),
+        ],
+        1500,
+    );
+    assert!(b.field_destroy_bridge_at(3, 3));
+    assert!(b.field_bridge_overlay(4, 3).unwrap().2);
+    assert!(b.field_destroy_bridge_at(5, 3));
+    assert!(!b.field_bridge_overlay(4, 3).unwrap().2);
+    assert!(b.field_bridge_overlay(2, 3).unwrap().2);
+    assert!(b.field_bridge_overlay(6, 3).unwrap().2);
 }

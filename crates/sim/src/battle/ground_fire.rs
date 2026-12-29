@@ -6,6 +6,17 @@ use super::{
 };
 
 impl Battle {
+    // The charge operates a span through its hut. Only this interaction
+    // bypasses the hut's immunity to weapon damage.
+    fn bridge_charge_allowed(&self, ui: usize, ti: usize) -> bool {
+        let target = self.units[ti];
+        self.is_bridge_hut(ti)
+            && !self.is_controlled(self.units[ui].id)
+            && (self.c4_target(ui, ti, true)
+                || (self.can_plant_charge(self.units[ui].id, target.id)
+                    && self.can_sabotage_span(target.x, target.y)))
+    }
+
     /// A deployed gun or parked vehicle cannot close the distance after
     /// the click. Test its live weapon without requiring reload or facing.
     pub(super) fn attack_order_allowed(&self, ui: usize, ti: usize) -> bool {
@@ -25,6 +36,10 @@ impl Battle {
         self.in_attack_range(ui, ti, super::chebyshev(u.x, u.y, t.x, t.y))
     }
 
+    pub(super) fn object_order_allowed(&self, ui: usize, ti: usize, force: bool) -> bool {
+        self.attack_order_allowed(ui, ti) || (force && self.bridge_charge_allowed(ui, ti))
+    }
+
     pub(super) fn accepts_player_attack(&self, ui: usize, ti: usize) -> bool {
         !self.parachuting_at(ui)
             && (self.can_engage_target(ui, ti) || self.c4_pair(ui, ti))
@@ -42,11 +57,12 @@ impl Battle {
                     && self.index_of(id).is_some_and(|ui| {
                         self.player_controls_at(ui)
                             && !self.is_berserk(id)
-                            && self.can_designate_target(ui, ti, true)
-                            && self.attack_order_allowed(ui, ti)
                             && self.tracked_target_visible(ui, ti)
-                            && self.force_payload_allowed(ui, ti)
-                            && !self.charge_weapon_vs(ui, ti)
+                            && (self.bridge_charge_allowed(ui, ti)
+                                || (self.can_designate_target(ui, ti, true)
+                                    && self.attack_order_allowed(ui, ti)
+                                    && self.force_payload_allowed(ui, ti)
+                                    && !self.charge_weapon_vs(ui, ti)))
                     })
             })
     }
@@ -160,7 +176,8 @@ impl Battle {
         }
         let (slot, _) = self.ground_weapon(ui, x, y)?;
         let gun = &self.agents[ui].ballistics[usize::from(slot)];
-        if !(gun.wall || (material.wood && gun.wood)) {
+        let (wall, wood) = gun.launcher_wall.unwrap_or((gun.wall, gun.wood));
+        if !(wall || (material.wood && wood)) {
             return None;
         }
         self.ground_attack_reach(&[actor], x, y)
@@ -174,19 +191,11 @@ impl Battle {
         self.ground_weapon_reaches(ui, x, y, slot, w.range_256)
     }
 
-    fn ground_weapon_point(&self, gun: &super::Ballistics, x: i32, y: i32) -> [i32; 3] {
-        if gun.sonic_damage.is_some() {
-            self.sonic_cell_point(x, y)
-        } else {
-            self.ground_aim_point(x, y)
-        }
-    }
-
     fn ground_weapon_reaches(&self, ui: usize, x: i32, y: i32, slot: u8, reach: i32) -> bool {
         let a = &self.agents[ui];
         let gun = a.ballistics[usize::from(slot)];
         let origin = self.weapon_origin(ui, gun.cell_rangefinding);
-        let dest = self.ground_weapon_point(&gun, x, y);
+        let dest = self.cell_aim_point(x, y);
         let range = a.target_range(reach, false);
         if !self
             .ground_weapon_reach_from(origin, dest, self.air_target(ui))
@@ -320,7 +329,7 @@ impl Battle {
         } else {
             let range = self.agents[ui].target_range(weapon.range_256, false);
             let gun = self.agents[ui].ballistics[usize::from(slot)];
-            self.seek_ground_firing_cell(ui, self.ground_weapon_point(&gun, x, y), range, gun)
+            self.seek_ground_firing_cell(ui, self.cell_aim_point(x, y), range, gun)
         };
         if boarding
             && !(self.is_ground_drive(ui)

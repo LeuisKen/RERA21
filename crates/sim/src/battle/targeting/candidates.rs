@@ -19,6 +19,9 @@ pub struct SearchTraits {
     /// A building that has no weapon or poses no threat. A person's units
     /// leave it to orders. Computer houses and map owners do attack it.
     pub harmless: bool,
+    /// No equipped slot for a player-directed area watch. A tool is an
+    /// equipped slot even when it cannot deal damage or acquire enemies.
+    pub unarmed: bool,
     /// `Sight` in cells. A person's unit answers an attacker beyond it only
     /// within weapon range. Without a value it answers from any distance.
     pub sight: Option<u16>,

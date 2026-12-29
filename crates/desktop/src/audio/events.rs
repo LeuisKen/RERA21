@@ -892,7 +892,7 @@ impl Audio {
             }
             Place { .. } if !session.local_is_observer() => result.general = Some("buildingslam"),
             Stop { .. } => result.general = Some("stopsound"),
-            Guard { .. } => result.general = Some("guardsound"),
+            Guard { .. } | GuardArea { .. } | Escort { .. } => result.general = Some("guardsound"),
             Scatter { .. } => result.general = Some("scattersound"),
             Repair { id } => {
                 if session.can_repair_structure(*id) {

@@ -47,6 +47,8 @@ impl Battle {
             let clear = match probe {
                 Probe::Entry(ui) => self.units[ui].id == id && self.column_traffic(ui, oi),
                 Probe::Firing(ui) => self.units[ui].id == id && self.firing_traffic(ui, oi),
+                Probe::Move(ui) => self.units[ui].id == id && self.move_traffic(ui, oi),
+                Probe::Passing => false,
             };
             if clear {
                 return false;

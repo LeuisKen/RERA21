@@ -65,7 +65,8 @@ enum Throttle {
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Sailing {
     throttle: u64,
-    limit_permille: u16,
+    /// Surface limit in the same fixed-point units as the throttle.
+    limit: u64,
     balance: i32,
     distance: u16,
     curve_offset: (i16, i16),
@@ -74,6 +75,10 @@ pub(super) struct Sailing {
 }
 
 impl Sailing {
+    pub(super) fn at_origin(self) -> bool {
+        self.underway() && self.sample == 0
+    }
+
     pub(super) fn underway(self) -> bool {
         self.phase == Phase::Crossing
     }
@@ -114,18 +119,16 @@ impl Sailing {
     }
 
     fn pay(&mut self, rules: ShipRules, base: u16, top: u16, mode: Throttle, ground: bool) {
-        let (acceleration, braking, limit, floor) = if ground {
+        let (acceleration, braking, floor) = if ground {
             // Q53 preserves the successive subtractions below full speed.
             // A wide intermediate also handles modified terrain and ranks.
             let fraction = |ppm: u32, scale: u16| {
                 let raw = u128::from(ppm) * u128::from(scale) * u128::from(DRIVE_FULL);
                 u64::try_from((raw + 500_000) / 1_000_000).unwrap_or(u64::MAX)
             };
-            let limit = u128::from(self.limit_permille) * u128::from(DRIVE_FULL) / 1000;
             (
                 fraction(rules.acceleration_ppm, 1),
                 fraction(rules.braking_ppm, base),
-                limit as u64,
                 MIN_APPROACH,
             )
         } else {
@@ -133,14 +136,13 @@ impl Sailing {
             (
                 fraction(rules.acceleration_ppm),
                 fraction(rules.braking_ppm) * u64::from(base),
-                u64::from(self.limit_permille) * SEA_FULL / 1000,
                 (SEA_FULL * 3).div_ceil(10),
             )
         };
         let limit = if mode == Throttle::Coast {
-            limit.min(floor)
+            self.limit.min(floor)
         } else {
-            limit
+            self.limit
         };
         self.throttle = if !rules.accelerates {
             limit
@@ -325,7 +327,12 @@ impl Battle {
             sail.sample = 0;
             sail.distance = 0;
             sail.curve_offset = track.bend.map_or((0, 0), |bend| bend.offset(0));
-            sail.limit_permille = self.drive_track_pace(i, 1000);
+            sail.limit = if self.is_ground_drive(i) {
+                let (rate, scale) = self.drive_surface_ratio(i);
+                (u128::from(rate) * u128::from(DRIVE_FULL) / u128::from(scale)) as u64
+            } else {
+                u64::from(self.drive_track_pace(i, 1000)) * SEA_FULL / 1000
+            };
             sail = self.ship_tick(i, sail);
         }
         if let Some(bend) = track.bend {

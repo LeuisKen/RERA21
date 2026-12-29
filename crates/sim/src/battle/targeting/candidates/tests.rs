@@ -6,6 +6,7 @@ use crate::battle::{
 use alloc::vec;
 
 const HARMLESS: SearchTraits = SearchTraits {
+    unarmed: true,
     vhp_scan: crate::battle::VhpScan::None,
     barred: false,
     insignificant: false,

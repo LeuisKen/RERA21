@@ -611,3 +611,167 @@ fn reserving_a_firing_cell_does_not_finish_the_stride() {
     b.agents[0].move_cooldown = 0;
     assert!(b.in_attack_range(0, 1, 1));
 }
+
+#[test]
+fn a_guard_destination_can_be_replaced_before_arrival() {
+    let mut b = patrol(16);
+    b.set_campaign(true);
+    b.abilities.rows[0].guard_area = false;
+    assert_eq!(b.order_guard_area(&[1], 8, 2, false), 1);
+    assert!(b.is_area_watch(0));
+    assert_eq!(
+        b.player_order_target(1),
+        Some(crate::battle::OrderTarget::Move { x: 8, y: 2 })
+    );
+    assert_eq!(b.order_move(&[1], 1, 2, false), 1);
+    for _ in 0..60 {
+        b.tick();
+    }
+    assert!(!b.is_area_watch(0));
+    assert_eq!(b.units[0].x, 1);
+}
+
+#[test]
+fn an_escort_replaces_waypoints_only_after_the_route_is_accepted() {
+    use crate::orders::{OrderFocus, OrderKind, OrderSpec};
+    let mut b = patrol(5);
+    b.set_campaign(true);
+    b.assign_mission_house(1, 0);
+    b.assign_mission_house(2, 0);
+    let escort = OrderSpec::immediate(OrderKind::GuardArea, OrderFocus::Unit { id: 2 });
+    assert_eq!(b.order_move(&[1], 4, 2, true), 1);
+    let mut mask = vec![true; 100];
+    mask[2 * 20 + 7] = false;
+    assert!(b.reopen_playable(mask));
+    assert_eq!(b.issue_player_orders(&[1], escort), 0);
+    assert_eq!(b.unit_order_depth(1), 1);
+    assert_eq!(b.agents[0].escorted_object(), None);
+    assert!(b.reopen_playable(vec![true; 100]));
+    assert_eq!(b.issue_player_orders(&[1], escort), 1);
+    assert_eq!(b.unit_order_depth(1), 0);
+    assert_eq!(b.agents[0].escorted_object(), Some(2));
+}
+
+#[test]
+fn a_queued_guard_keeps_later_waypoints_during_activation() {
+    use crate::orders::{OrderFocus, OrderKind, OrderSpec};
+    for focus in [OrderFocus::Cell { x: 5, y: 2 }, OrderFocus::Unit { id: 2 }] {
+        let mut b = patrol(5);
+        b.set_campaign(true);
+        b.assign_mission_house(1, 0);
+        b.assign_mission_house(2, 0);
+        let order = OrderSpec::queued(OrderKind::GuardArea, focus);
+        assert_eq!(b.issue_player_orders(&[1], order), 1);
+        assert_eq!(b.order_move(&[1], 4, 2, true), 1);
+        b.tick_order_queues();
+        assert!(b.walking_to_post(0));
+        assert_eq!(b.agents[0].escorted_object(), focus.unit());
+        assert_eq!(b.unit_order_depth(1), 1);
+    }
+}
+
+#[test]
+fn a_queued_guard_refuses_a_former_ally_without_losing_the_next_move() {
+    use crate::orders::{OrderFocus, OrderKind, OrderSpec};
+    let mut b = patrol(5);
+    b.set_campaign(true);
+    b.assign_mission_house(1, 0);
+    b.assign_mission_house(2, 1);
+    b.set_house_alliance(0, 1, true);
+    let escort = OrderSpec::queued(OrderKind::GuardArea, OrderFocus::Unit { id: 2 });
+    assert_eq!(b.issue_player_orders(&[1], escort), 1);
+    assert_eq!(b.order_move(&[1], 4, 2, true), 1);
+    b.set_house_alliance(0, 1, false);
+    b.tick_order_queues();
+    assert_eq!(b.agents[0].escorted_object(), None);
+    assert_eq!(b.agents[0].order, Order::Idle);
+    assert_eq!(b.unit_order_depth(1), 1);
+    b.tick_order_queues();
+    assert_eq!(b.agents[0].order, Order::Move { x: 4, y: 2 });
+    assert_eq!(b.unit_order_depth(1), 0);
+}
+
+#[test]
+fn an_escort_keeps_the_unit_and_rechecks_its_owner_on_each_visit() {
+    use crate::orders::{OrderFocus, OrderKind, OrderSpec};
+    let mut b = patrol(4);
+    b.set_campaign(true);
+    b.abilities.rows[0].guard_area = false;
+    b.interrupt_watch(0);
+    b.assign_mission_house(1, 0);
+    b.assign_mission_house(2, 1);
+    let escort = OrderSpec::immediate(OrderKind::GuardArea, OrderFocus::Unit { id: 2 });
+    assert_eq!(b.issue_player_orders(&[1], escort), 0);
+    b.set_house_alliance(0, 1, true);
+    assert_eq!(b.issue_player_orders(&[1], escort), 1);
+    assert_eq!(
+        b.player_order_target(1),
+        Some(crate::battle::OrderTarget::Approach { target: 2 })
+    );
+    b.agents[0].maneuver = Maneuver::None;
+    b.agents[0].order = Order::Idle;
+    b.set_guard_distances(4 * 256, false);
+    b.tick += 1;
+    b.visit_ground_guard(0);
+    assert_eq!(b.agents[0].order, Order::Idle);
+    b.set_guard_distances(2 * 256, false);
+    b.tick = b.agents[0].scan.visit;
+    b.visit_ground_guard(0);
+    assert!(b.walking_to_post(0));
+    b.set_house_alliance(0, 1, false);
+    b.tick = b.agents[0].scan.visit;
+    b.visit_ground_guard(0);
+    assert!(b.is_area_watch(0));
+    assert_eq!(b.agents[0].escorted_object(), None);
+    assert_eq!(b.agents[0].order, Order::Idle);
+}
+
+#[test]
+fn tools_can_be_posted_without_enabling_automatic_fire() {
+    let mut b = patrol(8);
+    b.agents[0].special.engineer = true;
+    assert!(!b.has_weapon(0));
+    b.agents[0].search.unarmed = true;
+    assert_eq!(b.order_guard_area(&[1], 5, 2, false), 0);
+    b.agents[0].search.unarmed = false;
+    assert_eq!(b.order_guard_area(&[1], 5, 2, false), 1);
+    assert!(!b.has_weapon(0));
+}
+
+#[test]
+fn loss_of_an_escort_anchor_does_not_discard_a_combat_contact() {
+    let mut b = patrol(1);
+    b.set_campaign(true);
+    b.post_guard(0, (2, 2), Some(2));
+    b.agents[0].order = Order::Guard { target: 3 };
+    b.expire_tracked_target(2);
+    assert_eq!(b.agents[0].escorted_object(), None);
+    assert_eq!(b.agents[0].order, Order::Guard { target: 3 });
+    b.tick = b.agents[0].scan.visit;
+    b.visit_ground_guard(0);
+    assert!(b.is_area_watch(0));
+    assert_eq!(b.agents[0].escorted_object(), None);
+}
+
+#[test]
+fn a_moving_anchor_redirects_an_escort_and_survives_stop() {
+    use crate::orders::{OrderFocus, OrderKind, OrderSpec};
+    let mut b = patrol(5);
+    b.set_campaign(true);
+    b.assign_mission_house(1, 0);
+    b.assign_mission_house(2, 0);
+    let escort = OrderSpec::immediate(OrderKind::GuardArea, OrderFocus::Unit { id: 2 });
+    assert_eq!(b.issue_player_orders(&[1], escort), 1);
+    b.units[1].x = 10;
+    b.tick = b.agents[0].scan.visit;
+    b.visit_ground_guard(0);
+    assert_eq!(b.agents[0].order, Order::Move { x: 10, y: 2 });
+    b.stop(&[1]);
+    assert_eq!(b.agents[0].escorted_object(), Some(2));
+    b.tick = b.agents[0].scan.visit;
+    b.visit_ground_guard(0);
+    assert!(b.walking_to_post(0));
+    b.expire_tracked_target(2);
+    assert_eq!(b.agents[0].order, Order::Idle);
+    assert_eq!(b.agents[0].escorted_object(), None);
+}

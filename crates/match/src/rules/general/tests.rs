@@ -556,3 +556,16 @@ fn bridge_and_body_animations_use_the_profile_section() {
     assert_eq!(expansion.bridge_explosions, ["Three"]);
     assert_eq!(expansion.dead_bodies, ["B"]);
 }
+
+#[test]
+fn guard_mode_stray_keeps_fractional_cells_and_is_independent_of_team_stray() {
+    assert_eq!(General::default().guard_mode_stray_256, 512);
+    for (raw, expected) in [("1.25", 320), ("0", 0), ("invalid", 512)] {
+        let rules = Rules::new(&sections(&[(
+            "General",
+            &[("Stray", "5"), ("GuardModeStray", raw)],
+        )]));
+        assert_eq!(rules.general.guard_mode_stray_256, expected);
+        assert_eq!(rules.general.stray_256, 1280);
+    }
+}

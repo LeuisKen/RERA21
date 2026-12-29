@@ -719,6 +719,7 @@ pub struct General {
     /// Team staging distance in whole cells, independent of base construction.
     pub(crate) safe_distance: u32,
     /// Team movement tolerances in 1/256 cell units.
+    pub(crate) guard_mode_stray_256: u32,
     pub(crate) stray_256: u32,
     pub(crate) relaxed_stray_256: u32,
     pub reveal_trigger_radius: u16,
@@ -821,6 +822,7 @@ impl Default for General {
             cloaking_stages: 9,
             close_enough_256: 576,
             safe_distance: 0,
+            guard_mode_stray_256: 2 * 256,
             stray_256: 2 * 256,
             relaxed_stray_256: 3 * 256,
             reveal_trigger_radius: Self::DEFAULT_TRIGGER_RADIUS,
@@ -1102,6 +1104,7 @@ impl General {
                 .unwrap_or(default)
         };
         g.close_enough_256 = radius_256("CloseEnough", g.close_enough_256);
+        g.guard_mode_stray_256 = radius_256("GuardModeStray", g.guard_mode_stray_256);
         g.stray_256 = radius_256("Stray", g.stray_256);
         g.relaxed_stray_256 = radius_256("RelaxedStray", g.relaxed_stray_256);
         g.safe_distance = lookup

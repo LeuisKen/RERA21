@@ -225,7 +225,6 @@ impl BattleSession {
             return BattleResponse::error(code);
         }
         let tick = battle.tick_count();
-        battle.note_player_move_flash();
         battle.cancel_boarding(ids);
         if let Some(mission) = self.mission.as_mut() {
             mission.detach_orders(ids);

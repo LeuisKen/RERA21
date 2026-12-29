@@ -445,7 +445,9 @@ impl Battle {
                 let reached = if mends {
                     self.mends_from_here(attacker, i)
                 } else {
-                    patrol_guard || self.in_attack_range(attacker, i, d)
+                    patrol_guard
+                        || self.in_attack_range(attacker, i, d)
+                        || self.can_leave_underpass(attacker, i)
                 };
                 if !reached {
                     continue;

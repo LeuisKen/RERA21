@@ -105,6 +105,7 @@ impl TargetAction {
         use rera21_match::battle::MemberAction;
         match session.attack_pointer(ids, target) {
             Some(MemberAction::Sabotage) => Icon::Demolish,
+            Some(MemberAction::Plant) => Icon::Dynamite,
             Some(MemberAction::Airstrike) => Icon::Airstrike,
             _ => Icon::Attack,
         }
@@ -150,6 +151,8 @@ pub(crate) enum PointerOverride {
     Approach(i32, i32),
     Gather(i32, i32),
     Advance(i32, i32),
+    Guard(i32, i32),
+    Escort(u32),
     NoEnter,
     NoAction,
     Blocked,
@@ -163,6 +166,7 @@ impl PointerOverride {
             Self::Ground(_, _, near) | Self::Terrain(_, _, near) => Icon::attack(near),
             Self::Move(..) => Icon::Move,
             Self::Advance(..) => Icon::AttackMove,
+            Self::Guard(..) | Self::Escort(_) => Icon::Guard,
             Self::NoEnter => Icon::NoEnter,
             Self::NoAction => Icon::Arrow,
             Self::Approach(..) | Self::Blocked => Icon::Blocked,
@@ -185,6 +189,8 @@ impl PointerOverride {
                 force: true,
             },
             Self::Advance(x, y) => Request::AttackMove { ids, x, y },
+            Self::Guard(x, y) => Request::GuardArea { ids, x, y },
+            Self::Escort(target) => Request::Escort { ids, target },
             Self::Move(x, y) | Self::Approach(x, y) => Request::Move { ids, x, y },
             Self::Gather(x, y) => Request::Gather { ids, x, y },
             Self::Blocked | Self::NoEnter | Self::NoAction => return None,
@@ -878,6 +884,27 @@ impl Input {
             return None;
         }
         let PointerModifiers { shift, ctrl, alt } = self.modifiers;
+        if ctrl && alt && !shift {
+            return Some(if let Some(t) = target {
+                if session.can_escort(ids, t.id) {
+                    Escort(t.id)
+                } else if self.selection_has_mobile(units) {
+                    Move(t.x, t.y)
+                } else {
+                    Blocked
+                }
+            } else if let Some((x, y)) = cell {
+                if session.explored_cell(x, y) && session.can_guard_area(ids, x, y) {
+                    Guard(x, y)
+                } else if self.selection_has_mobile(units) {
+                    Move(x, y)
+                } else {
+                    Blocked
+                }
+            } else {
+                Blocked
+            });
+        }
         if ctrl && !shift {
             if let Some(t) = target {
                 if session.can_force_attack(ids, t.id) {
@@ -1064,17 +1091,26 @@ impl Input {
             && let (Some(session), Some((x, y))) = (world.session, cell)
             && let Some(action) = self.scenery_action(session, x, y, false)
         {
-            let mut order = action.request(&self.selected)?;
+            let order = action.request(&self.selected)?;
             // One terrain weapon must not turn a mixed selection into forced fire.
-            if let Request::AttackGround { ids, .. } = &mut order
-                && ids.len() > 1
+            if self.selected.len() > 1
+                && let Request::AttackGround { mut ids, x, y } = order
             {
+                if session.wall_at(x, y) {
+                    return Some(Request::AttackTerrain {
+                        ids,
+                        x,
+                        y,
+                        force: false,
+                    });
+                }
                 ids.retain(|id| {
                     matches!(
                         session.scenery_action(std::slice::from_ref(id), x, y, false),
                         Some(rera21_match::battle::SceneryAction::Attack { .. })
                     )
                 });
+                return Some(Request::AttackGround { ids, x, y });
             }
             return Some(order);
         }
@@ -1850,6 +1886,8 @@ fn small_map_gives(request: &Request) -> bool {
         Request::Move { .. }
             | Request::AttackMove { .. }
             | Request::Gather { .. }
+            | Request::GuardArea { .. }
+            | Request::Escort { .. }
             | Request::GroupTarget { .. }
             | Request::Attack { .. }
             | Request::ForceAttack { .. }

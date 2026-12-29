@@ -268,20 +268,18 @@ impl Battle {
         self.ensure_occupancy();
         let unit = self
             .cell_index(x, y)
-            .and_then(|cell| {
-                self.layer_mark(cell, crate::battle::MOBILITY_LAND)
-                    .checked_sub(1)
-            })
+            .and_then(|cell| self.deck_mark(cell, self.high_deck_at(cell)).checked_sub(1))
             .and_then(|index| self.units.get(index as usize))
             .filter(|unit| unit.hp > 0);
         let cell = self.terrain_grid().and_then(|grid| grid.get(x, y));
         crate::combat::debris::StrikeSite {
             occupant: unit.map(|u| u.id),
             height: cell.map_or(0, |c| c.z),
+            deck: cell.map_or(0, |c| c.bridge_elev),
             infantry: unit.is_some_and(|u| u.kind == crate::battle::KIND_INFANTRY),
             loose_material: cell.is_some_and(|c| {
                 matches!(
-                    c.land,
+                    c.bridge_land.unwrap_or(c.land),
                     LandKind::Road | LandKind::Rock | LandKind::Wall | LandKind::Weeds
                 )
             }),
@@ -306,14 +304,17 @@ impl Battle {
         }
         let count = self.scenario_rng.range(2..=4);
         let mut burst = metallic.roll_surface(count, &mut || self.scenario_rng.next_u32());
-        let origin = self.missile_target(None, x, y);
+        // A strike may already have taken the roadway away. Launch its
+        // fragments at the original height and let each find a live surface.
+        let mut origin = self.missile_target(None, x, y);
+        origin[2] += i32::from(before.deck) * super::super::LEVEL_HEIGHT as i32;
         burst.origin = origin;
         let event = CombatVisual {
             tick: self.tick,
             target: 0,
             x,
             y,
-            deck: 0,
+            deck: before.deck,
             side,
             footprint: (1, 1),
             kind: CombatVisualKind::ImpactDebris,

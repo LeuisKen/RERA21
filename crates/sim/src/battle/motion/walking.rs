@@ -158,7 +158,26 @@ impl Battle {
     ) -> Option<WalkLeg> {
         let unit = self.units[ui];
         let previous = self.walk_origin(ui);
-        let spot = self.choose_infantry_spot(ui, (x, y), on_bridge, previous, boarding)?;
+        let spot = if !boarding
+            && self.agents[ui].close_range
+            && self.agents[ui]
+                .firing_goal
+                .is_some_and(|(gx, gy)| (i32::from(gx), i32::from(gy)) == (x, y))
+            && let crate::battle::Order::Attack { target } = self.agents[ui].order
+            && let Some(ti) = self.index_of(target)
+            && let Some((slot, weapon)) = self.tracked_weapon(ui, ti)
+            && let Some(spot) = self.close_firing_spot(
+                ui,
+                ti,
+                (x, y),
+                on_bridge,
+                weapon.range_256,
+                &self.agents[ui].ballistics[usize::from(slot)],
+            ) {
+            spot
+        } else {
+            self.choose_infantry_spot(ui, (x, y), on_bridge, previous, boarding)?
+        };
         let (sx, sy) = offset(previous);
         let (tx, ty) = offset(spot);
         Some(WalkLeg {
@@ -166,6 +185,109 @@ impl Battle {
             dx: (x - unit.x) * 256 + tx - sx,
             dy: (y - unit.y) * 256 + ty - sy,
         })
+    }
+
+    /// Probe the same three spots at planning and arrival. An occupied
+    /// quadrant cannot lend its reach to another member of the group.
+    pub(in crate::battle) fn close_firing_spot(
+        &self,
+        ui: usize,
+        ti: usize,
+        (x, y): (i32, i32),
+        deck: bool,
+        range: i32,
+        gun: &crate::battle::Ballistics,
+    ) -> Option<u8> {
+        if gun.cell_rangefinding {
+            return None;
+        }
+        let cell = self.cell_index(x, y)?;
+        let id = self.units[ui].id;
+        let (slots, mask) = if deck && self.high_deck_at(cell) {
+            (self.deck_traffic.get(&cell).map(|d| &d.slots), None)
+        } else {
+            (
+                self.occ_subs.sub_slots(x, y),
+                self.terrain_object_mask(x, y),
+            )
+        };
+        let [tx, ty, _] = self.fire_target_position(ui, ti);
+        let mut best = i64::MAX;
+        let mut next = None;
+        for spot in crate::map::INFANTRY_SUB_CELLS {
+            if slots.is_some_and(|s| s.blocks(spot, id))
+                || mask.is_some_and(|m| OccupationBits::test(spot, m))
+            {
+                continue;
+            }
+            let (sx, sy) = offset(spot);
+            let dx = i64::from(x * 256 + sx - tx);
+            let dy = i64::from(y * 256 + sy - ty);
+            let d = dx * dx + dy * dy;
+            if d >= best {
+                continue;
+            }
+            let z = self
+                .terrain_grid()
+                .map_or(0, |grid| grid.cells()[cell].surface_z(deck, sx, sy));
+            let point = [x * 256 + sx, y * 256 + sy, z];
+            if self
+                .vehicle_reach_from(ui, ti, point)
+                .allows_gun(range, gun, &self.elevation)
+            {
+                best = d;
+                next = Some(spot);
+            }
+        }
+        next
+    }
+
+    /// A close-range attacker may already be next to the target but stand
+    /// on the far side of its own cell. Walk to a nearer free spot with the
+    /// ordinary stride clock, without leaving the cell or taking a path step.
+    pub(in crate::battle) fn step_within_reach(
+        &mut self,
+        ui: usize,
+        ti: usize,
+        immediate: bool,
+    ) -> bool {
+        if !self.is_walking_infantry(ui) || !self.vehicle_reach(ui, ti).within_horizontal(384) {
+            return false;
+        }
+        let Some((slot, weapon)) = self.tracked_weapon(ui, ti) else {
+            return false;
+        };
+        let u = self.units[ui];
+        let Some(spot) = self.close_firing_spot(
+            ui,
+            ti,
+            (u.x, u.y),
+            self.unit_on_bridge(u.id),
+            weapon.range_256,
+            &self.agents[ui].ballistics[usize::from(slot)],
+        ) else {
+            return false;
+        };
+        let [tx, ty, _] = self.fire_target_position(ui, ti);
+        let (sx, sy) = self.walk_spot_offset(ui);
+        let distance = |x: i32, y: i32| {
+            let dx = i64::from(u.x * 256 + x - tx);
+            let dy = i64::from(u.y * 256 + y - ty);
+            dx * dx + dy * dy
+        };
+        let (x, y) = offset(spot);
+        if distance(x, y) >= distance(sx, sy) {
+            return false;
+        }
+        let leg = WalkLeg {
+            spot,
+            dx: x - sx,
+            dy: y - sy,
+        };
+        self.infantry_release_at(u.id, u.x, u.y);
+        self.infantry_claim_at(u.id, u.x, u.y, Some(leg.spot));
+        self.agents[ui].move_cooldown = self.commit_walk(ui, leg, immediate, false);
+        true
     }
 
     /// Called only after accepting a real destination. Walkers request their

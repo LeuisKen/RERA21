@@ -412,8 +412,7 @@ fn a_second_engineer_walks_on_until_its_next_visit_after_a_capture() {
     }
 }
 
-#[test]
-fn sabotage_obeys_house_links_and_the_hut_can_restore_the_entire_span() {
+fn immune_bridge_hut() -> Battle {
     let mut b = Battle::new(
         10,
         7,
@@ -450,8 +449,12 @@ fn sabotage_obeys_house_links_and_the_hut_can_restore_the_entire_span() {
     assert!(b.bind_terrain(grid));
     b.field_seed_bridges(&[(4, 3, 24, 0), (5, 3, 24, 0), (6, 3, 24, 0)], 1573);
     b.configure_bridge_damage(false, 1573);
-    assert!(!b.can_demolish(1, 2));
-    b.configure_bridge_damage(true, 1573);
+    b
+}
+
+#[test]
+fn sabotage_obeys_house_links_and_the_hut_can_restore_the_entire_span() {
+    let mut b = immune_bridge_hut();
     b.configure_mission_houses(Some(1), [(1, 2)]);
     b.assign_mission_house(1, 1);
     b.assign_mission_house(2, 2);
@@ -469,7 +472,7 @@ fn sabotage_obeys_house_links_and_the_hut_can_restore_the_entire_span() {
     }
     assert_eq!(blasts, 9);
     assert_eq!(b.units[b.index_of(2).unwrap()].hp, default_hp(KIND_BASE));
-    assert!(!b.can_demolish(1, 2));
+    assert!(b.can_demolish(1, 2));
     assert!(b.field_bridge_repairable(2, 3));
     for x in 4..=6 {
         assert!(
@@ -483,6 +486,89 @@ fn sabotage_obeys_house_links_and_the_hut_can_restore_the_entire_span() {
     }
     assert_eq!(b.field_repair_bridge(2, 3, 1573), 3);
     assert!(b.can_demolish(1, 2));
+}
+
+#[test]
+fn force_fire_permits_only_the_chosen_bridge_hut_on_an_allied_house() {
+    use crate::battle::MemberAction;
+    for owner in [SIDE_NEUTRAL, SIDE_PLAYER] {
+        let mut b = immune_bridge_hut();
+        b.units[1].side = owner;
+        b.configure_mission_houses(Some(1), [(1, 2)]);
+        b.assign_mission_house(1, 1);
+        b.assign_mission_house(2, if owner == SIDE_PLAYER { 1 } else { 2 });
+        assert!(!b.can_demolish(1, 2));
+        assert!(b.can_force_attack(&[1], 2));
+        assert_eq!(b.attack_pointer(&[1], 2), Some(MemberAction::Sabotage));
+        assert_eq!(b.order_force_attack(&[1], 2, false), 1);
+        for _ in 0..36 {
+            b.tick();
+        }
+        assert!(b.field_bridge_repairable(2, 3));
+        assert_eq!(b.units[1].hp, default_hp(KIND_BASE));
+        assert!(b.can_force_attack(&[1], 2));
+        assert_eq!(b.field_repair_bridge(2, 3, 1573), 3);
+        assert!(!b.can_demolish(1, 2));
+    }
+}
+
+#[test]
+fn timed_charge_on_an_immune_hut_collapses_the_span_only_after_the_fuse() {
+    use crate::battle::{CombatDamage, MemberAction, WarheadEffects};
+    let mut b = immune_bridge_hut();
+    b.configure_c4(1, None, false);
+    b.configure(
+        1,
+        crate::battle::UnitSpec {
+            max_hp: 100,
+            targets: 1,
+            range_256: 384,
+            damage: 1,
+            rof: 20,
+            speed: 4,
+            armor: 0,
+            verses: [1000; 11],
+            secondary: None,
+        },
+    );
+    b.configure_mission_houses(Some(1), [(1, 2)]);
+    b.assign_mission_house(1, 1);
+    b.assign_mission_house(2, 2);
+    b.set_combat_damage(CombatDamage {
+        ivan_timed_delay: 24,
+        ivan_damage: 400,
+        ..CombatDamage::default()
+    });
+    assert!(b.configure_warhead(
+        1,
+        0,
+        WarheadEffects {
+            ivan_bomb: true,
+            ..Default::default()
+        }
+    ));
+    assert!(b.can_plant_charge(1, 2));
+    assert!(b.can_force_attack(&[1], 2));
+    assert_eq!(b.attack_pointer(&[1], 2), Some(MemberAction::Plant));
+    assert_eq!(b.order_force_attack(&[1], 2, false), 1);
+    for _ in 0..40 {
+        b.tick();
+        if b.has_ivan_charge(2) {
+            break;
+        }
+    }
+    assert!(b.has_ivan_charge(2));
+    assert!(!b.field_bridge_repairable(2, 3));
+    for _ in 0..=24 {
+        if !b.has_ivan_charge(2) {
+            break;
+        }
+        assert!(b.field_bridge_overlay(5, 3).unwrap().2);
+        b.tick_status();
+    }
+    assert!(!b.has_ivan_charge(2));
+    assert!(b.field_bridge_repairable(2, 3));
+    assert_eq!(b.units[1].hp, default_hp(KIND_BASE));
 }
 
 #[test]

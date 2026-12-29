@@ -104,6 +104,27 @@ impl BridgeSpec {
         })
     }
 
+    /// A hut on a low crossing breaks up to four rows, starting in the
+    /// middle and moving away from the hut. The two ramps remain in place.
+    fn demolition_rows(self, hut_x: i32, hut_y: i32) -> core::ops::RangeInclusive<usize> {
+        let (start, end, hut) = if self.x_axis {
+            (i32::from(self.start_x), i32::from(self.end_x), hut_x)
+        } else {
+            (i32::from(self.start_y), i32::from(self.end_y), hut_y)
+        };
+        let last = start.abs_diff(end) as usize;
+        if self.high {
+            return 0..=last;
+        }
+        if hut.abs_diff(start) <= hut.abs_diff(end) {
+            let mid = last / 2;
+            mid.max(1)..=(mid + 3).min(last.saturating_sub(1))
+        } else {
+            let mid = last.div_ceil(2);
+            mid.saturating_sub(3).max(1)..=mid.min(last.saturating_sub(1))
+        }
+    }
+
     /// The intact centre overlay for a newly installed section.
     fn deck_overlay(self) -> (u16, u8) {
         if self.high {
@@ -286,8 +307,11 @@ impl Bridges {
             }
             return false;
         }
+        // Exposed low rows already have a torn edge. Like a cracked
+        // centre, they fail on the next successful hit.
+        let torn = !piece.high && matches!(piece.value, 6..=8 | 15..=17);
         let half = piece.max_hp / 2;
-        if piece.hp > half {
+        if !torn && piece.hp > half {
             self.pieces[i].hp = half;
             self.mark_dirty(i as u16);
             self.refresh_overlay(i);
@@ -337,6 +361,19 @@ impl Bridges {
     fn domino_indices(&self, i: usize) -> Vec<usize> {
         let piece = self.pieces[i];
         let mut out = Vec::new();
+        if !piece.high {
+            // Low decks have independent supports. Only a neighbouring
+            // interior row left without either connection loses its support.
+            for (near, forward) in [(piece.prev, false), (piece.next, true)] {
+                if let Some(other) = self.pieces.get(usize::from(near))
+                    && other.head == BridgeHead::None
+                    && (if forward { other.next } else { other.prev }) == u16::MAX
+                {
+                    out.push(usize::from(near));
+                }
+            }
+            return out;
+        }
         let mut found_head = false;
         let mut cur = piece.next;
         if piece.head == BridgeHead::None || cur != u16::MAX {
@@ -815,17 +852,13 @@ impl Battle {
     // Only low bridges have permanent approach overlays. On a high
     // crossing the banks are terrain outside the authored span.
     fn sabotage_span(&self, x: i32, y: i32) -> Option<BridgeSpec> {
-        if !self.bridge_damage_enabled() {
-            return None;
-        }
+        // A planted charge operates the hut. The map's weapon damage
+        // switch only governs hits on the deck itself.
         let spans = &self.field.bridges;
         let spec = spans.closest_spec(x, y, self.terrain_grid())?;
-        let intact = spans.gaps(spec).next().is_none();
-        let extent = spec
-            .end_x
-            .abs_diff(spec.start_x)
-            .max(spec.end_y.abs_diff(spec.start_y));
-        (intact && (spec.high || extent > 1)).then_some(spec)
+        // A gap does not disable the hut. Already missing rows are
+        // skipped when the fuse expires.
+        (!spec.demolition_rows(x, y).is_empty()).then_some(spec)
     }
 
     pub(in crate::battle) fn can_sabotage_span(&self, x: i32, y: i32) -> bool {
@@ -838,10 +871,9 @@ impl Battle {
         };
         let bridges = &mut self.field.bridges;
         let mut fallen = Vec::new();
-        for (x, y) in span.anchors() {
-            if !span.high
-                && ((x, y) == (span.start_x, span.start_y) || (x, y) == (span.end_x, span.end_y))
-            {
+        let affected = span.demolition_rows(x, y);
+        for (row, (x, y)) in span.anchors().enumerate() {
+            if !affected.contains(&row) {
                 continue;
             }
             let Some(i) = bridges.piece_at(x.into(), y.into()) else {
@@ -865,12 +897,26 @@ impl Battle {
                     });
                 }
             }
+            if !piece.high {
+                for adjacent in bridges.domino_indices(i) {
+                    let isolated = bridges.pieces[adjacent];
+                    fallen.extend(
+                        isolated
+                            .cross_section()
+                            .map(|(x, y, _)| (x as i16, y as i16)),
+                    );
+                    bridges.pieces[adjacent].hp = 0;
+                    bridges.unlink(adjacent);
+                }
+            }
             bridges.pieces[i].hp = 0;
             bridges.unlink(i);
         }
         // All occupants see one topology change. Never re-scan the unit list
         // or flush navigation caches once per individual section.
-        self.bridge_sync_collapsed_tiles(&fallen);
+        if !fallen.is_empty() {
+            self.bridge_sync_collapsed_tiles(&fallen);
+        }
     }
 
     fn repairable_span(&self, x: i32, y: i32) -> Option<BridgeSpec> {

@@ -1,11 +1,13 @@
-//! Temporary shared entry for wheeled and tracked ground teams.
+//! Moving traffic and temporary shared entry for ground vehicles.
 //! A path may point through moving traffic. A stride may never overlap it.
-use super::{Battle, KIND_TANK, Order};
+use super::{Battle, KIND_TANK, Order, maneuvers::Maneuver};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Probe {
     Entry(usize),
     Firing(usize),
+    Move(usize),
+    Passing,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -105,6 +107,143 @@ impl Battle {
             || peer.ground_handoff
             || peer.motion.pace > 0
             || matches!(peer.order, Order::Move { .. })
+    }
+
+    pub(super) fn drive_probe(&self, ui: usize) -> Option<Probe> {
+        if !self.is_ground_drive(ui) {
+            return None;
+        }
+        let a = &self.agents[ui];
+        if self.column_may_follow(self.units[ui].id) {
+            Some(Probe::Entry(ui))
+        } else if a.firing_goal.is_some() {
+            Some(Probe::Firing(ui))
+        } else if a.maneuver == Maneuver::None
+            && a.way.traffic_until.is_none_or(|end| self.tick < end.get())
+            && self.directed_move(ui)
+            && !self.column_drives.contains_key(&self.units[ui].id)
+        {
+            if self.caught_a_leader(ui) {
+                Some(Probe::Passing)
+            } else {
+                Some(Probe::Move(ui))
+            }
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn probing_pass(&self) -> bool {
+        matches!(self.column_probe, Some(Probe::Passing))
+    }
+
+    /// At the end of a stride a slower vehicle may still be driving
+    /// *into* the next square. Replan around that live reservation.
+    /// A parked hull with a pending order still belongs to the queue.
+    fn caught_a_leader(&self, ui: usize) -> bool {
+        let a = &self.agents[ui];
+        if self.tick == 0 || a.motion.track.handoff_tick != self.tick {
+            return false;
+        }
+        let Order::Move { x, y } = a.order else {
+            return false;
+        };
+        let u = self.units[ui];
+        let Some(mark) = self
+            .cell_index(u.x + (x - u.x).signum(), u.y + (y - u.y).signum())
+            .and_then(|cell| self.occ[cell].checked_sub(1))
+        else {
+            return false;
+        };
+        let oi = mark as usize;
+        if !self.move_traffic(ui, oi) || self.unit_on_bridge(u.id) {
+            return false;
+        }
+        let peer = &self.agents[oi];
+        let m = &peer.motion;
+        let pending = u16::from(oi > ui && !peer.ground_handoff);
+        let elapsed = m
+            .stride
+            .saturating_sub(peer.move_cooldown)
+            .saturating_sub(pending);
+        m.track_clock
+            && (peer.move_cooldown != 0 || (pending != 0 && m.track.handoff_tick == self.tick))
+            && !m.track.at_origin(elapsed)
+    }
+
+    /// A vehicle can already have a destination before its first turn or
+    /// stride. Follow only forward traffic headed the same way. The strict
+    /// forward test keeps two vehicles from waiting on each other.
+    pub(super) fn move_traffic(&self, ui: usize, oi: usize) -> bool {
+        if !self.column_traffic(ui, oi) || !self.is_ground_drive(oi) || !self.unit_mobile(oi) {
+            return false;
+        }
+        let (Order::Move { x, y }, Order::Move { x: tx, y: ty }) =
+            (self.agents[ui].order, self.agents[oi].order)
+        else {
+            return false;
+        };
+        let u = self.units[ui];
+        let other = self.units[oi];
+        let dx = (x - u.x).signum();
+        let dy = (y - u.y).signum();
+        (dx, dy) == ((tx - other.x).signum(), (ty - other.y).signum())
+            && dx * (other.x - u.x) + dy * (other.y - u.y) > 0
+    }
+
+    pub(super) fn wait_for_leader(&mut self, ui: usize) {
+        let a = &mut self.agents[ui];
+        if a.way.traffic_until.is_none() {
+            a.way.traffic_until = core::num::NonZeroU32::new(
+                self.tick.saturating_add(self.blockage_path_delay.max(1)),
+            );
+        }
+        // A stopped hull cannot bank credit for a later stride.
+        a.motion.carry = 0;
+        a.motion.pace = 0;
+    }
+
+    /// Reservations advance one cell ahead of the hull. Until a leader
+    /// has paid for its first track sample, it still obstructs its origin.
+    pub(super) fn following_blocked(&self, ui: usize, cell: usize, (dx, dy): (i32, i32)) -> bool {
+        if self.last_path_on_bridge() && self.high_deck_at(cell) {
+            return false;
+        }
+        if let Some(mark) = self.occ[cell].checked_sub(1) {
+            return self.move_traffic(ui, mark as usize);
+        }
+        let u = self.units[ui];
+        let (x, y) = (u.x + dx, u.y + dy);
+        if self.claimed_bend_exit(ui, (x, y)) {
+            return true;
+        }
+        let Some(mark) = self
+            .cell_index(x + dx, y + dy)
+            .and_then(|ahead| self.occ[ahead].checked_sub(1))
+        else {
+            return false;
+        };
+        let oi = mark as usize;
+        let a = &self.agents[oi];
+        let m = &a.motion;
+        if (i32::from(m.from_x), i32::from(m.from_y)) != (x, y)
+            || m.from_bridge
+            || !self.is_ground_drive(oi)
+            || !self.column_traffic(ui, oi)
+        {
+            return false;
+        }
+        if self.is_ship_drive(oi) {
+            return m.sail.at_origin();
+        }
+        // Fixed track clocks are decremented together. A vehicle still
+        // awaiting its visit has only paid up through the previous tick.
+        let pending = u16::from(oi > ui && !a.ground_handoff);
+        let elapsed = m
+            .stride
+            .saturating_sub(a.move_cooldown)
+            .saturating_sub(pending);
+        a.move_cooldown != 0 && m.track_clock && m.track.at_origin(elapsed)
     }
 
     /// A vehicle already driving to the same firing position will clear its

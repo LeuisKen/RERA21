@@ -1398,13 +1398,13 @@ impl Battle {
         urgent: bool,
     ) {
         self.ensure_occupancy();
-        let exit = if urgent {
-            door::first_free_ring(self, bx, by, w, h, MOBILITY_LAND)
-        } else {
-            door::shelter_door(self, bx, by, w, h)
-                .filter(|&(x, y)| door::door_clear(self, x, y, MOBILITY_LAND))
+        let Some((rider, agent)) = self.next_passenger(carrier) else {
+            return;
         };
-        let Some((dx, dy)) = exit else { return };
+        let first = self.exiting_walker(rider, agent);
+        let Some((dx, dy)) = door::first_free_ring(self, bx, by, w, h, &first) else {
+            return;
+        };
         let cargo = self.shelter_cargo_count(carrier);
         // Even one walking soldier starts at the threshold and clears it.
         // Unbound single-passenger scripts use the door as their final cell.
@@ -1436,6 +1436,7 @@ impl Battle {
                     };
                     if door::dist_to_rect(x, y, bx, by, w, h) == 0
                         || !self.cell_playable(x, y)
+                        || self.field_wall(x, y).is_some()
                         || !self.terrain_passable(x, y, MOBILITY_LAND)
                         || self.ground_edge_arrive(from, to, false, &mover) != Some(false)
                         || self.rad_level_at(x, y) > self.rad_level_at(dx, dy)
@@ -1450,20 +1451,17 @@ impl Battle {
             }
             let (x, y) = landing.unwrap_or((dx, dy));
             let crowded = landing.is_none() && !self.infantry_sub_free_at(x, y);
-            if crowded && !urgent {
-                break;
-            }
             if !self.exit_passenger(carrier, x, y) {
                 break;
             }
-            // A surrounded threshold can hold the entire emergency party.
+            // A surrounded threshold can hold the entire departing party.
             // Keep the five normal reservations exclusive. Additional men
             // stand at centre until a spot opens or they move away.
             if crowded {
                 self.set_unit_sub_cell(pid, 0);
                 self.door_crowds.entry(from).or_default().push(pid);
             }
-            let origin = if landing.is_some() || urgent {
+            let origin = if stride {
                 (dx, dy)
             } else {
                 (dx.clamp(bx, bx + w - 1), dy.clamp(by, by + h - 1))

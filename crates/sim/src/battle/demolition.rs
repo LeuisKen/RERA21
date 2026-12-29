@@ -80,7 +80,9 @@ impl Battle {
         let Some(ti) = self.index_of(target) else {
             return false;
         };
-        self.units[ti].side == SIDE_NEUTRAL && self.c4_pair(ui, ti) && !self.is_controlled(id)
+        self.units[ti].side == SIDE_NEUTRAL
+            && self.c4_target(ui, ti, false)
+            && !self.is_controlled(id)
     }
 
     /// Explicit player C4 order against a neutral structure or bridge control hut.
@@ -108,6 +110,14 @@ impl Battle {
     /// Living hostile C4 infantry → C4-vulnerable building (0/2↔1), or player →
     /// empty SIDE_NEUTRAL structure outside the player's alliances.
     pub(super) fn c4_pair(&self, ui: usize, ti: usize) -> bool {
+        let forced = ui < self.units.len()
+            && ti < self.units.len()
+            && self.is_bridge_hut(ti)
+            && self.forced_designation(ui, ti);
+        self.c4_target(ui, ti, forced)
+    }
+
+    pub(super) fn c4_target(&self, ui: usize, ti: usize, force: bool) -> bool {
         if ui >= self.units.len() || ti >= self.units.len() {
             return false;
         }
@@ -122,7 +132,7 @@ impl Battle {
         if self.is_bridge_hut(ti) {
             return self.demolition_delay(ui).is_some()
                 && self.agents[ti].can_c4
-                && !self.declared_ally(ui, ti)
+                && (force || !self.declared_ally(ui, ti))
                 && self.can_sabotage_span(t.x, t.y);
         }
         let sides_ok = if self.skirmish_configured() {
