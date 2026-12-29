@@ -282,6 +282,79 @@ mod tests {
     }
 
     #[test]
+    fn surrounded_goal_can_require_clearance_even_with_an_open_retreat() {
+        for sleep in [false, true] {
+            let mut units = vec![tank(1, 2, 4)];
+            let mut front = 0;
+            for y in 2..=6 {
+                for x in 5..=9 {
+                    if (x, y) == (7, 4) {
+                        continue;
+                    }
+                    let id = units.len() as u32 + 1;
+                    if (x, y) == (5, 4) {
+                        front = id;
+                    }
+                    units.push(tank(id, x, y));
+                }
+            }
+            let mut b = Battle::new(12, 9, units, vec![false; 108]);
+            b.set_campaign(true);
+            let mut grid = Grid::default();
+            grid.resize(12, 9);
+            assert!(b.bind_terrain(grid));
+            let last = b.units.len() as u32;
+            for id in 1..=last {
+                assert!(b.configure_motion(id, 65));
+                if sleep && id != 1 {
+                    b.scenario_sleep(&[id]);
+                }
+            }
+            assert_eq!(b.order_move(&[1], 7, 4, false), 1);
+            for _ in 0..160 {
+                b.tick();
+            }
+            let mover = b.units[b.index_of(1).unwrap()];
+            let blocker = b.units[b.index_of(front).unwrap()];
+            assert_eq!((mover.x, mover.y), if sleep { (4, 4) } else { (5, 4) });
+            assert_eq!((blocker.x, blocker.y) == (5, 4), sleep);
+            assert_eq!(b.order_idle(1), !sleep);
+            for id in 2..=last {
+                assert!(b.order_idle(id));
+            }
+        }
+    }
+
+    #[test]
+    fn blocked_drive_inside_stopping_radius_keeps_the_near_side() {
+        let mut units = vec![tank(1, 2, 4)];
+        for y in 3..=5 {
+            for x in 6..=8 {
+                if (x, y) != (7, 4) {
+                    units.push(tank(units.len() as u32 + 1, x, y));
+                }
+            }
+        }
+        units.push(tank(units.len() as u32 + 1, 5, 4));
+        let mut b = Battle::new(12, 9, units, vec![false; 108]);
+        b.set_campaign(true);
+        let mut grid = Grid::default();
+        grid.resize(12, 9);
+        assert!(b.bind_terrain(grid));
+        for id in 1..=b.units.len() as u32 {
+            assert!(b.configure_motion(id, 65));
+        }
+        assert_eq!(b.order_move(&[1], 7, 4, false), 1);
+        for _ in 0..160 {
+            b.tick();
+        }
+        let mover = b.units[b.index_of(1).unwrap()];
+        assert_eq!(mover.x, 5);
+        assert_eq!(mover.y.abs_diff(4), 1);
+        assert!(b.order_idle(1));
+    }
+
+    #[test]
     fn an_expired_queue_cannot_recruit_parked_neighbours_for_a_detour() {
         let mut b = boxed_vehicle();
         let mut grid = Grid::default();

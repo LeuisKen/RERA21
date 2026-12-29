@@ -1165,7 +1165,7 @@ impl Battle {
     ///
     /// Returns `true` only when the goal component is fully exhausted within
     /// [`SEALED_PROBE_BUDGET`] without meeting `start` — proven sealed. Budget
-    /// hit, meeting `start`, or maps below [`SEALED_MAP_CELLS`] return `false`
+    /// hit, meeting `start`, or skipping an optional probe return `false`
     /// so ordinary A* keeps shortest-path semantics (no false sealed / truncation).
     fn ground_goal_sealed(
         &mut self,
@@ -1175,7 +1175,11 @@ impl Battle {
         mover: &MoverFacts,
         dual: bool,
     ) -> bool {
-        if self.cell_count() < SEALED_MAP_CELLS {
+        // Even when a full flood is cheap, distinguish a destination
+        // without an entry edge. A vehicle can stop on the near side
+        // instead of picking a closer slot across the whole formation.
+        let entry_only = self.cell_count() < SEALED_MAP_CELLS;
+        if entry_only && !mover.strict_goal {
             return false;
         }
         let cells = self.cell_count();
@@ -1284,7 +1288,7 @@ impl Battle {
                         {
                             continue;
                         }
-                        if visited >= SEALED_PROBE_BUDGET {
+                        if entry_only || visited >= SEALED_PROBE_BUDGET {
                             return false;
                         }
                         self.ground_path.seen[pred] = stamp;
@@ -1302,7 +1306,7 @@ impl Battle {
                     {
                         continue;
                     }
-                    if visited >= SEALED_PROBE_BUDGET {
+                    if entry_only || visited >= SEALED_PROBE_BUDGET {
                         return false;
                     }
                     self.bfs_seen[ni] = stamp;
@@ -1314,9 +1318,9 @@ impl Battle {
         true
     }
 
-    /// If ordinary navigation cannot leave the current pocket, search
-    /// again with stationary friendly vehicles as movable obstacles. This
-    /// pass may request a departure, never enter an occupied cell.
+    /// After ordinary navigation fails, a free retreat need not lead
+    /// into the destination. Search with stationary allies as movable
+    /// obstacles. Only the first step may request clearance, never entry.
     pub(super) fn request_drive_clearance(&mut self, ui: usize, goal: (i32, i32)) -> bool {
         let u = self.units[ui];
         // A timed-out queue is already searching for a clear detour.
@@ -1324,29 +1328,26 @@ impl Battle {
         if self.unit_on_bridge(u.id) || !self.may_wait_for_leader(ui) {
             return false;
         }
-        let Some(from) = self.cell_index(u.x, u.y) else {
-            return false;
-        };
-        let mover = self.ground_mover_at(u.id, self.agents[ui].mobility, Some(ui));
         let mut obstructed = false;
         let mut can_yield = false;
         for (dx, dy) in NEIGH8 {
             let Some(to) = self.cell_index(u.x + dx, u.y + dy) else {
                 continue;
             };
-            if self.ground_edge_arrive(from, to, false, &mover).is_some() {
-                return false;
-            }
             if let Some(mark) = self.occ[to].checked_sub(1)
                 && self.friendly_roadblock(ui, mark as usize)
             {
                 obstructed = true;
-                can_yield |= self.guard_can_displace(mark as usize);
+                if self.guard_can_displace(mark as usize) {
+                    can_yield = true;
+                    break;
+                }
             }
         }
         if !can_yield {
             return obstructed;
         }
+        let mover = self.ground_mover_at(u.id, self.agents[ui].mobility, Some(ui));
         self.column_probe = Some(super::vehicle_column::Probe::Clearance(ui));
         self.ground_path
             .begin_facts(self.cell_count(), self.terrain_grid().is_some());

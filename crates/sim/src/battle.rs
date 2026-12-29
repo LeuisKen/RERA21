@@ -3846,10 +3846,11 @@ impl Battle {
                 {
                     continue;
                 }
-                // Near plain Move sealed by unit formation: retarget to a better
-                // reachable empty cell so the next tick uses ordinary pathing.
-                // Terrain seals / already-on-open yield None and fall through.
-                if !on_open && dist <= 7 && !self.finishing_hunt_drive(ui) {
+                // A blocked drive already within the stopping radius is
+                // complete. Picking another slot first can send it around
+                // the entire group to reach the opposite side.
+                let settle_here = driving && ordered && near;
+                if !on_open && !settle_here && dist <= 7 && !self.finishing_hunt_drive(ui) {
                     let slot = self.with_path_playable_gate(restrict, |b| {
                         b.nearby_slot((ux, uy), (gx, gy), uid)
                     });
