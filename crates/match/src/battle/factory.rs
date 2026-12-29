@@ -17,10 +17,10 @@ use std::collections::{HashMap, VecDeque};
 pub(super) use self::billing::Billing;
 pub(super) use self::catalog::veteran_bit_for_factory_kind;
 use self::catalog::{
-    DEFAULT_MAX_TECH, PadBook, PrimaryState, RallyBook, admits_build_limit, air_slot_capacity,
-    default_rally_for, find_air_pad, has_factory_for, is_aircraft_factory, is_aircraft_product,
-    is_pad_aircraft, limit_needs_roster_tally, meets_prerequisites_with_proc, producer_slot,
-    rebuild_cards, veteran_covers,
+    DEFAULT_MAX_TECH, PadBook, PrimaryState, RallyBook, admits_build_limit, default_rally_for,
+    find_air_pad, has_factory_for, is_aircraft_factory, is_aircraft_product, is_pad_aircraft,
+    limit_needs_roster_tally, meets_prerequisites_with_proc, producer_slot, rebuild_cards,
+    veteran_covers,
 };
 use self::exit::{WarExit, spawn_via_war_factory};
 use self::naval::{
@@ -30,7 +30,7 @@ use self::naval::{
 
 pub(super) use self::exit::register_starting_aprons;
 use self::queues::{
-    QUEUE_COUNT, TabQueue, for_each_job, hud_tab, job_to_current, project_current,
+    Q_AIRCRAFT, QUEUE_COUNT, TabQueue, for_each_job, hud_tab, job_to_current, project_current,
     queue_capacity as fifo_capacity,
 };
 use rera21_sim::battle::{ExitRefusal, HomeBase, Trainee};
@@ -179,7 +179,7 @@ pub(super) struct Factory {
     limit_techno: Vec<Option<u16>>,
     /// Cached `Rules.queue_capacity` for infantry/vehicle queues (default 30).
     queue_capacity: usize,
-    /// Free helipad docks (docks − pad aircraft); caps the aircraft FIFO.
+    /// House-wide aircraft allowance after accounting for its living aircraft.
     air_slots: usize,
     /// Primary producer id + counts per factory class.
     primary: PrimaryState,
@@ -465,7 +465,7 @@ impl Factory {
     pub(super) fn refresh(&mut self, b: &Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>) {
         self.queue_capacity = rules.queue_capacity;
         self.progressive = rules.build_rate.is_some();
-        // Pad takeoff / return before capacity scan so air FIFO tracks free docks.
+        // Release departed aircraft before checking factory availability.
         self.sync_pads(b, rules, meta);
         let scan = self.scan_world(b, rules, meta);
         let owned_changed = scan.owned_changed;
@@ -1001,15 +1001,25 @@ impl Factory {
         // AirportBound / PadAircraft only: book a helipad dock (baseline produceAircraftAt).
         // Vertical vehicle products are released through the weapons factory roof.
         if is_pad_aircraft(rules, techno) {
-            let Some((pad, dock, x, y)) =
-                find_air_pad(live.battle, rules, live.meta, &self.primary, &self.pads)
-            else {
+            let Some((pad, dock, x, y)) = find_air_pad(
+                live.battle,
+                rules,
+                live.meta,
+                &self.primary,
+                &self.pads,
+                techno,
+            ) else {
                 return Err("cannot_place");
             };
             self.pads.occupy(pad, dock, 0);
             match spawn_named_exact_side(live, type_id, (x, y), SIDE_PLAYER) {
                 Ok(id) => {
                     self.pads.occupy(pad, dock, id);
+                    // A completed order leaves the FIFO on this step. Do not
+                    // expose its slot to new orders before the next world scan.
+                    if rules.general.pad_aircraft.is_empty() || rules.is_pad_aircraft(type_id) {
+                        self.air_slots = self.air_slots.saturating_sub(1);
+                    }
                     live.battle.note_unit_created(pad);
                     promote_if_veteran(live.battle, rules, techno, id, self.veteran_types);
                     // Docked craft stay on the pad (baseline AircraftType does not auto-rally).
@@ -1222,7 +1232,7 @@ impl Factory {
         let ticks =
             |techno: &Techno| catalog_charge_ticks(rules, techno, &producers, output, drain);
         let (catalog, queues) = rebuild_cards(
-            self.faction,
+            (self.faction, &self.owned_sig),
             rules,
             self.max_tech,
             self.country.as_deref(),
@@ -1560,6 +1570,13 @@ impl Factory {
         let mut primary = PrimaryState::default();
         let mut live_factories = Vec::new();
         let mut proc_alt = false;
+        let mut air_capacity = 0usize;
+        let mut roster = 0usize;
+        let air_queue = &self.tabs[Q_AIRCRAFT];
+        let mut needs_pad = air_queue
+            .head()
+            .filter(|_| !air_queue.paused)
+            .and_then(|job| rules.get(&job.type_id));
         for (ui, unit) in b.units().iter().enumerate() {
             if unit.side != SIDE_PLAYER || unit.hp <= 0 {
                 continue;
@@ -1571,6 +1588,10 @@ impl Factory {
                 continue;
             };
             if unit.kind == KIND_VEHICLE || unit.kind == KIND_INFANTRY {
+                // An aircraft in flight still counts against the house limit.
+                if unit.kind == KIND_VEHICLE && rules.is_pad_aircraft(tid) {
+                    roster += 1;
+                }
                 // Alternate vehicles satisfy PROC only; never enter owned building signature.
                 if unit.kind == KIND_VEHICLE && !proc_alt && rules.is_proc_alternate(tid) {
                     proc_alt = true;
@@ -1595,6 +1616,21 @@ impl Factory {
             }
             if is_shipyard(techno) {
                 producers.ship = producers.ship.saturating_add(1);
+            }
+            if let Some(ability) = rules.abilities(techno.index)
+                && ability.helipad
+            {
+                // Capacity is house-wide. A queued craft still needs a compatible
+                // producer before it may start spending the player's credits.
+                air_capacity += usize::from(ability.number_of_docks.max(1));
+                if let Some(product) = needs_pad
+                    && self
+                        .pads
+                        .production_dock(rules, unit.id, techno, ability, product)
+                        .is_some()
+                {
+                    needs_pad = None;
+                }
             }
             if is_aircraft_factory(techno) {
                 producers.air = producers.air.saturating_add(1);
@@ -1642,7 +1678,13 @@ impl Factory {
                 }
             }
         }
-        let air_slots = air_slot_capacity(b, rules, meta, &self.pads);
+        if needs_pad.is_some() {
+            self.tabs[Q_AIRCRAFT].paused = true;
+        }
+        if rules.general.pad_aircraft.is_empty() {
+            roster = self.pads.used_total() as usize;
+        }
+        let air_slots = air_capacity.saturating_sub(roster);
         WorldScan {
             power,
             producers,

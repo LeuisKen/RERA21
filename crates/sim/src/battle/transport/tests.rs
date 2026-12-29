@@ -2623,3 +2623,38 @@ fn workers_inherit_the_attackers_house_even_when_the_side_does_not_change() {
         Some(&super::super::CampaignEvent::OwnerChanged { id: 2 })
     );
 }
+
+#[test]
+fn mission_control_checks_rider_and_carrier_independently() {
+    let mut b = Battle::new(
+        6,
+        4,
+        vec![
+            u(1, SIDE_ALLY, KIND_INFANTRY, 1, 1),
+            u(2, SIDE_ALLY, KIND_INFANTRY, 2, 1),
+            u(3, SIDE_ALLY, KIND_TANK, 1, 2),
+            u(4, SIDE_PLAYER, KIND_TANK, 5, 0),
+            u(9, SIDE_ENEMY, KIND_INFANTRY, 5, 3),
+        ],
+        open_map(6, 4),
+    );
+    b.set_campaign(true);
+    b.configure_mission_houses(Some(0), [(0, 1), (1, 0), (1, 2), (2, 1)]);
+    b.assign_mission_house(1, 1);
+    b.assign_mission_house(2, 2);
+    b.assign_mission_house(3, 1);
+    b.set_mission_controlled_houses([1]);
+    assert!(!b.board(&[(2, 1)], 3, 5, 1));
+    assert!(!b.scenario_board_one(SIDE_PLAYER, 1, 1, 3, 5, 1));
+    assert!(b.board(&[(1, 1)], 3, 5, 1));
+    assert!(b.is_carried(1));
+    b.set_mission_controlled_houses([]);
+    assert!(!b.unload(3));
+    assert!(!b.unload_all(3));
+    b.set_mission_controlled_houses([1]);
+    assert!(b.unload(3));
+    assert!(b.player_controls(1));
+    let i = b.index_of(1).unwrap();
+    assert_eq!(b.units[i].side, SIDE_ALLY);
+    assert_eq!(b.controlling_house(i), Some(1));
+}

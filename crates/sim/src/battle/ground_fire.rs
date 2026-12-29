@@ -55,8 +55,7 @@ impl Battle {
     pub(super) fn ground_weapon(&self, ui: usize, x: i32, y: i32) -> Option<(u8, WeaponRef<'_>)> {
         let a = &self.agents[ui];
         let u = self.units[ui];
-        if !self.player_controls_at(ui)
-            || u.hp <= 0
+        if u.hp <= 0
             || a.motion.bridge_fall != 0
             || a.motion.descent.is_some()
             || a.special.engineer
@@ -119,6 +118,9 @@ impl Battle {
         }
         ids.iter().find_map(|&id| {
             let ui = self.index_of(id)?;
+            if !self.player_controls_at(ui) {
+                return None;
+            }
             let (slot, weapon) = self.ground_weapon(ui, x, y)?;
             if terrain_only && !self.agents[ui].ballistics[usize::from(slot)].terrain_fire {
                 return None;
@@ -182,18 +184,51 @@ impl Battle {
         if self.ground_attack_reach(&[id], x, y).is_none() {
             return false;
         }
-        self.cancel_boarding(&[id]);
-        self.cancel_capture(&[id]);
-        let Some(ui) = self.index_of(id) else {
+        let Some(ui) = self.commit_ground_order(id, x, y) else {
             return false;
         };
+        self.agents[ui].explicit_fire = Some(super::ExplicitFire::Player);
+        self.mark_way(ui, (x, y));
+        true
+    }
+
+    /// A scripted bombardment has a house and a cell, but no player selection
+    /// or object to track. Both command sources share firing and movement.
+    pub fn script_attack_ground(&mut self, side: u8, ids: &[u32], x: i32, y: i32) -> bool {
+        if !self.campaign || self.winner.is_some() || !self.in_bounds(x, y) {
+            return false;
+        }
+        let mut assigned = false;
+        for &id in ids {
+            let Some(ui) = self.index_of(id) else {
+                continue;
+            };
+            let u = self.units[ui];
+            if u.side != side
+                || !u.has_combat_position()
+                || self.is_carried(id)
+                || self.entering_structure(ui)
+                || self.ground_weapon(ui, x, y).is_none()
+                || (self.bunker_vehicle_link(ui).is_some() && !self.in_ground_range(ui, x, y))
+            {
+                continue;
+            }
+            assigned |= self.commit_ground_order(id, x, y).is_some();
+        }
+        assigned
+    }
+
+    fn commit_ground_order(&mut self, id: u32, x: i32, y: i32) -> Option<usize> {
+        self.cancel_boarding(&[id]);
+        self.cancel_capture(&[id]);
+        let ui = self.index_of(id)?;
         let scenery = self.has_scenery(x, y);
         self.assign_attack_order(ui, Order::AttackGround { x, y, scenery });
         let a = &mut self.agents[ui];
         a.garrison_target = None;
         a.sleeping = false;
         a.hunting = false;
-        true
+        Some(ui)
     }
 
     pub(super) fn ground_firing_destination(

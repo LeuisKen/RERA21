@@ -109,7 +109,12 @@ impl Fragment {
             if !expired && self.flight.land(self.floor, elasticity) {
                 return false;
             }
-            if !expired && let Some(blast) = config.blast {
+            // Open water consumes a falling part as a splash. A bridge
+            // above the same cell is still a solid surface for its warhead.
+            if !expired
+                && !wet
+                && let Some(blast) = config.blast
+            {
                 let flight = super::Flight {
                     from_id: self.target,
                     firer_side: self.side,

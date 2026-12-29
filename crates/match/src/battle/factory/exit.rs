@@ -101,7 +101,10 @@ pub(in crate::battle) fn spawn_via_war_factory(
             let Some(factory_t) = rules.get(tid) else {
                 continue;
             };
-            if is_shipyard(factory_t) || factory_t.water_bound {
+            if is_shipyard(factory_t)
+                || factory_t.water_bound
+                || !super::catalog::compatible_owners(rules, factory_t, product)
+            {
                 continue;
             }
             let Some(lane) = rules.factory_lane(factory_t.index) else {

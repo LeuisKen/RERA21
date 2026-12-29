@@ -165,13 +165,11 @@ impl PowerCenter {
     }
 }
 
-/// Prism-style overpower chargers on a building.
+/// Live input to an overpowerable building.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct OverpowerState {
     pub enabled: bool,
-    /// Living charger unit ids (sparse; max 8 tracked).
-    pub chargers: [u32; 8],
-    pub charger_len: u8,
+    pub(super) charger_len: u32,
     /// Building needs full power; unpowered raises the charger threshold by 2.
     pub needs_full_power: bool,
     pub powered_full: bool,
@@ -187,16 +185,15 @@ impl OverpowerState {
     }
 
     pub fn clear_chargers(&mut self) {
-        self.chargers = [0; 8];
         self.charger_len = 0;
     }
 
-    pub fn charger_count(self) -> u8 {
+    pub fn charger_count(self) -> u32 {
         self.charger_len
     }
 
-    /// Threshold: 1 when fully powered, else 3 (baseline `e += 2`).
-    pub fn threshold(self) -> u8 {
+    /// Threshold: 1 when fully powered, else 3.
+    pub fn threshold(self) -> u32 {
         if !self.needs_full_power || self.powered_full {
             1
         } else {
@@ -210,39 +207,6 @@ impl OverpowerState {
 
     pub fn has_chargers_to_power_on(self) -> bool {
         self.charger_len >= 2
-    }
-
-    pub fn charge_from(&mut self, charger: u32) -> bool {
-        if !self.enabled || charger == 0 {
-            return false;
-        }
-        let len = usize::from(self.charger_len);
-        if self.chargers[..len].contains(&charger) || len >= self.chargers.len() {
-            return false;
-        }
-        self.chargers[len] = charger;
-        self.charger_len = self.charger_len.saturating_add(1);
-        true
-    }
-
-    /// Drop dead / wrong-owner / retargeted chargers. `alive` returns true if still valid.
-    pub fn prune(&mut self, mut alive: impl FnMut(u32) -> bool) -> bool {
-        let mut changed = false;
-        let mut w = 0u8;
-        for i in 0..self.charger_len {
-            let id = self.chargers[i as usize];
-            if alive(id) {
-                self.chargers[w as usize] = id;
-                w = w.saturating_add(1);
-            } else {
-                changed = true;
-            }
-        }
-        for i in w as usize..self.chargers.len() {
-            self.chargers[i] = 0;
-        }
-        self.charger_len = w;
-        changed
     }
 }
 
@@ -291,10 +255,9 @@ mod tests {
         o.bind(true, true);
         o.powered_full = false;
         assert_eq!(o.threshold(), 3);
-        assert!(o.charge_from(1));
-        assert!(o.charge_from(2));
+        o.charger_len = 2;
         assert!(!o.is_overpowered());
-        assert!(o.charge_from(3));
+        o.charger_len = 3;
         assert!(o.is_overpowered());
     }
 }

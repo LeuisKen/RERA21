@@ -1,8 +1,8 @@
 //! Restorative fire on an order or on watch. The active armament (including an
 //! embarked gunner) determines the eligible armor, dose, reach and reload.
 use super::{
-    Battle, CombatVisualKind, KIND_BASE, MOBILITY_FLY, Order, SIDE_NEUTRAL, SIDE_PLAYER, WeaponRef,
-    maneuvers::Maneuver, select_slot, targets_match, turret,
+    Battle, CombatVisualKind, ExplicitFire, KIND_BASE, MOBILITY_FLY, Order, SIDE_NEUTRAL,
+    SIDE_PLAYER, WeaponRef, maneuvers::Maneuver, select_slot, targets_match, turret,
 };
 
 impl Battle {
@@ -46,9 +46,13 @@ impl Battle {
         let (Some(ui), Some(ti)) = (self.index_of(id), self.index_of(target)) else {
             return false;
         };
-        self.winner.is_none()
-            && self.units[ui].side == SIDE_PLAYER
-            && self.repair_weapon(ui, ti).is_some()
+        self.winner.is_none() && self.accepts_repair_order(ui, ti)
+    }
+
+    fn accepts_repair_order(&self, ui: usize, ti: usize) -> bool {
+        self.units[ui].side == SIDE_PLAYER
+            && self.repair_allies(ui, ti)
+            && self.repair_armament(ui, ti).is_some()
     }
 
     /// Only actual recipients relinquish pending movement and reservations.
@@ -62,8 +66,7 @@ impl Battle {
         }
         for &id in ids {
             if let Some(ui) = self.index_of(id)
-                && self.units[ui].side == SIDE_PLAYER
-                && self.repair_weapon(ui, ti).is_some()
+                && self.accepts_repair_order(ui, ti)
             {
                 self.order_ids.push(id);
             }
@@ -82,6 +85,7 @@ impl Battle {
             let a = &mut self.agents[ui];
             turret::cancel_body_turning(&mut a.body);
             a.order = Order::Repair { target };
+            a.explicit_fire = None;
             a.maneuver = Maneuver::None;
             a.retaliate = false;
             a.path_outside = false;
@@ -89,9 +93,38 @@ impl Battle {
         &self.order_ids
     }
 
+    /// A new repair must follow the acting house's declaration even when
+    /// several houses share a tactical side. Anonymous seats keep their treaties.
+    fn repair_allies(&self, ui: usize, ti: usize) -> bool {
+        if self.campaign
+            && self.controlling_house(ui).is_some()
+            && self.controlling_house(ti).is_some()
+        {
+            self.declared_ally(ui, ti)
+        } else {
+            self.orders_allied(self.units[ui].side, self.units[ti].side)
+        }
+    }
+
     /// This path handles direct ground repair, not airborne projectile
     /// simulation or the engineer's single-use building interaction.
     pub(super) fn repair_weapon(&self, ui: usize, ti: usize) -> Option<(u8, WeaponRef<'_>)> {
+        // The team retains its assigned patient through a treaty change.
+        // Dismissal or a new order ends this exception. Guard acquisition
+        // and player orders always use the current alliance.
+        let source = &self.agents[ui];
+        let assigned = source.explicit_fire == Some(ExplicitFire::ScriptRepair)
+            && source.order
+                == (Order::Repair {
+                    target: self.units[ti].id,
+                });
+        if !assigned && !self.repair_allies(ui, ti) {
+            return None;
+        }
+        self.repair_armament(ui, ti)
+    }
+
+    pub(super) fn repair_armament(&self, ui: usize, ti: usize) -> Option<(u8, WeaponRef<'_>)> {
         let source = &self.agents[ui];
         let spec = source.spec.as_ref()?;
         if spec.damage >= 0 && !spec.secondary.as_ref().is_some_and(|gun| gun.damage < 0) {
@@ -106,7 +139,6 @@ impl Battle {
             || !u.has_combat_position()
             || !t.has_combat_position()
             || t.hp >= self.unit_max_hp(ti)
-            || !self.orders_allied(u.side, t.side)
             || source.mobility == MOBILITY_FLY
             || self.agents[ti].mobility == MOBILITY_FLY
             || source.motion.bridge_fall != 0

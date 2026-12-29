@@ -1089,22 +1089,7 @@ impl Battle {
         if self.units[ti].kind != KIND_BASE {
             return false;
         }
-        // Same owner only (baseline electricAssault → OverpoweredTrait).
-        if self.units[ai].side != self.units[ti].side {
-            return false;
-        }
-        let building = self.units[ti].id;
-        let charger = self.units[ai].id;
-        self.abilities.ensure_len(self.units.len());
-        if ti >= self.abilities.rows.len() {
-            return false;
-        }
-        // Auto-enable prism overpower when first charged (Overpowerable parse is match-side).
-        if !self.abilities.rows[ti].overpower.enabled {
-            let needs_power = self.agents[ti].special.powered;
-            self.abilities.rows[ti].overpower.bind(true, needs_power);
-        }
-        self.overpower_charge(building, charger)
+        self.overpower_charge(self.units[ti].id, self.units[ai].id)
     }
 
     /// MakesDisguise: firer copies target appearance (same class; baseline Projectile).

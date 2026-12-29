@@ -1,12 +1,14 @@
-//! Reuse the first few cells of a long, complete ground detour. The route
-//! belongs to one vehicle, never to a whole formation. Only the geometry
-//! survives between searches: occupancy and reservations are always live.
+//! Bounded path prefixes belong to one mover, never to a formation.
+//! A walker approaching a crossing commits the next directions, not the
+//! entire trip. Each stride still checks occupancy, reservations and height.
 
 use super::{Battle, MoverFacts, Order, SpeedClass, WallPass, unpack_deck};
 use alloc::collections::VecDeque;
 
 type Point = (i32, i32);
 const PREFIX: usize = 32;
+/// Directions held by a walking unit, excluding its current cell.
+const WALK_DIRECTIONS: usize = 24;
 const MIN_DISTANCE: u32 = 16;
 pub(super) const MIN_EXPANDED: usize = 1024;
 pub(super) const MIN_EXTRA_COST: u32 = 8 * super::CELL_COST;
@@ -16,8 +18,19 @@ pub(super) struct Plan {
     gated: bool,
     speed: SpeedClass,
     walls: WallPass,
-    // Current cell followed by upcoming cells, in travel order.
+    // Current cell followed by upcoming cells, in travel order. For a
+    // crossing each cell includes the layer selected during the search.
     cells: VecDeque<u32>,
+    crossing: Option<Crossing>,
+}
+
+#[derive(Clone, Copy)]
+struct Crossing {
+    through: u32,
+    // Keep the cost of the full approach for the obstacle queue. Deduct a
+    // stride only after its destination has actually been reserved.
+    remaining: u32,
+    stride: u32,
 }
 
 impl Battle {
@@ -35,6 +48,12 @@ impl Battle {
             mix(u32::from(plan.gated));
             mix(plan.speed as u32);
             mix(plan.walls as u32);
+            if let Some(walk) = plan.crossing {
+                mix(u32::MAX);
+                mix(walk.through);
+                mix(walk.remaining);
+                mix(walk.stride);
+            }
             mix(plan.cells.len() as u32);
             for &cell in &plan.cells {
                 mix(cell);
@@ -50,22 +69,31 @@ impl Battle {
             && matches!(self.agents[i].order, Order::Move { x, y } if (x, y) == goal)
     }
 
-    pub(super) fn remember_detour(&mut self, start: usize, end: usize, mover: &MoverFacts) {
+    pub(super) fn remember_detour(
+        &mut self,
+        start: usize,
+        end: usize,
+        mover: &MoverFacts,
+        crossing: bool,
+    ) {
         let Some(grid) = self.terrain_grid() else {
             return;
         };
         let mut node = end;
-        let mut cells = VecDeque::with_capacity(PREFIX + 1);
+        let prefix = if crossing { WALK_DIRECTIONS } else { PREFIX };
+        let mut cells = VecDeque::with_capacity(prefix + 1);
+        let mut upper = false;
         // Parent pointers run backwards. Limit storage even on very long paths.
         loop {
             let (cell, deck) = unpack_deck(node);
-            if deck || grid.cells()[cell].has_bridge() {
+            if !crossing && (deck || grid.cells()[cell].has_bridge()) {
                 return;
             }
-            if cells.len() > PREFIX {
+            upper |= deck;
+            if cells.len() > prefix {
                 cells.pop_back();
             }
-            cells.push_front(cell as u32);
+            cells.push_front(if crossing { node } else { cell } as u32);
             if node == start {
                 break;
             }
@@ -74,6 +102,19 @@ impl Battle {
             };
             node = parent;
         }
+        let crossing = if crossing {
+            if !upper || cells.len() < 2 {
+                return;
+            }
+            self.ground_path.routes.remove(&mover.id);
+            Some(Crossing {
+                through: mover.through,
+                remaining: self.ground_path.g[end],
+                stride: self.ground_path.g[cells[1] as usize],
+            })
+        } else {
+            None
+        };
         self.ground_path.detours.insert(
             mover.id,
             Plan {
@@ -82,8 +123,59 @@ impl Battle {
                 speed: mover.speed,
                 walls: mover.crush_walls,
                 cells,
+                crossing,
             },
         );
+    }
+
+    /// A distant reservation must not divert a walker at the other bank.
+    /// A local obstruction, a changed order or a broken span calls for a
+    /// new search immediately. Terrain edits invalidate all plans together.
+    pub(super) fn crossing_step(
+        &mut self,
+        start: Point,
+        goal: Point,
+        mover: &MoverFacts,
+    ) -> Option<Point> {
+        let plan = self.ground_path.detours.get(&mover.id)?;
+        let mut walk = plan.crossing?;
+        let from = self.cell_index(start.0, start.1)?;
+        let deck = self.unit_on_bridge(mover.id);
+        let at = super::pack_deck(from, deck) as u32;
+        let advanced = usize::from(plan.cells.front() != Some(&at));
+        if advanced != 0 {
+            walk.remaining = walk.remaining.checked_sub(walk.stride)?;
+        }
+        if plan.cells.get(advanced) != Some(&at)
+            || plan.gated != self.path_playable_gate
+            || plan.speed != mover.speed
+            || plan.walls != mover.crush_walls
+            || walk.through != mover.through
+            || walk.remaining > mover.limit
+            || self.cell_xy(plan.goal) != goal
+        {
+            return None;
+        }
+        let (next, upper) = unpack_deck(*plan.cells.get(advanced + 1)? as usize);
+        if self.ground_edge_link_deck(from, next, deck, upper) != Some(upper) {
+            return None;
+        }
+        let dest = self.cell_xy(next);
+        let (ok, speed) = self.ground_cell_probe(next, dest, upper, mover);
+        if !ok {
+            return None;
+        }
+        let offset = (dest.0 - start.0, dest.1 - start.1);
+        let direction = super::NEIGH8.iter().position(|&d| d == offset)?;
+        walk.stride = super::terrain_cost(speed) + direction as u32 + 1;
+        let plan = self.ground_path.detours.get_mut(&mover.id)?;
+        if advanced != 0 {
+            plan.cells.pop_front();
+        }
+        plan.crossing = Some(walk);
+        self.ground_path.route = Some((super::pack_deck(plan.goal, false), walk.remaining));
+        self.ground_path.last_arrive_bridge = upper;
+        Some(dest)
     }
 
     pub(super) fn detour_step(
@@ -103,7 +195,8 @@ impl Battle {
             }
             plan.cells.pop_front();
         }
-        let usable = plan.goal == target
+        let usable = plan.crossing.is_none()
+            && plan.goal == target
             && plan.gated == self.path_playable_gate
             && plan.speed == mover.speed
             && plan.walls == mover.crush_walls

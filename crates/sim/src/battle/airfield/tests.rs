@@ -488,3 +488,27 @@ fn pad_offsets_use_foundation_center_and_ordered_fallback() {
     assert_eq!(AirfieldSlot::offset(3, 2, 3, slot(256, 128)), (512, 256));
     assert_eq!(AirfieldSlot::offset(3, 2, 3, None), (0, 256));
 }
+
+#[test]
+fn airport_transfer_includes_only_parked_contacts() {
+    let mut b = battle(6);
+    b.set_campaign(true);
+    b.tick();
+    assert_eq!(b.scenario_transfer(&[1, 1], SIDE_ENEMY), [1, 2]);
+    assert_eq!(b.units[b.index_of(2).unwrap()].side, SIDE_ENEMY);
+
+    let mut b = battle(6);
+    b.set_campaign(true);
+    b.tick();
+    b.attack(&[2], 3);
+    b.tick();
+    assert_eq!(b.scenario_transfer(&[1], SIDE_ENEMY), [1]);
+    assert_eq!(b.units[b.index_of(2).unwrap()].side, SIDE_PLAYER);
+
+    let mut b = battle(6);
+    b.set_campaign(true);
+    b.tick();
+    b.assign_mission_house(1, 4);
+    b.assign_mission_house(2, 6);
+    assert_eq!(b.scenario_transfer(&[1], SIDE_ENEMY), [1]);
+}

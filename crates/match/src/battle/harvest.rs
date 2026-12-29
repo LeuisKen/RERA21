@@ -1143,11 +1143,22 @@ impl Harvest {
     ) {
         let tick = b.tick_count();
         self.register_miners(b, rules, meta, tick, |_, side| side != SIDE_PLAYER);
+        self.docks.rebuild_index(b, &self.roster);
         for id in orders {
             if let Some(miner) = self.miners.get_mut(id)
                 && miner.phase == Phase::Idle
             {
-                miner.clock = WorkClock::Restart(tick.saturating_add(1));
+                // A map house cannot dispatch its placed harvester to
+                // another house's refinery, even on a shared tactical side.
+                if b.mission_house(*id).is_some()
+                    && !self.docks.owns_mining_dock(b, rules, meta, *id, miner.side)
+                {
+                    miner.phase = Phase::Stationed;
+                    miner.clock = WorkClock::PlacedGuard;
+                    b.scenario_ground_guard(*id, rules.general.guard_ground_ticks);
+                } else {
+                    miner.clock = WorkClock::Restart(tick.saturating_add(1));
+                }
             }
         }
     }
@@ -2535,10 +2546,16 @@ fn apply_owner_change(miner: &mut Miner, new_side: u8) {
     miner.skip_ore = None;
     miner.last_move_tick = None;
     miner.last_scan_tick = None;
-    miner.clock = WorkClock::Ready;
     miner.explicit_gather = false;
     miner.prefer_return = !miner.is_empty();
-    miner.phase = Phase::Idle;
+    // A placed guard has no active mining order to resume. Leave the
+    // decision to the new house's guard visit or an explicit command.
+    if !miner.prefer_return && miner.clock == WorkClock::PlacedGuard {
+        miner.phase = Phase::Stationed;
+    } else {
+        miner.clock = WorkClock::Ready;
+        miner.phase = Phase::Idle;
+    }
 }
 
 #[cfg(test)]

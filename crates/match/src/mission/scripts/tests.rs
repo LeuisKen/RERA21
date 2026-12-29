@@ -1238,10 +1238,19 @@ fn patrol_interrupts_for_combat_then_rejoins_the_waypoint_before_advancing() {
 
 #[test]
 fn waypoint_salvo_hits_a_hostile_house_through_a_non_anchor_foundation_cell() {
+    waypoint_salvo("2012", true);
+}
+
+#[test]
+fn empty_attack_waypoint_keeps_bombarding_without_player_control() {
+    waypoint_salvo("2013", false);
+}
+
+fn waypoint_salvo(cell: &str, occupied: bool) {
     use rera21_sim::battle::{Ballistics, RocketRules, UnitSpec};
 
     let mut teams = Teams::new(&sections(&[
-        ("Waypoints", &[("0", "2012")]),
+        ("Waypoints", &[("0", cell)]),
         ("ScriptTypes", &[("0", "fire")]),
         ("fire", &[("0", "1,0"), ("1", "39,2")]),
         ("TeamTypes", &[("0", "squad")]),
@@ -1314,6 +1323,9 @@ fn waypoint_salvo_hits_a_hostile_house_through_a_non_anchor_foundation_cell() {
         ..Default::default()
     };
     assert!(battle.configure_ballistics(1, shot, Ballistics::default()));
+    assert_eq!(battle.ground_attack_reach(&[1], 13, 2), None);
+    assert_eq!(battle.ground_attack_slot(1, 13, 2), None);
+    assert!(!battle.script_attack_ground(SIDE_ALLY, &[1], 13, 2));
     let mut next = 3;
     battle.sync_flight_ids(&mut next);
     let mut locals = HashMap::new();
@@ -1331,8 +1343,20 @@ fn waypoint_salvo_hits_a_hostile_house_through_a_non_anchor_foundation_cell() {
             break;
         }
     }
-    assert!(airborne && hit);
-    assert!(battle.units()[1].hp < structure.max_hp);
+    assert!(airborne);
+    if occupied {
+        assert!(hit);
+        assert!(battle.units()[1].hp < structure.max_hp);
+    } else {
+        assert_eq!(
+            teams.groups[&group].phase,
+            Phase::Bombarding {
+                x: 13,
+                y: 2,
+                issued: true
+            }
+        );
+    }
     assert!(!locals.contains_key(&2));
 }
 

@@ -40,6 +40,7 @@
 //! match `facilities`; call [`Battle::heal_mobile`] from there as today.
 
 mod cloak_scatter;
+mod electric;
 mod mirage;
 mod mutation;
 mod prism;
@@ -312,6 +313,7 @@ pub struct UnitAbility {
     pub(super) captured: bool,
     /// Cached at weapon bind time, one bit per slot.
     pub(super) psychedelic_slots: u8,
+    pub(super) electric_charger: bool,
     pub(super) entered_cell_at: u32,
     pub crewed: bool,
     pub not_human: bool,
@@ -387,6 +389,7 @@ impl Default for UnitAbility {
             last_kill_credit: u64::MAX,
             captured: false,
             psychedelic_slots: 0,
+            electric_charger: false,
             entered_cell_at: 0,
             crewed: false,
             not_human: false,
@@ -424,6 +427,7 @@ pub(super) struct Abilities {
     pub(super) lasers: Vec<LaserProfile>,
     pub(super) threat_overrides: alloc::collections::BTreeMap<u16, ThreatGlobals>,
     prism_support: Option<PrismSupport>,
+    electric_links: Vec<(u32, u32)>,
     prism_charges: alloc::collections::BTreeMap<u32, prism::Charge>,
     prism_links: alloc::collections::BTreeMap<u32, u32>,
     prism_heads: Vec<prism::Head>,
@@ -1078,28 +1082,6 @@ impl Battle {
         self.abilities
             .pulses
             .push(AbilityPulse::DisguiseChanged { id, active: true });
-        true
-    }
-
-    /// Charge an overpowerable building from a charger unit.
-    pub fn overpower_charge(&mut self, building: u32, charger: u32) -> bool {
-        let Some(bi) = self.index_of(building) else {
-            return false;
-        };
-        if bi >= self.abilities.rows.len() || self.units[bi].hp <= 0 {
-            return false;
-        }
-        let before = self.abilities.rows[bi].overpower.is_overpowered();
-        if !self.abilities.rows[bi].overpower.charge_from(charger) {
-            return false;
-        }
-        let after = self.abilities.rows[bi].overpower.is_overpowered();
-        if before != after {
-            self.abilities.pulses.push(AbilityPulse::OverpowerChanged {
-                id: building,
-                active: after,
-            });
-        }
         true
     }
 
@@ -1901,65 +1883,6 @@ impl Battle {
             offline,
             from_center,
         });
-    }
-
-    fn tick_overpower(&mut self) {
-        let n = self.units.len().min(self.abilities.rows.len());
-        for ui in 0..n {
-            if !self.abilities.rows[ui].overpower.enabled || self.units[ui].hp <= 0 {
-                continue;
-            }
-            // Refresh powered_full from special.powered + control grid when building.
-            let full = if self.units[ui].kind == KIND_BASE
-                && self.units[ui].side == super::SIDE_PLAYER
-                && ui < self.agents.len()
-                && self.agents[ui].special.powered
-            {
-                self.weapon_powered(ui)
-            } else {
-                true
-            };
-            self.abilities.rows[ui].overpower.powered_full = full;
-            let before = self.abilities.rows[ui].overpower.is_overpowered();
-            let owner = self.units[ui].id;
-            let owner_side = self.units[ui].side;
-            // Snapshot charger ids then decide survivors without nested borrows.
-            let len = self.abilities.rows[ui].overpower.charger_len as usize;
-            self.abilities.scratch_ids.clear();
-            for i in 0..len {
-                self.abilities
-                    .scratch_ids
-                    .push(self.abilities.rows[ui].overpower.chargers[i]);
-            }
-            let mut keep: [u32; 8] = [0; 8];
-            let mut w = 0u8;
-            let mut changed = false;
-            for &cid in &self.abilities.scratch_ids {
-                let alive = self.index_of(cid).is_some_and(|ci| {
-                    self.units[ci].hp > 0
-                        && self.units[ci].side == owner_side
-                        && ci < self.agents.len()
-                        && (matches!(self.agents[ci].order, Order::Attack { target } if target == owner)
-                            || matches!(self.agents[ci].order, Order::Guard { target } if target == owner))
-                });
-                if alive {
-                    keep[w as usize] = cid;
-                    w = w.saturating_add(1);
-                } else {
-                    changed = true;
-                }
-            }
-            self.abilities.rows[ui].overpower.chargers = keep;
-            self.abilities.rows[ui].overpower.charger_len = w;
-            let after = self.abilities.rows[ui].overpower.is_overpowered();
-            if changed && before != after {
-                self.abilities.pulses.push(AbilityPulse::OverpowerChanged {
-                    id: owner,
-                    active: after,
-                });
-            }
-        }
-        self.abilities.scratch_ids.clear();
     }
 
     /// Rank effects apply at award time. Present the final rank once on the

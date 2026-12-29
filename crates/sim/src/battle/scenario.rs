@@ -8,6 +8,22 @@ use super::{
     SIDE_PLAYER, engineers::Errand, kind_stats, maneuvers::Maneuver,
 };
 
+/// A waypoint explicitly designates its occupant. Patrols and quarry
+/// searches instead acquire contacts using the acting house's treaties.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScriptTarget {
+    Contact(u32),
+    Waypoint(u32),
+}
+
+impl ScriptTarget {
+    pub(super) fn id(self) -> u32 {
+        match self {
+            Self::Contact(id) | Self::Waypoint(id) => id,
+        }
+    }
+}
+
 /// Current mobile missions that affect team admission.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RecruitMission {
@@ -509,32 +525,60 @@ impl Battle {
         x: i32,
         y: i32,
     ) -> Option<u32> {
+        let target = self.script_waypoint_occupant(x, y)?;
+        self.script_can_attack_target(side, members, ScriptTarget::Waypoint(target))
+            .then_some(target)
+    }
+
+    /// An occupied but ineligible cell is not a ground-fire instruction.
+    pub fn script_waypoint_occupant(&mut self, x: i32, y: i32) -> Option<u32> {
         let cell = self.cell_index(x, y)?;
         self.ensure_occupancy();
         let mark = self.deck_mark(cell, self.high_deck_at(cell));
-        let target = self.units.get(mark.checked_sub(1)? as usize)?.id;
-        self.script_can_attack(side, members, target)
-            .then_some(target)
+        Some(self.units.get(mark.checked_sub(1)? as usize)?.id)
     }
 
     /// Team membership does not make a tactical side a diplomatic identity.
     pub fn script_can_attack(&self, side: u8, members: &[u32], target: u32) -> bool {
+        self.script_can_attack_target(side, members, ScriptTarget::Contact(target))
+    }
+
+    pub fn script_can_attack_target(
+        &self,
+        side: u8,
+        members: &[u32],
+        target: ScriptTarget,
+    ) -> bool {
         if !self.campaign || self.winner.is_some() {
             return false;
         }
-        let Some(ti) = self.index_of(target) else {
+        let Some(ti) = self.index_of(target.id()) else {
             return false;
         };
         self.units[ti].hp > 0
             && members.iter().any(|&id| {
                 self.index_of(id).is_some_and(|i| {
                     let u = self.units[i];
-                    u.side == side
-                        && u.hp > 0
-                        && self.hostile_contact(i, ti)
-                        && (self.can_engage_target(i, ti) || self.c4_pair(i, ti))
+                    u.side == side && u.hp > 0 && self.script_weapon_target(i, ti, target)
                 })
             })
+    }
+
+    pub(super) fn script_hostile_fire(&self, i: usize, ti: usize, target: ScriptTarget) -> bool {
+        self.hostile_contact(i, ti)
+            && !(matches!(target, ScriptTarget::Waypoint(_)) && self.mends(i))
+    }
+
+    pub(super) fn script_weapon_target(&self, i: usize, ti: usize, target: ScriptTarget) -> bool {
+        if self.script_hostile_fire(i, ti, target) {
+            self.can_engage_target(i, ti) || self.c4_pair(i, ti)
+        } else if matches!(target, ScriptTarget::Waypoint(_)) && self.mends(i) {
+            // An explicit waypoint can direct a restorative weapon at an
+            // opposing unit, but cannot grant offensive fire at an ally.
+            self.repair_armament(i, ti).is_some()
+        } else {
+            self.repair_weapon(i, ti).is_some()
+        }
     }
 
     /// Whether a script line that names a building type may send `member`'s team

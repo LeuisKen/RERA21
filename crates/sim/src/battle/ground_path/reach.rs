@@ -13,7 +13,11 @@ use super::{
     Battle, CELL_COST, IslandKey, MOBILITY_FLY, MOBILITY_WATER, MoverFacts, Order, TerrainGrid,
     WallPass, remaining_cost, terrain_cost, unpack_deck,
 };
-use crate::battle::{ExplicitFire, KIND_BASE, maneuvers::Maneuver, motion::loco::LocomotorKind};
+use crate::battle::{
+    ExplicitFire, KIND_BASE,
+    maneuvers::{BreachResume, Maneuver},
+    motion::loco::LocomotorKind,
+};
 use alloc::vec::Vec;
 use allowance::Allowance;
 
@@ -64,7 +68,9 @@ impl Contact {
 /// A move that the player ordered.
 #[derive(Clone, Debug, Default)]
 pub(in crate::battle) struct Way {
-    goal: Option<Cell>,
+    pub(super) goal: Option<Cell>,
+    /// The move specifies the top road of a span, not its underpass.
+    pub(in crate::battle) road: bool,
     allowance: Allowance,
     /// Revision of the structures and place of the unit at the latest look at
     /// the way.
@@ -96,16 +102,21 @@ impl MoverFacts {
 
 impl Battle {
     /// The zone that `ui` shares with the cell, in the plane left active.
-    /// A cell of a high bridge means its road for ships and hovercraft.
+    /// A surface click cannot be satisfied by a path below the road.
+    /// Targets and transit checks may still use either level.
     fn shared_zone(
         &mut self,
         ui: usize,
         (x, y): Cell,
         key: IslandKey<WallPass>,
+        surface_order: bool,
     ) -> Option<(u16, bool)> {
         let u = self.units[ui];
         let on_bridge = self.unit_on_bridge(u.id);
-        let road = self.agents[ui].mobility == MOBILITY_WATER || self.is_hovercraft(ui);
+        let mode = self.agents[ui].mobility;
+        let road = mode == MOBILITY_WATER
+            || self.is_hovercraft(ui)
+            || (surface_order && mode == crate::battle::MOBILITY_LAND);
         let grid = self.ground_path.terrain.as_ref()?;
         let road = road && grid.get(x, y)?.is_high_bridge();
         let width = grid.width();
@@ -118,7 +129,7 @@ impl Battle {
     /// Zone of the unit if the goal lies in it. The slots of a group stay there.
     pub(in crate::battle) fn goal_zone(&mut self, ui: usize, goal: Cell) -> Option<u16> {
         let mover = self.ground_mover_at(self.units[ui].id, self.agents[ui].mobility, Some(ui));
-        self.shared_zone(ui, goal, mover.zone_key(mover.crush_walls))
+        self.shared_zone(ui, goal, mover.zone_key(mover.crush_walls), false)
             .and_then(|(zone, joined)| joined.then_some(zone))
     }
 
@@ -136,8 +147,9 @@ impl Battle {
         ui: usize,
         goal: Cell,
         search: &mut GoalSearch,
+        surface_order: bool,
     ) -> Option<Cell> {
-        let Some((mover, zone)) = self.zone_apart_from(ui, goal) else {
+        let Some((mover, zone)) = self.zone_apart_from(ui, goal, surface_order) else {
             return Some(goal);
         };
         let class = GoalClass {
@@ -155,7 +167,12 @@ impl Battle {
 
     /// Facts and zone of a unit that no way leads from to the cell. The plane
     /// of the zone stays active. Aircraft and teleporters go anywhere.
-    fn zone_apart_from(&mut self, ui: usize, goal: Cell) -> Option<(MoverFacts, u16)> {
+    fn zone_apart_from(
+        &mut self,
+        ui: usize,
+        goal: Cell,
+        surface_order: bool,
+    ) -> Option<(MoverFacts, u16)> {
         let a = &self.agents[ui];
         if a.mobility == MOBILITY_FLY
             || a.motion.jet != 0
@@ -167,7 +184,7 @@ impl Battle {
         // Most cells already pass on the plane that the path search uses.
         // Walls only delay a unit, so the final answer leaves them out.
         let apart = |b: &mut Self, walls| {
-            let (zone, joined) = b.shared_zone(ui, goal, mover.zone_key(walls))?;
+            let (zone, joined) = b.shared_zone(ui, goal, mover.zone_key(walls), surface_order)?;
             (!joined).then_some(zone)
         };
         apart(self, mover.crush_walls)?;
@@ -182,7 +199,7 @@ impl Battle {
         found.retain(|&id| {
             self.index_of(id).is_none_or(|ui| {
                 self.units[ui].kind == KIND_BASE
-                    || self.reachable_goal(ui, goal, &mut search).is_some()
+                    || self.reachable_goal(ui, goal, &mut search, true).is_some()
             })
         });
         found
@@ -228,7 +245,7 @@ impl Battle {
             return false;
         }
         let t = self.units[ti];
-        let Some((mover, zone)) = self.zone_apart_from(ui, (t.x, t.y)) else {
+        let Some((mover, zone)) = self.zone_apart_from(ui, (t.x, t.y), false) else {
             return false;
         };
         let (w, h) = self.footprint(t.id).map_or((1, 1), |f| (f.w, f.h));
@@ -306,11 +323,26 @@ impl Battle {
             && !self.transport_pending_passenger(id)
     }
 
+    /// Only a player's approach may interrupt its attack to clear a path.
+    /// A guard, a retaliation and a scripted objective keep their own orders.
+    pub(in crate::battle) fn pursuing_order(&self, ui: usize) -> bool {
+        let a = &self.agents[ui];
+        matches!(a.order, Order::Attack { .. } | Order::AttackGround { .. })
+            && matches!(
+                a.explicit_fire,
+                Some(ExplicitFire::Player | ExplicitFire::Shared | ExplicitFire::Forced(_))
+            )
+            && a.maneuver == Maneuver::None
+            && !a.retaliate
+            && !a.worker
+            && self.player_controls_at(ui)
+    }
+
     /// Whether the unit destroys a hostile structure that closes its way. A
     /// weapon with a minimum range has to back off first, so its carrier
     /// needs a drive that looks for a firing place.
     pub(super) fn may_breach(&self, ui: usize) -> bool {
-        self.follows_order(ui)
+        (self.follows_order(ui) || self.pursuing_order(ui))
             && self.has_weapon(ui)
             && (self.is_ground_drive(ui)
                 || self.is_ship_drive(ui)
@@ -539,13 +571,24 @@ impl Battle {
         self.clear_maneuver(ui);
     }
 
-    /// Interrupt a move to destroy the structure in front of the unit. An
-    /// unsuitable weapon ends the move there.
-    pub(in crate::battle) fn attack_obstacle(&mut self, ui: usize, ti: usize) {
-        let Order::Move { x, y } = self.agents[ui].order else {
-            return;
+    /// Interrupt navigation to destroy the structure in front of the unit.
+    pub(in crate::battle) fn attack_obstacle(&mut self, ui: usize, ti: usize, (x, y): Cell) {
+        let a = &self.agents[ui];
+        let resume = match (a.order, a.explicit_fire) {
+            (Order::Move { .. }, _) => BreachResume::Move {
+                advance: matches!(a.maneuver, Maneuver::Advance { .. }),
+            },
+            (Order::AttackGround { x, y, scenery }, Some(ExplicitFire::Player)) => {
+                BreachResume::Ground { x, y, scenery }
+            }
+            (Order::Attack { target }, Some(designation)) if target != self.units[ti].id => {
+                BreachResume::Attack {
+                    objective: target,
+                    designation,
+                }
+            }
+            _ => return,
         };
-        let advance = matches!(self.agents[ui].maneuver, Maneuver::Advance { .. });
         if !self.can_engage_target(ui, ti) {
             self.end_order(ui);
             return;
@@ -560,7 +603,7 @@ impl Battle {
             target,
             x,
             y,
-            advance,
+            resume,
         };
     }
 
@@ -571,14 +614,49 @@ impl Battle {
         ui: usize,
         target: u32,
         goal: Cell,
-        advance: bool,
+        resume: BreachResume,
     ) {
+        if let BreachResume::Attack {
+            objective,
+            designation,
+        } = resume
+            && (!self.player_controls_at(ui)
+                || !self.index_of(objective).is_some_and(|ti| {
+                    self.units[ti].has_combat_position()
+                        && match designation {
+                            ExplicitFire::Forced(side) => self.units[ti].side == side,
+                            _ => self.hostile_contact(ui, ti),
+                        }
+                }))
+        {
+            self.end_order(ui);
+            return;
+        }
+        if let BreachResume::Ground { x, y, scenery } = resume
+            && (!self.player_controls_at(ui) || (scenery && !self.has_scenery(x, y)))
+        {
+            self.end_order(ui);
+            return;
+        }
         let gives_up = self.leaves_attack(ui, target, goal);
         match self.agents[ui].order {
             Order::Attack { target: id } if id == target && !gives_up => {}
-            Order::Idle | Order::Guard { .. } | Order::Attack { .. } => {
-                self.resume_move(ui, goal, advance);
-            }
+            Order::Idle | Order::Guard { .. } | Order::Attack { .. } => match resume {
+                BreachResume::Move { advance } => self.resume_move(ui, goal, advance),
+                BreachResume::Ground { x, y, scenery } => {
+                    self.assign_attack_order(ui, Order::AttackGround { x, y, scenery });
+                    self.agents[ui].explicit_fire = Some(ExplicitFire::Player);
+                    self.renew_way(ui);
+                }
+                BreachResume::Attack {
+                    objective,
+                    designation,
+                } => {
+                    self.assign_explicit_attack(ui, objective);
+                    self.agents[ui].explicit_fire = Some(designation);
+                    self.renew_way(ui);
+                }
+            },
             _ => self.agents[ui].maneuver = Maneuver::None,
         }
     }

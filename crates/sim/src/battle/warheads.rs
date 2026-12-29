@@ -229,6 +229,9 @@ impl Battle {
             return false;
         }
         let slot = usize::from(slot);
+        if slot == 1 {
+            self.abilities.rows[i].electric_charger = effects.electric_assault;
+        }
         let flags = &mut self.abilities.rows[i].psychedelic_slots;
         *flags = (*flags & !(1 << slot)) | (u8::from(effects.psychedelic) << slot);
         match self

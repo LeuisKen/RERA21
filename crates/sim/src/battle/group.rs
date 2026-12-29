@@ -95,7 +95,8 @@ impl Battle {
                     self.units[ui].side == self.units[hi].side && self.wing_designation(hi, ti)
                 });
         }
-        self.forced_designation(ui, ti)
+        self.charging_contact(ui, ti)
+            || self.forced_designation(ui, ti)
             || self.answers_fire(ui, ti)
             || self.objective_designation(ui, ti)
     }
@@ -158,7 +159,7 @@ impl Battle {
             if self.can_demolish(id, target) {
                 return Some(Demolish);
             }
-            if open && self.garrison_occupant_ok(ui) {
+            if open && self.garrison_occupant_ok(ui, ti) {
                 return Some(Occupy);
             }
             if self.is_player_engineer(id) {
@@ -211,8 +212,11 @@ impl Battle {
     }
 
     pub fn ground_attack_slot(&self, id: u32, x: i32, y: i32) -> Option<u8> {
-        self.ground_weapon(self.index_of(id)?, x, y)
-            .map(|(slot, _)| slot)
+        let ui = self.index_of(id)?;
+        if !self.player_controls_at(ui) {
+            return None;
+        }
+        self.ground_weapon(ui, x, y).map(|(slot, _)| slot)
     }
 
     /// An attack reticle only promises immediate reach for a single attacker.

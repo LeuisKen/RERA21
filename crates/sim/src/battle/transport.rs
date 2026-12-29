@@ -159,6 +159,14 @@ impl Default for RiderBind {
     }
 }
 
+/// Campaign command grants are per house. A team script still checks the
+/// original side of each member, independently of local input privileges.
+#[derive(Clone, Copy)]
+enum TransportOrder {
+    Player,
+    Script(u8),
+}
+
 /// The admission belongs to a single stay in the hold. A rider who leaves
 /// a preloaded group and boards again enters through the normal order path.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -560,7 +568,7 @@ impl Battle {
         let room = u32::from(capacity).saturating_sub(self.transport_occupied_size(target));
         let mut refused = false;
         for (id, size) in riders {
-            if !self.board_passenger_ok(SIDE_PLAYER, id, size, target, u8::MAX) {
+            if !self.board_passenger_ok(TransportOrder::Player, id, size, target, u8::MAX) {
                 continue;
             }
             if self.transport_carrier_idle(ti) && size <= size_limit && u32::from(size) <= room {
@@ -585,7 +593,7 @@ impl Battle {
         };
         for (id, size) in riders {
             if u32::from(size) <= room
-                && self.board_passenger_ok(SIDE_PLAYER, id, size, target, size_limit)
+                && self.board_passenger_ok(TransportOrder::Player, id, size, target, size_limit)
                 && !ids.contains(&id)
             {
                 ids.push(id);
@@ -615,7 +623,7 @@ impl Battle {
         let mut seen: Vec<u32> = Vec::with_capacity(ids.len());
         let mut new_size: u32 = 0;
         for &(id, size) in ids {
-            if !self.board_passenger_ok(SIDE_PLAYER, id, size, target, size_limit) {
+            if !self.board_passenger_ok(TransportOrder::Player, id, size, target, size_limit) {
                 return false;
             }
             if seen.contains(&id) {
@@ -649,12 +657,12 @@ impl Battle {
     /// Gunner IFVs keep the last passenger (baseline EvacuateTransportTask soft).
     /// Player API only; campaign sides use [`Self::scenario_unload_one`].
     pub fn unload(&mut self, target: u32) -> bool {
-        self.unload_carrier(SIDE_PLAYER, target, false)
+        self.unload_carrier(TransportOrder::Player, target, false)
     }
 
     /// Force-unload every living passenger (DeploySelected force / script clear).
     pub fn unload_all(&mut self, target: u32) -> bool {
-        self.unload_carrier(SIDE_PLAYER, target, true)
+        self.unload_carrier(TransportOrder::Player, target, true)
     }
 
     /// Side-validated single board for campaign / script carriers (sides 0/1/2).
@@ -684,7 +692,7 @@ impl Battle {
         if self.transport_pending_passenger(target) {
             return false;
         }
-        if !self.board_passenger_ok(side, id, size, target, limit) {
+        if !self.board_passenger_ok(TransportOrder::Script(side), id, size, target, limit) {
             return false;
         }
         let occupied = self.transport_occupied_size(target);
@@ -723,22 +731,27 @@ impl Battle {
             }
             return self.winner.is_none() && self.begin_landed_unload(i, false);
         }
-        self.unload_carrier(side, target, true)
+        self.unload_carrier(TransportOrder::Script(side), target, true)
     }
 
     /// Shared unload. `force=true` empties the hold; soft Gunner stops at one rider.
-    fn unload_carrier(&mut self, side: u8, target: u32, force: bool) -> bool {
+    fn unload_carrier(&mut self, issuer: TransportOrder, target: u32, force: bool) -> bool {
         if self.winner.is_some() {
-            return false;
-        }
-        if !matches!(side, SIDE_PLAYER | SIDE_ENEMY | SIDE_ALLY) && !self.ai_team_active(side) {
             return false;
         }
         let Some(ti) = self.index_of(target) else {
             return false;
         };
         let carrier = self.units[ti];
-        if carrier.side != side || carrier.hp <= 0 || carrier.kind != KIND_TANK {
+        let permitted = match issuer {
+            TransportOrder::Player => self.player_controls_at(ti),
+            TransportOrder::Script(side) => {
+                carrier.side == side
+                    && (matches!(side, SIDE_PLAYER | SIDE_ENEMY | SIDE_ALLY)
+                        || self.ai_team_active(side))
+            }
+        };
+        if !permitted || carrier.hp <= 0 || carrier.kind != KIND_TANK {
             return false;
         }
         if !self
@@ -1018,7 +1031,7 @@ impl Battle {
         let host = self.units[ti];
         let rider = self.units[ui];
         let allowed = if p.player {
-            rider.side == SIDE_PLAYER && self.mutual_order_partners(ui, ti)
+            self.player_controls_at(ui) && self.mutual_order_partners(ui, ti)
         } else {
             host.side == rider.side
         };
@@ -1389,8 +1402,7 @@ impl Battle {
             return false;
         }
         self.index_of(id).is_some_and(|ui| {
-            let rider = &self.units[ui];
-            rider.side == SIDE_PLAYER && rider.hp > 0 && self.pending_board_visit(ui) == Some(true)
+            self.player_controls_at(ui) && self.pending_board_visit(ui) == Some(true)
         })
     }
 
@@ -1407,7 +1419,14 @@ impl Battle {
     }
 
     /// Shared passenger gates for player batch board and scenario single board.
-    fn board_passenger_ok(&self, side: u8, id: u32, size: u8, target: u32, size_limit: u8) -> bool {
+    fn board_passenger_ok(
+        &self,
+        issuer: TransportOrder,
+        id: u32,
+        size: u8,
+        target: u32,
+        size_limit: u8,
+    ) -> bool {
         if id == target {
             return false;
         }
@@ -1419,16 +1438,16 @@ impl Battle {
         };
         let u = self.units[ui];
         // Boarding a friendly vehicle never transfers control of a passenger.
-        if u.side != side || u.hp <= 0 {
-            return false;
-        }
-        // A non-partner is not a board target at all, even when full or
-        // moving. Only eligible riders can receive the no-room cursor.
-        if side == SIDE_PLAYER
-            && !self
-                .index_of(target)
-                .is_some_and(|ti| self.mutual_order_partners(ui, ti))
-        {
+        let permitted = match issuer {
+            TransportOrder::Player => {
+                self.player_controls_at(ui)
+                    && self
+                        .index_of(target)
+                        .is_some_and(|ti| self.mutual_order_partners(ui, ti))
+            }
+            TransportOrder::Script(side) => u.side == side,
+        };
+        if !permitted || u.hp <= 0 {
             return false;
         }
         // Passengers stay restricted even for campaign air carriers.
@@ -1845,11 +1864,15 @@ impl Battle {
     }
 
     pub(super) fn cargo_head(&self, carrier: u32) -> Option<Unit> {
+        self.next_passenger(carrier).map(|(unit, _)| unit)
+    }
+
+    pub(super) fn next_passenger(&self, carrier: u32) -> Option<(Unit, &Agent)> {
         self.transport
             .cargo
             .iter()
             .rfind(|e| e.admission != Admission::Depot && e.carrier_id == carrier)
-            .map(|e| e.unit)
+            .map(|e| (e.unit, &e.agent))
     }
 
     pub(super) fn exit_passenger_at(

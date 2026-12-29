@@ -198,6 +198,7 @@ fn occupied_cell_is_repaired_only_via_two_legal_edges() {
     b.ground_path.detours.insert(
         1,
         Plan {
+            crossing: None,
             goal: ix(GOAL.0, GOAL.1),
             gated: false,
             speed: m.speed,

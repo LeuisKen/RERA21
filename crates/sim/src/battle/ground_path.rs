@@ -42,6 +42,7 @@ use reach::Contact;
 pub(super) use reach::{GoalSearch, Way};
 mod regions;
 mod smoothing;
+mod spans;
 use super::Order;
 use super::{
     Battle, KIND_INFANTRY, MOBILITY_AMPHIBIOUS, MOBILITY_FLY, MOBILITY_LAND, MOBILITY_WATER,
@@ -75,7 +76,7 @@ pub(super) struct MoverFacts {
     /// One-based occupancy mark, valid only for the current entry search.
     facility: u32,
     /// Require the upper node at the destination only, never on intermediate edges.
-    deck_goal: bool,
+    pub(super) deck_goal: bool,
     /// The destination must be connected. An order already names a cell that
     /// the unit can reach, unless structures of its allies close the way.
     strict_goal: bool,
@@ -140,9 +141,10 @@ pub(super) struct Scratch {
     pub(super) next_floor: Option<(i32, i32)>,
     /// Only movers with a retained path pay for a cell queue.
     routes: BTreeMap<u32, corridor::RetainedRoute>,
-    /// Bounded prefixes from expensive, successful ground vehicle searches.
+    /// Bounded prefixes of complete detours and elevated crossings.
     detours: BTreeMap<u32, detour::Plan>,
     sectors: corridor::SectorChain,
+    crossings: spans::Crossings,
     /// Per-search cell/deck fact generation (standable + land speed).
     fact_gen: u32,
     /// Stamp parallel to [`Self::fact_ok`] / [`Self::fact_speed`] (dual = 2× cells).
@@ -170,6 +172,7 @@ impl Scratch {
         self.detours.clear();
         self.islands.invalidate();
         self.regions.clear();
+        self.crossings.invalidate();
         // Drop fact generation so a later search cannot read pre-edit standability.
         self.fact_gen = self.fact_gen.wrapping_add(1);
         if self.fact_gen == 0 {
@@ -683,6 +686,14 @@ impl Battle {
         let ui = self.index_of(id);
         let breaker = ui.filter(|&ui| facility == 0 && self.may_breach(ui));
         if let Some(ui) = breaker
+            && self.pursuing_order(ui)
+            && self.agents[ui].way.goal != Some(goal)
+        {
+            // A moving target or a new firing position invalidates the route.
+            self.renew_way(ui);
+            self.agents[ui].way.goal = Some(goal);
+        }
+        if let Some(ui) = breaker
             && let Some(contact) = self.known_obstacle(ui)
             && let Some(step) = self.queue_step(ui, contact, start, goal)
         {
@@ -739,9 +750,9 @@ impl Battle {
         MoverFacts { breach, ..mover }
     }
 
-    /// A hovercraft that is sent to a high bridge has to arrive on the road.
-    fn needs_deck(&self, ui: usize, goal: (i32, i32)) -> bool {
-        self.is_hovercraft(ui)
+    /// Only the destination is constrained. Underpasses remain valid transit edges.
+    pub(super) fn needs_deck(&self, ui: usize, goal: (i32, i32)) -> bool {
+        (self.is_hovercraft(ui) || (self.agents[ui].way.road && self.follows_order(ui)))
             && !self.agents[ui].path_outside
             && self
                 .cell_index(goal.0, goal.1)
@@ -758,7 +769,7 @@ impl Battle {
         self.ground_path.following = None;
         self.ground_path.next_floor = None;
         let ui = self.index_of(id);
-        if start == goal && !ui.is_some_and(|i| self.below_hover_goal(i)) {
+        if start == goal && !ui.is_some_and(|i| self.below_road_goal(i)) {
             return None;
         }
         if !self.in_bounds(start.0, start.1) || !self.in_bounds(goal.0, goal.1) {
@@ -774,14 +785,25 @@ impl Battle {
         // fill once per cell/deck; never carried into the next search.
         self.ground_path.begin_facts(self.cell_count(), dual);
         let best_effort = ui.is_some_and(|i| matches!(self.agents[i].order, Order::Move { .. }));
+        mover.deck_goal = best_effort && ui.is_some_and(|i| self.needs_deck(i, goal));
         let retain = ui.is_some_and(|i| {
             let drive = self.is_ground_drive(i) && self.is_ship_drive(i);
             let foot = self.is_walking_infantry(i)
-                && self.agents[i].maneuver == super::maneuvers::Maneuver::WalkMove;
+                && (self.agents[i].maneuver == super::maneuvers::Maneuver::WalkMove
+                    || self.resumes_sabotage(i));
             (drive || foot || facility != 0)
                 && (self.units[i].x, self.units[i].y) == start
                 && matches!(self.agents[i].order, Order::Move { x, y } if (x, y) == goal)
         });
+        if mover.infantry && !self.ground_path.detours.is_empty() {
+            if facility == 0
+                && !mover.deck_goal
+                && let Some(step) = self.crossing_step(start, goal, &mover)
+            {
+                return Some(step);
+            }
+            self.ground_path.discard_detour(id);
+        }
         if retain && let Some(step) = self.retained_ground_step(start, goal, &mover) {
             return Some(step);
         }
@@ -802,9 +824,8 @@ impl Battle {
         if dual {
             let from_bridge = self.unit_on_bridge(id);
             let goal_bridge = self
-                .move_surface(goal.0, goal.1, mode, Some(id))
+                .move_surface_at(goal.0, goal.1, mode, ui.map(|i| (i, mover)))
                 .is_some_and(|(_, deck)| deck);
-            mover.deck_goal = best_effort && ui.is_some_and(|i| self.needs_deck(i, goal));
             if mover.deck_goal && !goal_bridge {
                 return None;
             }
@@ -935,6 +956,15 @@ impl Battle {
             MOBILITY_AMPHIBIOUS => SpeedClass::Amphibious,
             _ => SpeedClass::Foot,
         });
+        mover
+    }
+
+    /// Cargo is absent from the active roster. Preserve its movement class
+    /// and owner during exit checks, including space shared with earlier riders.
+    pub(super) fn exiting_walker(&self, unit: super::Unit, agent: &super::Agent) -> MoverFacts {
+        let mut mover = self.recruit_facts(agent.mobility, agent.speed_class, unit.side);
+        mover.id = unit.id;
+        mover.walker = Some((unit.side, self.owner_slot(unit.side, agent.house)));
         mover
     }
 
@@ -1260,6 +1290,27 @@ impl Battle {
             return Some(step);
         }
 
+        let span = if corridor.is_none() {
+            self.span_corridor(start_i, goal_i, mover, start_bridge)
+        } else {
+            None
+        };
+        self.expand_ground_route(start, goal, mover, best_effort, corridor, span)
+    }
+
+    fn expand_ground_route(
+        &mut self,
+        start: (i32, i32),
+        goal: (i32, i32),
+        mover: &MoverFacts,
+        best_effort: bool,
+        corridor: Option<corridor::Corridor>,
+        span: Option<usize>,
+    ) -> Option<(i32, i32)> {
+        let start_i = self.cell_index(start.0, start.1)?;
+        let goal_i = self.cell_index(goal.0, goal.1)?;
+        let start_bridge = self.unit_on_bridge(mover.id);
+        let dual = self.ground_path.terrain.is_some();
         let cells = self.cell_count();
         if dual {
             self.ground_path.ensure_deck(cells);
@@ -1362,6 +1413,9 @@ impl Battle {
                             continue;
                         }
                         let node = pack_deck(ni, want_bridge);
+                        if span.is_some() && self.ground_path.seen[node] == stamp {
+                            continue;
+                        }
                         // Reached nodes have a valid passability and speed fact
                         // for this search. The start is the only exception and
                         // its zero cost always rejects an incoming edge.
@@ -1386,6 +1440,17 @@ impl Battle {
                             grid.edge_ok((cx, cy), cur_bridge, (nx, ny), want_bridge),
                             EdgeLink::Open { .. }
                         ) {
+                            continue;
+                        }
+                        // The deck can extend well beyond the marked banks.
+                        // Occupancy is fixed during one search, so rejected
+                        // floor cells need only one neighbourhood check.
+                        if let Some(slot) = span
+                            && !want_bridge
+                            && !self.ground_path.crossings.marked(slot, ni)
+                            && !self.near_corridor_object((nx, ny), mover)
+                        {
+                            self.ground_path.seen[node] = stamp;
                             continue;
                         }
                         let ng = if let Some(ng) = improved {
@@ -1440,15 +1505,28 @@ impl Battle {
                 }
             }
         }
-        if corridor.is_some() {
+        if corridor.is_some() || (span.is_some() && !found) {
             if found {
                 return self.retain_ground_route(start_node, found_node, dual, mover);
             }
             // Live blockers can seal the entire corridor. Search the full
             // terrain graph before considering a best-effort destination.
-            return self.ground_astar_step(start, goal, mover, best_effort, None);
+            return self.expand_ground_route(start, goal, mover, best_effort, None, None);
         }
         if found {
+            // The approach remains valid when the obstacle disappears.
+            // Revalidate each stride, but do not cut across the cleared
+            // foundation midway through an existing withdrawal.
+            if mover.infantry
+                && best_effort
+                && !start_bridge
+                && self
+                    .index_of(mover.id)
+                    .is_some_and(|i| self.resumes_sabotage(i))
+                && let Some(step) = self.retain_ground_route(start_node, found_node, dual, mover)
+            {
+                return Some(step);
+            }
             self.ground_path.route = Some((found_node, self.ground_path.g[found_node]));
         } else {
             self.label_surface(start_i, mover);
@@ -1480,7 +1558,17 @@ impl Battle {
             && let Some(i) = self.index_of(mover.id)
             && self.detour_move(i, start, goal)
         {
-            self.remember_detour(start_node, end_node, mover);
+            self.remember_detour(start_node, end_node, mover, false);
+        } else if span.is_some()
+            && found
+            && mover.infantry
+            && !mover.lone
+            && let Some(i) = self.index_of(mover.id)
+            && (self.units[i].x, self.units[i].y) == start
+            && self.is_walking_infantry(i)
+            && (self.follows_order(i) || self.pursuing_order(i))
+        {
+            self.remember_detour(start_node, end_node, mover, true);
         }
         // Keep the child of the first step as we backtrack. No additional
         // search or path allocation is needed to look ahead one turn.
@@ -1654,7 +1742,7 @@ impl Battle {
     }
 
     /// Resolve whether `from → to` is legal and which deck we arrive on.
-    fn ground_edge_arrive(
+    pub(super) fn ground_edge_arrive(
         &self,
         from: usize,
         to: usize,

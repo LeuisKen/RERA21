@@ -1,6 +1,6 @@
 use super::super::{
-    Ballistics, KIND_INFANTRY, KIND_TANK, OrderTarget, SIDE_ENEMY, TARGETS_GROUND, Unit, UnitSpec,
-    WeaponSpec,
+    Ballistics, KIND_INFANTRY, KIND_TANK, OrderTarget, SIDE_ENEMY, ScriptTarget, TARGETS_GROUND,
+    Unit, UnitSpec, WeaponSpec,
 };
 use super::*;
 use alloc::vec;
@@ -332,4 +332,132 @@ fn boarding_changes_guidance_and_removing_the_rider_revokes_repair() {
     b.tick();
     assert_eq!(b.units[1].hp, 75);
     assert_eq!(b.player_order_target(1), None);
+}
+
+#[test]
+fn a_scripted_waypoint_allows_restorative_fire_without_friendly_fire() {
+    let mut b = fixture(5, 3);
+    assert_eq!(b.script_waypoint_target(SIDE_PLAYER, &[3], 5, 3), None);
+    assert_eq!(
+        b.script_waypoint_target(SIDE_PLAYER, &[1, 3], 5, 3),
+        Some(2)
+    );
+    b.script_attack(SIDE_PLAYER, &[1, 3], 2);
+    assert_eq!(b.agents[0].order, Order::Repair { target: 2 });
+    assert_eq!(b.agents[2].order, Order::Idle);
+    for _ in 0..240 {
+        b.tick();
+        if b.units[1].hp == 300 {
+            break;
+        }
+    }
+    assert_eq!(b.units[1].hp, 300);
+    assert!(!b.script_can_attack(SIDE_PLAYER, &[1], 2));
+}
+
+#[test]
+fn a_new_repair_checks_live_house_treaties_and_transfers_between_doses() {
+    let mut b = fixture(3, 3);
+    b.configure_mission_houses(Some(5), [(5, 7)]);
+    b.assign_mission_house(2, 7);
+    // The declaration belongs to the repairer, not to its patient.
+    assert!(b.can_repair_target(1, 2));
+    assert_eq!(b.order_repair_target(&[1], 2), &[1]);
+    b.tick();
+    assert_eq!(b.units[1].hp, 125);
+    b.set_house_alliance(5, 7, false);
+    assert!(!b.can_repair_target(1, 2));
+    assert!(!b.script_can_attack(SIDE_PLAYER, &[1], 2));
+    for _ in 0..5 {
+        b.tick();
+    }
+    assert_eq!(b.units[1].hp, 125);
+    assert_eq!(b.agents[0].order, Order::Idle);
+    b.set_house_alliance(5, 7, true);
+    assert_eq!(b.order_repair_target(&[1], 2), &[1]);
+    b.tick();
+    assert_eq!(b.units[1].hp, 175);
+    b.assign_mission_house(2, 8);
+    assert!(b.order_repair_target(&[1], 2).is_empty());
+    for _ in 0..5 {
+        b.tick();
+    }
+    assert_eq!(b.units[1].hp, 175);
+    assert_eq!(b.agents[0].order, Order::Idle);
+    b.assign_mission_house(2, 5);
+    assert_eq!(b.order_repair_target(&[1], 2), &[1]);
+    b.tick();
+    assert_eq!(b.units[1].hp, 225);
+}
+
+#[test]
+fn a_named_repair_ally_can_be_on_a_different_tactical_side() {
+    let mut b = fixture(3, 3);
+    b.configure_mission_houses(Some(5), [(8, 5)]);
+    b.assign_mission_house(4, 8);
+    assert!(!b.can_repair_target(1, 4));
+    b.set_house_alliance(5, 8, true);
+    assert!(b.can_repair_target(1, 4));
+    assert!(b.script_can_attack(SIDE_PLAYER, &[1], 4));
+    b.set_house_alliance(5, 8, false);
+    assert!(!b.can_repair_target(1, 4));
+}
+
+#[test]
+fn a_team_retains_only_its_assigned_patient_until_dismissal() {
+    let mut b = fixture(3, 3);
+    b.configure_mission_houses(Some(5), []);
+    b.assign_mission_house(2, 7);
+    b.script_attack(SIDE_PLAYER, &[1], 2);
+    assert!(b.order_idle(1));
+    b.set_house_alliance(5, 7, true);
+    b.script_attack(SIDE_PLAYER, &[1], 2);
+    let assigned = b.save_stamp();
+    b.agents[0].explicit_fire = None;
+    assert_ne!(assigned, b.save_stamp());
+    b.agents[0].explicit_fire = Some(ExplicitFire::ScriptRepair);
+    b.tick();
+    assert_eq!(b.units[1].hp, 125);
+    b.set_house_alliance(5, 7, false);
+    assert!(!b.can_repair_target(1, 2));
+    assert!(b.order_repair_target(&[1], 2).is_empty());
+    for _ in 0..4 {
+        b.tick();
+    }
+    assert_eq!(b.units[1].hp, 175);
+    b.script_stop(SIDE_PLAYER, &[1]);
+    assert!(!b.mends_from_here(0, 1));
+    for _ in 0..5 {
+        b.tick();
+    }
+    assert_eq!(b.units[1].hp, 175);
+    b.set_house_alliance(5, 7, true);
+    b.script_attack(SIDE_PLAYER, &[1], 2);
+    assert_eq!(b.order_repair_target(&[1], 2), &[1]);
+    b.set_house_alliance(5, 7, false);
+    b.tick();
+    assert!(b.order_idle(1));
+    assert_eq!(b.units[1].hp, 175);
+}
+
+#[test]
+fn a_waypoint_can_direct_a_repair_weapon_beyond_its_usual_allies() {
+    let mut b = fixture(3, 3);
+    b.configure_mission_houses(Some(5), []);
+    b.assign_mission_house(2, 7);
+    assert!(!b.can_repair_target(1, 2));
+    assert!(!b.script_can_attack(SIDE_PLAYER, &[1], 2));
+    assert_eq!(b.script_waypoint_target(SIDE_PLAYER, &[1], 4, 3), None);
+    assert_eq!(b.script_waypoint_target(SIDE_PLAYER, &[1], 3, 3), Some(2));
+    b.script_attack_target(SIDE_PLAYER, &[1], ScriptTarget::Waypoint(2));
+    b.tick();
+    assert_eq!(b.units[1].hp, 125);
+    assert!(b.order_repair_target(&[1], 2).is_empty());
+    b.script_stop(SIDE_PLAYER, &[1]);
+    for _ in 0..5 {
+        b.tick();
+    }
+    assert_eq!(b.units[1].hp, 125);
+    b.units[1].hp = b.unit_max_hp(1);
+    assert_eq!(b.script_waypoint_target(SIDE_PLAYER, &[1], 3, 3), None);
 }

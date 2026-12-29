@@ -1551,7 +1551,7 @@ fn load_building_plan(
     }
     let rules_name = resolve_rules_image(rules, raw);
     let art_name = resolve_art_section(art_ini, &rules_name, raw);
-    let image_stem = resolve_image_stem(art_ini, rules, &art_name, raw);
+    let image_stem = resolve_image_stem(art_ini, rules, &art_name, raw, theater);
     if image_stem.is_empty() || eq_ignore(&image_stem, "none") || eq_ignore(&image_stem, "null") {
         return None;
     }

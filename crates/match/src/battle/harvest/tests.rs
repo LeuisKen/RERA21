@@ -592,6 +592,65 @@ fn placed_ai_miner_guards_until_its_own_house_can_receive_ore() {
 }
 
 #[test]
+fn placed_harvest_waits_for_a_compatible_dock_of_the_same_house() {
+    let rules = map_ore_rules("8");
+    let meta = HashMap::from([meta_entry(1, "HARV"), meta_entry(2, "NAREFN")]);
+    for (owner, transfer) in [(17, false), (18, false), (18, true)] {
+        let mut b = open_battle(vec![
+            Unit {
+                id: 1,
+                side: SIDE_ENEMY,
+                x: 1,
+                y: 2,
+                hp: 100,
+                kind: KIND_TANK,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_ENEMY,
+                x: 8,
+                y: 7,
+                hp: 500,
+                kind: KIND_BASE,
+            },
+        ]);
+        b.set_campaign(true);
+        b.configure_mission_houses(Some(0), []);
+        b.assign_mission_house(1, 17);
+        b.assign_mission_house(2, owner);
+        let mut h = Harvest::default();
+        h.set_map_ore(&[[3, 2, 1, 25]]);
+        h.bind_player_miners(&mut b, &rules, &meta, &[]);
+        h.start_harvesting(&mut b, &rules, &meta, &[1]);
+        h.dispatch_harvest_routes(&mut b, &rules, &meta);
+        assert_eq!(h.miners[&1].target_ore, (owner == 17).then_some((3, 2)));
+        if transfer {
+            let _ = b.scenario_transfer(&[1, 2], SIDE_PLAYER);
+            b.assign_mission_house(1, 0);
+            b.assign_mission_house(2, 0);
+            h.reconcile_sides(&b);
+            assert_eq!(h.miners[&1].side, SIDE_PLAYER);
+            for _ in 0..3 {
+                h.dispatch_harvest_routes(&mut b, &rules, &meta);
+                b.tick();
+                h.visit_missions(&mut b, &rules, &meta);
+                h.tick(&mut b, &rules, &meta);
+                assert_eq!(h.miners[&1].phase, Phase::Stationed);
+                assert_eq!(h.miners[&1].target_ore, None);
+            }
+            h.gather_at(&mut b, &[1], 3, 2, 3);
+            assert_eq!(h.miners[&1].target_ore, Some((3, 2)));
+        } else if owner != 17 {
+            b.assign_mission_house(2, 17);
+            h.dispatch_harvest_routes(&mut b, &rules, &meta);
+            b.tick();
+            h.dispatch_harvest_routes(&mut b, &rules, &meta);
+            assert_eq!(h.miners[&1].target_ore, Some((3, 2)));
+        }
+    }
+}
+
+#[test]
 fn placed_harvest_dispatches_before_drive_but_never_replaces_a_player_target() {
     let mut rules = map_ore_rules("8");
     rules.general.mineral.long_scan = 6;

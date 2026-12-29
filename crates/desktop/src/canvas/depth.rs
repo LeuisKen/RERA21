@@ -332,9 +332,6 @@ pub(crate) struct Walls {
     pub(crate) shade: Shade,
     // A cache eviction during the pass must not invalidate an earlier layer.
     painted: Vec<Wall>,
-    // Ground scenery precedes the unit pass. Later structures must not
-    // compete with their own factory underlay or delivery layers.
-    scenery_end: usize,
     // First layer of the structure being drawn.
     owned: usize,
     scroll: i32,
@@ -460,23 +457,6 @@ impl Structure<'_> {
     }
 }
 
-/// A shadow lies on the ground, below every body painted before it.
-fn hide_shadow(mask: &mut Occlusion, image: &Image, first: usize, samples: &[i16]) {
-    let pixels = &image.pixels[4 * first..4 * (first + samples.len())];
-    let mut start = None;
-    for (offset, (pixel, &sample)) in as_pixels(pixels).iter().zip(samples).enumerate() {
-        let byte = 4 * (first + offset);
-        if pixel[3] != 0 && pixel[3] <= SHADOW_A && sample != CLEAR {
-            start.get_or_insert(byte);
-        } else if let Some(from) = start.take() {
-            mask.hide(from, byte);
-        }
-    }
-    if let Some(from) = start {
-        mask.hide(from, 4 * (first + samples.len()));
-    }
-}
-
 /// Shadows that find the ground already dark do not darken it again.
 fn hide_dark_ground(
     shade: &mut Shade,
@@ -518,12 +498,11 @@ impl Walls {
 
     pub(crate) fn register_scenery(&mut self, img: &Image, at: (i32, i32), lift: i32) {
         self.register(img, at, lift);
-        self.scenery_end = self.painted.len();
-        self.owned = self.scenery_end;
+        self.owned = self.painted.len();
     }
 
-    /// Layers registered from here on belong to one structure. Its shadows
-    /// stop at the bodies registered before, but not at its own layers.
+    /// Test body and shadow against previously drawn objects, excluding
+    /// layers of the same structure (e.g. factory doors and their underlay).
     pub(crate) fn begin_structure(&mut self) {
         self.owned = self.painted.len();
     }
@@ -622,7 +601,6 @@ impl Walls {
                 if idx >= self.owned {
                     break;
                 }
-                let scenery = idx < self.scenery_end;
                 let other = &self.painted[idx];
                 let left = x.max(other.x);
                 if band(left) != column {
@@ -646,10 +624,6 @@ impl Walls {
                     let start = span.start + (first - origin) as usize;
                     let old = &other.relief.samples[start..start + (last - first) as usize];
                     let src = (row - y) as usize * img.w + (first - x) as usize;
-                    if !scenery {
-                        hide_shadow(mask, img, src, old);
-                        continue;
-                    }
                     layer.compare(mask, row, src, old, |z, shadow| {
                         (z != CLEAR).then_some(if shadow {
                             i32::MIN

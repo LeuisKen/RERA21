@@ -584,3 +584,24 @@ fn direct_campaign_accepts_the_menu_difficulty_levels() {
     assert!(parse(&["--campaign", "--difficulty=random"]).is_err());
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn campaign_speed_is_independent_of_skirmish_and_respects_launch_options() {
+    let root = temp_dir("speed-by-mode");
+    let parse =
+        |flags: &[&str]| parse_from(args(flags), Some(root.clone().into_os_string())).unwrap();
+    let mut cfg = parse(&[]);
+    assert_eq!(cfg.local_speed(), 6);
+    cfg.set_local_speed(8);
+    cfg.campaign = true;
+    assert_eq!(cfg.local_speed(), 4);
+    cfg.set_local_speed(2);
+    cfg.campaign = false;
+    assert_eq!(cfg.local_speed(), 8);
+    cfg.campaign = true;
+    assert_eq!(cfg.local_speed(), 2);
+    assert_eq!(parse(&["--direct", "--campaign"]).local_speed(), 4);
+    assert_eq!(parse(&["--speed=6", "--campaign"]).local_speed(), 6);
+    assert_eq!(parse(&["--campaign", "--speed", "0"]).local_speed(), 0);
+    fs::remove_dir_all(root).unwrap();
+}

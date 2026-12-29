@@ -1,5 +1,5 @@
 //! Script building / follow / scout target selection for TeamType actions
-//! 1/10/46/47/48/58/59.
+//! 10/46/47/48/58/59.
 //! Preference and BuildingTypes ordinal are packed in `param` for typed picks;
 //! scout/waypoint lines ignore type preference and use nearest / footprint cover.
 //! FollowFriendlies / Scout are invoked per-member by the team interpreter so each
@@ -11,7 +11,6 @@ use rera21_sim::battle::{Battle, KIND_BASE, SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL,
 
 use super::Action;
 
-const ACT_ATTACK_WAYPOINT: u32 = 1;
 const ACT_FOLLOW_FRIENDLIES: u32 = 10;
 const ACT_ATTACK_ENEMY_BUILDING: u32 = 46;
 const ACT_MOVE_TO_ENEMY_BUILDING: u32 = 47;
@@ -62,9 +61,7 @@ pub(super) fn choose_with_owners(
         }
         ACT_MOVE_TO_OWN_BUILDING => pick_typed(battle, side, members, param, ordinals, Pool::Own),
         ACT_SCOUT => pick_nearest_any(battle, side, members, Pool::Enemy),
-        ACT_ATTACK_WAYPOINT | ACT_ATTACK_BUILDING_AT_WAYPOINT => {
-            pick_waypoint_cover(battle, param, waypoints)
-        }
+        ACT_ATTACK_BUILDING_AT_WAYPOINT => pick_waypoint_cover(battle, param, waypoints),
         _ => None,
     }
 }

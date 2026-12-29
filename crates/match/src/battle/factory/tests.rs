@@ -1816,7 +1816,14 @@ fn three_factions_power_proc_barracks_then_factory_tank() {
         // Radar id is GAAIRC when rules define it — never the bogus GARADR alias.
         assert!(cat.iter().all(|c| c.type_id != "GARADR"));
         if let Some(t) = rules.get("GAAIRC") {
-            assert!(super::catalog::catalog_admits(&rules, 0, t, 10, None, 0));
+            assert!(super::catalog::catalog_admits(
+                &rules,
+                (0, &[]),
+                t,
+                10,
+                None,
+                0
+            ));
         }
 
         seed_building(
@@ -1959,7 +1966,14 @@ fn three_factions_power_proc_barracks_then_factory_tank() {
         // Radar id is NAPSIS when rules define it — never the bogus YARADR alias.
         assert!(cat.iter().all(|c| c.type_id != "YARADR"));
         if let Some(t) = rules.get("NAPSIS") {
-            assert!(super::catalog::catalog_admits(&rules, 2, t, 10, None, 0));
+            assert!(super::catalog::catalog_admits(
+                &rules,
+                (2, &[]),
+                t,
+                10,
+                None,
+                0
+            ));
         }
 
         seed_building(
@@ -2051,7 +2065,7 @@ fn catalog_house_filter_rejects_cross_faction_and_bogus_radar_ids() {
         // Foreign faction unit with wrong Owner must not admit.
         if let Some(t) = rules.get(foreign) {
             assert!(
-                !catalog_admits(&rules, faction, t, 10, None, 0)
+                !catalog_admits(&rules, (faction, &[]), t, 10, None, 0)
                     || cat.iter().all(|c| c.type_id != foreign),
                 "foreign {foreign} must not enter faction {faction} catalog"
             );
@@ -2061,7 +2075,7 @@ fn catalog_house_filter_rejects_cross_faction_and_bogus_radar_ids() {
     let soviet = faction_core_rules(1);
     let allied = Rules::new(&allied_rules_sections());
     if let Some(fv) = allied.get("FV") {
-        assert!(!catalog_admits(&allied, 1, fv, 10, None, 0));
+        assert!(!catalog_admits(&allied, (1, &[]), fv, 10, None, 0));
     }
     let _ = soviet;
 }
@@ -7377,7 +7391,17 @@ fn aircraft_slots_primary_and_rally_follow_real_producers() {
             .iter()
             .any(|c| c.type_id == "ORCA" && c.enabled)
     );
-    assert!(find_air_pad(&b, &rules, &meta, &factory.primary, &factory.pads).is_none());
+    assert!(
+        find_air_pad(
+            &b,
+            &rules,
+            &meta,
+            &factory.primary,
+            &factory.pads,
+            rules.get("ORCA").unwrap()
+        )
+        .is_none()
+    );
     for _ in 0..21 {
         b.tick();
     }
@@ -7563,5 +7587,168 @@ fn positive_build_limit_counts_only_tracked_instances_and_keeps_their_services()
         assert!(card.unlocked);
         assert_eq!(card.enabled, available);
         assert_eq!(factory.build(&mut b, "GAPOWR").is_ok(), available);
+    }
+}
+
+#[test]
+fn production_uses_the_active_factory_owner_set_without_giving_country_bonuses() {
+    let mut src = sections(&[
+        ("BuildingTypes", &[("0", "Plant")]),
+        ("VehicleTypes", &[("0", "Armor"), ("1", "Elite")]),
+        (
+            "Plant",
+            &[
+                ("Strength", "800"),
+                ("TechLevel", "-1"),
+                ("Owner", "Russians,Americans"),
+                ("Factory", "UnitType"),
+            ],
+        ),
+        (
+            "Armor",
+            &[
+                ("Strength", "500"),
+                ("TechLevel", "2"),
+                ("Owner", "Russians"),
+                ("Prerequisite", "Plant"),
+            ],
+        ),
+        (
+            "Elite",
+            &[
+                ("Strength", "500"),
+                ("TechLevel", "2"),
+                ("Owner", "Russians"),
+                ("RequiredHouses", "Russians"),
+                ("Prerequisite", "Plant"),
+            ],
+        ),
+    ]);
+    let (mut b, mut meta, _) = yard_battle();
+    meta.get_mut(&1).unwrap().type_id = Some("Plant".into());
+    b.set_campaign(true);
+    for (owner, allow) in [
+        ("Russians,Americans", true),
+        ("Russians", true),
+        ("Americans", false),
+    ] {
+        src.get_mut("Plant")
+            .unwrap()
+            .iter_mut()
+            .find(|(key, _)| key == "Owner")
+            .unwrap()
+            .1 = owner.to_string();
+        let rules = Rules::new(&src);
+        let mut factory = Factory::new(0);
+        factory.country = Some("Americans".into());
+        b.scenario_transfer(&[1], 1);
+        factory.refresh(&b, &rules, &meta);
+        assert!(!factory.gate_allows("Armor"));
+        b.scenario_transfer(&[1], SIDE_PLAYER);
+        factory.refresh(&b, &rules, &meta);
+        assert_eq!(factory.gate_allows("Armor"), allow);
+        assert!(!factory.gate_allows("Elite"));
+        b.scenario_transfer(&[1], 1);
+        factory.refresh(&b, &rules, &meta);
+        assert!(!factory.gate_allows("Armor"));
+    }
+}
+
+#[test]
+fn aircraft_orders_use_house_capacity_but_wait_for_a_compatible_dock_before_billing() {
+    for (second_owner, both_can_produce) in [("Americans", true), ("Russians", false)] {
+        let rules = Rules::new(&sections(&[
+            ("General", &[("BuildSpeed", ".7"), ("PadAircraft", "JET")]),
+            (
+                "BuildingTypes",
+                &[("0", "GACNST"), ("1", "AP1"), ("2", "AP2")],
+            ),
+            ("AircraftTypes", &[("0", "JET")]),
+            (
+                "GACNST",
+                &[("Factory", "BuildingType"), ("Owner", "Americans")],
+            ),
+            (
+                "AP1",
+                &[
+                    ("Strength", "600"),
+                    ("Foundation", "3x3"),
+                    ("Factory", "AircraftType"),
+                    ("Helipad", "yes"),
+                    ("NumberOfDocks", "1"),
+                    ("Owner", "Americans"),
+                ],
+            ),
+            (
+                "AP2",
+                &[
+                    ("Strength", "600"),
+                    ("Foundation", "3x3"),
+                    ("Factory", "AircraftType"),
+                    ("Helipad", "yes"),
+                    ("NumberOfDocks", "1"),
+                    ("Owner", second_owner),
+                ],
+            ),
+            (
+                "JET",
+                &[
+                    ("Strength", "150"),
+                    ("Cost", "320"),
+                    ("Owner", "Americans"),
+                    ("TechLevel", "3"),
+                    ("AirportBound", "yes"),
+                    ("Dock", "AP1,AP2"),
+                ],
+            ),
+        ]));
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        let mut f = Factory::new(0);
+        for (id, kind, at) in [(10, "AP1", (8, 2)), (20, "AP2", (2, 8))] {
+            seed_building(&mut b, &rules, &mut meta, &mut next_id, id, kind, at);
+        }
+        f.refresh(&b, &rules, &meta);
+        assert_eq!(f.air_slots, 2);
+        f.build(&mut b, "JET").unwrap();
+        f.build(&mut b, "JET").unwrap();
+        assert_eq!(f.build(&mut b, "JET"), Err("busy"));
+        let duration = f.tabs[Q_AIRCRAFT].head().unwrap().total;
+        let first = next_id;
+        for _ in 0..duration {
+            f.tick(&mut b, &rules, &mut meta, &mut next_id);
+            if next_id > first {
+                break;
+            }
+        }
+        assert!(f.pads.holds_craft(first));
+        assert_eq!(f.air_slots, 1);
+        assert_eq!(f.build(&mut b, "JET"), Err("busy"));
+        for _ in 0..=duration {
+            f.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        if both_can_produce {
+            assert_eq!(b.credits(), 9360);
+            assert_eq!(f.air_slots, 0);
+            assert!(f.tabs[Q_AIRCRAFT].is_empty());
+            assert!(f.pads.is_taken(20, 0));
+            continue;
+        }
+        assert_eq!(b.credits(), 9680);
+        assert_eq!(f.air_slots, 1);
+        assert!(!f.pads.is_taken(20, 0));
+        assert!(f.tabs[Q_AIRCRAFT].paused);
+        assert_eq!(f.tabs[Q_AIRCRAFT].head().unwrap().billing.paid(), 0);
+        // A new compatible producer makes the held order payable on resume.
+        seed_building(&mut b, &rules, &mut meta, &mut next_id, 30, "AP1", (8, 8));
+        f.refresh(&b, &rules, &meta);
+        f.build(&mut b, "JET").unwrap();
+        assert_eq!(f.tabs[Q_AIRCRAFT].len(), 1);
+        for _ in 0..duration + 1 {
+            f.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        assert_eq!(b.credits(), 9360);
+        assert!(f.tabs[Q_AIRCRAFT].is_empty());
+        assert!(f.pads.is_taken(30, 0));
+        assert!(!f.pads.is_taken(20, 0));
     }
 }

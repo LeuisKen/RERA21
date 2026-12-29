@@ -79,6 +79,82 @@ fn walking_planter_at(delay: u32, x: i32, y: i32) -> Battle {
 }
 
 #[test]
+fn sabotage_approaches_the_repair_dock_only_when_it_is_an_interior_pad() {
+    use crate::battle::{AirfieldSlot, UnitAbilityBind};
+    for (repair, east, expected) in [
+        (true, 384, (6, 3)),
+        (true, -384, (3, 3)),
+        (true, 0, (5, 3)),
+        (false, 384, (5, 4)),
+        (true, 768, (5, 4)),
+    ] {
+        let mut b = walking_planter_at(27, 4, 6);
+        assert!(b.reserve_structure(2, 4, 4));
+        assert!(b.configure_abilities(
+            2,
+            UnitAbilityBind {
+                unit_repair: repair,
+                ..Default::default()
+            }
+        ));
+        b.configure_driveway(
+            2,
+            None,
+            Some(AirfieldSlot {
+                x: east,
+                y: -128,
+                z: 0,
+            }),
+            0,
+        );
+        assert_eq!(b.entry_goal(1), expected);
+        assert_eq!(b.c4_goal(0, 1), Some(expected));
+        assert_eq!(b.building_ingress_step(0), Some((expected.0.min(5), 5)));
+    }
+}
+
+#[test]
+fn exposed_dock_resumes_along_the_perimeter_after_planting() {
+    use crate::battle::{AirfieldSlot, UnitAbilityBind};
+    for (x, y) in [(1, 5), (6, 6)] {
+        let mut b = walking_planter_at(27, x, y);
+        assert!(b.reserve_structure(2, 4, 4));
+        assert!(b.configure_abilities(
+            2,
+            UnitAbilityBind {
+                unit_repair: true,
+                ..Default::default()
+            }
+        ));
+        b.configure_driveway(
+            2,
+            None,
+            Some(AirfieldSlot {
+                x: 384,
+                y: -128,
+                z: 0,
+            }),
+            0,
+        );
+        let mut charged = None;
+        let mut exited = false;
+        for _ in 0..150 {
+            b.tick();
+            if b.charged(2) {
+                charged.get_or_insert(b.tick_count());
+                exited |= !b.on_shelter_footprint(0, 1);
+            }
+            if b.index_of(2).is_none() {
+                break;
+            }
+        }
+        assert!(exited);
+        assert_eq!(b.tick_count(), charged.unwrap() + 26);
+        assert!(b.index_of(2).is_none());
+    }
+}
+
+#[test]
 fn promoted_infantry_uses_scenario_fuse_and_receives_demolition_credit() {
     use crate::battle::{UnitAbilityBind, VeteranLevel};
     let mut b = walking_planter(27);

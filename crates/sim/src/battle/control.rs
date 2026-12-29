@@ -261,13 +261,14 @@ impl Battle {
         if u.kind != KIND_BASE {
             return true;
         }
-        if let Some(row) = self.abilities.rows.get(ui) {
-            if row.overpower.has_chargers_to_power_on() {
-                return true;
-            }
-            if !row.turned_on {
-                return false;
-            }
+        self.abilities.rows[ui].overpower.has_chargers_to_power_on() || self.grid_supplied(ui)
+    }
+
+    /// The grid state excludes power provided by the infantry themselves.
+    pub(super) fn grid_supplied(&self, ui: usize) -> bool {
+        let u = self.units[ui];
+        if !self.abilities.rows[ui].turned_on {
+            return false;
         }
         if !self.agents[ui].special.powered {
             return true;

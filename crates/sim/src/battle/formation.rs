@@ -88,7 +88,9 @@ impl Battle {
                 let Some((goal, false)) = self.move_surface(x, y, MOBILITY_LAND, Some(id)) else {
                     return false;
                 };
-                if self.assign_cell_blocked(goal, MOBILITY_LAND, false, &[]) {
+                if self.high_deck_at(goal)
+                    || self.assign_cell_blocked(goal, MOBILITY_LAND, false, &[])
+                {
                     return false;
                 }
             }

@@ -2373,3 +2373,144 @@ fn assert_door_stride(ids: &[u32]) {
         assert_eq!(chebyshev(b.units[ui].x, b.units[ui].y, dx, dy), 1);
     }
 }
+
+#[test]
+fn mission_control_permits_garrison_and_evacuation_without_a_house_transfer_to_player() {
+    let mut b = open_battle(vec![
+        Unit {
+            id: 1,
+            side: SIDE_NEUTRAL,
+            x: 4,
+            y: 4,
+            hp: 800,
+            kind: KIND_BASE,
+        },
+        Unit {
+            id: 2,
+            side: SIDE_ALLY,
+            x: 3,
+            y: 4,
+            hp: 100,
+            kind: KIND_INFANTRY,
+        },
+        Unit {
+            id: 3,
+            side: SIDE_ALLY,
+            x: 5,
+            y: 4,
+            hp: 100,
+            kind: KIND_INFANTRY,
+        },
+    ]);
+    b.set_campaign(true);
+    b.configure_mission_houses(Some(0), [(0, 1), (1, 0)]);
+    b.assign_mission_house(2, 1);
+    b.assign_mission_house(3, 1);
+    assert!(b.configure_quarters(1, quarters_building(3, false, 25)));
+    for id in [2, 3] {
+        assert!(b.configure_quarters(id, quarters_occupier(5, 10)));
+    }
+    assert!(!b.garrison(&[2], 1));
+    b.set_mission_controlled_houses([1]);
+    assert!(b.garrison(&[2], 1));
+    b.tick_garrisons();
+    assert_eq!(b.controlling_house(b.index_of(1).unwrap()), Some(1));
+    assert!(b.garrison(&[3], 1));
+    b.tick_garrisons();
+    assert_eq!(b.shelter_cargo_count(1), 2);
+    b.set_mission_controlled_houses([]);
+    assert!(!b.evacuate(1));
+    b.set_mission_controlled_houses([1]);
+    assert!(b.evacuate(1));
+    drain_door_evac(&mut b, 1, 30);
+    assert_eq!(b.shelter_cargo_count(1), 0);
+    assert_eq!(b.units[b.index_of(1).unwrap()].side, SIDE_NEUTRAL);
+}
+
+#[test]
+fn permanent_footprint_on_first_door_advances_to_next_ring_cell() {
+    let mut b = open_battle(vec![
+        Unit {
+            id: 1,
+            side: SIDE_NEUTRAL,
+            x: 4,
+            y: 4,
+            hp: 800,
+            kind: KIND_BASE,
+        },
+        Unit {
+            id: 2,
+            side: SIDE_PLAYER,
+            x: 3,
+            y: 4,
+            hp: 100,
+            kind: KIND_INFANTRY,
+        },
+        Unit {
+            id: 3,
+            side: SIDE_NEUTRAL,
+            x: 5,
+            y: 5,
+            hp: 50,
+            kind: KIND_BASE,
+        },
+    ]);
+    assert!(b.configure_quarters(1, quarters_building(3, false, 25)));
+    assert!(b.configure_quarters(2, quarters_occupier(5, 10)));
+    assert!(b.garrison(&[2], 1));
+    b.tick_garrisons();
+    assert_eq!(b.shelter_cargo_count(1), 1);
+    assert!(b.begin_shelter_exit(1));
+    assert_eq!(b.shelter_cargo_count(1), 0);
+    let infantry = b.units[b.index_of(2).unwrap()];
+    assert_eq!((infantry.x, infantry.y), (4, 5));
+    let obstacle = b.units[b.index_of(3).unwrap()];
+    assert_eq!((obstacle.x, obstacle.y, obstacle.hp), (5, 5, 50));
+}
+
+#[test]
+fn exiting_occupants_can_share_the_only_clear_foot_tile() {
+    let mut b = open_battle(vec![
+        Unit {
+            id: 1,
+            side: SIDE_NEUTRAL,
+            x: 4,
+            y: 4,
+            hp: 800,
+            kind: KIND_BASE,
+        },
+        Unit {
+            id: 2,
+            side: SIDE_PLAYER,
+            x: 3,
+            y: 4,
+            hp: 100,
+            kind: KIND_INFANTRY,
+        },
+        Unit {
+            id: 3,
+            side: SIDE_PLAYER,
+            x: 4,
+            y: 3,
+            hp: 100,
+            kind: KIND_INFANTRY,
+        },
+    ]);
+    assert!(b.configure_quarters(1, quarters_building(3, false, 25)));
+    for id in [2, 3] {
+        assert!(b.configure_quarters(id, quarters_occupier(5, 10)));
+    }
+    assert!(b.garrison(&[2, 3], 1));
+    b.tick_garrisons();
+    for (x, y) in [(4, 5), (4, 6), (5, 4), (5, 6), (6, 4), (6, 6)] {
+        let cell = b.cell_index(x, y).unwrap();
+        b.blocked[cell] = true;
+    }
+    assert!(b.begin_shelter_exit(1));
+    assert_eq!(b.shelter_cargo_count(1), 0);
+    for id in [2, 3] {
+        let u = b.units[b.index_of(id).unwrap()];
+        assert_eq!((u.x, u.y), (6, 5));
+    }
+    assert_ne!(b.unit_sub_cell(2), b.unit_sub_cell(3));
+}

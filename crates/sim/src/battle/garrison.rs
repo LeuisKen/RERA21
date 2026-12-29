@@ -353,8 +353,7 @@ impl Battle {
             return None;
         }
         let ui = self.index_of(id)?;
-        let u = self.units[ui];
-        if u.side != SIDE_PLAYER || u.hp <= 0 {
+        if !self.player_controls_at(ui) {
             return None;
         }
         let target = self.agents.get(ui)?.garrison_target?;
@@ -390,7 +389,7 @@ impl Battle {
         let Some(ti) = self.index_of(id) else {
             return false;
         };
-        if !self.is_shelter_unit(ti) || self.units[ti].side != SIDE_PLAYER {
+        if !self.is_shelter_unit(ti) || !self.player_controls_at(ti) {
             return false;
         }
         if self.shelter_cargo_count(id) == 0 {
@@ -997,7 +996,6 @@ impl Battle {
         let target = self.units[ti].id;
         self.shelter_structure_ok(ti)
             && self.player_shelter_owner(ti)
-            && self.shelter_accepts_side(target, SIDE_PLAYER)
             && self.agents[ti]
                 .quarters
                 .as_ref()
@@ -1047,11 +1045,7 @@ impl Battle {
         for &id in &batch {
             let ui = self.index_of(id)?;
             // Player authorization — not relaxed for script paths.
-            if !self.garrison_occupant_ok(ui) || !self.shelter_owner_permits(ti, ui) {
-                return None;
-            }
-            let occ_side = self.units[ui].side;
-            if !self.shelter_accepts_side(target, occ_side) {
+            if !self.garrison_occupant_ok(ui, ti) {
                 return None;
             }
         }
@@ -1229,7 +1223,7 @@ impl Battle {
     }
 
     fn player_shelter_owner(&self, ti: usize) -> bool {
-        self.units[ti].side == SIDE_PLAYER || self.passive_owner(ti)
+        self.player_controls_at(ti) || self.passive_owner(ti)
     }
 
     /// First living passenger side for `carrier`, if any.
@@ -1248,14 +1242,11 @@ impl Battle {
     }
 
     /// Player-only occupant gate for [`Self::can_garrison`] / [`Self::garrison`].
-    pub(super) fn garrison_occupant_ok(&self, ui: usize) -> bool {
-        if ui >= self.units.len() {
-            return false;
-        }
-        if self.units[ui].side != SIDE_PLAYER {
-            return false;
-        }
-        self.script_occupant_ok(ui)
+    pub(super) fn garrison_occupant_ok(&self, ui: usize, ti: usize) -> bool {
+        self.player_controls_at(ui)
+            && self.script_occupant_ok(ui)
+            && self.shelter_owner_permits(ti, ui)
+            && self.shelter_accepts_side(self.units[ti].id, self.units[ui].side)
     }
 
     /// Occupier infantry of any combatant side (shared by script issue + tick).
@@ -1395,7 +1386,6 @@ impl Battle {
                 .filter(|&(x, y)| door::door_clear(self, x, y, MOBILITY_LAND))
         };
         let Some((dx, dy)) = exit else { return };
-        let side = self.units[ti].side;
         let cargo = self.shelter_cargo_count(carrier);
         // Even one walking soldier starts at the threshold and clears it.
         // Unbound single-passenger scripts use the door as their final cell.
@@ -1409,9 +1399,11 @@ impl Battle {
             return;
         };
         for _ in 0..cargo {
-            let Some(pid) = self.peek_passenger_id(carrier) else {
+            let Some((rider, agent)) = self.next_passenger(carrier) else {
                 break;
             };
+            let pid = rider.id;
+            let mover = self.exiting_walker(rider, agent);
             // The door is an origin, not a one-unit queue. Each stride claims
             // its destination immediately, just like ordinary infantry movement.
             let mut landing = None;
@@ -1426,15 +1418,8 @@ impl Battle {
                     if door::dist_to_rect(x, y, bx, by, w, h) == 0
                         || !self.cell_playable(x, y)
                         || !self.terrain_passable(x, y, MOBILITY_LAND)
-                        || !self.ground_edge_ok(from, to, MOBILITY_LAND, pid)
+                        || self.ground_edge_arrive(from, to, false, &mover) != Some(false)
                         || self.rad_level_at(x, y) > self.rad_level_at(dx, dy)
-                    {
-                        continue;
-                    }
-                    let mark = self.layer_mark(to, MOBILITY_LAND);
-                    if mark != 0
-                        && (!self.mark_is_living_infantry(mark)
-                            || !self.orders_allied(self.units[mark as usize - 1].side, side))
                     {
                         continue;
                     }

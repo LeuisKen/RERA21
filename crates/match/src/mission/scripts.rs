@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rera21_sim::battle::{
     Battle, CampaignEvent, Holder, KIND_BASE, KIND_INFANTRY, KIND_TANK, SIDE_ALLY, SIDE_ENEMY,
-    SIDE_PLAYER, TICKS_PER_SECOND,
+    SIDE_PLAYER, ScriptTarget, TICKS_PER_SECOND,
 };
 
 const MAX_SCRIPT_SLOTS: usize = 50;
@@ -224,6 +224,12 @@ enum Phase {
     /// Guard until `battle.tick_count() >= end_tick` (start + secs×15).
     Guarding {
         end_tick: u32,
+    },
+    /// An empty attack waypoint remains a fixed cell for the entire line.
+    Bombarding {
+        x: i32,
+        y: i32,
+        issued: bool,
     },
     /// Attack a selected target, or wait briefly when none matched.
     Attacking {
@@ -711,6 +717,12 @@ impl Teams {
             return;
         };
         let (side, phase) = (g.side, g.phase);
+        let waypoint = matches!(phase, Phase::Attacking { .. })
+            && self
+                .scripts
+                .get(g.script)
+                .and_then(|s| s.actions.get(g.index))
+                .is_some_and(|line| line.kind == ACT_ATTACK_WAYPOINT);
         let rally = (matches!(phase, Phase::Guarding { .. })
             || (replacement && g.assembly == Assembly::Replacing))
             .then(|| battle.script_team_center(&g.members))
@@ -749,7 +761,17 @@ impl Teams {
                 target: Some(target),
                 issued: true,
                 ..
-            } if target_alive(battle, target) => battle.script_attack(side, &[id], target),
+            } if target_alive(battle, target) => {
+                let target = if waypoint {
+                    ScriptTarget::Waypoint(target)
+                } else {
+                    ScriptTarget::Contact(target)
+                };
+                battle.script_attack_target(side, &[id], target);
+            }
+            Phase::Bombarding { x, y, issued: true } => {
+                battle.script_attack_ground(side, &[id], x, y);
+            }
             Phase::Guarding { .. } => battle.script_stop(side, &[id]),
             Phase::Assigning { mission, .. } => battle.script_assign(side, &[id], mission),
             _ => {}
@@ -847,6 +869,7 @@ impl Teams {
                     Phase::Gathering { issued, .. }
                     | Phase::Moving { issued, .. }
                     | Phase::Patrolling { issued, .. }
+                    | Phase::Bombarding { issued, .. }
                     | Phase::Attacking { issued, .. } => *issued = false,
                     _ => {}
                 }
@@ -1718,6 +1741,26 @@ impl Teams {
                 }
                 return false;
             }
+            Phase::Bombarding { x, y, issued } => {
+                let Some(g) = self.groups.get_mut(&group_id) else {
+                    return false;
+                };
+                if !battle.script_team_ready(&g.members) {
+                    g.index = index.saturating_add(1);
+                    g.phase = Phase::Ready;
+                    return true;
+                }
+                if issued && !team_all_idle(battle, &g.members) {
+                    return false;
+                }
+                if battle.script_attack_ground(side, &g.members, x, y) {
+                    g.phase = Phase::Bombarding { x, y, issued: true };
+                    return false;
+                }
+                g.index = index.saturating_add(1);
+                g.phase = Phase::Ready;
+                return true;
+            }
             Phase::Attacking {
                 target,
                 waited,
@@ -1745,8 +1788,13 @@ impl Teams {
                         return false;
                     }
                     let members = std::mem::take(&mut self.scratch_members);
+                    let objective = if quarry {
+                        ScriptTarget::Contact(tid)
+                    } else {
+                        ScriptTarget::Waypoint(tid)
+                    };
                     if !issued {
-                        battle.script_attack(side, &members, tid);
+                        battle.script_attack_target(side, &members, objective);
                         self.scratch_members = members;
                         if let Some(g) = self.groups.get_mut(&group_id) {
                             g.phase = Phase::Attacking {
@@ -1758,7 +1806,7 @@ impl Teams {
                         return false;
                     }
                     if team_all_idle(battle, &members) {
-                        if !battle.script_can_attack(side, &members, tid) {
+                        if !battle.script_can_attack_target(side, &members, objective) {
                             self.scratch_members = members;
                             if let Some(g) = self.groups.get_mut(&group_id) {
                                 if !quarry {
@@ -1768,7 +1816,7 @@ impl Teams {
                             }
                             return true;
                         }
-                        battle.script_attack(side, &members, tid);
+                        battle.script_attack_target(side, &members, objective);
                     }
                     self.scratch_members = members;
                     return false;
@@ -2157,22 +2205,49 @@ impl Teams {
                 true
             }
             ACT_ATTACK_WAYPOINT => {
-                let named = self.start_building_line(group_id, action, battle, side, ordinals);
-                if named == Some(false) {
-                    let members = &self.groups[&group_id].members;
-                    let target = u32::try_from(action.param)
-                        .ok()
-                        .and_then(|wp| self.waypoints.get(&wp))
-                        .and_then(|&(x, y)| battle.script_waypoint_target(side, members, x, y));
-                    if let Some(g) = self.groups.get_mut(&group_id) {
-                        g.phase = Phase::Attacking {
-                            target,
-                            waited: 0,
-                            issued: false,
-                        };
-                    }
+                let Some(g) = self.groups.get_mut(&group_id) else {
+                    return false;
+                };
+                if g.members.is_empty() {
+                    g.done = true;
+                    return false;
                 }
-                named.is_some()
+                // Resolve the correct layer once. A later occupant cannot
+                // convert a fixed barrage into a tracking order.
+                let cell = u32::try_from(action.param)
+                    .ok()
+                    .and_then(|wp| self.waypoints.get(&wp))
+                    .copied();
+                let target = cell.and_then(|(x, y)| battle.script_waypoint_occupant(x, y));
+                g.phase = if let Some((target, (x, y))) = target.zip(cell)
+                    && battle.building_covers(target, x, y)
+                    && let Some(holder) = battle.structure_holder(target)
+                {
+                    Phase::Engaging {
+                        target,
+                        holder,
+                        rest: 0,
+                    }
+                } else if let (None, Some((x, y))) = (target, cell) {
+                    Phase::Bombarding {
+                        x,
+                        y,
+                        issued: false,
+                    }
+                } else {
+                    Phase::Attacking {
+                        target: target.filter(|&id| {
+                            battle.script_can_attack_target(
+                                side,
+                                &g.members,
+                                ScriptTarget::Waypoint(id),
+                            )
+                        }),
+                        waited: 0,
+                        issued: false,
+                    }
+                };
+                true
             }
             ACT_ASSIGN_MISSION => {
                 // Terminal mission line: enter Assigning and never skip ahead.

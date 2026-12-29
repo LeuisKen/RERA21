@@ -52,6 +52,7 @@ fn test_cfg() -> Config {
         difficulty: Default::default(),
         mission_globals: 0,
         faction_pinned: false,
+        campaign_speed: crate::config::DEFAULT_CAMPAIGN_SPEED,
         faction: 0,
         speed: 6,
         direct: false,

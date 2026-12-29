@@ -160,7 +160,7 @@ impl Art {
         let name = resolve_art_section(&self.art_ini, &resolve_rules_image(&self.rules, tid), tid);
         let sequence = self.art_ini.get(&name, "Sequence")?;
         let seq = parse_seq(self.art_ini.get(sequence, "Paradrop")?);
-        let stem = resolve_image_stem(&self.art_ini, &self.rules, &name, tid);
+        let stem = resolve_image_stem(&self.art_ini, &self.rules, &name, tid, &self.theater);
         let file = resolve_shp(lib, &stem, false, &self.theater)?;
         Clip::load(
             lib,

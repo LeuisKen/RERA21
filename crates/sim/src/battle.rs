@@ -74,7 +74,7 @@ mod repair_fire;
 mod rings;
 mod routes;
 mod scenario;
-pub use scenario::{Holder, RecruitMission};
+pub use scenario::{Holder, RecruitMission, ScriptTarget};
 mod sailing;
 mod score;
 mod sinking;
@@ -724,6 +724,10 @@ enum MoveSource {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ExplicitFire {
+    /// A team already accepted a particular repair target.
+    ScriptRepair,
+    /// A player chose a hostile target. This grants no targeting exception.
+    Player,
     /// A forced attack is valid only against the original tactical side.
     Forced(u8),
     /// Ordinary orders from an additional controller use live house relations.
@@ -733,6 +737,19 @@ enum ExplicitFire {
     Answer,
     /// A team's script named this building. Its owner need not be a combatant.
     Objective,
+}
+
+impl ExplicitFire {
+    fn stamp(self) -> u32 {
+        match self {
+            Self::Player => 1,
+            Self::Shared => 2,
+            Self::Answer => 3,
+            Self::Objective => 4,
+            Self::ScriptRepair => 5,
+            Self::Forced(side) => 6 + u32::from(side),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2209,12 +2226,23 @@ impl Battle {
                     (u32::from(side) << 8) | u32::from(facing),
                     u32::from(scripted),
                 ],
-                Order::Move { x, y } => [2, x as u32, y as u32],
+                Order::Move { x, y } => [2 | (u32::from(a.way.road) << 8), x as u32, y as u32],
                 Order::AttackGround { x, y, scenery } => {
-                    [if scenery { 8 } else { 3 }, x as u32, y as u32]
+                    let kind = if scenery { 8 } else { 3 };
+                    [
+                        kind | (a.explicit_fire.map_or(0, ExplicitFire::stamp) << 8),
+                        x as u32,
+                        y as u32,
+                    ]
                 }
-                Order::Attack { target } => [4, target, 0],
-                Order::Repair { target } => [5, target, 0],
+                Order::Attack { target } => {
+                    [4, target, a.explicit_fire.map_or(0, ExplicitFire::stamp)]
+                }
+                Order::Repair { target } => [
+                    5,
+                    target,
+                    u32::from(a.explicit_fire == Some(ExplicitFire::ScriptRepair)),
+                ],
                 Order::Guard { target } => [6, target, 0],
                 Order::AreaUnload => [7, a.scan.visit, 0],
             };
@@ -2281,7 +2309,7 @@ impl Battle {
         if self.order_ids.is_empty() {
             return false;
         }
-        let goals = self.group_goals((x, y));
+        let goals = self.group_goals((x, y), selection.is_some());
         if self.order_ids.is_empty() {
             return false;
         }
@@ -2306,14 +2334,14 @@ impl Battle {
 
     /// Goals of the units in `order_ids`, ordered by goal and id, or nothing
     /// if all of them go to the ordered cell. Units without a goal drop out.
-    fn group_goals(&mut self, goal: (i32, i32)) -> Vec<((i32, i32), u32)> {
+    fn group_goals(&mut self, goal: (i32, i32), surface_order: bool) -> Vec<((i32, i32), u32)> {
         let mut ids = core::mem::take(&mut self.order_ids);
         let mut search = ground_path::GoalSearch::default();
         let mut goals = Vec::with_capacity(ids.len());
         ids.retain(|&id| {
             let found = self
                 .index_of(id)
-                .and_then(|i| self.reachable_goal(i, goal, &mut search));
+                .and_then(|i| self.reachable_goal(i, goal, &mut search, surface_order));
             goals.extend(found.map(|cell| (cell, id)));
             found.is_some()
         });
@@ -2328,9 +2356,15 @@ impl Battle {
     /// Give slots around one goal to the units in `order_ids` and start them.
     /// The player has named the cell `ordered`.
     fn send_group(&mut self, (x, y): (i32, i32), ordered: (i32, i32), selection: Option<&[u32]>) {
+        // The visible road is the target even when the unit starts at the
+        // height of the underpass. Ground-only formation rays have no layer.
+        let bridge_order = selection.is_some()
+            && self
+                .cell_index(x, y)
+                .is_some_and(|cell| self.high_deck_at(cell));
         self.with_path_playable_gate(true, |b| {
             if !selection.is_some_and(|order| b.assign_formation(x, y, order)) {
-                b.assign_move_destinations(x, y);
+                b.assign_move_slots(x, y, bridge_order);
             }
         });
         for n in 0..self.order_ids.len() {
@@ -2345,6 +2379,11 @@ impl Battle {
                 self.agents[i].path_outside = false;
                 self.start_move_maneuver(i, selection.is_some());
                 self.mark_way(i, ordered);
+                self.agents[i].way.road = bridge_order
+                    && self.agents[i].mobility == MOBILITY_LAND
+                    && self
+                        .cell_index(dx, dy)
+                        .is_some_and(|cell| self.high_deck_at(cell));
             }
         }
     }
@@ -2409,9 +2448,13 @@ impl Battle {
             if let Some(i) = self.index_of(id) {
                 turret::cancel_body_turning(&mut self.agents[i].body);
                 self.assign_explicit_attack(i, target);
-                if self.campaign && self.units[i].side != SIDE_PLAYER {
-                    self.agents[i].explicit_fire = Some(ExplicitFire::Shared);
-                }
+                self.agents[i].explicit_fire =
+                    Some(if self.campaign && self.units[i].side != SIDE_PLAYER {
+                        ExplicitFire::Shared
+                    } else {
+                        ExplicitFire::Player
+                    });
+                self.mark_way(i, (self.units[ti].x, self.units[ti].y));
             }
         }
     }
@@ -2605,10 +2648,14 @@ impl Battle {
 
     /// Scripted groups retain their own house declarations.
     pub fn script_attack(&mut self, side: u8, ids: &[u32], target: u32) {
+        self.script_attack_target(side, ids, ScriptTarget::Contact(target));
+    }
+
+    pub fn script_attack_target(&mut self, side: u8, ids: &[u32], target: ScriptTarget) {
         if !self.campaign || self.winner.is_some() {
             return;
         }
-        let Some(ti) = self.index_of(target) else {
+        let Some(ti) = self.index_of(target.id()) else {
             return;
         };
         if !self.units[ti].has_combat_position() {
@@ -2617,7 +2664,7 @@ impl Battle {
         self.issue_team_attack(side, ids, target, ti);
     }
 
-    fn issue_team_attack(&mut self, side: u8, ids: &[u32], target: u32, ti: usize) {
+    fn issue_team_attack(&mut self, side: u8, ids: &[u32], target: ScriptTarget, ti: usize) {
         self.order_ids.clear();
         for &id in ids {
             if let Some(i) = self.index_of(id) {
@@ -2626,7 +2673,7 @@ impl Battle {
                 // building to finish their visit.
                 if u.side == side
                     && u.hp > 0
-                    && self.hostile_contact(i, ti)
+                    && self.script_weapon_target(i, ti, target)
                     && !(self.campaign && self.entering_structure(i))
                 {
                     self.order_ids.push(id);
@@ -2635,13 +2682,6 @@ impl Battle {
         }
         self.order_ids.sort_unstable();
         self.order_ids.dedup();
-        // Keep engage or C4-pair so sleep/hunt clear matches successful recipients.
-        let mut engaged = core::mem::take(&mut self.order_ids);
-        engaged.retain(|&id| {
-            self.index_of(id)
-                .is_some_and(|i| self.can_engage_target(i, ti) || self.c4_pair(i, ti))
-        });
-        self.order_ids = engaged;
         if self.order_ids.is_empty() {
             return;
         }
@@ -2652,7 +2692,13 @@ impl Battle {
             if let Some(i) = self.index_of(id) {
                 turret::cancel_body_turning(&mut self.agents[i].body);
                 self.interrupt_watch(i);
-                self.assign_explicit_attack(i, target);
+                if self.script_hostile_fire(i, ti, target) {
+                    self.assign_explicit_attack(i, target.id());
+                } else {
+                    let target = target.id();
+                    self.assign_attack_order(i, Order::Repair { target });
+                    self.agents[i].explicit_fire = Some(ExplicitFire::ScriptRepair);
+                }
             }
         }
     }
@@ -3344,7 +3390,7 @@ impl Battle {
             };
             let ux = self.units[ui].x;
             let uy = self.units[ui].y;
-            if ux == gx && uy == gy && !self.below_hover_goal(ui) {
+            if ux == gx && uy == gy && !self.below_road_goal(ui) {
                 if matches!(self.agents[ui].order, Order::Move { .. })
                     && !matches!(
                         self.agents[ui].maneuver,
@@ -3594,13 +3640,11 @@ impl Battle {
                         self.clear_maneuver(ui);
                     }
                 }
+            } else if let Some(ti) = self.ground_path.obstacle.take() {
+                self.attack_obstacle(ui, ti, (gx, gy));
             } else if matches!(self.agents[ui].order, Order::Move { .. }) {
                 // A reserved contact cannot settle in a formation slot.
                 if self.agents[ui].facility_ingress.is_some() {
-                    continue;
-                }
-                if let Some(ti) = self.ground_path.obstacle.take() {
-                    self.attack_obstacle(ui, ti);
                     continue;
                 }
                 let ordered = self.follows_order(ui);
@@ -4166,6 +4210,10 @@ impl Battle {
     }
 
     fn assign_move_destinations(&mut self, x: i32, y: i32) {
+        self.assign_move_slots(x, y, false);
+    }
+
+    fn assign_move_slots(&mut self, x: i32, y: i32, bridge_order: bool) {
         self.dests.clear();
         self.dests.resize(self.order_ids.len(), (x, y));
         // Use live occupancy + this-order claims only (no full-map bool clone).
@@ -4202,9 +4250,11 @@ impl Battle {
                 })
                 .unwrap_or(MOBILITY_LAND);
             let air = mode == MOBILITY_FLY;
-            let mover = ui
-                .filter(|_| detailed && !air)
-                .map(|i| (i, self.ground_mover_at(id, mode, Some(i))));
+            let mover = ui.filter(|_| detailed && !air).map(|i| {
+                let mut facts = self.ground_mover_at(id, mode, Some(i));
+                facts.deck_goal = bridge_order && mode == MOBILITY_LAND;
+                (i, facts)
+            });
             let profile = mover.map_or(0, |(_, m)| {
                 (m.speed as usize * 2 + m.infantry as usize) * WALL_PROFILES
                     + m.crush_walls as usize
@@ -4236,7 +4286,7 @@ impl Battle {
                 }
                 // Keep the group on the clicked level. Adjacent land at a
                 // bridge entrance can still take a slot beside the deck.
-                if hover
+                if (hover || (elevated && bridge_order))
                     && upper != elevated
                     && let Some(grid) = self.terrain_grid()
                     && let Some(center) = grid.get(x, y)
@@ -4365,7 +4415,7 @@ impl Battle {
             goal
         };
         let mover = self.index_of(self_id);
-        if (sx, sy) == goal && !mover.is_some_and(|ui| self.below_hover_goal(ui)) {
+        if (sx, sy) == goal && !mover.is_some_and(|ui| self.below_road_goal(ui)) {
             return None;
         }
         if let Some(ui) = mover
@@ -4718,7 +4768,13 @@ impl Battle {
         }
         let air = self.air_target(ti) && !self.holding_magnet(self.units[ai].id, self.units[ti].id);
         let armor = self.agents[ti].spec.map(|s| s.armor).unwrap_or(0);
-        let pref = if self.units[ti].kind == KIND_BASE && self.agents[ai].ballistics[1].designate {
+        let pref = if self.can_supply_charge(ai, ti)
+            || self.abilities.rows[ai].overpower.is_overpowered()
+        {
+            naval::WeaponSlotPref::Secondary
+        } else if self.abilities.rows[ai].electric_charger {
+            naval::WeaponSlotPref::Primary
+        } else if self.units[ti].kind == KIND_BASE && self.agents[ai].ballistics[1].designate {
             naval::WeaponSlotPref::Secondary
         } else if self.units[ti].kind == KIND_BASE && self.is_drain_weapon(self.units[ai].id, 1) {
             if self.drainable_target(ti) {
