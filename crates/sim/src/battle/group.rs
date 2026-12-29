@@ -165,7 +165,7 @@ impl Battle {
             if self.is_player_engineer(id) {
                 // A civilian object without any service is refused like a
                 // vehicle, not like a closed door.
-                return if tgt.side == SIDE_NEUTRAL && !self.engineer_service_site(target) {
+                return if tgt.side == SIDE_NEUTRAL && !self.engineer_service_site_at(ui, ti) {
                     self.unit_mobile(ui).then_some(Approach)
                 } else {
                     Some(NoEnter)

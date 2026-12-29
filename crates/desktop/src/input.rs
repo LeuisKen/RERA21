@@ -683,7 +683,7 @@ impl Input {
                     Fire => Icon::Attack,
                     Sabotage => Icon::Demolish,
                     NoFire | Approach => Icon::Blocked,
-                    NoEnter if session.engineer_service_site(t.id) => Icon::Repair(false),
+                    NoEnter if session.engineer_service_site(ids, t.id) => Icon::Repair(false),
                     NoEnter => Icon::NoEnter,
                     Repair => Icon::EngineerRepair,
                     Plant => Icon::Dynamite,
@@ -807,7 +807,7 @@ impl Input {
                     }
                 }
                 if t.kind == KIND_BASE && session.is_player_engineer(*id) {
-                    return TargetAction::Blocked(if session.engineer_service_site(t.id) {
+                    return TargetAction::Blocked(if session.engineer_service_site(ids, t.id) {
                         crate::cursor::Icon::Repair(false)
                     } else {
                         crate::cursor::Icon::NoEnter

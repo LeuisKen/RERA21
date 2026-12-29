@@ -597,7 +597,7 @@ fn hostile_hut_uses_span_state_for_service_and_immunity_for_weapon_orders() {
     grid.resize(9, 7);
     assert!(b.bind_terrain(grid));
     b.field_seed_bridges(&[(4, 3, 94, 1), (5, 3, 74, 1), (6, 3, 92, 1)], 1337);
-    assert!(b.engineer_service_site(2));
+    assert!(b.engineer_service_site(&[1], 2));
     assert_eq!(b.engineer_target(1, 2), None);
     assert!(!b.repair_building(1, 2));
     assert!(!b.capture(1, 2));

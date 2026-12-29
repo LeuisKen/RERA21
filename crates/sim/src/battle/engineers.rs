@@ -21,13 +21,16 @@ const ATTACK_EDGE_BFS_RANGE: i32 = 8;
 /// Why an engineer walks to a building.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Errand {
-    /// An order from the player, a script or a hunt.
+    /// A script or a hunt.
     Ordered,
     /// Guard walks up to a building without an order to claim it.
     Guard,
     /// The building changed hands on the way. The engineer walks on until its
     /// next mission visit.
     Lapsed,
+    /// A player order keeps its intent even if control or alliances change.
+    Capture,
+    Repair,
 }
 
 #[derive(Clone, Copy)]
@@ -83,13 +86,7 @@ impl Battle {
             return false;
         }
 
-        if !self.adjacent_to_capture_target(ui, ti) {
-            self.ensure_occupancy();
-            if self.ingress_approach_cell(ui, ti).is_none() {
-                return false;
-            }
-        }
-        self.commit_engineer_approach(id, target, ui, ti)
+        self.commit_engineer_approach(ui, ti, Errand::Capture)
     }
 
     /// Order a living player engineer to repair a damaged repairable building.
@@ -111,7 +108,7 @@ impl Battle {
         if !self.repair_building_ok(ui, ti) {
             return false;
         }
-        self.commit_engineer_approach(id, target, ui, ti)
+        self.commit_engineer_approach(ui, ti, Errand::Repair)
     }
 
     /// Admission for a spy hover. Reachability is checked when the order commits.
@@ -131,8 +128,7 @@ impl Battle {
 
     /// A team's spy uses the same visit as one sent by the player.
     pub(super) fn begin_spy_visit(&mut self, ui: usize, ti: usize) -> bool {
-        self.can_spy_on(ui, ti)
-            && self.commit_engineer_approach(self.units[ui].id, self.units[ti].id, ui, ti)
+        self.can_spy_on(ui, ti) && self.commit_engineer_approach(ui, ti, Errand::Ordered)
     }
 
     /// Order a living player spy to infiltrate a spyable building.
@@ -141,7 +137,7 @@ impl Battle {
         let Some((ui, ti)) = self.infiltration_pair(id, target) else {
             return false;
         };
-        self.commit_engineer_approach(id, target, ui, ti)
+        self.commit_engineer_approach(ui, ti, Errand::Ordered)
     }
 
     // Campaign allies do not run the enemy guard AI. Their scripted orders
@@ -153,6 +149,17 @@ impl Battle {
 
     fn pending_engineer_action(&self, ui: usize, target: u32) -> Option<(usize, EngineerMode)> {
         let ti = self.index_of(target)?;
+        match self.agents[ui].scan.errand {
+            Errand::Capture => {
+                return (self.capture_engineer_ok(ui) && self.engineer_can_claim(ui, ti))
+                    .then_some((ti, EngineerMode::Capture));
+            }
+            Errand::Repair => {
+                return (self.capture_engineer_ok(ui) && self.repair_building_ok(ui, ti))
+                    .then_some((ti, EngineerMode::Repair));
+            }
+            _ => {}
+        }
         if self.infiltrate_spy_ok(ui) && self.infiltrate_building_ok(ui, ti) {
             return Some((ti, EngineerMode::Infiltrate));
         }
@@ -174,7 +181,7 @@ impl Battle {
     /// A computer engineer looks at its business again at every mission visit
     /// and when it arrives.
     fn computer_errand(&self, ui: usize, ti: usize) -> Option<EngineerMode> {
-        if !self.engineer_side_ok(ui, self.units[ui].side) {
+        if !self.engineer_ready(ui) {
             return None;
         }
         let a = &self.agents[ui];
@@ -311,7 +318,8 @@ impl Battle {
         self.cell_on_shelter(ti, x, y).then_some((x, y))
     }
 
-    fn commit_engineer_approach(&mut self, id: u32, target: u32, ui: usize, ti: usize) -> bool {
+    fn commit_engineer_approach(&mut self, ui: usize, ti: usize, errand: Errand) -> bool {
+        let (id, target) = (self.units[ui].id, self.units[ti].id);
         let adjacent = self.adjacent_to_capture_target(ui, ti);
         let approach = if adjacent {
             (self.agents[ui].motion.scale > 0).then(|| self.entry_goal(ti))
@@ -332,7 +340,7 @@ impl Battle {
         };
         self.clear_maneuver(ui);
         self.agents[ui].engineer_target = Some(target);
-        self.agents[ui].scan.errand = Errand::Ordered;
+        self.agents[ui].scan.errand = errand;
         self.begin_ingress(ui);
         self.agents[ui].retaliate = false;
         match approach {
@@ -349,10 +357,7 @@ impl Battle {
     /// A computer guard may navigate onto its target's foundation. Only
     /// an actual Capture mission can complete the transfer on arrival.
     pub(super) fn begin_engineer_contact(&mut self, ui: usize, ti: usize, hunt: bool) -> bool {
-        let (id, target) = (self.units[ui].id, self.units[ti].id);
-        if !self.engineer_side_ok(ui, self.units[ui].side)
-            || !self.commit_engineer_approach(id, target, ui, ti)
-        {
+        if !self.engineer_ready(ui) || !self.commit_engineer_approach(ui, ti, Errand::Ordered) {
             return false;
         }
         let a = &mut self.agents[ui];
@@ -412,16 +417,16 @@ impl Battle {
     }
 
     fn capture_engineer_ok(&self, ui: usize) -> bool {
-        self.engineer_side_ok(ui, SIDE_PLAYER)
+        self.player_controls_at(ui) && self.engineer_ready(ui)
     }
 
-    /// Living engineer infantry of `side` (player path hard-codes [`SIDE_PLAYER`]).
-    fn engineer_side_ok(&self, ui: usize, side: u8) -> bool {
+    /// Role and movement constraints shared by player and computer orders.
+    fn engineer_ready(&self, ui: usize) -> bool {
         if ui >= self.units.len() {
             return false;
         }
         let u = self.units[ui];
-        if u.side != side || u.hp <= 0 || u.kind != KIND_INFANTRY {
+        if u.hp <= 0 || u.kind != KIND_INFANTRY {
             return false;
         }
         if !self.agents[ui].special.engineer {
@@ -459,21 +464,23 @@ impl Battle {
 
     /// Friendly structures, neutral shelters and bridge huts use the service
     /// cursor even when nothing needs repair.
-    pub fn engineer_service_site(&self, target: u32) -> bool {
-        self.index_of(target).is_some_and(|ti| {
-            let u = self.units[ti];
-            u.kind == KIND_BASE
-                && u.hp > 0
-                && (self.is_bridge_hut(ti)
-                    || self.agents[ti].common_ally && u.side == SIDE_NEUTRAL
-                    || self.considers_friendly(
-                        SIDE_PLAYER,
-                        self.viewer_house(SIDE_PLAYER),
-                        u.side,
-                        self.controlling_house(ti),
-                    )
-                    || u.side == SIDE_NEUTRAL && self.is_shelter_unit(ti))
-        })
+    pub fn engineer_service_site(&self, ids: &[u32], target: u32) -> bool {
+        let Some(id) = self.pointer_member(ids, target) else {
+            return false;
+        };
+        match (self.index_of(id), self.index_of(target)) {
+            (Some(ui), Some(ti)) => self.engineer_service_site_at(ui, ti),
+            _ => false,
+        }
+    }
+
+    pub(super) fn engineer_service_site_at(&self, ui: usize, ti: usize) -> bool {
+        let u = self.units[ti];
+        u.kind == KIND_BASE
+            && u.hp > 0
+            && (self.is_bridge_hut(ti)
+                || self.declared_ally(ui, ti)
+                || u.side == SIDE_NEUTRAL && self.is_shelter_unit(ti))
     }
 
     /// A repairable span, damaged friendly building or neutral shelter.
@@ -504,7 +511,7 @@ impl Battle {
         if b.side == SIDE_NEUTRAL {
             return self.is_shelter_unit(ti);
         }
-        self.allied(self.units[ui].side, b.side)
+        self.declared_ally(ui, ti)
     }
 
     fn infiltrate_building_ok(&self, ui: usize, ti: usize) -> bool {
@@ -604,7 +611,9 @@ impl Battle {
         let n = self.agents.len();
         let mut i = 0;
         while i < n {
-            if self.agents[i].engineer_target == Some(building_id) && self.capture_engineer_ok(i) {
+            if self.agents[i].engineer_target == Some(building_id)
+                && self.agents[i].scan.errand == Errand::Repair
+            {
                 self.clear_capture_at(i);
             }
             i = i.saturating_add(1);

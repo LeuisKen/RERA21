@@ -197,7 +197,7 @@ fn a_bridge_hut_refuses_guns_and_an_idle_engineer_differently() {
     assert_eq!(b.group_pointer(&[1], 5), Some(MemberAction::Approach));
     assert!(!b.can_force_attack(&[1], 5));
     b.agents[1].special.engineer = true;
-    assert!(b.engineer_service_site(5));
+    assert!(b.engineer_service_site(&[2], 5));
     assert_eq!(
         b.group_pointer(&[2], 5),
         None,
@@ -207,7 +207,7 @@ fn a_bridge_hut_refuses_guns_and_an_idle_engineer_differently() {
     // An ordinary civilian structure offers an engineer no service.
     assert!(b.configure_quarters(5, Quarters::default()));
     assert!(b.configure_abilities(5, Default::default()));
-    assert!(!b.engineer_service_site(5));
+    assert!(!b.engineer_service_site(&[2], 5));
     assert_eq!(b.group_pointer(&[2], 5), Some(MemberAction::Approach));
     assert_eq!(b.group_pointer(&[2], 3), Some(MemberAction::NoFire));
 }
