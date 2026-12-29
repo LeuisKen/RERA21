@@ -15,6 +15,9 @@ pub(super) fn register_access(b: &mut Battle, id: u32, rules: &Rules, building: 
     if let Some(&levels) = rules.roof_levels.get(&building.index) {
         b.set_structure_roof(id, levels);
     }
+    if let Some(gate) = rules.abilities(building.index).filter(|a| a.gate) {
+        b.set_gate(id, gate.gate_travel_ticks, gate.gate_close_ticks);
+    }
     if building.refinery {
         b.set_refinery_access(id, rules.refinery_apron(building.index));
     } else if rules
@@ -57,6 +60,11 @@ impl BattleSession {
     /// State of the scenario switch of a visible structure, apart from its house grid.
     pub fn structure_switched_on(&self, id: u32) -> Option<bool> {
         Some(self.visible_body(id)?.is_building_turned_on(id))
+    }
+
+    /// Opening distance and total travel of the visible gate.
+    pub fn gate_position(&self, id: u32) -> Option<(u32, u32)> {
+        self.visible_body(id)?.gate_position(id)
     }
 
     /// Age of the active body sequence and the length of one full cycle.
@@ -142,6 +150,41 @@ mod tests {
                 }
                 assert_eq!(b.buildup(1), None);
             }
+        }
+    }
+
+    #[test]
+    fn gate_access_binds_both_rule_durations_only_for_gates() {
+        let mut sections = Sections::new();
+        sections.insert("BuildingTypes".into(), vec![("0".into(), "BOOM".into())]);
+        for enabled in [false, true] {
+            sections.insert(
+                "BOOM".into(),
+                vec![
+                    ("Gate".into(), if enabled { "yes" } else { "no" }.into()),
+                    ("DeployTime".into(), ".044".into()),
+                    ("GateCloseDelay".into(), ".2".into()),
+                ],
+            );
+            let rules = Rules::new(&sections);
+            let mut b = Battle::new(
+                4,
+                4,
+                vec![Unit {
+                    id: 1,
+                    side: 0,
+                    kind: KIND_BASE,
+                    x: 0,
+                    y: 0,
+                    hp: 100,
+                }],
+                vec![false; 16],
+            );
+            assert!(b.reserve_structure(1, 3, 1));
+            let site = rules.get("BOOM").unwrap();
+            register_access(&mut b, 1, &rules, site);
+            assert_eq!(b.gate_position(1), enabled.then_some((0, 39)));
+            assert_eq!(rules.abilities(site.index).unwrap().gate_close_ticks, 180);
         }
     }
 }

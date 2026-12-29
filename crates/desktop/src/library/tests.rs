@@ -69,6 +69,7 @@ fn normalize_rejects_traversal_and_absolute() {
 #[test]
 fn open_yuri_prefers_loose_over_mix_and_lists_catalog_maps() {
     let root = temp_root("yuri");
+    write_ra2_base(&root);
     let nested = td_mix(&[("inside.ini", b"NEST")]);
     let ra2md = td_mix(&[
         ("stage.shp", b"HEAD1234remaining"),
@@ -244,6 +245,7 @@ fn md_pack_and_side_helpers() {
 #[test]
 fn maps_keep_campaign_logical_path_and_pkt_multimaps() {
     let root = temp_root("campaign-path");
+    write_ra2_base(&root);
     let map_bytes = b"[Basic]\nPlayer=Americans\nName=ALL01\n";
     let crc = crc32_ieee(map_bytes);
     let campaign_json = format!(
@@ -304,6 +306,7 @@ fn maps_keep_campaign_logical_path_and_pkt_multimaps() {
 #[test]
 fn campaign_json_rejects_duplicate_and_wrong_crc_on_read() {
     let root = temp_root("campaign-bad");
+    write_ra2_base(&root);
     let map_bytes = b"[Basic]\nPlayer=Americans\nName=ALL01\n";
     let campaign_json = format!(
         r#"{{"kind":"base","entries":[
@@ -413,7 +416,7 @@ fn write_ra2_base(root: &Path) {
     write_bytes(&root.join("multi.mix"), &td_mix(&[("m.ini", b"1")]));
 }
 
-fn write_yuri_base(root: &Path) {
+fn write_yuri_expansion(root: &Path) {
     write_bytes(&root.join("langmd.mix"), &td_mix(&[("lang.ini", b"L")]));
     write_bytes(
         &root.join("ra2md.mix"),
@@ -440,6 +443,10 @@ fn write_yuri_base(root: &Path) {
         &root.join("expandmd01.mix"),
         &td_mix(&[("exp.ini", b"EXPAND")]),
     );
+}
+
+fn write_yuri_base(root: &Path) {
+    write_yuri_expansion(root);
     // Nested RA2 side packs via base language/ra2 (Yuri whole-install path).
     write_bytes(
         &root.join("ra2.mix"),
@@ -464,6 +471,116 @@ fn write_yuri_base(root: &Path) {
     );
     write_bytes(&root.join("language.mix"), &td_mix(&[("lang.ini", b"L")]));
     write_bytes(&root.join("multi.mix"), &td_mix(&[("m.ini", b"1")]));
+}
+
+#[test]
+fn yuri_requires_all_six_archives_before_loading_mods() {
+    let dir = tempfile::tempdir().unwrap();
+    let expansion = dir.path().join("expansion");
+    let addon = dir.path().join("mod");
+    write_yuri_expansion(&expansion);
+    write_ra2_base(&addon);
+    let roots = std::slice::from_ref(&expansion);
+    let missing = "missing required pack: language.mix, ra2.mix, multi.mix";
+    assert_eq!(Library::open(roots, "yuri").unwrap_err(), missing);
+    assert_eq!(
+        Library::open_with_mod(roots, "yuri", &addon).unwrap_err(),
+        missing
+    );
+
+    write_ra2_base(&expansion);
+    let names = [
+        "langmd.mix",
+        "ra2md.mix",
+        "multimd.mix",
+        "language.mix",
+        "ra2.mix",
+        "multi.mix",
+    ];
+    assert_eq!(ProfileId::Yuri.required(), &names[..3]);
+    assert_eq!(ProfileId::Ra2.required(), &names[3..]);
+    for name in names {
+        let path = expansion.join(name);
+        let saved = fs::read(&path).unwrap();
+        write_bytes(&path, b"");
+        assert_eq!(
+            Library::open(roots, "yuri").unwrap_err(),
+            format!("missing required pack: {name}")
+        );
+        write_bytes(&path, &saved);
+    }
+    write_bytes(&expansion.join("ra2.mix"), b"\x01");
+    assert_eq!(
+        Library::open(roots, "yuri").unwrap_err(),
+        "failed to mount ra2.mix: mix truncated"
+    );
+}
+
+#[test]
+fn yuri_uses_a_complete_second_base_without_reordering_loose_files_or_mods() {
+    let dir = tempfile::tempdir().unwrap();
+    let md = dir.path().join("md");
+    let base = dir.path().join("base");
+    let addon = dir.path().join("mod");
+    write_yuri_expansion(&md.join("game"));
+    write_ra2_base(&base.join("game"));
+    write_bytes(
+        &md.join("game/language.mix"),
+        &td_mix(&[("stale.ini", b"old")]),
+    );
+    write_bytes(
+        &base.join("game/language.mix"),
+        &td_mix(&[("lang.ini", b"classic"), ("base.ini", b"base")]),
+    );
+    write_bytes(&md.join("game/rulesmd.ini"), b"expansion");
+    write_bytes(&base.join("game/rulesmd.ini"), b"base");
+    write_bytes(&md.join("maps/scenario.map"), b"scenario");
+    write_bytes(
+        &base.join("maps/maps01.mix"),
+        &td_mix(&[("classic.map", b"ra2")]),
+    );
+    write_bytes(&base.join("backup/hidden.ini"), b"unrelated");
+    write_bytes(&addon.join("rulesmd.ini"), b"mod");
+    let roots = [md, base];
+    let lib = Library::open(&roots, "yuri").unwrap();
+    assert_eq!(lib.read("lang.ini").unwrap(), b"L");
+    assert_eq!(lib.read("base.ini").unwrap(), b"base");
+    assert_eq!(lib.read("o.ini").unwrap(), b"1");
+    assert_eq!(lib.read("rulesmd.ini").unwrap(), b"expansion");
+    assert_eq!(lib.read("scenario.map").unwrap(), b"scenario");
+    assert!(!lib.has("stale.ini"));
+    assert!(!lib.has("hidden.ini"));
+    assert!(!lib.has("classic.map"));
+    let lib = Library::open_with_mod(&roots, "yuri", &addon).unwrap();
+    assert_eq!(lib.read("rulesmd.ini").unwrap(), b"mod");
+    assert_eq!(lib.read("base.ini").unwrap(), b"base");
+}
+
+#[test]
+fn explicit_partial_roots_still_resolve_duplicate_packs_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let roots = ["first", "second", "third"].map(|name| dir.path().join(name));
+    write_yuri_expansion(&roots[0]);
+    write_bytes(
+        &roots[0].join("language.mix"),
+        &td_mix(&[("order.ini", b"first")]),
+    );
+    write_bytes(
+        &roots[1].join("language.mix"),
+        &td_mix(&[("order.ini", b"second")]),
+    );
+    write_bytes(
+        &roots[1].join("ra2.mix"),
+        &td_mix(&[("other.ini", b"second")]),
+    );
+    write_bytes(
+        &roots[2].join("multi.mix"),
+        &td_mix(&[("last.ini", b"third")]),
+    );
+    let lib = Library::open(&roots, "yuri").unwrap();
+    assert_eq!(lib.read("order.ini").unwrap(), b"first");
+    assert_eq!(lib.read("other.ini").unwrap(), b"second");
+    assert_eq!(lib.read("last.ini").unwrap(), b"third");
 }
 
 #[test]

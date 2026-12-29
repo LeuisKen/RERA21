@@ -1,3 +1,4 @@
+mod switch;
 use super::*;
 use std::fs;
 use std::time::{Duration, Instant};
@@ -56,7 +57,7 @@ fn folder_or_mix_is_linked_in_place_and_unlink_never_touches_the_source() {
     ));
     assert_eq!(
         store::saved_in(&base, None),
-        Some((ProfileId::Ra2, fs::canonicalize(&root).unwrap()))
+        Some((ProfileId::Ra2, vec![fs::canonicalize(&root).unwrap()]))
     );
     assert!(store::saved_in(&base, Some("yuri")).is_none());
     let mut storage = page(&base);
@@ -85,6 +86,7 @@ fn removing_the_current_import_returns_to_setup_instead_of_reopening_deleted_fil
     .unwrap()
     .commit(&base)
     .unwrap();
+    let path = path[0].clone();
     let mut storage = page(&base);
     storage.return_roots = vec![path.clone()];
     click(&mut storage, 773, 300);
@@ -112,6 +114,7 @@ fn imported_yuri_detects_payload_damage_and_safely_removes_only_its_copy() {
     let base = tmp.path().join("saved");
     let root = tmp.path().join("data");
     source(&root, ProfileId::Yuri);
+    source(&root, ProfileId::Ra2);
     fs::write(root.join("save.sav"), b"keep").unwrap();
     let mut setup = page(&base);
     click(&mut setup, 924, 402);
@@ -122,6 +125,7 @@ fn imported_yuri_detects_payload_damage_and_safely_removes_only_its_copy() {
         panic!("{:?}", setup.status)
     };
     assert_eq!(store::saved_in(&base, Some("yuri")).unwrap().1, path);
+    let path = &path[0];
     assert!(!path.join("save.sav").exists());
     let mut storage = page(&base);
     click(&mut storage, 773, 300);
@@ -165,7 +169,7 @@ fn failed_or_abandoned_install_preserves_last_good_selection() {
         .unwrap();
     let before = store::entries(&base).unwrap();
     let pending = run(Request::Import(root.clone())).unwrap();
-    let staged = pending.path.clone();
+    let staged = pending.roots[0].clone();
     drop(pending);
     assert!(!staged.exists());
     fs::write(root.join("RA2.MIX"), b"bad").unwrap();
@@ -188,6 +192,7 @@ fn untrusted_locations_cannot_redirect_deletion() {
     )
     .unwrap();
     let (_, path, _) = prepared.commit(&base).unwrap();
+    let path = &path[0];
     let entry = store::entries(&base).unwrap().remove(0);
     let receipt = path.parent().unwrap().join("receipt.json");
     fs::write(&receipt, b"{}").unwrap();
@@ -195,8 +200,8 @@ fn untrusted_locations_cannot_redirect_deletion() {
     fs::write(receipt, serde_json::to_vec(&entry).unwrap()).unwrap();
     #[cfg(unix)]
     {
-        fs::rename(&path, path.with_extension("old")).unwrap();
-        std::os::unix::fs::symlink(&root, &path).unwrap();
+        fs::rename(path, path.with_extension("old")).unwrap();
+        std::os::unix::fs::symlink(&root, path).unwrap();
         assert!(store::remove(&base, &entry).is_err());
     }
     assert!(root.join("RA2.MIX").exists());
@@ -257,7 +262,7 @@ fn player_zip_to_menu_and_offline_reopen() {
         vec![
             "--profile=ra2".into(),
             "--assets".into(),
-            path.display().to_string(),
+            path[0].display().to_string(),
             "--frames=2".into(),
             "--offscreen".into(),
         ],
@@ -416,9 +421,12 @@ fn discovery_saves_only_the_confirmed_directory_after_validation() {
     assert!(!base.exists());
     click(&mut p, 950, 662);
     assert!(
-        matches!(wait(&mut p), Some(Outcome::Start(ProfileId::Yuri, ref path, _)) if *path == both)
+        matches!(wait(&mut p), Some(Outcome::Start(ProfileId::Yuri, ref path, _)) if *path == [both.clone()])
     );
-    assert_eq!(store::saved_in(&base, None), Some((ProfileId::Yuri, both)));
+    assert_eq!(
+        store::saved_in(&base, None),
+        Some((ProfileId::Yuri, vec![both]))
+    );
     assert!(!base.join("packs").exists());
 }
 
@@ -516,7 +524,7 @@ fn capture_asset_pages_without_assets() {
     p.job = Some(Job {
         progress: Arc::default(),
         result,
-        verify_only: true,
+        intent: Intent::Verify,
     });
     capture(&mut p, "checking");
     let progress = &p.job.as_ref().unwrap().progress;
@@ -612,14 +620,15 @@ fn campaign_import_preserves_registered_content_and_verifies_the_receipt() {
         )
         .unwrap();
         let entry = prepared.entry.clone();
-        let (_, path, lib) = prepared.commit(&base).unwrap();
+        let (_, roots, lib) = prepared.commit(&base).unwrap();
+        let path = roots[0].clone();
         assert_eq!(lib.read("ally.map").unwrap(), b"allied");
         assert_eq!(lib.read("red.map").unwrap(), b"soviet");
         assert_eq!(fs::read_dir(&path).unwrap().count(), 5);
         assert!(!lib.has("unlisted.map"));
         assert!(!lib.has("rules.ini"));
         let saved = store::saved_in(&base, Some("ra2")).unwrap().1;
-        let reopened = Library::open(&[saved], "ra2").unwrap();
+        let reopened = Library::open(&saved, "ra2").unwrap();
         assert_eq!(reopened.read("ally.map").unwrap(), b"allied");
         assert_eq!(reopened.read("red.map").unwrap(), b"soviet");
         let verify = || {
@@ -687,6 +696,136 @@ fn campaign_import_only_mounts_the_profiles_optional_map_archives() {
             prepared.library.has("expansion.map"),
             profile == ProfileId::Yuri
         );
-        assert!(prepared.path.join("language.mix").is_file());
+        assert!(prepared.roots[0].join("language.mix").is_file());
     }
+}
+
+#[test]
+fn separate_expansion_requires_a_registered_base_and_verifies_both_receipts() {
+    let tmp = tempdir().unwrap();
+    let base = tmp.path().join("saved");
+    let ra = tmp.path().join("base");
+    let md = tmp.path().join("expansion");
+    source(&ra, ProfileId::Ra2);
+    source(&md, ProfileId::Yuri);
+    let prepare = |id, req| store::prepare(&base, id, req, &Progress::default());
+    for req in [Request::Link(md.clone()), Request::Import(md.clone())] {
+        let err = prepare(ProfileId::Yuri, req).err().unwrap().to_string();
+        assert!(
+            ProfileId::Ra2
+                .required()
+                .iter()
+                .all(|name| err.contains(name)),
+            "{err}"
+        );
+        assert!(store::entries(&base).unwrap().is_empty());
+    }
+    let (_, original, _) = prepare(ProfileId::Ra2, Request::Import(ra.clone()))
+        .unwrap()
+        .commit(&base)
+        .unwrap();
+    let (_, roots, _) = prepare(ProfileId::Yuri, Request::Import(md.clone()))
+        .unwrap()
+        .commit(&base)
+        .unwrap();
+    assert_eq!(&roots[1..], &original);
+    assert_eq!(store::saved_in(&base, Some("yuri")).unwrap().1, roots);
+    assert_eq!(store::saved_in(&base, Some("ra2")).unwrap().1, original);
+    let items = store::entries(&base).unwrap();
+    let check = || prepare(ProfileId::Yuri, Request::Existing(items[0].clone()));
+    check().unwrap();
+    let file = original[0].join("ra2.mix");
+    let mut bytes = fs::read(&file).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(file, bytes).unwrap();
+    assert!(
+        check()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("Checksum mismatch")
+    );
+    store::remove(&base, &items[1]).unwrap();
+    assert!(store::saved_in(&base, Some("yuri")).is_none());
+    assert!(roots[0].is_dir());
+    prepare(ProfileId::Ra2, Request::Link(ra))
+        .unwrap()
+        .commit(&base)
+        .unwrap();
+    assert_eq!(check().unwrap().roots.len(), 2);
+    store::remove(&base, &items[0]).unwrap();
+    assert!(md.join("RA2MD.MIX").exists());
+    assert!(store::saved_in(&base, Some("ra2")).is_some());
+}
+
+#[test]
+fn both_modes_share_one_source_without_duplicating_its_receipt() {
+    for id in [ProfileId::Ra2, ProfileId::Yuri] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("all");
+        let base = tmp.path().join("saved");
+        source(&root, ProfileId::Ra2);
+        source(&root, ProfileId::Yuri);
+        let req = match id {
+            ProfileId::Ra2 => Request::Link(root),
+            ProfileId::Yuri => Request::Import(root),
+        };
+        store::prepare(&base, id, req, &Progress::default())
+            .unwrap()
+            .commit(&base)
+            .unwrap();
+        let mut setup = page(&base);
+        click(&mut setup, 773, 300);
+        for (x, target) in [(670, ProfileId::Yuri), (300, ProfileId::Ra2)] {
+            assert!(setup.slot(target).ready);
+            click(&mut setup, x, 400);
+            click(&mut setup, 980, 860);
+            let Some(Outcome::Start(profile, roots, lib)) = wait(&mut setup) else {
+                panic!("{:?}", setup.status)
+            };
+            assert_eq!(profile, target);
+            assert_eq!(lib.profile(), target);
+            assert_eq!(roots.len(), 1);
+            assert_eq!(
+                store::saved_in(&base, Some(target.name())).unwrap().1,
+                roots
+            );
+            assert_eq!(store::entries(&base).unwrap().len(), 1);
+        }
+        store::remove(&base, &setup.entries[0]).unwrap();
+    }
+}
+
+#[test]
+fn switching_to_shared_base_preserves_an_explicit_expansion() {
+    let tmp = tempdir().unwrap();
+    let base = tmp.path().join("saved");
+    let full = tmp.path().join("all");
+    let md = tmp.path().join("expansion");
+    source(&full, ProfileId::Ra2);
+    source(&full, ProfileId::Yuri);
+    source(&md, ProfileId::Yuri);
+    for path in [&full, &md] {
+        store::prepare(
+            &base,
+            ProfileId::Yuri,
+            Request::Link(path.clone()),
+            &Progress::default(),
+        )
+        .unwrap()
+        .commit(&base)
+        .unwrap();
+    }
+    let mut setup = page(&base);
+    click(&mut setup, 773, 300);
+    click(&mut setup, 300, 400);
+    click(&mut setup, 980, 860);
+    assert!(matches!(
+        wait(&mut setup),
+        Some(Outcome::Start(ProfileId::Ra2, _, _))
+    ));
+    assert_eq!(
+        store::saved_in(&base, Some("yuri")).unwrap().1,
+        [md.canonicalize().unwrap(), full.canonicalize().unwrap()]
+    );
 }

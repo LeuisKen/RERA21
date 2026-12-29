@@ -84,8 +84,6 @@ const TERRAIN_NESTED_YURI: &[&str] = &[
     "urban.mix",
 ];
 
-const RA2_BASE: &[&str] = &["language.mix", "ra2.mix", "multi.mix"];
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum ProfileId {
@@ -149,11 +147,15 @@ impl ProfileId {
         }
     }
 
-    fn base(self) -> &'static [&'static str] {
+    pub(crate) fn base(self) -> &'static [&'static str] {
         match self {
             Self::Ra2 => &[],
-            Self::Yuri => RA2_BASE,
+            Self::Yuri => Self::Ra2.required(),
         }
+    }
+
+    pub(crate) fn runtime_archives(self) -> Vec<&'static str> {
+        self.required().iter().chain(self.base()).copied().collect()
     }
 
     fn extras(self) -> &'static [&'static str] {
@@ -651,31 +653,48 @@ impl Layer {
         }
         let mut lib = Self::empty(profile);
         let mut limits = WalkLimits::default();
-        for root in roots {
-            walk_root(root, profile, &mut lib.by_name, &mut limits)?;
+        for (index, root) in roots.iter().enumerate() {
+            let paired = index == 1
+                && profile == ProfileId::Yuri
+                && has_packs(&lib.by_name, profile.required())
+                && !has_packs(&lib.by_name, profile.base());
+            if paired {
+                // A partial copy beside the expansion must not override pieces
+                // of the complete base game selected as its second root.
+                let mut base = HashMap::new();
+                walk_root(root, profile, profile.base(), &mut base, &mut limits)?;
+                if has_packs(&base, profile.base()) {
+                    for &name in profile.base() {
+                        lib.by_name.remove(name);
+                    }
+                }
+                for (name, file) in base {
+                    lib.by_name.entry(name).or_insert(file);
+                }
+            } else {
+                walk_root(
+                    root,
+                    profile,
+                    profile.required(),
+                    &mut lib.by_name,
+                    &mut limits,
+                )?;
+            }
+        }
+        let missing: Vec<_> = profile
+            .runtime_archives()
+            .into_iter()
+            .filter(|name| !lib.by_name.contains_key(*name))
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!("missing required pack: {}", missing.join(", ")));
         }
         for name in profile.prefer() {
             lib.mount_top(name)?;
         }
-        for name in profile.required() {
-            if !lib.mount_top(name)? {
-                return Err(format!("missing required pack: {name}"));
-            }
-            let nested = profile.nested_for(name);
-            if !nested.is_empty() {
-                lib.mount_nested(nested)?;
-            }
-        }
-        if !profile.nested_prefer().is_empty() {
-            lib.mount_nested(profile.nested_prefer())?;
-        }
-        for name in profile.base() {
-            let _ = lib.mount_top(name)?;
-            let nested = profile.nested_for(name);
-            if !nested.is_empty() {
-                lib.mount_nested(nested)?;
-            }
-        }
+        lib.mount_required(profile.required())?;
+        lib.mount_nested(profile.nested_prefer())?;
+        lib.mount_required(profile.base())?;
         for name in profile.extras() {
             let _ = lib.mount_top(name)?;
         }
@@ -785,6 +804,16 @@ impl Layer {
         }
         if !promote.is_empty() {
             self.archive.promote(&promote);
+        }
+        Ok(())
+    }
+
+    fn mount_required(&mut self, packs: &[&str]) -> Result<(), String> {
+        for &name in packs {
+            if !self.mount_top(name)? {
+                return Err(format!("missing required pack: {name}"));
+            }
+            self.mount_nested(self.profile.nested_for(name))?;
         }
         Ok(())
     }
@@ -962,9 +991,14 @@ struct WalkLimits {
     entries_seen: usize,
 }
 
+fn has_packs(files: &HashMap<String, DiskFile>, names: &[&str]) -> bool {
+    names.iter().all(|&name| files.contains_key(name))
+}
+
 fn walk_root(
     root: &Path,
     profile: ProfileId,
+    required: &[&str],
     by_name: &mut HashMap<String, DiskFile>,
     limits: &mut WalkLimits,
 ) -> Result<(), String> {
@@ -972,7 +1006,7 @@ fn walk_root(
     // the real directory. Internal symlinks are still skipped in walk_dir.
     let root = resolve_root(root)?;
     let (game, maps) =
-        rera21_assets::install::layout(&root, profile.required()).map_err(|e| e.to_string())?;
+        rera21_assets::install::layout(&root, required).map_err(|e| e.to_string())?;
     if game != root
         && let Some(maps) = maps
     {

@@ -608,8 +608,8 @@ fn parse_with_profile(
     });
     let roots = if manage {
         Vec::new()
-    } else if let Some((_, path)) = saved {
-        vec![path]
+    } else if let Some((_, roots)) = saved {
+        roots
     } else if interactive && assets.is_empty() && assets_env.is_none() {
         // Defer even portable directory discovery until the player opts in.
         Vec::new()

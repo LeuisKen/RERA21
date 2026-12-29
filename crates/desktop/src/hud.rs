@@ -90,7 +90,6 @@ const CUE_TAB: u32 = 114;
 const CUE_ICON_FLASH: u32 = 115;
 
 const COLOR_GOLD: [u8; 4] = [231, 216, 120, 255];
-const COLOR_HOVER: [u8; 4] = [255, 240, 160, 255];
 /// Cameo clock overlay opacity numerator/denominator (source α × 1/2).
 const CLOCK_ALPHA_NUM: u16 = 1;
 const CLOCK_ALPHA_DEN: u16 = 2;
@@ -285,6 +284,7 @@ enum TipHoverId {
     Build(String),
     Support(usize),
     Other(i32, i32),
+    Bar(&'static str),
     Field(u32),
 }
 
@@ -482,6 +482,7 @@ impl Hud {
             land,
             cam,
             None,
+            None,
             SidebarReadout::Funds,
             None,
         );
@@ -498,6 +499,7 @@ impl Hud {
         speed: u32,
         land: &Terrain,
         cam: (i32, i32),
+        bar_tip: Option<(&'static str, &'static str)>,
         hovered: Option<u32>,
         readout: SidebarReadout,
         owners: Option<(&rera21_match::battle::BattleSession, &crate::art::Art)>,
@@ -650,13 +652,7 @@ impl Hud {
                 film.3,
                 HitKind::Consume,
                 "",
-                if available {
-                    ""
-                } else if mission_offline {
-                    "雷达离线"
-                } else {
-                    "需要雷达/电力"
-                },
+                "",
             ));
         }
 
@@ -692,12 +688,8 @@ impl Hud {
             SIDEBAR_W,
             top_band_h,
         );
-        let menu_hot = point_in_box(input.hover, menu_box);
-        let pause_hot = point_in_box(input.hover, pause_box);
-        let diplo_frame = usize::from(menu_hot);
-        let opt_frame = usize::from(pause_hot);
-        self.blit_sheet(c, "diplobtn.shp", diplo_frame, diplo_x, diplo_y);
-        self.blit_sheet(c, "optbtn.shp", opt_frame, opt_x, diplo_y);
+        self.blit_sheet(c, "diplobtn.shp", 0, diplo_x, diplo_y);
+        self.blit_sheet(c, "optbtn.shp", 0, opt_x, diplo_y);
         if menu_box.2 > 0 && menu_box.3 > 0 {
             self.push_hit(region(
                 menu_box.0,
@@ -734,8 +726,6 @@ impl Hud {
         let sell_w = self.art_w("sell.shp", 30).max(1);
 
         let support_list = support.as_ref().map(|s| s.as_ref()).unwrap_or(&[]);
-        let has_catalog = !catalog.is_empty();
-        let has_support = !support_list.is_empty();
         self.sync_support_cache(support_list);
 
         let tab_names = ["tab00.shp", "tab01.shp", "tab02.shp", "tab03.shp"];
@@ -769,6 +759,7 @@ impl Hud {
         let grid = CatalogGrid {
             first: self.hits.len(),
             slots,
+            scroll_y: sidebar_end_y + PAGE_BUTTON_Y,
             origin: (card_ox, card_oy),
             size: (cw, ch),
             tab: self.active_tab,
@@ -785,41 +776,6 @@ impl Hud {
             owners.map(|(session, _)| session),
         );
 
-        let can_page = has_catalog || (has_support && self.active_tab == TAB_DEFENSE);
-        let pg_y = sidebar_end_y + PAGE_BUTTON_Y;
-        let pg_dn_x = sx + PAGE_BUTTON_X;
-        self.blit_sheet(c, "r-dn.shp", 0, pg_dn_x, pg_y);
-        let dn_w = self.art_w("r-dn.shp", 24);
-        let dn_h = self.art_h("r-dn.shp", 18);
-        self.push_hit(region(
-            pg_dn_x,
-            pg_y,
-            dn_w,
-            dn_h,
-            if can_page {
-                HitKind::PageDown
-            } else {
-                HitKind::Consume
-            },
-            "",
-            if can_page { "下翻" } else { "" },
-        ));
-        self.blit_sheet(c, "r-up.shp", 0, pg_dn_x + dn_w, pg_y);
-        let up_w = self.art_w("r-up.shp", 24);
-        self.push_hit(region(
-            pg_dn_x + dn_w,
-            pg_y,
-            up_w,
-            dn_h,
-            if can_page {
-                HitKind::PageUp
-            } else {
-                HitKind::Consume
-            },
-            "",
-            if can_page { "上翻" } else { "" },
-        ));
-
         // After slots so repair/sell win over overlapping empty cameo hits.
         self.push_hit(region(
             repair_x,
@@ -828,7 +784,7 @@ impl Hud {
             repair_h,
             HitKind::Repair,
             "",
-            "修理",
+            self.panel_text("txt_repair_mode", "Repair Mode"),
         ));
         self.push_hit(region(
             sell_x,
@@ -837,7 +793,7 @@ impl Hud {
             repair_h,
             HitKind::Sell,
             "",
-            "出售",
+            self.panel_text("txt_sell_mode", "Sell Mode"),
         ));
 
         self.push_hit(HitRegion {
@@ -856,41 +812,39 @@ impl Hud {
             c.text("PAUSED", 24, 24, 18, COLOR_GOLD);
         }
 
-        // Hover outline always; tip text waits real-time delay / auto-hide.
-        // Geometry only here — identity / title resolved inside update without
-        // per-frame format, normalize, or title clone unless they actually change.
+        // Only cameos get a hover rim, above the clock and below the badges.
         let tip_geom = self
             .hit_at(input.hover.0, input.hover.1)
-            .filter(|_| input.drag.is_none())
-            .and_then(|h| {
-                if h.catch_all || h.title.is_empty() {
-                    None
-                } else {
-                    let edge = match h.kind {
-                        HitKind::Build { .. } | HitKind::Support { .. } => {
-                            Some(sidebar_ink(self.side))
-                        }
-                        HitKind::Consume
-                        | HitKind::Radar
-                        | HitKind::Briefing
-                        | HitKind::Options => None,
-                        _ => Some(COLOR_HOVER),
-                    };
-                    Some((h.x, h.y, h.w, h.h, edge))
+            .filter(|h| input.drag.is_none() && !h.catch_all && !h.title.is_empty())
+            .map(|h| {
+                if matches!(h.kind, HitKind::Build { .. } | HitKind::Support { .. }) {
+                    c.outline(h.x, h.y, h.w, h.h, sidebar_ink(self.side));
                 }
+                (h.x, h.y, h.w, h.h)
             });
-        // The hover rim sits above the clock but below the status and count plates.
-        if let Some((x, y, w, h, Some(ink))) = tip_geom {
-            c.outline(x, y, w, h, ink);
-        }
         self.draw_build_badges(c);
-        if let Some((hx, hy, hw, hh, _)) = tip_geom {
-            if self.panel.tooltips {
-                self.update_hover_tip(c, input.hover, hx, hy, hw, hh);
+        if !self.panel.tooltips || input.drag.is_some() {
+            self.clear_hover_tip_state();
+        } else if let Some((hx, hy, hw, hh)) = tip_geom {
+            self.update_hover_tip(c, input.hover, hx, hy, hw, hh);
+        } else if let Some((key, fallback)) = bar_tip {
+            let id = TipHoverId::Bar(key);
+            let changed = (self.tip_hover_id != id).then_some(id);
+            if self.tip_ready(input.hover, changed) {
+                if self.tip.is_empty() {
+                    self.tip = self.panel_text(key, fallback).to_owned();
+                }
+                let face = self.assets.as_ref().and_then(|a| a.game_font.as_ref());
+                let panel = TextPanel::new(&self.tip, face);
+                self.tip_bounds = Some(panel.pointer(
+                    c,
+                    input.hover,
+                    sx,
+                    TipArea::Control,
+                    sidebar_ink(self.side),
+                ));
             }
-        } else if self.panel.tooltips
-            && !self.menu
-            && !self.paused
+        } else if !self.paused
             && let Some(id) = hovered
             && let Ok(i) = units.binary_search_by_key(&id, |u| u.id)
             && units[i].hp > 0
@@ -1432,7 +1386,7 @@ impl Hud {
             c,
             hover,
             self.viewport.sidebar_x,
-            crate::game::BAR_Y0,
+            TipArea::Battlefield,
             sidebar_ink(self.side),
         ));
     }
@@ -1440,25 +1394,31 @@ impl Hud {
     fn tip_ready(&mut self, hover: (i32, i32), new_id: Option<TipHoverId>) -> bool {
         let now = self.ui_now();
         let moved = self.tip_last_pos != Some(hover);
-        // Pointer move or new control restarts the real-time delay / hide window.
-        if moved || new_id.is_some() {
-            self.tip_suppress = false;
-            self.tip_last_pos = Some(hover);
+        // A visible cameo tip tracks the slot. Moving directly off it onto
+        // another control transfers the tip without another initial wait.
+        let on_card = matches!(
+            self.tip_hover_id,
+            TipHoverId::Build(_) | TipHoverId::Support(_)
+        ) && self
+            .tip_shown_at
+            .is_some_and(|shown| now.saturating_duration_since(shown) < TIP_HIDE_AFTER);
+        self.tip_last_pos = Some(hover);
+        if new_id.is_some() || (moved && !on_card) {
+            let transfer = on_card && moved && !matches!(new_id, Some(TipHoverId::Field(_)));
             if let Some(id) = new_id {
                 self.tip_hover_id = id;
             }
+            self.tip_suppress = false;
             self.tip_hover_at = Some(now);
-            self.tip_shown_at = None;
+            self.tip_shown_at = transfer.then_some(now);
             self.tip.clear();
             self.tip_bounds = None;
         }
 
-        if self.tip_suppress {
-            return false;
-        }
-
-        let hover_at = self.tip_hover_at.unwrap_or(now);
-        if now.saturating_duration_since(hover_at) < TIP_SHOW_DELAY {
+        if self.tip_suppress
+            || (self.tip_shown_at.is_none()
+                && now.saturating_duration_since(self.tip_hover_at.unwrap_or(now)) < TIP_SHOW_DELAY)
+        {
             return false;
         }
 
@@ -1525,12 +1485,29 @@ impl Hud {
         let ink = sidebar_ink(self.side);
         self.tip_bounds = Some(match self.tip_hover_id {
             TipHoverId::Build(_) | TipHoverId::Support(_) => {
-                // Card tips follow the slot even if the cursor moves within it.
-                let x = (hx + hw - 5).clamp(0, (self.viewport.sidebar_x + SIDEBAR_W) - panel.w);
-                let y = (hy + hh - 5).clamp(0, CANVAS_H - panel.h);
-                panel.draw(c, x, y, ink)
+                // Anchor on the corner facing the centre of the sidebar.
+                let sx = self.viewport.sidebar_x;
+                let x = if hx < sx + SIDEBAR_W / 2 {
+                    hx + hw - 5
+                } else {
+                    // Position against the text's right edge, before the trailing padding.
+                    hx + 5 - (panel.w - TIP_PAD_X)
+                };
+                let y = if hy < CANVAS_H / 2 {
+                    hy + hh - 5
+                } else {
+                    hy + 5 - (panel.h - 1)
+                };
+                let x = x.max(sx).min(sx + SIDEBAR_W - panel.w);
+                panel.draw(c, x, y.clamp(0, CANVAS_H - panel.h), ink)
             }
-            _ => panel.pointer(c, hover, self.viewport.sidebar_x + SIDEBAR_W, CANVAS_H, ink),
+            _ => panel.pointer(
+                c,
+                hover,
+                self.viewport.sidebar_x + SIDEBAR_W,
+                TipArea::Control,
+                ink,
+            ),
         });
     }
 
@@ -2226,6 +2203,54 @@ impl Hud {
                 },
             );
         }
+
+        // The two controls immediately follow the slots in both the painted
+        // and input-only layouts. Use this tab's actual strip, including support.
+        let last = cameo::cameo_page_max_offset(total, slots, CAMEO_COLUMNS);
+        let mut x = self.viewport.sidebar_x + PAGE_BUTTON_X;
+        let y = grid.scroll_y;
+        for (i, (name, kind, enabled, key, fallback)) in [
+            (
+                "r-dn.shp",
+                HitKind::PageDown,
+                self.page_offset < last,
+                "tip:scrolldown",
+                "Down Scroll Arrow",
+            ),
+            (
+                "r-up.shp",
+                HitKind::PageUp,
+                self.page_offset > 0,
+                "tip:scrollup",
+                "Up Scroll Arrow",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some((c, _)) = paint.as_mut() {
+                self.blit_sheet(c, name, if enabled { 0 } else { 2 }, x, y);
+            }
+            let w = self.art_w(name, 24);
+            let h = self.art_h(name, 18);
+            let title = self.panel_text(key, fallback);
+            let hit = if enabled {
+                region(x, y, w, h, kind, "", title)
+            } else {
+                let disabled = self.panel_text("tip:disabled", "不可用");
+                region(
+                    x,
+                    y,
+                    w,
+                    h,
+                    HitKind::Consume,
+                    "",
+                    &format!("{title}\n({disabled})"),
+                )
+            };
+            self.set_slot(first + slots + i, hit);
+            x += w;
+        }
     }
 
     fn support_hit(&self, cell: CameoSlot, index: usize, item: &SupportView) -> HitRegion {
@@ -2451,6 +2476,7 @@ fn sidebar_ink(side: u8) -> [u8; 4] {
 struct CatalogGrid {
     first: usize,
     slots: usize,
+    scroll_y: i32,
     origin: (i32, i32),
     size: (i32, i32),
     tab: u8,
@@ -2562,6 +2588,11 @@ fn queue_digits(mut count: usize, digits: &mut [u8; usize::MAX.ilog10() as usize
     }
 }
 
+enum TipArea {
+    Battlefield,
+    Control,
+}
+
 /// The same framed text appears at the pointer, at a card corner or above a
 /// selected building. Keep measurement and drawing on the same font and spacing.
 struct TextPanel<'a> {
@@ -2603,14 +2634,20 @@ impl<'a> TextPanel<'a> {
         c: &mut Canvas,
         hover: (i32, i32),
         right: i32,
-        bottom: i32,
+        area: TipArea,
         ink: [u8; 4],
     ) -> (i32, i32, i32, i32) {
         let x = hover.0.clamp(0, right - self.w);
+        // Field labels clear the tactical cursor. A control tip drawn above
+        // the mouse ends with its bottom border on the pointer pixel.
+        let (bottom, above) = match area {
+            TipArea::Battlefield => (crate::game::BAR_Y0, hover.1 - 16),
+            TipArea::Control => (CANVAS_H, hover.1 + 1),
+        };
         let y = if hover.1 + 16 + self.h <= bottom {
             hover.1 + 16
         } else {
-            (hover.1 - 16 - self.h).max(0)
+            (above - self.h).max(0)
         };
         self.draw(c, x, y, ink)
     }

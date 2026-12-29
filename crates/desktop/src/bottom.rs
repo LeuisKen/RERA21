@@ -235,6 +235,26 @@ impl Bar {
         None
     }
 
+    /// Use the live hit test so hidden, collapsed and missing buttons have no tip.
+    pub(crate) fn tip_at(&self, x: i32, y: i32) -> Option<(&'static str, &'static str)> {
+        if self.on_thumb((x, y)) {
+            return Some(if self.state == StripState::Expanded {
+                ("tip:thumbopen", "Hide Advanced Commands")
+            } else {
+                ("tip:thumbclosed", "Show Advanced Commands")
+            });
+        }
+        Some(match self.hit(x, y)? {
+            Command::Team(Team::Select, 1) => ("tip:team01", "Team 01"),
+            Command::Team(Team::Select, 2) => ("tip:team02", "Team 02"),
+            Command::TypeSelect => ("tip:typeselect", "Type Select"),
+            Command::DeployObject => ("tip:deploy", "Deploy"),
+            Command::GuardObject => ("tip:guard", "Guard"),
+            Command::PlanningMode => ("tip:planningmode", "Waypoints"),
+            _ => return None,
+        })
+    }
+
     fn button_layout(&self) -> impl Iterator<Item = ButtonLayoutItem<'_>> {
         let mut x = self.thumb_x(true, self.right_edge(self.width)) + self.left_width();
         self.buttons.iter().flatten().map(move |art| {

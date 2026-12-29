@@ -228,6 +228,8 @@ pub struct AbilityProfile {
     pub drainable: bool,
     pub is_base_defense: bool,
     pub gate: bool,
+    /// Gate travel in either direction, from DeployTime.
+    pub gate_travel_ticks: u32,
     /// GateCloseDelay minutes → ticks; 0 when unset.
     pub gate_close_ticks: u32,
     pub death_weapon: String,
@@ -443,6 +445,7 @@ impl Default for AbilityProfile {
             drainable: false,
             is_base_defense: false,
             gate: false,
+            gate_travel_ticks: 0,
             gate_close_ticks: 0,
             death_weapon: String::new(),
             elite_primary: String::new(),
@@ -864,6 +867,10 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
         drainable: parse_bool(lookup.value(section, "Drainable").unwrap_or(""), false),
         is_base_defense: parse_bool(lookup.value(section, "IsBaseDefense").unwrap_or(""), false),
         gate: parse_bool(lookup.value(section, "Gate").unwrap_or(""), false),
+        gate_travel_ticks: super::parse_nonneg_minutes_ticks_900(
+            lookup.value(section, "DeployTime").unwrap_or(""),
+        )
+        .unwrap_or(0),
         gate_close_ticks: super::parse_nonneg_minutes_ticks_900(
             lookup.value(section, "GateCloseDelay").unwrap_or(""),
         )

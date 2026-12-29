@@ -45,6 +45,7 @@ enum Action {
     Link,
     Copy,
     Launch,
+    Mount,
     Previous,
     Next,
     Verify,
@@ -53,10 +54,24 @@ enum Action {
     Cancel,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Intent {
+    Verify,
+    Mount,
+    Play,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Slot {
+    index: Option<usize>,
+    ready: bool,
+    paired: bool,
+}
+
 struct Job {
     progress: Arc<Progress>,
     result: mpsc::Receiver<Result<Prepared, String>>,
-    verify_only: bool,
+    intent: Intent,
 }
 
 impl Drop for Job {
@@ -68,7 +83,7 @@ impl Drop for Job {
 pub(crate) enum Outcome {
     Return,
     Quit,
-    Start(ProfileId, PathBuf, Box<Library>),
+    Start(ProfileId, Vec<PathBuf>, Box<Library>),
     PlayMod(
         ProfileId,
         Vec<PathBuf>,
@@ -98,6 +113,7 @@ pub(crate) struct Page {
     copy: bool,
     confirm: bool,
     entries: Vec<Entry>,
+    slots: [Slot; 2],
     index: usize,
     hover: Option<(i32, i32)>,
     pressed: Option<Action>,
@@ -125,18 +141,7 @@ impl Page {
             .or_else(|| entries.as_ref().err().map(|e| e.to_string()))
             .map(|e| (e, true));
         let entries = entries.ok().flatten().unwrap_or_default();
-        let index = entries
-            .iter()
-            .position(|entry| {
-                entry.profile == profile
-                    && base.as_ref().is_some_and(|base| {
-                        entry
-                            .path(base)
-                            .is_ok_and(|path| return_roots.contains(&path))
-                    })
-            })
-            .unwrap_or(0);
-        Self {
+        let mut page = Self {
             mods: manager::Manager::new(profile),
             backdrop: skin::Backdrop::default(),
             base,
@@ -156,7 +161,8 @@ impl Page {
             copy: false,
             confirm: false,
             entries,
-            index,
+            slots: [Slot::default(); 2],
+            index: 0,
             hover: None,
             pressed: None,
             notice: None,
@@ -164,6 +170,45 @@ impl Page {
             job: None,
             discovery: Discovery::Idle,
             leave: false,
+        };
+        page.update_slots();
+        page
+    }
+
+    fn slot(&self, profile: ProfileId) -> Slot {
+        self.slots[usize::from(profile == ProfileId::Yuri)]
+    }
+
+    // Refresh on storage changes only. No directory scans during drawing.
+    fn update_slots(&mut self) {
+        let Some(base) = &self.base else { return };
+        self.slots = [ProfileId::Ra2, ProfileId::Yuri].map(|profile| {
+            let index = store::selected(base, &self.entries, profile);
+            let roots = index.and_then(|i| {
+                store::registered_roots(base, &self.entries, profile, &self.entries[i]).ok()
+            });
+            Slot {
+                index,
+                ready: roots.is_some(),
+                paired: roots.is_some_and(|r| r.len() > 1),
+            }
+        });
+        if let Some(i) = self.slot(self.profile).index {
+            self.index = i;
+        } else if self.tab == Tab::Storage
+            && let Some(e) = self.entries.get(self.index)
+        {
+            self.profile = e.profile;
+        }
+    }
+
+    fn select_slot(&mut self, profile: ProfileId) {
+        self.profile = profile;
+        if let Some(i) = self.slot(profile).index {
+            self.index = i;
+        } else {
+            self.tab = Tab::Local;
+            self.local.clear();
         }
     }
 
@@ -377,7 +422,12 @@ impl Page {
             self.scan_action(id);
             return;
         }
-        if !self.interactive && matches!(id, Action::Launch | Action::Verify | Action::Confirm) {
+        if !self.interactive
+            && matches!(
+                id,
+                Action::Launch | Action::Mount | Action::Verify | Action::Confirm
+            )
+        {
             return;
         }
         self.status = None;
@@ -395,7 +445,11 @@ impl Page {
             Action::Tab(tab) => {
                 self.tab = tab;
                 self.editing = tab == Tab::Web;
+                if tab == Tab::Storage {
+                    self.update_slots();
+                }
             }
+            Action::Profile(profile) if self.tab == Tab::Storage => self.select_slot(profile),
             Action::Profile(profile) => self.profile = profile,
             Action::Folder => self.browse(true),
             Action::File => self.browse(false),
@@ -403,9 +457,19 @@ impl Page {
             Action::Field => self.editing = true,
             Action::Link => self.copy = false,
             Action::Copy => self.copy = true,
-            Action::Previous => self.index = self.index.saturating_sub(1),
-            Action::Next => self.index = (self.index + 1).min(self.entries.len().saturating_sub(1)),
-            Action::Launch | Action::Verify => self.start(id == Action::Verify),
+            Action::Previous | Action::Next => {
+                self.index = if id == Action::Previous {
+                    self.index.saturating_sub(1)
+                } else {
+                    (self.index + 1).min(self.entries.len().saturating_sub(1))
+                };
+                if let Some(entry) = self.entries.get(self.index) {
+                    self.profile = entry.profile;
+                }
+            }
+            Action::Launch => self.start(Intent::Play),
+            Action::Mount => self.start(Intent::Mount),
+            Action::Verify => self.start(Intent::Verify),
             Action::Remove => self.confirm = true,
             Action::Cancel => {
                 self.job = None;
@@ -428,10 +492,17 @@ impl Page {
                     }
                     self.entries.remove(self.index);
                     self.index = self.index.min(self.entries.len().saturating_sub(1));
+                    self.update_slots();
                     if self.entries.is_empty() && self.return_roots.is_empty() {
                         self.tab = Tab::Local;
                     }
-                    self.status = Some((self.t("已移除。", "Removed.").into(), false));
+                    let yuri = self.slot(ProfileId::Yuri);
+                    if yuri.index.is_some() && !yuri.ready {
+                        self.error(self.t("已移除。尤里的复仇资源不完整，请重新挂载缺少的文件。",
+                            "Removed. Yuri’s Revenge is incomplete. Mount the missing files to play."));
+                    } else {
+                        self.status = Some((self.t("已移除。", "Removed.").into(), false));
+                    }
                 }
             }
         }
@@ -441,7 +512,17 @@ impl Page {
         self.status = Some((error.into(), true));
     }
 
-    fn start(&mut self, verify_only: bool) {
+    fn mount_error(&mut self, error: String) {
+        if self.zh
+            && let Some(files) = error.strip_prefix(store::MISSING_BASE)
+        {
+            self.error(format!("请先挂载红色警戒 2。缺少 {files}"));
+        } else {
+            self.error(error);
+        }
+    }
+
+    fn start(&mut self, intent: Intent) {
         if !self.interactive {
             return;
         }
@@ -451,7 +532,7 @@ impl Page {
                 let Some(entry) = self.entries.get(self.index) else {
                     return;
                 };
-                (entry.profile, Request::Existing(entry.clone()))
+                (self.profile, Request::Existing(entry.clone()))
             }
             Tab::Web => {
                 if !store::valid_url(self.url.trim()) {
@@ -492,10 +573,10 @@ impl Page {
                 (self.profile, req)
             }
         };
-        self.prepare(profile, request, verify_only);
+        self.prepare(profile, request, intent);
     }
 
-    fn prepare(&mut self, profile: ProfileId, request: Request, verify_only: bool) {
+    fn prepare(&mut self, profile: ProfileId, request: Request, intent: Intent) {
         let Some(base) = self.base.clone() else {
             self.error(self.t(
                 "请将 RERA21_CONFIG_DIR 设置为可写目录。",
@@ -518,7 +599,7 @@ impl Page {
                 self.job = Some(Job {
                     progress,
                     result,
-                    verify_only,
+                    intent,
                 })
             }
             Err(e) => self.error(e.to_string()),
@@ -540,7 +621,7 @@ impl Page {
         }
         self.poll_scan();
         if let Some(job) = &self.job {
-            let verify = job.verify_only;
+            let intent = job.intent;
             let result = match job.result.try_recv() {
                 Ok(r) => Some(r),
                 Err(mpsc::TryRecvError::Empty) => None,
@@ -549,15 +630,31 @@ impl Page {
             if let Some(result) = result {
                 self.job = None;
                 match result {
-                    Ok(_) if verify => {
+                    Ok(_) if intent == Intent::Verify => {
+                        self.update_slots();
                         self.status =
                             Some((self.t("校验通过。", "Verification passed.").into(), false))
                     }
                     Ok(done) => {
                         let base = self.base.as_ref().expect("job requires a storage folder");
                         match done.commit(base) {
-                            Ok((profile, path, lib)) => {
-                                return Some(Outcome::Start(profile, path, Box::new(lib)));
+                            Ok((profile, _, _)) if intent == Intent::Mount => {
+                                match store::entries(base) {
+                                    Ok(entries) => {
+                                        self.entries = entries;
+                                        self.tab = Tab::Storage;
+                                        self.profile = profile;
+                                        self.index = 0;
+                                        self.update_slots();
+                                        self.local.clear();
+                                        self.url.clear();
+                                        self.status = Some((self.t("已挂载。可继续添加资源，或选择版本启动。", "Mounted. Add another source or select a game to play.").into(), false));
+                                    }
+                                    Err(e) => self.error(e.to_string()),
+                                }
+                            }
+                            Ok((profile, roots, lib)) => {
+                                return Some(Outcome::Start(profile, roots, Box::new(lib)));
                             }
                             Err(e) => self.error(e.to_string()),
                         }
@@ -565,7 +662,8 @@ impl Page {
                     Err(error) => {
                         self.editing = self.tab == Tab::Web;
                         self.select_all = self.editing;
-                        self.error(error);
+                        self.update_slots();
+                        self.mount_error(error);
                     }
                 }
             }

@@ -2025,7 +2025,7 @@ impl Battle {
         if let Some((side, house)) = mover.walker {
             let upper = on_bridge && self.high_deck_at(cell);
             return (
-                self.walk_cell_open_for(cell, upper, mover.id, side, house),
+                self.walk_cell_open_for(cell, upper, mover.id, side, house, true),
                 speed,
             );
         }
@@ -2085,7 +2085,7 @@ impl Battle {
         } else {
             None
         };
-        self.walk_cell_open_for(cell, upper, id, side, house)
+        self.walk_cell_open_for(cell, upper, id, side, house, false)
     }
 
     // A mission house may field both placed and arriving infantry. Tactical
@@ -2097,6 +2097,7 @@ impl Battle {
         id: u32,
         side: u8,
         house: Option<u32>,
+        planning: bool,
     ) -> bool {
         let depot = if upper { None } else { self.depot_on(cell) };
         if depot.is_some_and(|depot| !self.crew_may_cross(depot, cell, id)) {
@@ -2108,7 +2109,9 @@ impl Battle {
             let Some(other) = self.units.get(index) else {
                 return false;
             };
-            if other.id != id && depot != Some(other.id) {
+            // Unloading and immediate placement require an actual free spot.
+            let via_gate = planning && !upper && self.gate_route(index, id);
+            if other.id != id && depot != Some(other.id) && !via_gate {
                 if other.kind != KIND_INFANTRY || other.hp <= 0 {
                     return false;
                 }

@@ -77,6 +77,7 @@ fn sample_pcx(r: u8, g: u8, b: u8) -> Vec<u8> {
 }
 
 fn open_lib(root: &Path) -> Library {
+    super::super::tests::write_ra2_base(root);
     let nested = td_mix(&[("inside.bin", b"N")]);
     let ra2md = td_mix(&[
         ("cachemd.mix", nested.as_slice()),

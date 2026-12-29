@@ -187,12 +187,12 @@ fn test_lib() -> (PathBuf, Library) {
     // Offline emblem frame 0 + blank online last frame.
     let radar_two = raw_shp(8, 8, &[&px, &px]);
     write_bytes(&root.join("radar.shp"), &radar_two);
-    // Top chrome buttons: two frames (idle / hover-or-paused), real hit size.
+    // Give the pressed frame distinct pixels to catch hover changing the art.
     let btn_px = vec![1u8; (DIPLO_FALLBACK_W * DIPLO_FALLBACK_H) as usize];
     let diplo_two = raw_shp(
         DIPLO_FALLBACK_W as i16,
         DIPLO_FALLBACK_H as i16,
-        &[&btn_px, &btn_px],
+        &[&btn_px, &vec![2; btn_px.len()]],
     );
     write_bytes(&root.join("diplobtn.shp"), &diplo_two);
     write_bytes(&root.join("optbtn.shp"), &diplo_two);
@@ -479,11 +479,19 @@ fn top_buttons_show_different_tooltips() {
     input.hover = (BRIEFING_CONTRACT_X, BRIEFING_CONTRACT_Y);
     settle_hover_tip(&mut hud, &mut canvas, &lib, &state, &input, &land);
     assert_eq!(hud.tip, "外交");
+    assert_eq!(
+        sample_rgba(&canvas, input.hover.0, input.hover.1),
+        [252, 224, 80, 255]
+    );
 
     input.hover = (OPTIONS_CONTRACT_X, OPTIONS_CONTRACT_Y);
     canvas = Canvas::new();
     settle_hover_tip(&mut hud, &mut canvas, &lib, &state, &input, &land);
     assert_eq!(hud.tip, "选项");
+    assert_eq!(
+        sample_rgba(&canvas, input.hover.0, input.hover.1),
+        [252, 224, 80, 255]
+    );
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -850,9 +858,9 @@ fn radar_stays_offline_without_building_no_bright_map() {
     let absorb = hud
         .hits
         .iter()
-        .find(|h| matches!(h.kind, HitKind::Consume) && h.title.contains("雷达"))
+        .find(|h| h.y == CREDITS_FALLBACK_H + 32 && h.kind == HitKind::Consume)
         .expect("offline radar absorb hit");
-    assert_eq!(absorb.title, "需要雷达/电力");
+    assert!(absorb.title.is_empty());
     assert!(!absorb.catch_all);
 
     // Offline keeps SHP emblem only — must not blit the live terrain plate.
@@ -909,6 +917,7 @@ fn radar_transition_paints_intermediate_art_before_accepting_clicks() {
             speed,
             &land,
             (0, 0),
+            None,
             None,
             SidebarReadout::Funds,
             None,
@@ -996,7 +1005,7 @@ fn powered_radar_building_enables_locate_and_mission_can_block() {
     let absorb = hud
         .hits
         .iter()
-        .find(|h| matches!(h.kind, HitKind::Consume) && h.title == "雷达离线")
+        .find(|h| h.y == CREDITS_FALLBACK_H + 32 && h.kind == HitKind::Consume)
         .expect("mission offline absorb");
     // Offline path must not re-blit the live black plate over chrome.
     let offline_px = sample_rgba(&canvas, absorb.x + absorb.w / 2, absorb.y + absorb.h / 2);
@@ -1105,7 +1114,7 @@ fn cue_55_hidden_when_radar_offline_but_state_retained() {
     let absorb = hud
         .hits
         .iter()
-        .find(|h| matches!(h.kind, HitKind::Consume) && h.title == "雷达离线")
+        .find(|h| h.y == CREDITS_FALLBACK_H + 32 && h.kind == HitKind::Consume)
         .cloned()
         .expect("offline absorb");
     // No live plate → no marker paint path (terrain colour must not appear).
@@ -1896,12 +1905,36 @@ fn dual_column_tips_follow_card_corners_and_fit_the_screen() {
     for card in [left, right] {
         input.hover = (card.x + 1, card.y + 1);
         canvas = Canvas::new();
-        settle_hover_tip(&mut hud, &mut canvas, &lib, &state, &input, &land);
+        if card.x == left.x {
+            settle_hover_tip(&mut hud, &mut canvas, &lib, &state, &input, &land);
+        } else {
+            hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+        }
+        assert_eq!(hud.tip, card.title, "visible tip transfers immediately");
         let (x, y, w, h) = hud.tip_bounds.expect("card tip");
-        assert_eq!(x, (card.x + card.w - 5).min(CANVAS_W - w));
+        if card.x == left.x {
+            assert_eq!(x, (card.x + card.w - 5).min(CANVAS_W - w));
+        } else {
+            assert_eq!(x, (card.x + 5 + TIP_PAD_X - w).max(SIDEBAR_X));
+        }
         assert_eq!(y, card.y + card.h - 5);
         assert!(w < 200 && y + h <= CANVAS_H);
     }
+    let repair = hud
+        .hits
+        .iter()
+        .find(|h| h.kind == HitKind::Repair)
+        .unwrap()
+        .clone();
+    input.hover = (repair.x + 1, repair.y);
+    hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+    assert_eq!(hud.tip, "Repair Mode", "transfer from card to button");
+    input.hover.0 += 1;
+    settle_hover_tip(&mut hud, &mut canvas, &lib, &state, &input, &land);
+    assert_eq!(
+        hud.tip, "Repair Mode",
+        "motion inside button restarts delay"
+    );
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -3824,6 +3857,108 @@ fn set_side_clamps_and_resets_strips_once() {
 }
 
 #[test]
+fn scroll_art_hit_and_title_follow_visible_rows_including_between_draws() {
+    let (root, _) = test_lib();
+    let mut palette = solid_pal();
+    palette[6..9].copy_from_slice(&[10, 20, 30]);
+    write_bytes(&root.join("sidebar.pal"), &palette);
+    for name in ["r-dn.shp", "r-up.shp"] {
+        write_bytes(
+            &root.join(name),
+            &raw_shp(8, 8, &[&[1; 64], &[1; 64], &[2; 64]]),
+        );
+    }
+    write_bytes(&root.join("side2.shp"), &raw_shp(8, 50, &[&[1; 400]]));
+    write_bytes(&root.join("side3.shp"), &raw_shp(8, 24, &[&[1; 192]]));
+    let lib = Library::open(std::slice::from_ref(&root), "ra2").unwrap();
+    let land = empty_land(&lib);
+    let mut hud = Hud::default();
+    let mut canvas = Canvas::new();
+    let mut input = Input::default();
+    let state = state_with(0, 10, vec![structures_card("GAPOWR")]);
+    hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+    let grid = hud.catalog_grid.unwrap();
+    let down = (SIDEBAR_X + PAGE_BUTTON_X + 1, grid.scroll_y + 1);
+    let up = (down.0 + 8, down.1);
+    let enabled = [252, 224, 80, 255];
+    let disabled = [40, 80, 120, 255];
+    let csf = &mut hud.assets.as_mut().unwrap().csf;
+    for (key, text) in [
+        ("tip:disabled", "Unavailable"),
+        ("tip:scrolldown", "Lower"),
+        ("tip:scrollup", "Higher"),
+        ("txt_repair_mode", "Fix"),
+        ("txt_sell_mode", "Sell"),
+    ] {
+        csf.insert(key.into(), text.into());
+    }
+    let catalog = |extra| {
+        state_with(
+            0,
+            10,
+            (0..grid.slots + extra)
+                .map(|i| structures_card(&format!("T{i:03}")))
+                .chain([vehicle_card("MTNK", true)])
+                .collect(),
+        )
+    };
+    let exact = catalog(0);
+    input.hover = down;
+    hud.draw(&mut canvas, &lib, &exact, &input, 4, &land, (0, 0));
+    for (point, label) in [(down, "Lower"), (up, "Higher")] {
+        let hit = hud.hit_at(point.0, point.1).unwrap();
+        assert_eq!(hit.kind, HitKind::Consume);
+        assert_eq!(hit.title, format!("{label}\n(Unavailable)"));
+        assert_eq!(sample_rgba(&canvas, hit.x, hit.y), disabled);
+    }
+    for (kind, text) in [(HitKind::Repair, "Fix"), (HitKind::Sell, "Sell")] {
+        assert!(
+            hud.hits
+                .iter()
+                .any(|hit| hit.kind == kind && hit.title == text)
+        );
+    }
+    let overflow = catalog(3);
+    hud.draw(&mut canvas, &lib, &overflow, &input, 4, &land, (0, 0));
+    let hit = hud.hit_at(down.0, down.1).unwrap();
+    assert_eq!(hit.title, "Lower");
+    assert_eq!(sample_rgba(&canvas, hit.x, hit.y), enabled);
+    for (from, to) in [(0, 2), (2, 4), (4, 4)] {
+        assert_eq!(hud.page_offset, from);
+        hud.click(
+            down.0,
+            down.1,
+            &overflow,
+            &mut input,
+            &mut 4,
+            &land,
+            &mut (0, 0),
+        );
+        hud.sync_catalog_input(&overflow);
+        assert_eq!(hud.page_offset, to);
+        assert_eq!(hud.hit_at(up.0, up.1).unwrap().kind, HitKind::PageUp);
+        assert_eq!(
+            hud.hit_at(down.0, down.1).unwrap().kind == HitKind::PageDown,
+            to < 4
+        );
+    }
+    hud.draw(&mut canvas, &lib, &overflow, &input, 4, &land, (0, 0));
+    assert_eq!(sample_rgba(&canvas, down.0, down.1), disabled);
+    assert_eq!(sample_rgba(&canvas, up.0, up.1), enabled);
+    hud.click(
+        up.0,
+        up.1,
+        &overflow,
+        &mut input,
+        &mut 4,
+        &land,
+        &mut (0, 0),
+    );
+    assert_eq!(hud.page_offset, 2);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn dual_column_last_odd_card_pages_into_view() {
     let (root, lib) = test_lib();
     let land = empty_land(&lib);
@@ -3952,7 +4087,7 @@ fn mixed_support_production_odd_page_and_tip_timing() {
     hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
     assert!(hud.tip.contains("HOLD"));
     let bounds = hud.tip_bounds.expect("support tip plate");
-    assert_eq!(bounds.0, (hold.x + hold.w - 5).min(CANVAS_W - bounds.2));
+    assert_eq!(bounds.0, (hold.x + 5 + TIP_PAD_X - bounds.2).max(SIDEBAR_X));
     assert_eq!(bounds.1, hold.y + hold.h - 5);
 
     let report = hud.report_controls();
@@ -3962,21 +4097,13 @@ fn mixed_support_production_odd_page_and_tip_timing() {
         serde_json::json!([bounds.0, bounds.1, bounds.2, bounds.3])
     );
 
-    // Move restarts the delay.
+    // Motion within a visible support card keeps the tip and its expiry.
     input.hover = (hold.x + 3, hold.y + 2);
-    canvas = Canvas::new();
-    hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
-    assert!(hud.tip.is_empty(), "pointer move must hide and retime");
-
     hud.ui_clock = Some(t0 + TIP_SHOW_DELAY + Duration::from_millis(500));
     canvas = Canvas::new();
     hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
-    assert!(hud.tip.is_empty(), "retime still inside 1s delay");
-
-    hud.ui_clock = Some(t0 + TIP_SHOW_DELAY * 2);
-    canvas = Canvas::new();
-    hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
-    assert!(!hud.tip.is_empty());
+    assert_eq!(hud.tip_bounds, Some(bounds));
+    assert_eq!(hud.tip_shown_at, Some(t0 + TIP_SHOW_DELAY));
 
     // 10s auto-hide from show time.
     let shown = hud.tip_shown_at.expect("shown");

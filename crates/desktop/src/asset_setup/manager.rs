@@ -217,6 +217,7 @@ impl Page {
 
     pub(super) fn show_mods(&mut self) {
         self.tab = Tab::Mods;
+        self.update_slots();
         self.editing = false;
         self.select_all = false;
         if let Some(base) = &self.base {
@@ -520,9 +521,8 @@ impl Page {
             return Vec::new();
         };
         super::store::saved_in(base, Some(profile.name()))
-            .map(|(_, path)| path)
-            .into_iter()
-            .collect()
+            .map(|(_, roots)| roots)
+            .unwrap_or_default()
     }
 
     fn mount_mod(&mut self, entry: Option<Entry>) {

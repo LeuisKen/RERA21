@@ -33,6 +33,7 @@ mod flow;
 mod foot_move;
 mod formation;
 mod garrison;
+mod gates;
 mod ground_fire;
 mod group;
 mod hover;
@@ -1111,6 +1112,7 @@ pub struct Battle {
     production: Option<production::Production>,
     /// Reserved kind-2 footprints by unit id (sorted). Anchor is the unit cell.
     structures: Vec<StructureFootprint>,
+    gates: BTreeMap<u32, gates::Gate>,
     construction: buildable::Construction,
     // Ground occupancy: one-based roster index. Zero means empty.
     // A large map can contain more than 65535 independently occupied cells.
@@ -1295,6 +1297,7 @@ impl Battle {
             strict_garrison: false,
             production: None,
             structures: Vec::new(),
+            gates: BTreeMap::new(),
             construction: Default::default(),
             occ: vec![0; cells],
             air_occ: BTreeMap::new(),
@@ -2876,6 +2879,7 @@ impl Battle {
         if self.units[ui].kind == KIND_BASE {
             self.visit_grid_site(ui);
             self.observe_building_fire(ui);
+            self.visit_gate(ui);
         }
         if let Some(turret) = &mut self.agents[ui].turret
             && let Some(turning) = turret.motion_edge(self.units[ui].kind == KIND_BASE)
@@ -3502,6 +3506,12 @@ impl Battle {
                 });
                 let ordinary =
                     !entering && exit.is_none() && station.is_none() && boarding_deck.is_none();
+                let gate = to
+                    .filter(|&cell| !on_bridge || !self.high_deck_at(cell))
+                    .and_then(|cell| self.request_gate(ui, cell));
+                if gate == Some(false) {
+                    continue;
+                }
                 let walk = if self.is_walking_infantry(ui) {
                     let Some(leg) =
                         self.walking_leg(ui, (nx, ny), on_bridge, boarding_deck.is_some())
@@ -3585,7 +3595,13 @@ impl Battle {
                             && cur != mark
                             && !infantry
                             && self.vehicle_lane((cur - 1) as usize, t, uid);
-                        if crush || soft_inf || soft_shelter || crew_door || driveway {
+                        if crush
+                            || soft_inf
+                            || soft_shelter
+                            || crew_door
+                            || driveway
+                            || gate == Some(true)
+                        {
                             // Keep prior infantry / target shelter under cover.
                             self.occ_covered.entry(t).or_insert(cur);
                         }
@@ -4466,11 +4482,10 @@ impl Battle {
                 let occ = self.layer_mark(ni, mode);
                 if occ != 0 {
                     let oi = (occ - 1) as usize;
-                    if oi < self.units.len() && self.units[oi].id != self_id {
-                        // Soft: allow stepping onto goal only if empty; otherwise blocked.
-                        if ni != goal_i {
-                            continue;
-                        }
+                    if oi < self.units.len()
+                        && self.units[oi].id != self_id
+                        && !self.gate_route(oi, self_id)
+                    {
                         continue;
                     }
                 }

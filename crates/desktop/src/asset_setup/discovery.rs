@@ -54,8 +54,22 @@ impl Candidate {
 impl Page {
     pub(crate) fn startup(profile: ProfileId, interactive: bool) -> Self {
         let mut page = Self::new(profile, &[], interactive, None);
-        if interactive && page.entries.is_empty() && page.status.is_none() {
-            page.discovery = Discovery::Prompt(None);
+        if interactive && page.status.is_none() {
+            if page.entries.is_empty() {
+                page.discovery = Discovery::Prompt(None);
+            } else if let Some(base) = &page.base
+                && let Some(index) = page.slot(profile).index
+                && !page.slot(profile).ready
+                && let Err(error) = super::store::registered_roots(
+                    base,
+                    &page.entries,
+                    profile,
+                    &page.entries[index],
+                )
+            {
+                page.tab = Tab::Storage;
+                page.mount_error(error.to_string());
+            }
         }
         page
     }
@@ -130,7 +144,7 @@ impl Page {
                         self.copy = false;
                         self.choose(&path);
                         let request = managed.map_or(Request::Link(path), Request::Existing);
-                        self.prepare(self.profile, request, false);
+                        self.prepare(self.profile, request, super::Intent::Play);
                     }
                     _ => {}
                 }

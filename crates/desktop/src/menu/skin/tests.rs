@@ -56,6 +56,7 @@ fn temp_root(label: &str) -> PathBuf {
 }
 
 fn open_yuri_lib(root: &Path) -> Library {
+    super::super::tests::write_ra2_base(root);
     let nested = td_mix(&[("inside.bin", b"N")]);
     let ra2md = td_mix(&[
         ("cachemd.mix", nested.as_slice()),
