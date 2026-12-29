@@ -95,6 +95,8 @@ struct Launch {
     target: Option<usize>,
     /// Cell that the shot is aimed at, with or without a target.
     cell: (i32, i32),
+    /// The emitting body's ground or deck layer for a self-cell shot.
+    area_deck: Option<bool>,
     /// Cargo row of the firing passenger.
     rider: Option<usize>,
 }
@@ -167,6 +169,8 @@ pub enum InstantAim {
 /// `beam`: weapon-slot `IsRadBeam` RGB (independent of `RadLevel`); `None` = no beam tracer.
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
 pub struct Ballistics {
+    /// Release the current target after a discharge, independently of warhead type.
+    pub fire_once: bool,
     /// Release deals lethal damage to the firing unit instead of launching a round.
     pub suicide: bool,
     /// The firing unit leaves play with the projectile until contact.
@@ -346,6 +350,8 @@ pub struct DamageCue {
     pub single_cell: bool,
 }
 
+pub type MuzzleClocks = alloc::boxed::Box<[Option<(u32, u32)>]>;
+
 /// In-flight and per-tick impact / hit buffers. Scratch vecs are reused across detonations.
 #[derive(Default)]
 pub(super) struct Projectiles {
@@ -369,7 +375,7 @@ pub(super) struct Projectiles {
     rockets: rocket::Rockets,
     holds: Vec<RoundHold>,
     timings: Vec<ImpactTiming<(u32, u32)>>,
-    muzzle_ticks: Vec<alloc::boxed::Box<[Option<u32>]>>,
+    muzzle_ticks: Vec<MuzzleClocks>,
     local_move_flash_ticks: u32,
     pub(super) infantry_blast_ticks: u32,
     animations: Vec<animation::Animation>,
@@ -467,6 +473,8 @@ impl Projectiles {
 
 #[derive(Clone, Copy, Default)]
 struct Flight {
+    /// An ownership round stays non-damaging if its source disappears.
+    control: bool,
     particle_carrier: bool,
     after_unit: u64,
     displaced: bool,
@@ -542,6 +550,36 @@ impl Battle {
         self.projectiles.payloads.extend_from_slice(payloads);
     }
 
+    /// A controller keeps its links when a promotion or passenger changes
+    /// the gun. Only the currently mounted payload can create a new link.
+    pub(super) fn control_primary(&self, agent: &super::Agent) -> bool {
+        agent.special.capacity != 0
+            && (agent.ballistics[0].payload_id == 0
+                || self.control_payload(agent.ballistics[0].payload_id))
+    }
+
+    pub(super) fn control_payload(&self, payload: u32) -> bool {
+        payload
+            .checked_sub(1)
+            .and_then(|i| self.projectiles.payloads.get(i as usize))
+            .is_some_and(|effects| effects.mind_control)
+    }
+
+    pub(super) fn supports_payload(
+        &self,
+        agent: &super::Agent,
+        slot: u8,
+        gun: &Ballistics,
+    ) -> bool {
+        (slot == 0 && agent.special.capacity != 0) || !self.control_payload(gun.payload_id)
+    }
+
+    /// Check the active weapon after resolving the order's recipients.
+    pub fn uses_control_weapon(&self, id: u32) -> bool {
+        self.index_of(id)
+            .is_some_and(|i| self.control_primary(&self.agents[i]))
+    }
+
     /// An occupant, passenger or alternate weapon can fire through a host
     /// whose own slot differs or changes before impact. Standalone callers
     /// without a rules table can still bind effects directly to a slot.
@@ -576,8 +614,8 @@ impl Battle {
             stamp.word(flight.to_id);
             stamp.word(flight.due_tick);
             stamp.word(flight.payload_id);
-            if flight.particle_carrier {
-                stamp.word(u32::from(flight.particle_carrier));
+            if flight.particle_carrier || flight.control {
+                stamp.word(u32::from(flight.particle_carrier) | (u32::from(flight.control) << 1));
             }
             stamp.wide(flight.after_unit);
             stamp.word(flight.effect_prefix as u32);
@@ -596,10 +634,17 @@ impl Battle {
         if concealed
             || viewer == self.units[source].side
             || viewer == super::SIDE_NEUTRAL
-            || self.computer_controlled(target)
+            || !self.person_controlled(target)
         {
             return;
         }
+        // Fire is disclosed to the commander of the victim at shot time.
+        // Allied observers only share ordinary sight, not this disclosure.
+        let viewer = if self.campaign {
+            super::SIDE_PLAYER
+        } else {
+            viewer
+        };
         let [x, y, z] = self.object_center_256(source);
         self.projectiles.disclosures.push(FireSight {
             viewer,
@@ -839,7 +884,6 @@ impl Battle {
             &mut self.projectiles.health_changes,
             &mut self.projectiles.health_pending,
         );
-        self.resolve_landings();
         // A newly released disk first advances on the following combat step.
         self.advance_disks();
     }
@@ -881,6 +925,7 @@ impl Battle {
         let mut read_piece = 0;
         let mut write_piece = 0;
         let mut smoke = super::smoke::SmokePass::default();
+        let mut sparks = super::control::sparks::SparkPass::default();
         let mut ground = animation::GroundPass::default();
         let mut sonic = sonic::Pass::default();
         let mut fire = fire::Pass::default();
@@ -903,6 +948,9 @@ impl Battle {
                 && fx.before <= read
             {
                 read_fx += 1;
+                if fx.is_control_ring() && !self.control_ring_live(fx.id) {
+                    continue;
+                }
                 let held = core::mem::take(&mut fx.displaced) || skipped != 0;
                 skipped = skipped.saturating_sub(1);
                 // Fragment ids are a sparse, ordered subset of animation ids.
@@ -935,6 +983,8 @@ impl Battle {
                     done
                 } else if smoke.owns(&self.damage_smoke, fx.id) {
                     smoke.visit(self, held)
+                } else if sparks.owns(self, fx.id) {
+                    sparks.visit(self, held)
                 } else {
                     fx.finished(held)
                 };
@@ -1009,6 +1059,7 @@ impl Battle {
         debug_assert_eq!(read_piece, self.projectiles.fragments.len());
         self.projectiles.fragments.truncate(write_piece);
         smoke.finish(&mut self.damage_smoke);
+        sparks.finish(self);
         ground.finish(self);
         fire.finish(&mut self.projectiles.fire);
         sonic.finish(&mut self.projectiles);
@@ -1065,6 +1116,7 @@ impl Battle {
             shooter: ai,
             target: ti,
             cell,
+            area_deck: None,
             rider: None,
         };
         self.launch_payload(launch, payload)
@@ -1094,7 +1146,7 @@ impl Battle {
         };
         // A moving unit may already own the next cell. Resolve AreaFire
         // from the body at discharge, not its movement reservation.
-        let ([px, py, _], _) = self.surface_position_at(ai);
+        let ([px, py, _], deck) = self.surface_position_at(ai);
         let cell = ((px + 128).div_euclid(256), (py + 128).div_euclid(256));
         self.shot_buf[index].to = 0;
         self.shot_buf[index].x = cell.0;
@@ -1108,6 +1160,7 @@ impl Battle {
             shooter: ai,
             target: None,
             cell,
+            area_deck: Some(deck),
             rider: None,
         };
         self.launch_payload(launch, payload)
@@ -1133,6 +1186,7 @@ impl Battle {
             shooter: carrier,
             target: Some(target),
             cell: (victim.x, victim.y),
+            area_deck: None,
             rider: Some(rider),
         };
         if !self.launch_payload(launch, payload) {
@@ -1172,6 +1226,7 @@ impl Battle {
             shooter: ai,
             target: ti,
             cell,
+            area_deck,
             rider,
         } = launch;
         let ShotPayload {
@@ -1231,6 +1286,16 @@ impl Battle {
             ballistics.mount.flh[1] = ballistics.mount.flh[1].saturating_neg();
         }
         let firer_side = self.units[ai].side;
+        let shooter = passenger.map_or(&self.agents[ai], |(_, a)| a);
+        let control = slot == 0 && self.control_primary(shooter);
+        // A control warhead without a manager cannot turn its slot count
+        // into ordinary HP damage, including on a passenger weapon.
+        if !self.supports_payload(shooter, slot, &ballistics) {
+            return false;
+        }
+        if control && ti.is_some_and(|i| rider.is_none() && !self.control_eligible(ai, i)) {
+            return false;
+        }
         // Snapshot the firing unit’s current modifiers at release, including passengers.
         let firepower = passenger.map_or_else(
             || self.veteran_damage_at(ai),
@@ -1242,7 +1307,7 @@ impl Battle {
             },
         );
         // A restorative dose is authored outright. No bonus enlarges it.
-        if damage > 0 && firepower != super::VeteranRate::ONE {
+        if !control && damage > 0 && firepower != super::VeteranRate::ONE {
             damage = firepower.apply(damage);
             if damage <= 0 {
                 return false;
@@ -1268,7 +1333,6 @@ impl Battle {
             },
             |(r, _)| r.veteran.level == super::VeteranLevel::Elite,
         );
-        let shooter = passenger.map_or(&self.agents[ai], |(_, a)| a);
         let gunner_mode = shooter.gunner_mode();
         let source = passenger.map_or_else(
             || self.abilities.rows.get(ai).map_or(0, |row| row.type_key),
@@ -1560,6 +1624,7 @@ impl Battle {
         self.shot_buf[index].hull_yaw32 = hull_yaw32;
         // One successful fire consumes one burst slot; cooldown is inter-shot delay or ROF.
         if let Some(target) = ti
+            && !control
             && !impact.inaccurate
             && ballistics.predicts_damage()
         {
@@ -1589,13 +1654,17 @@ impl Battle {
         } else {
             None
         };
-        if ((rider.is_some() || occupied || ballistics.particle_stream || self.body_tilted(ai))
+        if ((rider.is_some()
+            || occupied
+            || ballistics.particle_stream
+            || self.units[ai].kind == super::KIND_INFANTRY
+            || self.body_tilted(ai))
             && self.shot_buf[index].effect.projectile_position.is_none())
             || (!delayed && ballistics.burst > 1 && ballistics.mount.flh[1] != 0)
         {
             // Invisible rounds have no in-flight sample. Their muzzle flashes
-            // and sparks still need the launch socket of this particular shot,
-            // and only the simulation knows how the body leaned at release.
+            // and sparks still need the firing socket, including infantry
+            // subcell positions and the vehicle's lean at release.
             let position = self.shell_origin(ai, ballistics.mount, yaw32, hull_yaw32);
             self.shot_buf[index].effect.projectile_position = Some(position);
         }
@@ -1640,7 +1709,27 @@ impl Battle {
         } else {
             0
         };
+        // Instant AreaFire detonates at the centre of the firing cell.
+        // Supplying a physical contact lets the spread pass measure each
+        // body's actual position, even within a stack or mid-stride.
+        let mut contact_point = scattered;
+        if let Some(deck) = area_deck
+            && !delayed
+            && contact_point.is_none()
+            && collision == ImpactCollision::None
+            && (flight_aim_x, flight_aim_y) == cell
+        {
+            if deck {
+                collision = ImpactCollision::OnBridge;
+            }
+            let z = self
+                .terrain_grid()
+                .and_then(|g| g.get(cell.0, cell.1))
+                .map_or(0, |c| c.surface_z(deck, 0, 0));
+            contact_point = Some([cell.0 * 256, cell.1 * 256, z]);
+        }
         let record = Flight {
+            control,
             particle_carrier: ballistics.fire_profile != 0,
             boarding,
             rocket,
@@ -1654,7 +1743,7 @@ impl Battle {
             cluster: ballistics.cluster,
             shell,
             missile,
-            contact_point: scattered,
+            contact_point,
             optics: laser.map(|_| reflections::Optics {
                 id: ballistics.laser_id,
                 firepower,
@@ -1742,7 +1831,7 @@ impl Battle {
         }
         // This animation follows the round in object order. Its removal can
         // postpone the first visit of a later round, even with no image.
-        if let Some(duration) = ballistics
+        if let Some((duration, frame_ticks)) = ballistics
             .muzzle_id
             .checked_sub(1)
             .and_then(|i| self.projectiles.muzzle_ticks.get(i as usize))
@@ -1750,7 +1839,11 @@ impl Battle {
             .copied()
             .flatten()
         {
-            let clock = self.queue_animation(duration);
+            let clock = if control && frame_ticks > 1 {
+                self.admit_timed_animation(duration, frame_ticks)
+            } else {
+                self.queue_animation(duration)
+            };
             self.shot_buf[index].effect.animation_id = clock;
         }
         true
@@ -1869,7 +1962,7 @@ impl Battle {
 
     /// A real source, a source-free combat effect (zero), and a scenario change
     /// (none) have distinct alert and campaign semantics.
-    fn observe_hp_change(
+    pub(super) fn observe_hp_change(
         &mut self,
         ui: usize,
         before: i32,
@@ -2089,12 +2182,29 @@ impl Battle {
     ) {
         let Some(i) = rider else {
             self.apply_burst_after_fire(ai, to_id, gun, rof);
+            if gun.fire_once {
+                // Consume only the current designation, at release. The next
+                // guard scan, mission or player command can set a new one
+                // while this round is in flight. Keep the delay already drawn.
+                self.agents[ai].burst = BurstState::default();
+                // A self-cell pulse has no designation to consume. Its deploy
+                // mission can request another pulse when the gun is ready.
+                if to_id != 0 || matches!(self.agents[ai].order, Order::AttackGround { .. }) {
+                    self.release_weapon_contact(ai);
+                    self.agents[ai].retaliate = false;
+                    self.agents[ai].explicit_fire = None;
+                }
+            }
             return;
         };
         let mut burst = core::mem::take(&mut self.transport.rider_combat_mut(i).1.burst);
         let delay = self.advance_volley(&mut burst, from_id, Some(i), to_id, gun, rof);
         let (_, agent) = self.transport.rider_combat_mut(i);
         agent.cooldown = delay;
+        if gun.fire_once {
+            agent.order = Order::Idle;
+            burst = BurstState::default();
+        }
         agent.burst = burst;
     }
 
@@ -2199,8 +2309,11 @@ impl Battle {
 
     fn shot_payload(&self, ai: usize, ti: Option<usize>, cell: (i32, i32)) -> Option<ShotPayload> {
         match self.agents[ai].spec.as_ref() {
-            Some(_) => {
+            Some(spec) => {
                 let (slot, weapon) = match ti {
+                    Some(_) if self.control_primary(&self.agents[ai]) => {
+                        (0, super::primary_weapon(spec))
+                    }
                     Some(ti) => self.tracked_weapon(ai, ti)?,
                     None => self.ground_weapon(ai, cell.0, cell.1)?,
                 };
@@ -2409,6 +2522,30 @@ impl Battle {
             }
             return;
         }
+        if flight.control {
+            if flight.to_id != 0
+                && flight.collision != ImpactCollision::Wall
+                && let Some((id, _)) = self.direct_victim(&flight, impact_x, impact_y, homing_alive)
+                && let Some(ti) = self.index_of(id)
+            {
+                if let Some(ai) = self.index_of(flight.from_id) {
+                    self.control_contact(ai, ti, true);
+                } else if let Some((slot, _, side)) = self.transport.open_rider(flight.from_id) {
+                    let (_, agent) = self.transport.rider_combat(slot);
+                    let house = self.owner_slot(side, agent.house);
+                    if self.rider_can_control(flight.from_id, side, house, agent, ti) {
+                        self.transfer_control(
+                            flight.from_id,
+                            side,
+                            house,
+                            agent.special.capacity,
+                            ti,
+                        );
+                    }
+                }
+            }
+            return;
+        }
         if flight.damage < 0 {
             self.restore_health(flight.to_id, flight.damage.saturating_neg());
             return;
@@ -2583,7 +2720,7 @@ impl Battle {
         &mut self,
         point: [i32; 3],
         blast: crate::combat::debris::Blast,
-        prone: Option<u16>,
+        effects: super::WarheadEffects,
     ) -> alloc::vec::Vec<(u32, i32)> {
         let cell = (
             (point[0] + 128).div_euclid(256),
@@ -2602,7 +2739,7 @@ impl Battle {
             wood: blast.wood,
             ..Flight::default()
         };
-        self.blast_scenery(&flight, cell, super::WarheadEffects::default());
+        self.blast_scenery(&flight, cell, effects);
         let base = self.projectiles.candidates.len();
         self.area_receivers(&flight, cell, false);
         let mut hits = alloc::vec::Vec::new();
@@ -2615,20 +2752,29 @@ impl Battle {
                 continue;
             }
             let armor = self.agents[vi].spec.map_or(0, |s| s.armor.min(10));
-            let raw = self.infantry_raw_damage(vi, flight.damage, prone);
-            let applied = self.veteran_armor_at(vi).absorb(scatter::damage(
-                raw,
-                distance,
-                flight.spread_256,
-                flight.edge_1000,
-                flight.verses[usize::from(armor)],
-            ));
+            let raw = self.infantry_raw_damage(vi, flight.damage, effects.prone_damage_1000);
+            let verse = flight.verses[usize::from(armor)];
+            if effects.psychedelic {
+                let duration = scatter::damage(raw, 0, flight.spread_256, flight.edge_1000, verse);
+                self.apply_psychedelic(vi, duration, false);
+                continue;
+            }
+            let amount = scatter::damage(raw, distance, flight.spread_256, flight.edge_1000, verse);
+            let applied = self.warhead_damage(vi, amount, effects.psychic_damage);
             if applied > 0 {
                 hits.push((id, applied));
             }
         }
         self.projectiles.candidates.truncate(base);
         hits
+    }
+
+    #[inline]
+    fn warhead_damage(&self, vi: usize, amount: i32, psychic: bool) -> i32 {
+        if amount == 0 || (psychic && self.agents[vi].special.immune_psionic_weapons) {
+            return 0;
+        }
+        self.veteran_armor_at(vi).absorb(amount)
     }
 
     fn blast_scenery(
@@ -2769,16 +2915,8 @@ impl Battle {
                 self.psychedelic_hit(flight.firer_side, source, vi, duration);
                 continue;
             }
-            let mut applied =
-                scatter::damage(raw, dist_256, flight.spread_256, flight.edge_1000, verse);
-            if applied == 0 {
-                continue;
-            }
-            if effects.psychic_damage && self.status_immune_psionics(victim_id) {
-                continue;
-            }
-            // Veteran STRONGER divides received damage (baseline Warhead.computeDamage).
-            applied = self.veteran_armor_at(vi).absorb(applied);
+            let amount = scatter::damage(raw, dist_256, flight.spread_256, flight.edge_1000, verse);
+            let mut applied = self.warhead_damage(vi, amount, effects.psychic_damage);
             if applied == 0 {
                 continue;
             }
@@ -3523,6 +3661,7 @@ impl Battle {
             };
             let delayed = flight_t > 0;
             let child = Flight {
+                control: false,
                 particle_carrier: false,
                 boarding: false,
                 launch_row: None,
@@ -3604,6 +3743,7 @@ impl Battle {
                 flight_ticks(d256, parent.shrapnel_speed_256, 0, 0)
             };
             let child = Flight {
+                control: false,
                 particle_carrier: false,
                 boarding: false,
                 launch_row: None,

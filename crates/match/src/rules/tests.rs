@@ -786,14 +786,7 @@ fn indexes_kinds_weapons_and_millipercent_verses() {
     assert!(eng.primary.is_none());
     // NeedsEngineer ≠ Engineer; no special flags without explicit keys.
     assert!(!eng.special.engineer);
-    assert_eq!(
-        rules.overload,
-        Overload {
-            count: DEFAULT_OVERLOAD_COUNT,
-            damage: DEFAULT_OVERLOAD_DAMAGE,
-            frames: DEFAULT_OVERLOAD_FRAMES,
-        }
-    );
+    assert_eq!(rules.overload, Overload::default());
 
     assert_eq!(rules.get("HARV").unwrap().kind, 1);
     assert!(rules.get("HARV").unwrap().harvester);
@@ -1637,6 +1630,65 @@ fn ballistics_speed_clamp_and_malformed_warhead() {
 }
 
 #[test]
+fn control_capacity_and_pulse_immunity_follow_the_session_profile() {
+    let ini = sections(&[
+        (
+            "InfantryTypes",
+            &[
+                ("0", "Captor"),
+                ("1", "Resistant"),
+                ("2", "Numbered"),
+                ("3", "Fixed"),
+            ],
+        ),
+        ("BuildingTypes", &[("0", "Site")]),
+        (
+            "Captor",
+            &[
+                ("Primary", "Link"),
+                ("ElitePrimary", "VeteranLink"),
+                ("ImmuneToPsionics", "yes"),
+            ],
+        ),
+        ("Numbered", &[("WeaponCount", "1"), ("Weapon1", "Link")]),
+        ("Fixed", &[("Primary", "VeteranLink")]),
+        ("Resistant", &[("ImmuneToPsionicWeapons", "yes")]),
+        (
+            "Link",
+            &[
+                ("Warhead", "Influence"),
+                ("Damage", "10"),
+                ("Damage", "2"),
+                ("InfiniteMindControl", "yes"),
+            ],
+        ),
+        ("VeteranLink", &[("Warhead", "Influence"), ("Damage", "10")]),
+        ("Influence", &[("MindControl", "yes")]),
+    ]);
+    for campaign in [false, true] {
+        for classic in [false, true] {
+            let rules = Rules::for_session(&ini, campaign, classic);
+            for id in ["Captor", "Numbered"] {
+                let special = rules.get(id).unwrap().special;
+                assert_eq!(special.capacity, if classic { 1 } else { 2 });
+                assert_eq!(special.infinite, !classic);
+            }
+            let fixed = rules.get("Fixed").unwrap().special;
+            assert_eq!(fixed.capacity, if classic { 1 } else { 10 });
+            assert!(!fixed.infinite);
+            for id in ["Captor", "Site"] {
+                let special = rules.get(id).unwrap().special;
+                assert!(special.immune);
+                assert_eq!(special.immune_psionic_weapons, classic);
+            }
+            let resistant = rules.get("Resistant").unwrap().special;
+            assert!(!resistant.immune);
+            assert_eq!(resistant.immune_psionic_weapons, !classic);
+        }
+    }
+}
+
+#[test]
 fn special_mind_control_capacity_flags_and_non_mc() {
     let ini = sections(&[
         (
@@ -1763,10 +1815,10 @@ fn special_mind_control_capacity_flags_and_non_mc() {
     assert!(eng.special.engineer);
     assert_eq!(eng.special.capacity, 0);
 
-    // Damage 0 → clamp to 1; oversized → byte maximum; bad InfiniteMindControl → false.
-    assert_eq!(rules.get("WEAK").unwrap().special.capacity, 1);
+    // A disabled weapon has no slots. Larger capacities keep the full rule value.
+    assert_eq!(rules.get("WEAK").unwrap().special.capacity, 0);
     let strong = rules.get("STRONG").unwrap();
-    assert_eq!(strong.special.capacity, u8::MAX);
+    assert_eq!(strong.special.capacity, 999);
     assert!(!strong.special.infinite);
 
     let gap = rules.get("GAGAP").unwrap();
@@ -2190,26 +2242,76 @@ fn brace_rejects_secondary_mind_control_and_area_fire_case() {
 }
 
 #[test]
+fn overload_binds_the_paired_particle_system_and_its_own_rules() {
+    let rules = Rules::new(&sections(&[
+        ("CombatDamage", &[("DefaultSparkSystem", "Discharge")]),
+        ("AudioVisual", &[("Gravity", "8")]),
+        (
+            "Discharge",
+            &[
+                ("BehavesLike", "Spark"),
+                ("HoldsWhat", "Flash"),
+                ("ParticleCap", "12"),
+                ("SparkSpawnFrames", "3"),
+                ("LightSize", "16"),
+                ("SpawnSparkPercentage", "45%"),
+            ],
+        ),
+        (
+            "Flash",
+            &[
+                ("MaxEC", "100"),
+                ("XVelocity", "11"),
+                ("YVelocity", "12"),
+                ("MinZVelocity", "40"),
+                ("ZVelocityRange", "21"),
+                ("ColorSpeed", ".25"),
+                ("ColorList", "(255,200,0),(10,5,2)"),
+            ],
+        ),
+    ]));
+    assert_eq!(
+        rules.overload,
+        Overload::default().with_sparks(SparkProfile {
+            cap: 12,
+            duration: 3,
+            probability: 450_000,
+            gravity: 8,
+            life: 100,
+            spread: [11, 12, 21],
+            lift: 40,
+            speed: 250_000,
+            colors: vec![[255, 200, 0], [10, 5, 2]],
+            light: 16,
+            damaging: false
+        })
+    );
+}
+
+#[test]
 fn overload_defaults_partial_and_malformed() {
-    // Missing CombatDamage → stock defaults.
     let bare = Rules::new(&sections(&[("InfantryTypes", &[("0", "E1")]), ("E1", &[])]));
-    assert_eq!(bare.overload.count, DEFAULT_OVERLOAD_COUNT);
-    assert_eq!(bare.overload.damage, DEFAULT_OVERLOAD_DAMAGE);
-    assert_eq!(bare.overload.frames, DEFAULT_OVERLOAD_FRAMES);
+    assert_eq!(bare.overload, Overload::default());
+    assert_eq!(Rules::default().overload, Overload::default());
 
     let custom = Rules::new(&sections(&[(
         "CombatDamage",
         &[
-            ("OverloadCount", "1,2,3,4"),
-            ("OverloadDamage", "10,20,30,40"),
-            ("OverloadFrames", "5,15,25,35"),
+            ("OverloadCount", "1,2,3,4,5"),
+            ("OverloadDamage", "10,20,30,40,500"),
+            ("OverloadFrames", "5,15,25,35,70000"),
         ],
     )]));
-    assert_eq!(custom.overload.count, [1, 2, 3, 4]);
-    assert_eq!(custom.overload.damage, [10, 20, 30, 40]);
-    assert_eq!(custom.overload.frames, [5, 15, 25, 35]);
+    assert_eq!(
+        custom.overload,
+        Overload::from_columns(
+            &[1, 2, 3, 4, 5],
+            &[10, 20, 30, 40, 500],
+            &[5, 15, 25, 35, 70000]
+        )
+    );
 
-    // Partial list keeps trailing defaults; bad tokens keep that slot's default.
+    // The count list controls the length. Invalid tokens retain their slot as zero.
     let partial = Rules::new(&sections(&[(
         "CombatDamage",
         &[
@@ -2218,30 +2320,15 @@ fn overload_defaults_partial_and_malformed() {
             ("OverloadFrames", "9,nope,11,12,99,100"),
         ],
     )]));
-    assert_eq!(partial.overload.count, [7, 8, 10, 50]);
-    assert_eq!(partial.overload.damage, [0, 11, 12, 500]);
-    assert_eq!(partial.overload.frames, [9, 60, 11, 12]);
-
-    // Empty keys / non-finite → full defaults for that array.
-    let junk = Rules::new(&sections(&[(
-        "CombatDamage",
-        &[
-            ("OverloadCount", ""),
-            ("OverloadDamage", "1e309,NaN"),
-            ("OverloadFrames", ",,"),
-        ],
-    )]));
-    assert_eq!(junk.overload.count, DEFAULT_OVERLOAD_COUNT);
-    assert_eq!(junk.overload.damage, DEFAULT_OVERLOAD_DAMAGE);
-    assert_eq!(junk.overload.frames, DEFAULT_OVERLOAD_FRAMES);
-
     assert_eq!(
-        Rules::default().overload,
-        Overload {
-            count: DEFAULT_OVERLOAD_COUNT,
-            damage: DEFAULT_OVERLOAD_DAMAGE,
-            frames: DEFAULT_OVERLOAD_FRAMES,
-        }
+        partial.overload,
+        Overload::from_columns(&[7, 8], &[0, 11], &[9, 0])
+    );
+
+    let inherited = Rules::new(&sections(&[("CombatDamage", &[("OverloadCount", "3,4")])]));
+    assert_eq!(
+        inherited.overload,
+        Overload::from_columns(&[3, 4], &[0, 50], &[30, 60])
     );
 }
 
@@ -2276,6 +2363,7 @@ fn burst_and_burst_delay_csv_on_weapons() {
                 ("ROF", "30"),
                 ("Warhead", "SA"),
                 ("Burst", "2"),
+                ("FireOnce", "yes"),
             ],
         ),
         (
@@ -2313,9 +2401,11 @@ fn burst_and_burst_delay_csv_on_weapons() {
 
     let burster = rules.get("BURSTER").unwrap();
     let primary = burster.primary.as_ref().unwrap();
+    assert!(primary.ballistics.fire_once);
     assert_eq!(primary.ballistics.burst, 2);
     assert_eq!(primary.ballistics.burst_delays, [3, 7, 9, 0, 0, 0, 0]);
     let secondary = burster.secondary.as_ref().unwrap();
+    assert!(!secondary.ballistics.fire_once);
     assert_eq!(secondary.ballistics.burst, 1);
     assert_eq!(secondary.ballistics.burst_delays, [3, 7, 9, 0, 0, 0, 0]);
 

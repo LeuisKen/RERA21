@@ -402,3 +402,32 @@ fn disk_segment_projects_its_own_world_endpoints_and_expires() {
     expire(&mut bag, 24);
     assert!(bag.entries.is_empty());
 }
+
+#[test]
+fn alternate_control_ports_fall_back_to_the_normal_primary() {
+    let ini = Ini::parse(
+        b"[Caster]\nPrimaryFireFLH=14,0,120\nAlternateFLH0=0,30,80\nAlternateFLH4=-25,0,95\n",
+    )
+    .unwrap();
+    let mut art = Art::bare_beams_with_art_ini(ini);
+    let ports = art.beam_mount("Caster").control_ports;
+    assert_eq!(ports[0], [0, 30, 80]);
+    assert_eq!(ports[1..4], [[14, 0, 120]; 3]);
+    assert_eq!(ports[4], [-25, 0, 95]);
+}
+
+#[test]
+fn control_arc_has_fixed_world_rise_at_different_ranges() {
+    for span in [64, 256] {
+        let mut c = Canvas::new();
+        draw_control(&mut c, (20, 120), (20 + span, 120), [70, 80, 90], 20);
+        let at = |x: i32, y: i32| {
+            let offset = (y as usize * c.w + x as usize) * 4;
+            &c.pixels[offset..offset + 4]
+        };
+        let apex = 120 - crate::motion::height_pixels(512.);
+        assert_eq!(at(20 + span / 2, apex), &[70, 80, 90, 255]);
+        assert_eq!(at(20 + span / 2, apex - 1), &[0; 4]);
+        assert_eq!(at(20 + span, 120), &[70, 80, 90, 255]);
+    }
+}

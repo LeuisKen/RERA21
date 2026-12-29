@@ -153,9 +153,6 @@ pub(super) struct Warheads {
     /// Sorted by unit id; each row holds primary / secondary effects.
     bindings: alloc::vec::Vec<BoundEffects>,
     pub(super) combat: CombatDamage,
-    /// Optional verses for mind-control overload (C4 warhead stand-in). Empty = raw table damage.
-    pub(super) overload_verses: [i32; 11],
-    pub(super) overload_verses_set: bool,
     /// Explosion of an attached charge. Its damage is `combat.ivan_damage`.
     charge: CrashPayload,
 }
@@ -165,8 +162,6 @@ impl Default for Warheads {
         Self {
             bindings: alloc::vec::Vec::new(),
             combat: CombatDamage::default(),
-            overload_verses: [0; 11],
-            overload_verses_set: false,
             charge: CrashPayload {
                 blast: Blast {
                     verses: [1000; 11],
@@ -199,12 +194,9 @@ impl Battle {
     }
 
     /// Bind C4-warhead verses for infinite mind-control overload damage.
-    /// `verses[armor]` are millipercent (1000 = 100%). Pass all zeros to clear.
+    /// A configured zero factor absorbs the hit even if every armor is immune.
     pub fn set_overload_verses(&mut self, verses: [i32; 11]) {
-        let any = verses.iter().any(|&v| v != 0);
-        self.control.warheads.overload_verses = verses;
-        self.control.warheads.overload_verses_set = any;
-        self.control.overload_verses = if any { Some(verses) } else { None };
+        self.control.overload_verses = Some(verses);
     }
 
     pub(in crate::battle) fn charge_payload(&self) -> &CrashPayload {
@@ -444,16 +436,15 @@ impl Battle {
 
     /// Scale raw overload / area damage by optional C4 verses and armor.
     /// Used by [`Battle::tick_control`] when overload verses are configured.
-    pub(super) fn warhead_scale_damage(&self, ui: usize, raw: i32) -> i32 {
-        if raw <= 0 || !self.control.warheads.overload_verses_set || ui >= self.agents.len() {
-            return raw.max(0);
-        }
+    pub(in crate::battle) fn warhead_scale_damage(&self, ui: usize, raw: i32) -> i32 {
+        let Some(verses) = &self.control.overload_verses else {
+            return raw;
+        };
         let armor = self.agents[ui]
             .spec
             .map(|s| usize::from(s.armor.min(10)))
             .unwrap_or(0);
-        let verse = self.control.warheads.overload_verses[armor].max(0);
-        ((i64::from(raw) * i64::from(verse)) / 1000) as i32
+        super::super::mul_millipercent(raw, verses[armor].max(0))
     }
 
     /// Drop warhead bindings when a unit id is gone (cull / detach). Idempotent.

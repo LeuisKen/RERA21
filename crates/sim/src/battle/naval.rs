@@ -229,6 +229,27 @@ impl Battle {
         let Some(i) = self.index_of(id) else {
             return 255;
         };
+        self.underwater_opacity_at(i)
+    }
+
+    /// Visibility is decided before drawing. A visible cloaked body still
+    /// blends with its background, even after it changes owners.
+    pub fn mobile_opacity(&self, id: u32) -> u8 {
+        let Some(i) = self.index_of(id) else {
+            return 255;
+        };
+        if self
+            .abilities
+            .rows
+            .get(i)
+            .is_some_and(|r| r.cloak.active && !r.cloak.needs_submerge)
+        {
+            return 128;
+        }
+        self.underwater_opacity_at(i)
+    }
+
+    fn underwater_opacity_at(&self, i: usize) -> u8 {
         let n = &self.agents[i].naval;
         if n.underwater {
             return 128;

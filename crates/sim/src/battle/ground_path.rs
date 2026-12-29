@@ -646,6 +646,28 @@ impl Battle {
         self.ground_route_step(start, goal, id, 0)
     }
 
+    /// The perimeter is a staging point, not the navigation destination.
+    /// Plan the full walk towards the entrance so sector crossings and turns
+    /// agree with the final approach. Actual entry still requires a separate
+    /// visit at the edge. Huts keep their deck-specific approach.
+    pub(super) fn service_approach_step(&mut self, ui: usize, target: u32) -> Option<(i32, i32)> {
+        let ti = self.index_of(target)?;
+        if !self.is_walking_infantry(ui)
+            || self.is_bridge_hut(ti)
+            || self.adjacent_to_capture_target(ui, ti)
+            || !self.engineer_visit_valid(ui, target)
+        {
+            return None;
+        }
+        let unit = self.units[ui];
+        self.ground_route_step(
+            (unit.x, unit.y),
+            self.entry_goal(ti),
+            unit.id,
+            ti as u32 + 1,
+        )
+    }
+
     pub(super) fn facility_step(
         &mut self,
         ui: usize,
@@ -784,7 +806,11 @@ impl Battle {
         // One fact generation per ground_step: neighbour standability / land speed
         // fill once per cell/deck; never carried into the next search.
         self.ground_path.begin_facts(self.cell_count(), dual);
-        let best_effort = ui.is_some_and(|i| matches!(self.agents[i].order, Order::Move { .. }));
+        // A service order still owns a validated outer cell. If a complete
+        // route to the interior is unavailable, let it approach that cell.
+        let service = facility != 0 && ui.is_some_and(|i| self.agents[i].engineer_target.is_some());
+        let best_effort =
+            !service && ui.is_some_and(|i| matches!(self.agents[i].order, Order::Move { .. }));
         mover.deck_goal = best_effort && ui.is_some_and(|i| self.needs_deck(i, goal));
         let retain = ui.is_some_and(|i| {
             let drive = self.is_ground_drive(i) && self.is_ship_drive(i);
@@ -793,7 +819,7 @@ impl Battle {
                     || self.resumes_sabotage(i));
             (drive || foot || facility != 0)
                 && (self.units[i].x, self.units[i].y) == start
-                && matches!(self.agents[i].order, Order::Move { x, y } if (x, y) == goal)
+                && matches!(self.agents[i].order, Order::Move { x, y } if service || (x, y) == goal)
         });
         if mover.infantry && !self.ground_path.detours.is_empty() {
             if facility == 0

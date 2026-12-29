@@ -2359,3 +2359,69 @@ fn tracking_steers_back_to_the_contact_without_changing_the_reserved_spot() {
     }
     panic!("steering must not bypass the firing station");
 }
+
+#[test]
+fn a_grounded_hunter_only_takes_off_to_close_distance() {
+    for (range, height) in [(7, 0), (2, 10)] {
+        let mut b = helicopter();
+        b.set_rotor_hunt_ticks(14);
+        b.set_passive_search(27, Some(14));
+        assert!(b.configure(
+            1,
+            UnitSpec {
+                max_hp: 400,
+                targets: crate::battle::TARGETS_GROUND,
+                range_256: range * 256,
+                damage: 8,
+                rof: 50,
+                speed: 5,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            }
+        ));
+        assert!(b.configure_jumpjet(
+            1,
+            JumpjetProfile {
+                balloon_hover: true,
+                ..craft()
+            }
+        ));
+        let mut target = unit(2, KIND_TANK, 8);
+        target.y = 10;
+        assert!(b.reinforce_exact(target, MOBILITY_LAND));
+        b.scenario_sleep(&[2]);
+        b.scenario_hunt(&[1]);
+        b.tick();
+        b.tick();
+        assert_eq!(b.air_height(1), height, "range {range}");
+        if height == 0 {
+            for _ in 0..40 {
+                if b.units[1].hp < 400 {
+                    break;
+                }
+                b.tick();
+                assert_eq!(b.air_height(1), 0);
+            }
+            assert!(b.units[1].hp < 400, "a grounded hunter must still fire");
+            b.units[1].hp = 0;
+            let mut replacement = unit(3, KIND_TANK, 7);
+            replacement.y = 10;
+            assert!(b.reinforce_exact(replacement, MOBILITY_LAND));
+            b.scenario_sleep(&[3]);
+            for _ in 0..80 {
+                b.tick();
+                assert_eq!(b.air_height(1), 0, "lost contact is not a flight order");
+                if b.units.last().unwrap().hp < 400 {
+                    break;
+                }
+            }
+            assert!(b.units.last().unwrap().hp < 400, "reacquire on the ground");
+            b.move_to(&[1], 5, 10);
+            for _ in 0..4 {
+                b.tick();
+            }
+            assert!(b.air_height(1) > 0);
+        }
+    }
+}

@@ -136,6 +136,7 @@ impl Battle {
             },
         });
         let child = Flight {
+            control: false,
             particle_carrier: false,
             boarding: false,
             launch_row: None,

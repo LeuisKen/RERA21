@@ -511,11 +511,8 @@ impl Battle {
         [ramp, a, b, c]
     }
 
-    /// Cell and world height at the last ground arrival. Reserving the
-    /// next cell or transferring occupancy mid-curve does not reveal it.
-    /// Airborne sources retain their live altitude and terrain sample.
-    pub fn sight_origin(&self, ui: usize) -> Option<[i32; 3]> {
-        let u = self.units.get(ui)?;
+    fn sight_departure(&self, ui: usize) -> Option<(i32, i32, bool)> {
+        let u = &self.units[ui];
         let a = &self.agents[ui];
         let m = &a.motion;
         if a.mobility != super::MOBILITY_FLY
@@ -532,12 +529,35 @@ impl Battle {
                     y -= i32::from(bend.entry.1);
                     deck = bend.entry_on_bridge;
                 }
-                let height = self
-                    .terrain_grid()
-                    .and_then(|g| g.get(x, y))
-                    .map_or(0, |cell| cell.surface_z(deck && cell.has_bridge(), 0, 0));
-                return Some([x, y, height]);
+                return Some((x, y, deck));
             }
+        }
+        None
+    }
+
+    /// Ground visibility follows the last arrival, independent of which cell
+    /// the mover has reserved. No terrain or height sample is needed here.
+    pub fn sight_cell(&self, ui: usize) -> Option<(i32, i32)> {
+        let unit = self.units.get(ui)?;
+        Some(
+            self.sight_departure(ui)
+                .map_or((unit.x, unit.y), |(x, y, _)| (x, y)),
+        )
+    }
+
+    /// Cell and world height at the last ground arrival. Reserving the
+    /// next cell or transferring occupancy mid-curve does not reveal it.
+    /// Airborne sources retain their live altitude and terrain sample.
+    pub fn sight_origin(&self, ui: usize) -> Option<[i32; 3]> {
+        let u = self.units.get(ui)?;
+        let a = &self.agents[ui];
+        let m = &a.motion;
+        if let Some((x, y, deck)) = self.sight_departure(ui) {
+            let height = self
+                .terrain_grid()
+                .and_then(|g| g.get(x, y))
+                .map_or(0, |cell| cell.surface_z(deck && cell.has_bridge(), 0, 0));
+            return Some([x, y, height]);
         }
         let offset = self
             .travel_samples(ui)

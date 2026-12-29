@@ -357,10 +357,13 @@ pub(crate) fn draw(
     // The line pass blends against the current impact and casualty pixels.
     beams::sync_and_draw(c, land, cam, &snap, art);
     if let Some(s) = session {
-        hazards::draw_charges(c, lib, art, &snap, poses, s, &markers.selected);
+        hazards::draw_charges(c, lib, art, &snap, poses, s);
     }
     art.paint_hidden(c, lib, snap.tick, &markers.order, &decor.cover);
     fog.apply(c);
+    if let Some(s) = session {
+        beams::draw_control_arcs(c, art, cam, poses, s, &markers.selected, snap.tick);
+    }
     art.paint_top_effects(c, view);
     finish_world(c, &markers, art, cargo, session);
     if let Some(session) = session {
@@ -943,10 +946,10 @@ fn draw_units<'a>(
                 if let Some(form) = uniform {
                     opacity = form.opacity;
                 }
-                if unit.kind == KIND_VEHICLE
+                if matches!(unit.kind, KIND_VEHICLE | KIND_INFANTRY)
                     && let Some(s) = session
                 {
-                    opacity = opacity.min(s.underwater_opacity(unit.id));
+                    opacity = opacity.min(s.mobile_opacity(unit.id));
                 }
                 let opacity = if session.is_some_and(|s| s.in_chrono_transition(unit.id)) {
                     opacity.div_ceil(2)

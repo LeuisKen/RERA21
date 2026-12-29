@@ -50,6 +50,7 @@ impl<T> ImpactTiming<T> {
 #[derive(Clone, Copy)]
 enum Successor {
     Effect,
+    ControlRing,
     AwaitingArrival,
     Active(u32),
 }
@@ -68,6 +69,10 @@ pub(super) struct Animation {
 }
 
 impl Animation {
+    pub(super) fn is_control_ring(&self) -> bool {
+        matches!(self.successor, Successor::ControlRing)
+    }
+
     pub(super) fn stamp_timing(&self, stamp: &mut crate::battle::SyncStamp) {
         stamp.wide(self.after_unit);
         stamp.word(self.before as u32);
@@ -218,6 +223,15 @@ impl Battle {
     }
 
     pub fn set_muzzle_timing(&mut self, timings: Vec<alloc::boxed::Box<[Option<u32>]>>) {
+        self.set_muzzle_clocks(
+            timings
+                .into_iter()
+                .map(|list| list.iter().map(|entry| entry.map(|d| (d, 1))).collect())
+                .collect(),
+        );
+    }
+
+    pub fn set_muzzle_clocks(&mut self, timings: Vec<super::MuzzleClocks>) {
         self.projectiles.muzzle_ticks = timings;
     }
 
@@ -253,7 +267,7 @@ impl Battle {
         }
         for (index, timer) in self.projectiles.animations.iter().enumerate() {
             let id = match timer.successor {
-                Successor::Effect => continue,
+                Successor::Effect | Successor::ControlRing => continue,
                 Successor::AwaitingArrival => 0,
                 Successor::Active(id) => id,
             };
@@ -311,6 +325,15 @@ impl Battle {
     /// Expiration can defer the next object's visit even when no image is drawn.
     pub(in crate::battle) fn admit_animation(&mut self, duration: u32) -> u64 {
         self.admit_timed_animation(duration, 1)
+    }
+
+    pub(in crate::battle) fn admit_control_ring(&mut self, frame_ticks: u32) -> u64 {
+        if frame_ticks == 0 {
+            return 0;
+        }
+        let id = self.insert_animation(u32::MAX, 0, frame_ticks);
+        self.projectiles.animations.last_mut().unwrap().successor = Successor::ControlRing;
+        id
     }
 
     pub(in crate::battle) fn admit_timed_animation(

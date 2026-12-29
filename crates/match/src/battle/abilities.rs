@@ -663,7 +663,7 @@ impl SessionAbilities {
             not_human: profile.not_human,
             construction_yard: techno.construction_yard,
             overpower,
-            sensors: profile.sensors || profile.sensor_array,
+            sensors: profile.sensors,
             sensor_range: profile.sensors_sight,
             detect_disguise: profile.detect_disguise,
             detect_disguise_range: profile.detect_disguise_range,

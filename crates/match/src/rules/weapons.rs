@@ -253,7 +253,10 @@ impl WeaponIndex {
 
     /// A missing direction has no animation. A named but unread animation
     /// still owns a logical visit, represented by a zero image lifetime.
-    pub fn muzzle_timing(&self, mut lifetime: impl FnMut(&str) -> u32) -> Vec<Box<[Option<u32>]>> {
+    pub fn muzzle_timing<T: Copy>(
+        &self,
+        mut lifetime: impl FnMut(&str) -> T,
+    ) -> Vec<Box<[Option<T>]>> {
         let mut seen = BTreeMap::new();
         self.muzzle_art
             .iter()
@@ -1197,6 +1200,7 @@ pub(crate) fn parse_ballistics(
     burst_delays: &[u8; MAX_BURST_DELAYS],
 ) -> Ballistics {
     let mut ballistics = Ballistics {
+        fire_once: parse_bool(lookup.value(weapon, "FireOnce").unwrap_or(""), false),
         omni_fire: parse_bool(lookup.value(weapon, "OmniFire").unwrap_or(""), false),
         concealed_fire: !parse_bool(lookup.value(weapon, "RevealOnFire").unwrap_or("yes"), true),
         silent_fire: !parse_bool(lookup.value(weapon, "DecloakToFire").unwrap_or("yes"), true),

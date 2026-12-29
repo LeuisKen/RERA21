@@ -53,7 +53,7 @@ impl Battle {
         }
     }
 
-    pub(super) fn resolve_landings(&mut self) {
+    pub(in crate::battle) fn resolve_landings(&mut self) {
         if self.projectiles.landings.is_empty() {
             return;
         }

@@ -173,6 +173,75 @@ fn engineer_hunt_promotes_a_guard_stride_and_transfers_the_actual_house() {
 }
 
 #[test]
+fn a_captured_engineer_can_hunt_for_the_controlling_house() {
+    let mut b = guarded_engineer(14);
+    b.assign_mission_house(3, 20);
+    b.units[0].side = SIDE_PLAYER;
+    b.assign_mission_house(1, 10);
+    b.transfer_control(3, SIDE_ENEMY, Some(20), 1, 0);
+    assert!(b.is_controlled(1));
+    b.hunt_after_control(1);
+    b.tick();
+    assert_eq!(b.agents[0].engineer_target, Some(2));
+    assert!(!b.is_player_engineer(1));
+    for _ in 0..250 {
+        if b.index_of(1).is_none() {
+            break;
+        }
+        b.tick();
+    }
+    assert_eq!(b.mission_house(2), Some(20));
+    assert!(b.index_of(1).is_none());
+    assert!(!b.is_controlled(1));
+}
+
+#[test]
+fn a_temporary_engineer_captures_for_the_current_house_unless_released() {
+    for release in [false, true] {
+        let mut b = Battle::new(
+            8,
+            6,
+            vec![
+                u(1, SIDE_ENEMY, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_ENEMY, KIND_BASE, 2, 1),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 1, 4),
+            ],
+            open_map(8, 6),
+        );
+        mark_engineer(&mut b, 1);
+        mark_capturable(&mut b, 2);
+        b.transfer_control(3, SIDE_PLAYER, None, 1, 0);
+        assert_eq!(b.engineer_target(1, 2), Some(true));
+        assert!(b.capture(1, 2));
+        if release {
+            b.release_controlled_target(1);
+            assert_eq!(b.agents[0].engineer_target, None);
+            assert_eq!(b.engineer_target(1, 2), None);
+        }
+        b.tick_engineers();
+        b.release_lost_control();
+        assert_eq!(b.units[0].hp > 0, release);
+        assert_eq!(
+            b.units[1].side,
+            if release { SIDE_ENEMY } else { SIDE_PLAYER }
+        );
+        assert!(!b.is_controlled(1));
+    }
+}
+
+#[test]
+fn released_engineer_hunts_beyond_guard_range_without_firing_a_weapon() {
+    let mut b = guarded_engineer(14);
+    b.hunt_after_control(1);
+    assert!(b.agents[0].hunting);
+    assert_eq!(b.agents[0].scan.visit, b.tick + 1);
+    b.tick();
+    assert_eq!(b.agents[0].engineer_target, Some(2));
+    assert_eq!(b.agents[0].scan.errand, Errand::Ordered);
+    assert!(b.shots().is_empty());
+}
+
+#[test]
 fn engineer_hunt_seeks_a_capturable_foundation_beyond_passive_scanner_reach() {
     let mut b = guarded_engineer(14);
     b.agents[0].hunting = true;
@@ -972,6 +1041,75 @@ fn engineer_approach_follows_center_bearing_until_the_edge() {
 }
 
 #[test]
+fn service_walks_keep_the_sector_route_to_the_entrance_until_the_edge() {
+    use crate::battle::{LocomotorKind, UnitSpec};
+    for (site, expected) in [
+        ((7, 23), [(20, 13), (20, 14), (19, 15)]),
+        ((27, 12), [(22, 13), (23, 13), (24, 13)]),
+    ] {
+        let mut b = Battle::new(
+            32,
+            32,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 21, 12),
+                u(2, SIDE_NEUTRAL, KIND_BASE, site.0, site.1),
+                u(3, SIDE_ENEMY, KIND_BASE, 1, 1),
+            ],
+            open_map(32, 32),
+        );
+        mark_engineer(&mut b, 1);
+        mark_capturable(&mut b, 2);
+        assert!(b.reserve_structure(2, 4, 4));
+        assert!(b.configure(
+            1,
+            UnitSpec {
+                max_hp: 75,
+                targets: 0,
+                range_256: 0,
+                damage: 0,
+                rof: 0,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            }
+        ));
+        assert!(b.configure_locomotor(1, LocomotorKind::Foot));
+        assert!(b.configure_motion(1, 100));
+        b.seed_infantry_spots(&[(1, 2)]);
+        assert!(b.capture(1, 2));
+        for next in expected {
+            b.tick();
+            assert_eq!((b.units[0].x, b.units[0].y), next);
+            assert_eq!(b.unit_sub_cell(1), Some(2));
+            let arrival = b.agents[0].motion.walk_arrival;
+            for _ in b.tick..arrival {
+                b.tick();
+            }
+        }
+        b.stop(&[1]);
+        b.tick();
+        assert_eq!(b.player_interaction_target(1), None);
+        assert_eq!((b.units[0].x, b.units[0].y), expected[2]);
+        assert_eq!(b.units[1].side, SIDE_NEUTRAL);
+        b.agents[1].special.capturable = false;
+        assert!(!b.capture(1, 2));
+        mark_capturable(&mut b, 2);
+        let (x, y) = site;
+        for row in y - 1..=y + 4 {
+            for col in x - 1..=x + 4 {
+                if !b.cell_on_shelter(1, col, row) {
+                    let cell = b.cell_index(col, row).unwrap();
+                    b.blocked[cell] = true;
+                }
+            }
+        }
+        assert!(!b.capture(1, 2));
+        assert_eq!(b.player_interaction_target(1), None);
+    }
+}
+
+#[test]
 fn footprint_edge_approach_for_large_building() {
     let mut b = Battle::new(
         10,
@@ -1497,6 +1635,45 @@ fn infiltrate_consumes_spy_on_hostile_spyable() {
             side: SIDE_PLAYER
         }
     )));
+}
+
+#[test]
+fn controlled_spy_uses_the_current_house_for_infiltration() {
+    let mut b = Battle::new(
+        8,
+        6,
+        vec![
+            u(1, SIDE_ENEMY, KIND_INFANTRY, 1, 1),
+            u(2, SIDE_ENEMY, KIND_BASE, 2, 1),
+            u(3, SIDE_PLAYER, KIND_INFANTRY, 1, 4),
+        ],
+        open_map(8, 6),
+    );
+    for (id, infiltrate, spyable) in [(1, true, false), (2, false, true)] {
+        assert!(b.configure_quarters(
+            id,
+            crate::battle::Quarters {
+                infiltrate,
+                spyable,
+                ..Default::default()
+            }
+        ));
+    }
+    assert!(!b.can_infiltrate(1, 2));
+    b.transfer_control(3, SIDE_PLAYER, None, 1, 0);
+    assert!(b.infiltrate(1, 2));
+    b.tick_engineers();
+    b.release_lost_control();
+    assert!(!b.is_controlled(1));
+    assert_eq!(b.units[1].side, SIDE_ENEMY);
+    assert!(matches!(
+        b.building_pulses(),
+        [BuildingPulse::Infiltrated {
+            building: 2,
+            actor: 1,
+            side: SIDE_PLAYER
+        }]
+    ));
 }
 
 #[test]

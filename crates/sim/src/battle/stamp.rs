@@ -39,7 +39,7 @@ impl SyncStamp {
 
 impl Battle {
     /// Extends the roster, terrain and scenario stream with in-progress
-    /// naval combat. This check is independent of render or input sampling.
+    /// combat and orders. This check is independent of render or input sampling.
     pub fn sync_stamp(&self) -> u64 {
         let mut state = SyncStamp::new(self.save_stamp());
         state.word(self.charges.len() as u32);
@@ -51,6 +51,7 @@ impl Battle {
             state.optional(armed.and_then(|a| a.charge_owner).map(u32::from));
         }
         self.stamp_electric_links(&mut state);
+        self.stamp_control(&mut state);
         self.stamp_rubble(&mut state);
         self.stamp_mission_visits(&mut state);
         self.stamp_arrival_contacts(&mut state);

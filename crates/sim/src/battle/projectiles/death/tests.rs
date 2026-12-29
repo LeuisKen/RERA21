@@ -554,7 +554,7 @@ fn scripted_carrier_loss_never_detonates_a_hidden_passenger() {
         if forced {
             b.scenario_destroy(&[2]);
         } else {
-            b.scenario_detonate(2, 1, payload(100, 0).blast, None);
+            b.scenario_detonate(2, 1, payload(100, 0).blast, Default::default());
         }
         assert_eq!(b.carried_count(), 0);
         assert_eq!(b.index_of(1).is_some(), !forced && !explosive);

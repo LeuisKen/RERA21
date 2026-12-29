@@ -10937,8 +10937,6 @@ fn deploy_selected_passenger_mix_start(amcv_x: i32) -> serde_json::Value {
     })
 }
 
-/// Loaded APC unload + brace/morph mix; controlled / foreign / inert ids filtered.
-/// AMCV at x=7 → GACNST footprint x6..9 clears HTK #5 at (10,4).
 #[test]
 fn cargo_keeps_boarding_order_without_changing_wire_ids() {
     let row = CargoDto {
@@ -10968,7 +10966,7 @@ fn visible_vehicle_discloses_its_passengers_only_to_allies() {
 }
 
 #[test]
-fn deploy_selected_passenger_mix_filters_controlled_and_unavailable() {
+fn deploy_selected_passenger_mix_includes_controlled_infantry_and_filters_foreign_units() {
     let mut session = BattleSession::new();
     let started = handle(&mut session, &deploy_selected_passenger_mix_start(7));
     assert!(
@@ -11071,15 +11069,10 @@ fn deploy_selected_passenger_mix_filters_controlled_and_unavailable() {
             .any(|u| u.id == 8 && u.side == 1 && u.x == 12 && u.y == 8 && u.hp > 0),
         "enemy 8 must remain on expandable empty (12,8), not fail via OOB: {units:?}"
     );
-    // Controlled Deployer must not brace / morph via DeploySelected.
-    let after_braced = deployed_ids(&mixed);
-    assert!(
-        !after_braced.contains(&7),
-        "mind-controlled unit must be filtered: {after_braced:?}"
-    );
+    assert!(braced.contains(&7), "controlled GI deploys: {braced:?}");
     assert!(
         session.battle.as_ref().is_some_and(|b| b.is_controlled(7)),
-        "control link must survive the filtered batch"
+        "control link must survive the mixed batch"
     );
 }
 

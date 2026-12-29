@@ -988,6 +988,24 @@ pub struct VehicleAnimation {
     pub frame: Option<u32>,
 }
 
+/// World anchor for a displayed control arc. Only visible bodies can be
+/// associated with a sprite for interpolation.
+pub struct ControlEndpoint<'a> {
+    pub visible_id: Option<u32>,
+    pub type_id: &'a str,
+    pub position: [i32; 3],
+    pub building: bool,
+}
+
+pub struct ControlArc<'a> {
+    pub start: ControlEndpoint<'a>,
+    pub end: ControlEndpoint<'a>,
+    pub side: u8,
+    pub port: usize,
+    pub hull: Option<u16>,
+    pub turret: Option<u16>,
+}
+
 /// One live battle per match instance. Failed `start` keeps the previous fight.
 pub struct BattleSession {
     battle: Option<Battle>,
@@ -1566,7 +1584,9 @@ impl BattleSession {
             mount: battle.vehicle_mount(id),
             contacts: battle.vehicle_surfaces_at(i),
             pitch_mrad: battle.vehicle_pitch_mrad_at(i),
-            roll_mrad: battle.grapple_pose(id).map_or(0, |grip| grip.roll_mrad),
+            roll_mrad: battle
+                .grapple_pose(id)
+                .map_or_else(|| battle.overload_roll_mrad_at(i), |grip| grip.roll_mrad),
             animation: VehicleAnimation {
                 placement_age: battle.placement_age_at(i),
                 rotary_frame: battle.rotary_frame_at(i),
@@ -1697,6 +1717,10 @@ impl BattleSession {
         self.battle
             .as_ref()
             .map_or(255, |b| b.underwater_opacity(id))
+    }
+
+    pub fn mobile_opacity(&self, id: u32) -> u8 {
+        self.battle.as_ref().map_or(255, |b| b.mobile_opacity(id))
     }
 
     pub fn is_berserk(&self, id: u32) -> bool {
@@ -1977,6 +2001,63 @@ impl BattleSession {
     pub fn visible_control_links(&self) -> impl Iterator<Item = (u32, u32, u32)> + '_ {
         self.visible_control_markers()
             .filter_map(|(source, target, age)| Some((source?, target, age)))
+    }
+
+    /// Selection and the brief capture flash paint over shroud without
+    /// granting vision, attaching a ring to a hidden body or making it pickable.
+    pub fn control_arcs<'a>(
+        &'a self,
+        selected: &'a [u32],
+        flash: Option<u32>,
+        ports: &'a mut HashMap<u32, usize>,
+    ) -> impl Iterator<Item = ControlArc<'a>> + 'a {
+        ports.clear();
+        self.battle
+            .iter()
+            .flat_map(|b| b.timed_control_links().map(move |(o, t, a)| (b, o, t, a)))
+            .filter_map(move |(battle, owner, target, age)| {
+                let source = if unit_by_sorted_id(battle.units(), owner).is_some() {
+                    owner
+                } else {
+                    battle.open_transporter(owner)?
+                };
+                // Ports follow capture order even when a preceding arc is hidden.
+                let next = ports.entry(source).or_default();
+                let port = *next;
+                *next += 1;
+                if selected.binary_search(&source).is_err()
+                    && !flash.is_some_and(|frames| {
+                        age < frames || selected.binary_search(&target).is_ok()
+                    })
+                {
+                    return None;
+                }
+                let point = |id| {
+                    let mut position = battle.surface_position(id)?.0;
+                    position[2] = position[2].saturating_add_unsigned(battle.air_height(id));
+                    Some(ControlEndpoint {
+                        visible_id: self.visible_body(id).map(|_| id),
+                        type_id: self
+                            .unit_meta
+                            .get(&id)
+                            .and_then(|m| m.type_id.as_deref())
+                            .unwrap_or_default(),
+                        position,
+                        building: unit_by_sorted_id(battle.units(), id)?.kind == KIND_BASE,
+                    })
+                };
+                Some(ControlArc {
+                    start: point(source)?,
+                    end: point(target)?,
+                    side: unit_by_sorted_id(battle.units(), source)?.side,
+                    port,
+                    hull: battle
+                        .airframe_yaw32(source)
+                        .or_else(|| battle.render_body_yaw32(source))
+                        .or_else(|| battle.infantry_body_yaw32(source)),
+                    turret: battle.turret_yaw32(source),
+                })
+            })
     }
 
     pub fn visible_drains(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
@@ -2593,8 +2674,9 @@ impl BattleSession {
         if let Some(mission) = self.mission.as_mut() {
             mission.detach_orders(&ids);
         }
+        let control = ids.iter().any(|&id| battle.uses_control_weapon(id));
         self.feedback
-            .record_order(OrderKind::ForceAttack, tick, unit, focus, false);
+            .record_order(OrderKind::ForceAttack, tick, unit, focus, control);
         self.snapshot_shots(Vec::new(), Vec::new())
     }
 
@@ -2623,13 +2705,9 @@ impl BattleSession {
                 battle.player_order_target(id) == Some(OrderTarget::Attack { target })
             });
             if let Some(unit) = shooters.next() {
-                let control = core::iter::once(unit).chain(shooters).any(|id| {
-                    self.unit_meta
-                        .get(&id)
-                        .and_then(|m| m.type_id.as_deref())
-                        .and_then(|tid| self.rules.as_ref().and_then(|r| r.get(tid)))
-                        .is_some_and(|t| t.special.capacity > 0)
-                });
+                let control = core::iter::once(unit)
+                    .chain(shooters)
+                    .any(|id| battle.uses_control_weapon(id));
                 self.feedback.record_order(
                     OrderKind::Attack,
                     tick,
@@ -3124,13 +3202,11 @@ impl BattleSession {
         }
         let stock = profile.module.economy == classic::Economy::StockResources;
 
-        let mut rules = req.rules.as_ref().map(|sections| {
-            Rules::for_session(
-                sections,
-                req.campaign,
-                req.profile_id.eq_ignore_ascii_case("ra2"),
-            )
-        });
+        let base_game = req.profile_id.eq_ignore_ascii_case("ra2");
+        let mut rules = req
+            .rules
+            .as_ref()
+            .map(|sections| Rules::for_session(sections, req.campaign, base_game));
         if let Some(rules) = rules.as_mut() {
             rules.bind_infantry_deploy_timing(&req.infantry_deploy_timing);
             rules.mp.mcv_redeploys =
@@ -3249,8 +3325,13 @@ impl BattleSession {
         // permits grounded spawns, an occupied surface requires an air start.
         configure_known_units(&mut prepared, rules.as_ref(), &unit_meta);
         if let Some(rules_ref) = rules.as_ref() {
-            prepared.set_overload(rules_ref.overload);
-            prepared.enable_control_orders();
+            prepared.set_overload(rules_ref.overload.clone());
+            use rera21_sim::battle::ControlOrders;
+            prepared.enable_control_orders(if base_game {
+                ControlOrders::Guard
+            } else {
+                ControlOrders::HouseDecision
+            });
         }
 
         let mut factory = if rules.is_some() {
@@ -4542,6 +4623,9 @@ impl BattleSession {
                     battle.set_infantry_body_clocks(key, clocks);
                 }
             }
+            if let Some(name) = &rules.controlled_animation {
+                battle.set_control_ring_clock(clock(name).1);
+            }
             battle.set_impact_clocks(rules.weapons.impact_timing(clock));
         }
     }
@@ -4549,6 +4633,12 @@ impl BattleSession {
     pub fn configure_muzzle_timing(&mut self, lifetime: impl FnMut(&str) -> u32) {
         if let (Some(battle), Some(rules)) = (&mut self.battle, &self.rules) {
             battle.set_muzzle_timing(rules.weapons.muzzle_timing(lifetime));
+        }
+    }
+
+    pub fn configure_muzzle_clocks(&mut self, clock: impl FnMut(&str) -> (u32, u32)) {
+        if let (Some(battle), Some(rules)) = (&mut self.battle, &self.rules) {
+            battle.set_muzzle_clocks(rules.weapons.muzzle_timing(clock));
         }
     }
 
@@ -4587,6 +4677,18 @@ impl BattleSession {
                 self.vision.as_ref().is_none_or(|v| {
                     v.is_explored((x + 128).div_euclid(256), (y + 128).div_euclid(256))
                 })
+            })
+    }
+
+    pub fn visible_overload_sparks(
+        &self,
+    ) -> impl Iterator<Item = rera21_sim::battle::SparkSample> + '_ {
+        self.battle
+            .iter()
+            .flat_map(|b| b.overload_sparks())
+            .filter(|sample| {
+                let [x, y, _] = sample.position;
+                self.explored_cell((x + 128).div_euclid(256), (y + 128).div_euclid(256))
             })
     }
 
@@ -5285,18 +5387,10 @@ impl BattleSession {
         let tick = battle.tick_count();
         // An enemy can be valid while every selected weapon is ineligible.
         // Return the unchanged state without replaying or acknowledging a shot.
-        let ids = battle.order_attack_now(ids, target);
+        let (ids, control) = battle.order_attack_with_feedback(ids, target);
         if ids.is_empty() {
             return self.snapshot_shots(Vec::new(), Vec::new());
         }
-        // Mind-control primary (capacity > 0) → special-attack cursor class.
-        let control = ids.iter().any(|&id| {
-            self.unit_meta
-                .get(&id)
-                .and_then(|m| m.type_id.as_deref())
-                .and_then(|tid| self.rules.as_ref().and_then(|r| r.get(tid)))
-                .is_some_and(|t| t.special.capacity > 0)
-        });
         self.harvest.interrupt(ids, tick);
         if let Some(mission) = self.mission.as_mut() {
             mission.detach_orders(ids);
@@ -5877,18 +5971,20 @@ impl BattleSession {
         let Some(rules) = self.rules.as_ref() else {
             return Err("invalid_request");
         };
-        if battle.is_controlled(id) {
-            return Err("invalid_request");
-        }
-        if let Some(host) = battle.bunker_host(id) {
+        if let Some(host) = battle.bunker_host(id)
+            && !battle.is_controlled(id)
+        {
             return battle
                 .exit_building(host)
                 .then_some(true)
                 .ok_or("invalid_request");
         }
-        // Brace-capable infantry toggles stance first; MCV morph only when that fails.
+        // Stance changes keep the same unit and its current controller.
         if battle.toggle_stance(id) {
             return Ok(false);
+        }
+        if battle.is_controlled(id) {
+            return Err("invalid_request");
         }
         deploy::try_deploy(battle, rules, &mut self.factory, &mut self.unit_meta, id)
     }
@@ -5928,15 +6024,14 @@ impl BattleSession {
         let loaded: HashSet<_> = battle.passengers().map(|(carrier, _)| carrier).collect();
         ids.iter().copied().filter_map(move |id| {
             let unit = unit_by_sorted_id(battle.units(), id)?;
-            if unit.hp <= 0
-                || battle.is_controlled(id)
-                || !battle.player_controls(id)
-                || battle.sortie_home(id).is_some()
-            {
+            if unit.hp <= 0 || !battle.player_controls(id) || battle.sortie_home(id).is_some() {
                 return None;
             }
-            if battle.bunker_host(id).is_some() || battle.can_toggle_stance(id) {
+            let captive = battle.is_controlled(id);
+            if (!captive && battle.bunker_host(id).is_some()) || battle.can_toggle_stance(id) {
                 Some((id, Toggle))
+            } else if captive {
+                None
             } else if loaded.contains(&id) {
                 Some((id, Unload))
             } else if deploy::can_morph_unit(battle, rules, &self.unit_meta, unit) {

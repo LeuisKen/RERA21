@@ -268,7 +268,7 @@ impl Battle {
         }
     }
 
-    fn timed_area_deployed(&self, i: usize) -> bool {
+    pub(super) fn timed_area_deployed(&self, i: usize) -> bool {
         self.agents[i]
             .area_profile
             .as_ref()
@@ -292,14 +292,28 @@ impl Battle {
         self.tick.saturating_sub(start) < u32::from(gun.contact_fire_up)
     }
 
-    pub(super) fn visit_timed_area(&mut self, i: usize) {
-        if let Some(area) = self.agents[i].area_profile.as_mut()
-            && area.deadline().is_some_and(|end| self.tick >= end)
-        {
-            area.deployed = false;
-            area.switched_at = Some(self.tick);
-            self.record_deployment(i, DeploymentChange::Stance(false));
-        }
+    pub(super) fn visit_timed_area(&mut self, i: usize) -> bool {
+        self.agents[i]
+            .area_profile
+            .as_ref()
+            .and_then(|area| area.deadline())
+            .is_some_and(|end| self.tick >= end)
+            && self.pack_timed_area(i)
+    }
+
+    /// A refused object approach replaces the self-cell mission. It cannot
+    /// retain a destination while the infantryman holds ground. A stop or a
+    /// ground click never enters this path.
+    pub(super) fn pack_timed_area(&mut self, i: usize) -> bool {
+        let agent = &mut self.agents[i];
+        let Some(area) = agent.area_profile.as_mut().filter(|area| area.deployed) else {
+            return false;
+        };
+        agent.area_pending = false;
+        area.deployed = false;
+        area.switched_at = Some(self.tick);
+        self.record_deployment(i, DeploymentChange::Stance(false));
+        true
     }
 
     fn area_ready(&self, side: u8, i: usize) -> bool {
@@ -651,9 +665,6 @@ impl Battle {
             && (!self.deploys_to_land(i)
                 || (!self.landing_for_deploy(i) && !self.is_braced(i) && !self.loco_can_land(i)))
         {
-            return false;
-        }
-        if self.is_controlled(u.id) {
             return false;
         }
         if self.agents[i].stance.is_none() {

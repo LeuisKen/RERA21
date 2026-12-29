@@ -276,6 +276,32 @@ fn ground_infantry_release_matches_the_selected_strip_every_volley() {
 }
 
 #[test]
+fn every_round_uses_the_infantry_discharge_stage_for_objects_and_ground() {
+    use crate::orders::{OrderFocus, OrderKind, OrderSpec};
+
+    for ground in [false, true] {
+        let mut b = scene();
+        let gun = &mut b.agents[0].ballistics[0];
+        gun.burst = 3;
+        gun.burst_delays[..2].copy_from_slice(&[5, 3]);
+        if ground {
+            let order =
+                OrderSpec::immediate(OrderKind::ForceAttack, OrderFocus::Cell { x: 3, y: 1 });
+            assert_eq!(b.issue_player_orders(&[1], order), 1);
+        } else {
+            b.attack(&[1], 2);
+        }
+        let mut released = alloc::vec::Vec::new();
+        for _ in 0..16 {
+            b.tick();
+            released.extend(b.shots().iter().filter(|s| s.from == 1).map(|s| s.tick));
+        }
+        // Action stage 2 applies both initially and after each burst gap.
+        assert_eq!(released, [3, 10, 15]);
+    }
+}
+
+#[test]
 fn ground_windup_is_cancelled_by_a_new_order_or_lost_reach() {
     let mut b = scene();
     b.attack(&[1], 3);
@@ -371,4 +397,98 @@ fn script_fear_expires_on_infantry_visits_and_refreshes_after_a_hit() {
     assert_eq!(b.agents[0].motion.posture.fear, 0);
     b.visit_infantry_posture(0);
     assert_eq!(b.agents[0].motion.posture.fear, 0);
+}
+
+#[test]
+fn control_uses_the_release_stage_then_one_non_damaging_contact() {
+    use crate::battle::{Order, ShotContact, Special};
+    for cancel in [false, true] {
+        let mut b = sentry();
+        assert!(b.configure_special(
+            1,
+            Special {
+                capacity: 1,
+                ..Special::default()
+            }
+        ));
+        b.agents[0].ballistics[0].impact_id = 4;
+        b.agents[0].ballistics[0].anim[0] = b'X';
+        b.attack(&[1], 2);
+        b.tick();
+        assert!(b.shots().is_empty());
+        assert!(!b.is_controlled(2));
+        let due = b.agents[0].scan.fire_at;
+        assert!(due > b.tick);
+        if cancel {
+            b.order_stop(&[1]);
+        }
+        b.tick = due;
+        b.visit_mobile_mission(0, &|_, _, _| true);
+        if cancel {
+            assert!(b.shots().is_empty());
+            assert!(!b.is_controlled(2));
+            continue;
+        }
+        assert_eq!(b.shots().len(), 1);
+        let shot = &b.shots()[0];
+        assert_eq!(shot.effect.contact, ShotContact::Fired);
+        assert_eq!(shot.anim[0], b'X');
+        assert_eq!(
+            shot.effect.projectile_position,
+            Some(b.surface_position(1).unwrap().0)
+        );
+        assert!(b.impacts().is_empty());
+        assert!(!b.is_controlled(2));
+        b.agents[0].order = Order::Move { x: 7, y: 2 };
+        b.visit_projectiles(0);
+        assert!(matches!(b.agents[0].order, Order::Move { x: 7, y: 2 }));
+        assert_eq!(b.impacts().len(), 1);
+        let impact = &b.impacts()[0];
+        assert_eq!(impact.effect.contact, ShotContact::Impact);
+        assert_eq!(impact.effect.profile, 4);
+        assert_eq!((impact.from, impact.to), (1, 2));
+        assert!(b.hits().is_empty());
+        assert_eq!(b.units[1].hp, 100);
+        assert_eq!(b.control_links().collect::<alloc::vec::Vec<_>>(), [(1, 2)]);
+    }
+}
+
+#[test]
+fn a_control_round_fired_at_a_cell_rearms_without_affecting_its_occupant() {
+    use crate::battle::Special;
+    use crate::orders::{OrderFocus, OrderKind, OrderSpec};
+
+    let mut b = sentry();
+    assert!(b.configure_special(
+        1,
+        Special {
+            capacity: 1,
+            ..Special::default()
+        }
+    ));
+    let order = OrderSpec {
+        kind: OrderKind::ForceAttack,
+        focus: OrderFocus::Cell { x: 2, y: 1 },
+        queued: false,
+    };
+    assert_eq!(b.ground_attack_reach(&[1], 2, 1), Some(true));
+    assert_eq!(b.issue_player_orders(&[1], order), 1);
+    b.tick();
+    assert!(b.shots().is_empty());
+    for _ in 0..10 {
+        b.tick();
+        if !b.shots().is_empty() {
+            break;
+        }
+    }
+    assert_eq!(b.shots().len(), 1);
+    assert_eq!(b.shots()[0].to, 0);
+    assert!(b.agents[0].cooldown > 0);
+    assert!(b.hits().is_empty());
+    assert_eq!(b.units[1].hp, 100);
+    assert!(b.control_links().next().is_none());
+    b.attack(&[1], 2);
+    b.tick();
+    assert!(b.shots().is_empty());
+    assert!(!b.is_controlled(2));
 }

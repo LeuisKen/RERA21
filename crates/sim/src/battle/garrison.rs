@@ -1271,10 +1271,7 @@ impl Battle {
         {
             return false;
         }
-        if self.is_controlled(u.id) {
-            return false;
-        }
-        if self.control_links().any(|(c, _)| c == u.id) {
+        if self.engaged_in_control(u.id) {
             return false;
         }
         if self.is_carried(u.id) {

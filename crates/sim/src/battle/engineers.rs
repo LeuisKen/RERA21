@@ -420,7 +420,8 @@ impl Battle {
         self.player_controls_at(ui) && self.engineer_ready(ui)
     }
 
-    /// Role and movement constraints shared by player and computer orders.
+    /// Service orders belong to the current house, including during a
+    /// temporary transfer. Changing control cancels the unfinished visit.
     fn engineer_ready(&self, ui: usize) -> bool {
         if ui >= self.units.len() {
             return false;
@@ -433,9 +434,6 @@ impl Battle {
             return false;
         }
         if self.agents[ui].mobility == MOBILITY_FLY || self.agents[ui].motion.bridge_fall != 0 {
-            return false;
-        }
-        if self.is_controlled(u.id) {
             return false;
         }
         true
@@ -454,9 +452,6 @@ impl Battle {
             return false;
         }
         if self.agents[ui].mobility == MOBILITY_FLY || self.agents[ui].motion.bridge_fall != 0 {
-            return false;
-        }
-        if self.is_controlled(u.id) {
             return false;
         }
         true

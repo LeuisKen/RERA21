@@ -66,7 +66,7 @@ fn scripted_blast_goes_off_at_the_centre_and_four_diagonal_points() {
             .into_iter()
             .flat_map(|(ox, oy)| {
                 let point = [1024 - dx + ox * 85, 1024 - dy + oy * 85, 0];
-                b.scripted_hits(point, absolute(100, 512, 0), None)
+                b.scripted_hits(point, absolute(100, 512, 0), Default::default())
             })
             .map(|(id, hit)| {
                 assert_eq!(id, 1);
@@ -113,7 +113,7 @@ fn scripted_blast_hits_structures_five_times_vehicles_once_and_spares_infantry()
     assert!(b.set_unit_sub_cell(3, 2));
     // Any cell of the foundation counts once. Its neighbour does not.
     for (x, y) in [(2, 2), (3, 0), (4, 0), (5, 0)] {
-        b.scenario_blast(x, y, absolute(100, 0, 1000), None);
+        b.scenario_blast(x, y, absolute(100, 0, 1000), Default::default());
     }
     let hp: Vec<_> = b.units().iter().map(|unit| unit.hp).collect();
     assert_eq!(hp, [500, 900, 1000, 1000]);
@@ -1474,4 +1474,56 @@ fn scenario_destroy_listed_passenger_only_is_unsourced() {
     );
     assert!(b.is_carried(2));
     assert!(b.index_of(3).is_some_and(|i| b.units[i].hp > 0));
+}
+
+#[test]
+fn scripted_psychic_effects_distinguish_damage_and_berserk_without_a_firer() {
+    use super::super::{StatusBind, WarheadEffects};
+    let mut b = Battle::new(
+        8,
+        8,
+        vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 3, 4),
+            u(2, SIDE_ENEMY, KIND_INFANTRY, 5, 4),
+        ],
+        open_map(8, 8),
+    );
+    b.set_campaign(true);
+    assert!(b.configure_special(
+        1,
+        Special {
+            immune_psionic_weapons: true,
+            ..Default::default()
+        }
+    ));
+    assert!(b.configure_status(
+        2,
+        StatusBind {
+            immune_psionics: true,
+            ..Default::default()
+        }
+    ));
+    let hp = b.units[0].hp;
+    b.scenario_detonate(
+        4,
+        4,
+        absolute(10, 512, 1000),
+        WarheadEffects {
+            psychedelic: true,
+            ..Default::default()
+        },
+    );
+    assert!(b.is_berserk(1));
+    assert!(!b.is_berserk(2));
+    assert_eq!((b.units[0].hp, b.units[1].hp), (hp, hp));
+    b.scenario_detonate(
+        4,
+        4,
+        absolute(10, 512, 1000),
+        WarheadEffects {
+            psychic_damage: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!((b.units[0].hp, b.units[1].hp), (hp, hp - 10));
 }

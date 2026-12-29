@@ -360,13 +360,13 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
             .map_or(0, |name| smudges::animation_ticks(lib, ini, name));
         session.configure_mutation(mutation, ion_ticks);
         let requires_muzzle_art = cfg.profile.eq_ignore_ascii_case("yuri");
-        session.configure_muzzle_timing(|name| {
+        session.configure_muzzle_clocks(|name| {
             // The expansion loads an animation image only when its art
             // section is present. Classic data can use an implicit SHP.
             if requires_muzzle_art && ini.section(name).is_none() {
-                0
+                (0, 0)
             } else {
-                smudges::animation_ticks(lib, ini, name)
+                smudges::animation_clock(lib, ini, name)
             }
         });
         if let Some(name) = hud_rules.get("General", "InfantryExplode") {
@@ -1327,6 +1327,11 @@ fn apply_map_rules_overlay(base: Sections, map: &Sections) -> Sections {
         .and_then(|id| out.get(id))
         .map(|entries| type_names_from_entries(entries))
         .unwrap_or_default();
+    let warheads = base_index
+        .get("warheads")
+        .and_then(|id| out.get(id))
+        .map(|entries| type_names_from_entries(entries))
+        .unwrap_or_default();
     let mut new_type_ids: HashSet<String> = HashSet::new();
     // Keep map-only definitions through the section filter below. Unresolved
     // references in the stock rules have no building data to import.
@@ -1376,6 +1381,18 @@ fn apply_map_rules_overlay(base: Sections, map: &Sections) -> Sections {
                     !key.eq_ignore_ascii_case("HoldsWhat")
                         && !key.eq_ignore_ascii_case("BehavesLike")
                 });
+            }
+            // Reloading a warhead starts its armor multipliers at full
+            // strength. Flags still inherit, as do wholly absent sections.
+            if warheads.contains(&lower)
+                && !map_entries
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("Verses"))
+                && let Some((_, verses)) = target
+                    .iter_mut()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("Verses"))
+            {
+                "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%".clone_into(verses);
             }
             merge_section_entries(target, map_entries);
         }

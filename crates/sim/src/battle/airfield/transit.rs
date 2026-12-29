@@ -302,8 +302,9 @@ impl Battle {
         if !stranded || !self.detach_sortie_wreck(i) {
             return false;
         }
-        // A loss like any other, but without a source.
-        self.push_campaign_health_change(unit.id, i, unit.hp, 0, false);
+        // Movement occurs in the live damage window. Publish the unsourced
+        // loss together with the destruction event, without deferring either.
+        self.observe_hp_change(i, unit.hp, 0, None, false);
         self.record_combat_loss(unit.id, 0, None);
         true
     }

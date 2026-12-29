@@ -874,7 +874,7 @@ fn configure_and_toggle_reject_without_partial_mutation() {
 }
 
 #[test]
-fn toggle_rejects_mind_controlled_and_cancels_capture() {
+fn toggle_keeps_the_control_link_and_cancels_pending_capture() {
     let mut b = Battle::new(
         8,
         4,
@@ -912,9 +912,14 @@ fn toggle_rejects_mind_controlled_and_cancels_capture() {
     let ti = b.index_of(2).unwrap();
     assert!(b.control_fire(ai, ti));
     assert!(b.is_controlled(2));
-    // Victim is now player-side under control — brace setup then toggle must fail.
+    // A stance change does not replace the controlled infantry object.
     ready_brace(&mut b, 2);
-    assert!(!b.toggle_stance(2));
+    assert!(b.can_toggle_stance(2));
+    assert!(b.toggle_stance(2));
+    assert!(b.is_deployed(2));
+    assert_eq!(primary_damage(&b, 2), 25);
+    assert!(b.is_controlled(2));
+    assert!(b.toggle_stance(2));
     assert!(!b.is_deployed(2));
     assert_eq!(primary_damage(&b, 2), 10);
 
@@ -1124,6 +1129,77 @@ fn infantry_stance_rejects_movement_until_explicit_retraction() {
         }),
         "repeat leave must not restart animation age"
     );
+}
+
+#[test]
+fn timed_area_keeps_a_due_passive_scan_until_the_weapon_is_free() {
+    let mut b = Battle::new(
+        8,
+        4,
+        vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+            u(2, SIDE_ENEMY, KIND_TANK, 3, 1),
+        ],
+        open_map(8, 4),
+    );
+    assert!(b.configure(1, dual_infantry()));
+    b.configure_area_deploy(1, Some(1));
+    b.configure_area_profile(1, Some(60), 2, None);
+    b.set_passive_search(9, None);
+    b.scenario_ground_guard(1, 26);
+    assert!(b.toggle_stance(1));
+    b.tick();
+    b.tick = 59;
+    b.agents[0].cooldown = 0;
+    let due = b.agents[0].scan;
+    b.visit_mobile_search(0);
+    assert_eq!(b.agents[0].scan, due);
+    assert_eq!(b.agents[0].order, Order::Idle);
+    b.tick = 60;
+    b.visit_mobile_mission(0, &|_, _, _| true);
+    assert_eq!(b.agents[0].order, Order::Idle);
+    assert!(!b.timed_area_deployed(0));
+    b.tick += 1;
+    b.visit_mobile_mission(0, &|_, _, _| true);
+    assert_ne!(b.agents[0].scan, due);
+    assert_eq!(b.agents[0].order, Order::Guard { target: 2 });
+}
+
+#[test]
+fn refused_object_approach_packs_a_timed_area_without_moving_or_reloading() {
+    for kind in [KIND_INFANTRY, KIND_TANK, KIND_BASE] {
+        let mut b = Battle::new(
+            16,
+            8,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_ENEMY, kind, 12, 5),
+            ],
+            open_map(16, 8),
+        );
+        assert!(b.configure(1, dual_infantry()));
+        b.configure_area_deploy(1, Some(1));
+        b.configure_area_profile(1, Some(90), 2, None);
+        assert!(b.toggle_stance(1));
+        b.tick();
+        assert_eq!(b.shots().len(), 1);
+        b.order_stop(&[1]);
+        assert_eq!(b.order_move(&[1], 4, 1, false), 0);
+        assert!(b.is_deployed(1));
+        let reload = b.agents[0].cooldown;
+        assert!(reload > 0);
+        assert_eq!(b.order_group_target(vec![1], 2), [1]);
+        assert!(!b.is_deployed(1));
+        assert_eq!(b.agents[0].cooldown, reload);
+        assert!(!b.toggle_stance(1));
+        for _ in 0..reload {
+            b.tick();
+            assert!(b.shots().is_empty());
+            assert_eq!((b.units[0].x, b.units[0].y), (1, 1));
+            assert_eq!(b.player_order_target(1), None);
+        }
+        assert!(b.toggle_stance(1));
+    }
 }
 
 #[test]
@@ -1411,7 +1487,7 @@ fn script_toggle_stance_non_player_success_and_double_flip() {
 }
 
 #[test]
-fn script_toggle_stance_rejects_ally_control_dead_missing_unconfigured() {
+fn script_toggle_stance_requires_current_owner_and_live_configured_unit() {
     let mut b = Battle::new(
         8,
         4,
@@ -1440,7 +1516,7 @@ fn script_toggle_stance_rejects_ally_control_dead_missing_unconfigured() {
     assert!(b.is_deployed(1));
     assert_eq!(primary_damage(&b, 1), 25);
 
-    // Mind-controlled: reject for both old and new side; no swap.
+    // Mind-controlled: only the current owner can issue an order.
     assert!(b.configure(
         2,
         UnitSpec {
@@ -1468,9 +1544,10 @@ fn script_toggle_stance_rejects_ally_control_dead_missing_unconfigured() {
     assert!(b.is_controlled(3));
     assert_eq!(b.units[b.index_of(3).unwrap()].side, SIDE_PLAYER);
     assert!(!b.script_toggle_stance(SIDE_ENEMY, 3));
-    assert!(!b.script_toggle_stance(SIDE_PLAYER, 3));
-    assert!(!b.is_deployed(3));
-    assert_eq!(primary_damage(&b, 3), 10);
+    assert!(b.script_toggle_stance(SIDE_PLAYER, 3));
+    assert!(b.is_deployed(3));
+    assert!(b.is_controlled(3));
+    assert_eq!(primary_damage(&b, 3), 25);
 
     // Dead / missing / unconfigured: atomic reject.
     let dead = b.index_of(4).unwrap();

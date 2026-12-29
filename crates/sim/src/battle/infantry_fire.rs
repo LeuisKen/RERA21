@@ -171,11 +171,10 @@ impl Battle {
     ) -> bool {
         let agent = &self.agents[ui];
         let weapon = &agent.ballistics[usize::from(slot)];
-        // A direct-fire stance uses the active gun's release stage. Designators
-        // and subsequent rounds in a burst have their own timing.
+        // Each round starts an action after its reload or burst gap.
+        // Designators use the launch manager's own timing.
         let deployed = self.is_braced(ui);
         if weapon.designate
-            || agent.burst.continues_at(target)
             || (deployed && self.foot_deployment(ui).is_none_or(|p| p.fire_frames == 0))
             || self.changing_deployment(ui)
         {

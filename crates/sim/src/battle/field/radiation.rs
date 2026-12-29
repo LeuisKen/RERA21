@@ -685,9 +685,6 @@ impl Battle {
         if u.hp <= 0 || u.side != side {
             return false;
         }
-        if self.is_controlled(u.id) {
-            return false;
-        }
         self.field.radiation.has_deployer(u.id)
     }
 

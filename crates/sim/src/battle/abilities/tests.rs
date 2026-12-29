@@ -911,3 +911,170 @@ fn restoring_grid_supply_reactivates_a_live_contact_without_another_bolt() {
     assert!(b.is_overpowered(2));
     assert_eq!(b.abilities.rows[1].overpower.charger_count(), 1);
 }
+
+#[test]
+fn control_manager_survives_weapon_promotion_and_elite_placement() {
+    use super::super::Special;
+    let unit = |id, side, x| Unit {
+        id,
+        side,
+        kind: KIND_INFANTRY,
+        hp: 100,
+        x,
+        y: 1,
+    };
+    for placed in [false, true] {
+        let mut b = Battle::new(
+            20,
+            4,
+            vec![
+                unit(1, SIDE_PLAYER, 1),
+                unit(2, SIDE_ENEMY, 3),
+                unit(3, SIDE_ENEMY, 13),
+            ],
+            open_map(20, 4),
+        );
+        b.set_campaign(true);
+        assert!(b.configure(1, gun(1, 7, 17)));
+        assert!(b.configure_special(
+            1,
+            Special {
+                capacity: 1,
+                ..Special::default()
+            }
+        ));
+        let mut bind = UnitAbilityBind {
+            cost: 100,
+            trainable: true,
+            ..Default::default()
+        };
+        bind.set_elite_weapons(
+            WeaponSpec {
+                targets: TARGETS_ALL,
+                range_256: 14 * 256,
+                damage: 10,
+                rof: 23,
+                verses: [1000; 11],
+            },
+            None,
+            Ballistics::default(),
+            Ballistics::default(),
+        );
+        if placed {
+            b.place_veterancy(1, 200);
+        }
+        assert!(b.configure_abilities(1, bind));
+        if !placed {
+            assert!(b.control_fire(0, 1));
+            let delay = b.agents[0].cooldown;
+            assert!(b.abilities_promote(1, 2));
+            assert!(b.is_controlled(2));
+            assert_eq!(b.agents[0].cooldown, delay);
+        }
+        let weapon = b.agents[0].spec.as_ref().unwrap();
+        assert_eq!(
+            (weapon.range_256, weapon.rof, weapon.damage),
+            (14 * 256, 23, 10)
+        );
+        assert_eq!(b.control_load(1).unwrap().capacity, 1);
+        assert!(b.control_fire(0, 2));
+        assert!(!b.is_controlled(2));
+        assert!(b.is_controlled(3));
+        assert_eq!(b.control_load(1).unwrap().held, 1);
+    }
+}
+
+#[test]
+fn earned_weapon_change_keeps_the_link_but_uses_the_new_payload() {
+    use super::super::{Special, WarheadEffects};
+    let mut b = promotion_battle();
+    b.set_projectile_payloads(&[
+        WarheadEffects {
+            mind_control: true,
+            ..Default::default()
+        },
+        WarheadEffects::default(),
+    ]);
+    assert!(b.configure(1, gun(1, 7, 17)));
+    assert!(b.configure_special(
+        1,
+        Special {
+            capacity: 1,
+            ..Default::default()
+        }
+    ));
+    assert!(b.configure_ballistics(
+        1,
+        Ballistics {
+            payload_id: 1,
+            ..Default::default()
+        },
+        Ballistics::default()
+    ));
+    let mut bind = UnitAbilityBind {
+        cost: 100,
+        trainable: true,
+        ..Default::default()
+    };
+    bind.set_elite_weapons(
+        WeaponSpec {
+            targets: TARGETS_ALL,
+            range_256: 7 * 256,
+            damage: 30,
+            rof: 9,
+            verses: [1000; 11],
+        },
+        None,
+        Ballistics {
+            payload_id: 2,
+            ..Default::default()
+        },
+        Ballistics::default(),
+    );
+    assert!(b.configure_abilities(1, bind));
+    assert!(b.uses_control_weapon(1));
+    assert!(b.control_fire(0, 2));
+    assert!(b.abilities_award_kill(1, 5));
+    assert_eq!(b.veteran_level(1), Some(VeteranLevel::Elite));
+    assert!(!b.uses_control_weapon(1));
+    assert!(b.is_controlled(3));
+    assert_eq!(b.control_load(1).unwrap().held, 1);
+    let (units, control) = b.order_attack_with_feedback(&[1], 4);
+    assert_eq!(units, &[1]);
+    assert!(!control);
+    let hp = b.units[3].hp;
+    for _ in 0..25 {
+        b.tick();
+    }
+    assert!(b.units[3].hp < hp);
+    assert!(b.is_controlled(3));
+    assert!(!b.is_controlled(4));
+}
+
+#[test]
+fn a_control_payload_without_a_manager_neither_captures_nor_deals_slot_damage() {
+    let mut b = promotion_battle();
+    b.set_projectile_payloads(&[super::super::WarheadEffects {
+        mind_control: true,
+        ..Default::default()
+    }]);
+    assert!(b.configure(1, gun(3, 7, 17)));
+    assert!(b.configure_ballistics(
+        1,
+        Ballistics {
+            payload_id: 1,
+            ..Default::default()
+        },
+        Ballistics::default()
+    ));
+    assert!(!b.uses_control_weapon(1));
+    let hp = b.units[3].hp;
+    let (_, control) = b.order_attack_with_feedback(&[1], 4);
+    assert!(!control);
+    for _ in 0..30 {
+        b.tick();
+        assert!(b.shots().iter().all(|s| s.from != 1));
+    }
+    assert_eq!(b.units[3].hp, hp);
+    assert!(!b.is_controlled(4));
+}

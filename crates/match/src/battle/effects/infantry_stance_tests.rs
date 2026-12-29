@@ -108,7 +108,11 @@ fn brace_start(shroud: bool) -> serde_json::Value {
 #[test]
 fn self_targeted_deploy_remains_available_outside_the_regular_weapon_pair() {
     let mut start = brace_start(false);
+    // Only the primary is a controller. The deploy slot carries a distinct
+    // area payload and must remain available even outside the regular pair.
     start["rules"]["SA"] = json!([["MindControl", "yes"]]);
+    start["rules"]["Pulse"] = json!([["PsychicDamage", "yes"]]);
+    start["rules"]["Para"][3] = json!(["Warhead", "Pulse"]);
     start["rules"]["GI"]
         .as_array_mut()
         .unwrap()

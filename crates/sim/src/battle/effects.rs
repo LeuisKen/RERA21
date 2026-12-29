@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use super::{
     Battle, KIND_BASE, LossCause, MOBILITY_AMPHIBIOUS, MOBILITY_FLY, MOBILITY_LAND, Order,
-    SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, maneuvers::Maneuver, rings,
+    SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, WarheadEffects, maneuvers::Maneuver, rings,
 };
 use crate::combat::debris::Blast;
 
@@ -102,7 +102,7 @@ impl Battle {
     /// centre of the cell and a third of a cell away from it on both axes.
     /// A structure fills the cell and is in all five. Without CellSpread, a
     /// vehicle at the centre is in one, and infantry stand between them.
-    pub fn scenario_blast(&mut self, x: i32, y: i32, blast: Blast, prone: Option<u16>) {
+    pub fn scenario_blast(&mut self, x: i32, y: i32, blast: Blast, effects: WarheadEffects) {
         const THIRD: i32 = 256 / 3;
         if !self.campaign || self.winner.is_some() || blast.damage <= 0 || !self.in_bounds(x, y) {
             return;
@@ -113,15 +113,17 @@ impl Battle {
             .and_then(|g| g.get(x, y))
             .map_or(0, |c| c.surface_z(false, 0, 0));
         // An empty cell passes the damage on to a bridge deck.
-        if self
-            .cell_index(x, y)
-            .is_some_and(|cell| self.layer_mark(cell, MOBILITY_LAND) == 0)
+        if !effects.psychedelic
+            && !effects.psychic_damage
+            && self
+                .cell_index(x, y)
+                .is_some_and(|cell| self.layer_mark(cell, MOBILITY_LAND) == 0)
         {
             let _ = self.scenario_bridge_cell_damage(x, y);
         }
         for (dx, dy) in [(0, 0), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
             let point = [x * 256 + dx * THIRD, y * 256 + dy * THIRD, floor];
-            for (id, applied) in self.scripted_hits(point, blast, prone) {
+            for (id, applied) in self.scripted_hits(point, blast, effects) {
                 self.scenario_wound(id, applied, blast.infantry_death);
             }
         }
@@ -129,7 +131,7 @@ impl Battle {
 
     /// A weapon detonated by a trigger hits once at the waypoint, on the
     /// bridge deck when present. It has no primary target or firing unit.
-    pub fn scenario_detonate(&mut self, x: i32, y: i32, blast: Blast, prone: Option<u16>) {
+    pub fn scenario_detonate(&mut self, x: i32, y: i32, blast: Blast, effects: WarheadEffects) {
         if !self.campaign || self.winner.is_some() || blast.damage <= 0 {
             return;
         }
@@ -142,8 +144,8 @@ impl Battle {
             .terrain_grid()
             .and_then(|g| g.get(x, y))
             .map_or(0, |c| c.surface_z(deck, 0, 0));
-        let hits = self.scripted_hits([x * 256, y * 256, z], blast, prone);
-        if hits.is_empty() {
+        let hits = self.scripted_hits([x * 256, y * 256, z], blast, effects);
+        if hits.is_empty() && !effects.psychedelic && !effects.psychic_damage {
             let _ = self.scenario_bridge_cell_damage(x, y);
         }
         for (id, applied) in hits {

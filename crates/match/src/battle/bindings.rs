@@ -514,17 +514,13 @@ pub fn bind_sensors(battle: &mut Battle, rules: &Rules, techno: &Techno, id: u32
         return;
     };
     let (fw, fh) = footprint_for(techno, kind);
-    let sensors = profile.sensors || profile.sensor_array;
-    let sensor_range = if profile.sensors_sight > 0 {
-        profile.sensors_sight
-    } else {
-        techno.sight
-    };
+    // Personal detection and the house's coverage radius are independent.
+    // Ordinary sight never substitutes for an omitted sensor radius.
     let _ = battle.configure_sensors(
         id,
         SensorBind {
-            sensors,
-            sensor_range,
+            sensors: profile.sensors,
+            sensor_range: profile.sensors_sight,
             detect_disguise: profile.detect_disguise,
             detect_disguise_range: profile.detect_disguise_range,
             needs_power: techno.special.powered,

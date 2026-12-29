@@ -221,8 +221,8 @@ pub struct DetectProfile {
 }
 
 impl DetectProfile {
-    pub fn can_see_cloak(self, chebyshev: u16) -> bool {
-        self.sensors && (self.sensor_range == 0 || chebyshev <= self.sensor_range)
+    pub fn can_see_cloak(self, distance_squared: u64) -> bool {
+        distance_squared < u64::from(self.sensor_range).pow(2)
     }
 
     pub fn can_see_disguise(self, chebyshev: u16) -> bool {
@@ -231,8 +231,7 @@ impl DetectProfile {
     }
 
     pub fn has_any_probe(self) -> bool {
-        (self.sensors && self.sensor_range > 0)
-            || (self.detect_disguise && self.detect_disguise_range > 0)
+        self.sensor_range > 0 || (self.detect_disguise && self.detect_disguise_range > 0)
     }
 }
 
@@ -301,8 +300,8 @@ mod tests {
             detect_disguise_range: 2,
             radar_invisible: false,
         };
-        assert!(p.can_see_cloak(3));
-        assert!(!p.can_see_cloak(4));
+        assert!(p.can_see_cloak(8));
+        assert!(!p.can_see_cloak(9));
         assert!(p.can_see_disguise(2));
         assert!(!p.can_see_disguise(3));
         assert!(p.has_any_probe());

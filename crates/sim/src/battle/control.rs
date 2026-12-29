@@ -4,62 +4,147 @@
 //! Special warhead hit / status clocks are nested here (`warheads` / `status`) so
 //! they share the existing [`Control`] field without editing `battle.rs`.
 
+pub(super) mod sparks;
 #[path = "status.rs"]
 pub(super) mod status;
 #[path = "warheads.rs"]
 pub(super) mod warheads;
 
+pub use sparks::{SparkProfile, SparkSample};
 pub use warheads::{CombatDamage, WarheadEffects, WarheadHitResult};
 
-use alloc::vec::Vec;
+use alloc::{borrow::Cow, boxed::Box, vec::Vec};
 
 use super::{
-    Battle, KIND_BASE, MOBILITY_FLY, Order, SIDE_ALLY, SIDE_NEUTRAL, SIDE_PLAYER, kind_stats,
-    primary_weapon, weapon_can_hit,
+    Agent, Battle, KIND_BASE, MOBILITY_FLY, Order, SIDE_NEUTRAL, SIDE_PLAYER, kind_stats,
+    primary_weapon, select_weapon_pref,
 };
 
 /// Initial delay from controller creation. Later visits use the active table row.
-const OVERLOAD_FIRST_CHECK_FRAMES: u16 = 30;
+const OVERLOAD_FIRST_CHECK_FRAMES: u32 = 30;
 
 /// Per-unit special flags (mind control / engineer / capture).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Special {
-    pub capacity: u8,
+    pub capacity: u32,
     pub infinite: bool,
     pub immune: bool,
+    /// Resolved separately from control and berserk immunity by the rules profile.
+    pub immune_psionic_weapons: bool,
     pub powered: bool,
     pub engineer: bool,
     pub capturable: bool,
 }
 
-/// Overload table: count thresholds, damage, and inter-hit frames (4 rows).
+/// The first matching ceiling wins. The last band also covers larger loads.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Band {
+    ceiling: i32,
+    damage: i32,
+    frames: u32,
+}
+
+/// One resolved row per complete band. A battle with default rules needs no heap table.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Overload {
-    pub count: [u16; 4],
-    pub damage: [u16; 4],
-    pub frames: [u16; 4],
+    bands: Cow<'static, [Band]>,
+    sparks: Option<Box<SparkProfile>>,
+}
+
+impl Overload {
+    const DEFAULTS: [Band; 4] = [
+        Band {
+            ceiling: 3,
+            damage: 0,
+            frames: 30,
+        },
+        Band {
+            ceiling: 6,
+            damage: 50,
+            frames: 60,
+        },
+        Band {
+            ceiling: 10,
+            damage: 100,
+            frames: 60,
+        },
+        Band {
+            ceiling: 50,
+            damage: 500,
+            frames: 60,
+        },
+    ];
+
+    /// Each configured column replaces its inherited list in full. Ignore
+    /// incomplete trailing rows rather than synthesizing a zero-length timer.
+    pub fn from_columns(counts: &[i32], damage: &[i32], frames: &[i32]) -> Self {
+        fn column<'a>(values: &'a [i32], defaults: &'a [i32]) -> &'a [i32] {
+            if values.is_empty() { defaults } else { values }
+        }
+        let ceilings = Self::DEFAULTS.map(|b| b.ceiling);
+        let amounts = Self::DEFAULTS.map(|b| b.damage);
+        let periods = Self::DEFAULTS.map(|b| b.frames as i32);
+        let rows = column(counts, &ceilings)
+            .iter()
+            .zip(column(damage, &amounts))
+            .zip(column(frames, &periods))
+            .map(|((&ceiling, &damage), &frames)| Band {
+                ceiling,
+                damage: damage.max(0),
+                frames: frames.max(0) as u32,
+            });
+        if rows.clone().eq(Self::DEFAULTS) {
+            return Self::default();
+        }
+        Self {
+            bands: Cow::Owned(rows.collect()),
+            sparks: None,
+        }
+    }
+
+    pub fn with_sparks(mut self, profile: SparkProfile) -> Self {
+        self.sparks = Some(Box::new(profile));
+        self
+    }
+
+    fn band(&self, held: usize) -> (usize, Band) {
+        let index = self
+            .bands
+            .iter()
+            .position(|b| usize::try_from(b.ceiling).is_ok_and(|max| held <= max))
+            .unwrap_or(self.bands.len() - 1);
+        (index, self.bands[index])
+    }
 }
 
 impl Default for Overload {
     fn default() -> Self {
         Self {
-            count: [3, 6, 10, 50],
-            damage: [0, 50, 100, 500],
-            frames: [30, 60, 60, 60],
+            bands: Cow::Borrowed(&Self::DEFAULTS),
+            sparks: None,
         }
     }
+}
+
+/// Task assigned to a mobile unit on a control change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlOrders {
+    Guard,
+    HouseDecision,
 }
 
 /// Sparse control links + overload clocks. Empty vecs allocate nothing.
 #[derive(Default)]
 pub(super) struct Control {
     links: Vec<Link>,
-    track_orders: bool,
+    orders: Option<ControlOrders>,
     changes: alloc::collections::VecDeque<ControlChange>,
     /// Permanent ownership survives the loss of the caster. Only the ring
     /// needs an animation clock, keyed by the victim's stable unit id.
     pub(super) permanent: alloc::collections::BTreeMap<u32, u32>,
     overload: Vec<OverloadClock>,
+    sparks: Vec<sparks::Emitter>,
+    ring_frame_ticks: u32,
     table: Overload,
     /// Player power grid; powered controllers release when this is false.
     powered: bool,
@@ -77,6 +162,7 @@ pub(super) struct Control {
 #[derive(Clone, Copy)]
 struct Link {
     started: u32,
+    ring: u64,
     owner: u32,
     target: u32,
     original_side: u8,
@@ -102,9 +188,35 @@ pub struct ControlChange {
 #[derive(Clone, Copy)]
 struct OverloadClock {
     owner: u32,
-    countdown: u16,
+    countdown: u32,
     flash: u8,
     warned: bool,
+    /// Sideways hull angle and speed in milliradians, independent of pitch.
+    roll: i16,
+    rate: i16,
+}
+
+impl OverloadClock {
+    fn advance_roll(&mut self) {
+        let old = self.roll;
+        // A rate rounded to zero at the turning point still has a return stroke.
+        if self.rate == 0 && old == 0 {
+            return;
+        }
+        self.roll += self.rate;
+        if (old > 0 && self.roll <= 0) || (old < 0 && self.roll >= 0) {
+            self.roll = 0;
+            self.rate = 0;
+            return;
+        }
+        if self.roll.unsigned_abs() > 785 {
+            self.roll = self.roll.clamp(-785, 785);
+            self.rate = 0;
+        }
+        // The suspension damps the outward stroke more gently than the return.
+        let direction = if old > 0 { 1 } else { -1 };
+        self.rate -= direction * if self.rate * direction > 0 { 2 } else { 5 };
+    }
 }
 
 /// Read-only occupancy of a controller. Overload flashes on the damage tick.
@@ -118,8 +230,8 @@ pub struct ControlLoad {
 
 impl Battle {
     /// Enable the mission handoff when a consumer is bound to this battle.
-    pub fn enable_control_orders(&mut self) {
-        self.control.track_orders = true;
+    pub fn enable_control_orders(&mut self, orders: ControlOrders) {
+        self.control.orders = Some(orders);
     }
 
     pub fn next_control_change(&mut self) -> Option<ControlChange> {
@@ -127,12 +239,12 @@ impl Battle {
     }
 
     fn control_changed(&mut self, link: Link, ti: usize) {
-        if !self.control.track_orders {
+        let Some(orders) = self.control.orders else {
             return;
-        }
+        };
         let unit = self.units[ti];
-        let roll = self
-            .computer_controlled(ti)
+        // A guard handoff still clears scripts, but has no AI choice to draw.
+        let roll = (orders == ControlOrders::HouseDecision && self.computer_controlled(ti))
             .then(|| self.scenario_rng.range(1..=100) as u8);
         self.control.changes.push_back(ControlChange {
             controller: link.owner,
@@ -286,6 +398,58 @@ impl Battle {
         self.control.links.iter().map(|l| (l.owner, l.target))
     }
 
+    /// Current ownership alone cannot distinguish links with different
+    /// release destinations, acquisition order or impending damage.
+    pub(super) fn stamp_control(&self, stamp: &mut super::SyncStamp) {
+        let c = &self.control;
+        if c.links.is_empty()
+            && c.permanent.is_empty()
+            && c.overload.is_empty()
+            && c.sparks.is_empty()
+            && c.changes.is_empty()
+        {
+            return;
+        }
+        stamp.word(c.links.len() as u32);
+        for link in &c.links {
+            stamp.word(link.owner);
+            stamp.word(link.target);
+            stamp.word(u32::from(link.original_side));
+            stamp.optional(link.original_house.map(|(id, _)| id));
+            if let Some((_, side)) = link.original_house {
+                stamp.word(u32::from(side));
+            }
+            stamp.optional(link.controller_house);
+            stamp.word(u32::from(link.controller_side));
+        }
+        stamp.word(c.permanent.len() as u32);
+        for &id in c.permanent.keys() {
+            stamp.word(id);
+        }
+        stamp.word(c.overload.len() as u32);
+        for clock in &c.overload {
+            stamp.word(clock.owner);
+            stamp.word(clock.countdown);
+        }
+        if !c.sparks.is_empty() {
+            stamp.word(c.sparks.len() as u32);
+            for system in &c.sparks {
+                system.stamp(stamp);
+            }
+        }
+        stamp.word(c.changes.len() as u32);
+        for change in &c.changes {
+            stamp.word(change.controller);
+            stamp.optional(change.controller_house);
+            stamp.word(u32::from(change.controller_side));
+            stamp.word(change.unit);
+            stamp.word(u32::from(change.side));
+            stamp.optional(change.roll.map(u32::from));
+            stamp.word(change.hp as u32);
+            stamp.word(change.strength as u32);
+        }
+    }
+
     pub fn control_load(&self, id: u32) -> Option<ControlLoad> {
         let i = self.index_of(id)?;
         let special = self.agents[i].special;
@@ -293,7 +457,7 @@ impl Battle {
             return None;
         }
         let held = self.link_count(id);
-        let capacity = usize::from(special.capacity);
+        let capacity = special.capacity as usize;
         let overloaded = special.infinite && held > capacity;
         let flashing = overloaded
             && self
@@ -317,15 +481,41 @@ impl Battle {
     }
 
     pub fn timed_control_links(&self) -> impl Iterator<Item = (u32, u32, u32)> + '_ {
+        self.control.links.iter().map(|l| {
+            let age = self
+                .impact_age(l.ring)
+                .unwrap_or_else(|| self.tick.saturating_sub(l.started));
+            (l.owner, l.target, age)
+        })
+    }
+
+    /// A looping clip lives exactly as long as its capture link.
+    pub fn set_control_ring_clock(&mut self, frame_ticks: u32) {
+        self.control.ring_frame_ticks = frame_ticks;
+    }
+
+    pub(super) fn control_ring_live(&self, slot: u64) -> bool {
+        // Both links and their clocks are appended in capture order.
         self.control
             .links
-            .iter()
-            .map(|l| (l.owner, l.target, self.tick.saturating_sub(l.started)))
+            .binary_search_by_key(&slot, |l| l.ring)
+            .is_ok()
     }
 
     /// Whether `id` is currently under a temporary mind-control link.
     pub fn is_controlled(&self, id: u32) -> bool {
         self.control.links.iter().any(|l| l.target == id)
+    }
+
+    /// Both kinds of captive and a controller with live links are excluded
+    /// from new links, transport boarding and garrison admission.
+    pub(super) fn engaged_in_control(&self, id: u32) -> bool {
+        self.control.permanent.contains_key(&id)
+            || self
+                .control
+                .links
+                .iter()
+                .any(|l| l.owner == id || l.target == id)
     }
 
     /// Whether attacker index `ai` may mind-control target index `ti` (range ignored).
@@ -342,7 +532,7 @@ impl Battle {
         if special.capacity == 0 {
             return false;
         }
-        // Player powered towers need the player power grid.
+        // Power belongs to the tower's current house.
         if special.powered && !self.weapon_powered(ai) {
             return false;
         }
@@ -350,7 +540,7 @@ impl Battle {
         if self.is_controlled(attacker.id) {
             return false;
         }
-        if !self.valid_control_target(attacker.side, ti) {
+        if !self.valid_control_target(attacker.side, self.controlling_house(ai), ti) {
             return false;
         }
         if self.agents[ai].spec.is_some() {
@@ -362,29 +552,23 @@ impl Battle {
         }
         special.infinite
             || special.capacity == 1
-            || self.link_count(attacker.id) < usize::from(special.capacity)
+            || self.link_count(attacker.id) < (special.capacity as usize)
     }
 
-    fn valid_control_target(&self, side: u8, ti: usize) -> bool {
+    fn valid_control_target(&self, side: u8, house: Option<u32>, ti: usize) -> bool {
         let target = self.units[ti];
-        // A passive map owner has no seat to be hostile to. In a skirmish only
-        // the alliance shared by all seats protects its units. A mission tests
-        // the treaties of both houses before a target gets here.
-        let blocked = if target.side == SIDE_NEUTRAL && side != SIDE_NEUTRAL {
-            self.agents[ti].common_ally
-        } else {
-            self.control_sides_blocked(side, target.side)
+        // Guard and ordinary orders require a hostile contact. A forced
+        // designation can name an allied house, but never our own unit.
+        let same_owner = match (house, self.controlling_house(ti)) {
+            (None, None) => side == target.side,
+            (a, b) => a == b,
         };
-        if target.hp <= 0 || blocked {
-            return false;
-        }
-        if self.agents[ti].special.immune {
-            return false;
-        }
-        if self.is_controlled(target.id) {
-            return false;
-        }
-        if self.is_controlling(target.id) {
+        if target.hp <= 0
+            || self.agents[ti].special.immune
+            || same_owner
+            || self.engaged_in_control(target.id)
+            || self.bunker_vehicle_link(ti).is_some()
+        {
             return false;
         }
         if self.agents[ti].mobility == MOBILITY_FLY {
@@ -404,22 +588,20 @@ impl Battle {
         true
     }
 
-    /// The passenger owns the link, not the vehicle supplying its position.
-    /// Passive acquisition cannot displace an already controlled victim.
+    /// Passive acquisition uses the passenger's own manager and allegiance.
     pub(in crate::battle) fn rider_can_control(
         &self,
         id: u32,
         side: u8,
-        capacity: u8,
+        house: Option<u32>,
+        agent: &Agent,
         ti: usize,
     ) -> bool {
+        let special = agent.special;
         !self.is_controlled(id)
-            && self.link_count(id) < usize::from(capacity)
-            && self.valid_control_target(side, ti)
-    }
-
-    pub(in crate::battle) fn rider_control(&mut self, id: u32, side: u8, ti: usize) {
-        self.transfer_control(id, side, ti);
+            && (special.infinite || self.link_count(id) < (special.capacity as usize))
+            && self.valid_control_target(side, house, ti)
+            && self.control_primary_hits(agent, ti)
     }
 
     /// Whether mind-controller `ai` may auto-acquire a new victim.
@@ -437,59 +619,58 @@ impl Battle {
             return true;
         }
         let held = self.link_count(self.units[ai].id);
-        held < usize::from(special.capacity)
+        held < (special.capacity as usize)
     }
 
-    /// Apply a mind-control hit: ownership transfer only, primary ROF cooldown.
-    /// Single-slot (`capacity == 1`, not infinite) releases the previous victim first.
-    /// Multi-slot at capacity rejects; infinite never caps.
+    /// Direct warhead effects have no preceding launch visit.
     pub(super) fn control_fire(&mut self, ai: usize, ti: usize) -> bool {
+        self.control_contact(ai, ti, false)
+    }
+
+    /// Revalidate the target at contact. A launched weapon has already
+    /// disclosed the shot and rearmed, and may have received a new order.
+    pub(super) fn control_contact(&mut self, ai: usize, ti: usize, launched: bool) -> bool {
         if !self.control_eligible(ai, ti) {
             return false;
         }
         let owner_id = self.units[ai].id;
         let special = self.agents[ai].special;
         let new_side = self.units[ai].side;
-
-        // Single-slot active retarget: free the previous link before taking the new one.
-        if !special.infinite && special.capacity == 1 && self.link_count(owner_id) > 0 {
-            self.release_owner_links(owner_id);
-            // Target may have become ineligible only if it was the released victim (same id).
-            if !self.control_eligible(ai, ti) {
-                return false;
-            }
+        let house = self.controlling_house(ai);
+        if !launched {
+            self.disclose_fire(ai, ti, self.agents[ai].ballistics[0].concealed_fire);
+            self.agents[ai].order = Order::Idle;
+            self.agents[ai].retaliate = false;
+            self.clear_maneuver(ai);
+            self.agents[ai].cooldown = self.primary_rof(ai);
         }
-
-        if !special.infinite {
-            let held = self.link_count(owner_id);
-            if held >= usize::from(special.capacity.max(1)) {
-                return false;
-            }
-        }
-
-        self.disclose_fire(ai, ti, self.agents[ai].ballistics[0].concealed_fire);
-        self.transfer_control(owner_id, new_side, ti);
-        // Controller stops the current attack after a successful hit.
-        self.agents[ai].order = Order::Idle;
-        self.agents[ai].retaliate = false;
-        self.clear_maneuver(ai);
-        self.agents[ai].cooldown = self.primary_rof(ai);
+        self.transfer_control(owner_id, new_side, house, special.capacity, ti);
         true
     }
 
-    fn transfer_control(&mut self, owner_id: u32, new_side: u8, ti: usize) {
+    pub(in crate::battle) fn transfer_control(
+        &mut self,
+        owner_id: u32,
+        new_side: u8,
+        controller_house: Option<u32>,
+        capacity: u32,
+        ti: usize,
+    ) {
+        // Infinite acquisition permits another shot. A single slot still
+        // replaces its previous occupant only when a valid hit arrives.
+        if capacity == 1 {
+            self.release_owner_links(owner_id);
+        }
         let target_id = self.units[ti].id;
         let original_side = self.units[ti].side;
         let link = Link {
             started: self.tick,
+            ring: self.admit_control_ring(self.control.ring_frame_ticks),
             owner: owner_id,
             target: target_id,
             original_side,
             original_house: self.agents[ti].house,
-            controller_house: self.mission_house(owner_id).or_else(|| {
-                let (_, carrier, _) = self.transport.open_rider(owner_id)?;
-                self.mission_house(carrier)
-            }),
+            controller_house,
             controller_side: new_side,
         };
         self.switch_control(
@@ -536,45 +717,63 @@ impl Battle {
                 continue;
             }
             let clock = &mut self.control.overload[i];
+            clock.advance_roll();
             clock.flash = clock.flash.saturating_sub(1);
             if clock.countdown > 0 {
                 clock.countdown -= 1;
                 i += 1;
                 continue;
             }
-            let index = overload_row(self.link_count(owner), &self.control.table);
+            let (index, band) = self.control.table.band(self.link_count(owner));
             let clock = &mut self.control.overload[i];
-            clock.countdown = self.control.table.frames[index];
-            let raw = i32::from(self.control.table.damage[index]);
+            clock.countdown = band.frames;
+            let raw = band.damage;
             if raw == 0 {
                 clock.warned = false;
                 i += 1;
                 continue;
             }
             clock.flash = 10;
-            if !clock.warned {
-                clock.warned = true;
+            let warn = !clock.warned;
+            clock.warned = true;
+            let (position, _) = self.surface_position_at(ai);
+            self.overload_damage(ai, raw);
+            let lethal = self.units[ai].hp <= 0;
+            if lethal {
+                self.release_owner_links(owner);
+                self.control.overload.remove(i);
+                self.combat_fell(ai, 0);
+            }
+            if warn {
                 self.emit_visual(ai, super::CombatVisualKind::ControlOverload);
             }
-            let damage = self.warhead_scale_damage(ai, raw);
-            if damage > 0 {
-                // Attacker-less combat HP drop (no Shot / no forged firer). Record via the
-                // shared campaign health path; tick_control runs before advance_projectiles
-                // clears the readable buffer, so combat is staged through pending.
-                let before = self.units[ai].hp;
-                let next = (before - damage).max(0);
-                self.units[ai].hp = next;
-                self.push_campaign_health_change_pre_clear(owner, ai, before, next, true);
-                if next == 0 {
-                    // Lethal overload: release victims this tick before continuing.
-                    self.release_owner_links(owner);
-                    self.control.overload.remove(i);
-                    self.combat_fell(ai, 0);
-                    continue;
-                }
+            self.emit_overload_sparks(position);
+            if lethal {
+                continue;
+            }
+            if index > 0 {
+                let sign = if self.scenario_rng.range(0..=100) < 50 {
+                    -1
+                } else {
+                    1
+                };
+                self.control.overload[i].rate = sign * if index == 1 { 15 } else { 30 };
             }
             i += 1;
         }
+    }
+
+    /// Only infinite controllers have the extra sideways suspension state.
+    pub fn overload_roll_mrad_at(&self, ui: usize) -> i16 {
+        if !self.agents.get(ui).is_some_and(|a| a.special.infinite) {
+            return 0;
+        }
+        let id = self.units[ui].id;
+        self.control
+            .overload
+            .iter()
+            .find(|clock| clock.owner == id)
+            .map_or(0, |clock| clock.roll)
     }
 
     /// Detach scenario units from the mind-control graph without HP damage.
@@ -584,16 +783,7 @@ impl Battle {
         if ids.is_empty() || self.control.links.is_empty() {
             return;
         }
-        // Phase 1: strip incoming control without restoring side.
-        let mut i = 0;
-        while i < self.control.links.len() {
-            let link = self.control.links[i];
-            if !ids.contains(&link.target) {
-                i += 1;
-                continue;
-            }
-            self.control.links.remove(i);
-        }
+        self.control.links.retain(|l| !ids.contains(&l.target));
         // Phase 2: release outgoing control and restore remaining victims.
         for &id in ids {
             if self.is_controlling(id) {
@@ -602,48 +792,44 @@ impl Battle {
         }
     }
 
-    /// Drop invalid links and restore living victims. Walks the link vec only.
-    pub(super) fn release_lost_control(&mut self) {
-        if self.control.links.is_empty() {
-            return;
+    /// A permanent takeover first returns a captive to its previous owner.
+    pub(super) fn release_controlled_target(&mut self, id: u32) {
+        if let Some(i) = self.control.links.iter().position(|link| link.target == id) {
+            let link = self.control.links.remove(i);
+            self.restore_victim(link);
         }
-        let mut i = 0;
-        while i < self.control.links.len() {
+    }
+
+    /// Drop invalid links in reverse capture order. A change to a victim's
+    /// house by another rule supersedes the recorded temporary owner.
+    pub(super) fn release_lost_control(&mut self) {
+        for i in (0..self.control.links.len()).rev() {
             let link = self.control.links[i];
-            let owner_ok = match self.index_of(link.owner) {
-                Some(ai) if self.units[ai].hp > 0 && !self.is_controlled(link.owner) => {
-                    let side = self.units[ai].side;
-                    // Power grid only gates player-side powered towers; enemies ignore it.
-                    if self.agents[ai].special.powered && !self.weapon_powered(ai) {
-                        false
-                    } else {
-                        // Owner flipped sides (e.g. captured): victim side no longer matches.
-                        match self.index_of(link.target) {
-                            Some(ti) if self.units[ti].hp > 0 => self.units[ti].side == side,
-                            _ => true,
-                        }
-                    }
-                }
-                None => self
-                    .transport
-                    .open_rider(link.owner)
-                    .is_some_and(|(_, carrier, side)| {
-                        self.index_of(carrier).is_some_and(|i| self.units[i].hp > 0)
-                            && self
-                                .index_of(link.target)
-                                .is_some_and(|i| self.units[i].side == side)
-                    }),
-                _ => false,
-            };
-            let target_alive = self
-                .index_of(link.target)
-                .is_some_and(|ti| self.units[ti].hp > 0);
-            if owner_ok && target_alive {
-                i += 1;
+            if !self.index_of(link.target).is_some_and(|ti| {
+                self.units[ti].hp > 0
+                    && self.units[ti].side == link.controller_side
+                    && self.controlling_house(ti) == link.controller_house
+            }) {
+                self.control.links.remove(i);
                 continue;
             }
-            self.control.links.remove(i);
-            if target_alive {
+            let live = if let Some(ai) = self.index_of(link.owner) {
+                self.units[ai].hp > 0
+                    && self.units[ai].side == link.controller_side
+                    && self.controlling_house(ai) == link.controller_house
+                    && (!self.agents[ai].special.powered || self.weapon_powered(ai))
+            } else {
+                self.transport
+                    .open_rider(link.owner)
+                    .is_some_and(|(slot, carrier, side)| {
+                        side == link.controller_side
+                            && self.owner_slot(side, self.transport.rider_combat(slot).1.house)
+                                == link.controller_house
+                            && self.index_of(carrier).is_some_and(|c| self.units[c].hp > 0)
+                    })
+            };
+            if !live {
+                self.control.links.remove(i);
                 self.restore_victim(link);
             }
         }
@@ -665,14 +851,22 @@ impl Battle {
         self.passengers().any(|(c, _)| c == carrier_id)
     }
 
-    fn primary_can_hit_target(&self, ai: usize, ti: usize) -> bool {
-        let Some(spec) = self.agents[ai].spec.as_ref() else {
+    pub(super) fn primary_can_hit_target(&self, ai: usize, ti: usize) -> bool {
+        self.control_primary_hits(&self.agents[ai], ti)
+    }
+
+    fn control_primary_hits(&self, attacker: &Agent, ti: usize) -> bool {
+        let Some(spec) = attacker.spec.as_ref() else {
             return false;
         };
-        let weapon = primary_weapon(spec);
         let air = self.air_target(ti);
-        let armor = self.agents[ti].spec.map(|s| s.armor).unwrap_or(0);
-        weapon_can_hit(weapon, air, armor)
+        let armor = self.agents[ti].spec.map_or(0, |s| s.armor);
+        let pref = self.agent_weapon_preference(attacker, ti, air);
+        // A secondary weapon selected by the surface rules cannot capture.
+        matches!(
+            select_weapon_pref(spec, air, armor, pref, attacker.naval.promoted),
+            Some((0, _))
+        )
     }
 
     fn primary_rof(&self, ai: usize) -> u16 {
@@ -691,14 +885,14 @@ impl Battle {
             countdown: OVERLOAD_FIRST_CHECK_FRAMES,
             flash: 0,
             warned: false,
+            roll: 0,
+            rate: 0,
         });
     }
 
     fn release_owner_links(&mut self, owner: u32) {
-        let mut i = 0;
-        while i < self.control.links.len() {
+        for i in (0..self.control.links.len()).rev() {
             if self.control.links[i].owner != owner {
-                i += 1;
                 continue;
             }
             let link = self.control.links.remove(i);
@@ -725,8 +919,9 @@ impl Battle {
         self.control_changed(link, ti);
     }
 
-    fn switch_control(&mut self, ti: usize, side: u8, house: Option<(u32, u8)>) {
+    pub(super) fn switch_control(&mut self, ti: usize, side: u8, house: Option<(u32, u8)>) {
         let id = self.units[ti].id;
+        self.cancel_unit_orders(&[id]);
         self.clear_carrier_orders(id);
         self.cancel_capture(&[id]);
         self.cancel_garrison(&[id]);
@@ -737,6 +932,7 @@ impl Battle {
         self.transfer_owner(ti, side, house);
         let agent = &mut self.agents[ti];
         agent.order = Order::Idle;
+        agent.explicit_fire = None;
         agent.retaliate = false;
         agent.sleeping = false;
         agent.hunting = false;
@@ -749,35 +945,10 @@ impl Battle {
         agent.burst = Default::default();
         self.clear_maneuver(ti);
     }
-
-    /// Same-owner always blocked; configured skirmish also blocks allies and
-    /// requires [`Battle::hostile`] (side #4 ok). Legacy keeps player↔ally.
-    fn control_sides_blocked(&self, a: u8, b: u8) -> bool {
-        if a == b {
-            return true;
-        }
-        if self.skirmish_configured() {
-            !self.hostile(a, b)
-        } else {
-            matches!((a, b), (SIDE_PLAYER, SIDE_ALLY) | (SIDE_ALLY, SIDE_PLAYER))
-        }
-    }
 }
 
-fn overload_row(held: usize, table: &Overload) -> usize {
-    let first = table.count[0];
-    let count = held as u16;
-    let mut index = 0usize;
-    if count > first {
-        while index + 1 < table.count.len() {
-            index += 1;
-            if count <= table.count[index] {
-                break;
-            }
-        }
-    }
-    index
-}
+#[cfg(test)]
+mod overload_tests;
 
 #[cfg(test)]
 mod tests;

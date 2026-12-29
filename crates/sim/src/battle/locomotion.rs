@@ -626,6 +626,9 @@ impl Battle {
         {
             return;
         }
+        if from != to {
+            self.check_cloaked_entry(ui);
+        }
         let id = self.units[ui].id;
         let crush = self.unit_crush_profile(ui);
         if crush.crusher || crush.omni_crusher {

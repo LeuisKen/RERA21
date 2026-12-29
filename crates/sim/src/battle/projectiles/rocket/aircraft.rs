@@ -78,6 +78,7 @@ impl Battle {
         actor.naval.missile_spawn = true;
         actor.naval.spawned = true;
         actor.special.immune = rules.immune_psionics;
+        actor.special.immune_psionic_weapons = rules.immune_psionic_weapons;
         actor.mobility = MOBILITY_FLY;
         actor.motion.kind = LocomotorKind::Missile as u8;
         actor.motion.zone = MoveZone::Air as u8;
