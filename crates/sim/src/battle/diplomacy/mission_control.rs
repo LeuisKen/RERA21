@@ -216,3 +216,92 @@ fn mission_control_spy_admission_cancellation_and_consumption_retain_owner() {
         }
     )));
 }
+
+fn engineering_party() -> Battle {
+    let mut b = scene();
+    b.agents[4].special.engineer = true;
+    b.agents[5].special.capturable = true;
+    assert!(b.configure_quarters(
+        6,
+        Quarters {
+            repairable: true,
+            ..Default::default()
+        }
+    ));
+    b.units[5].hp = 50;
+    b
+}
+
+#[test]
+fn controlled_engineer_takes_ownership_before_scripted_transfer() {
+    use crate::battle::CampaignEvent;
+    let mut b = engineering_party();
+    b.set_house_alliance(10, 40, true);
+    assert_eq!(b.engineer_target(5, 6), Some(true));
+    assert!(!b.engineer_service_site(&[5], 6));
+    assert_eq!(b.group_pointer(&[3, 5], 6), Some(MemberAction::Capture));
+    assert_eq!(b.order_group_target(vec![3, 5], 6), [5]);
+    assert!(b.campaign_events().is_empty());
+    b.tick_engineers();
+    assert_eq!(b.mission_house(6), Some(20));
+    assert_eq!(b.units[4].hp, 0);
+    assert_eq!(
+        b.campaign_events(),
+        &[
+            CampaignEvent::Enter {
+                target: 6,
+                actor: 5
+            },
+            CampaignEvent::Consumed { id: 5 },
+            CampaignEvent::OwnerChanged { id: 6 },
+        ]
+    );
+}
+
+#[test]
+fn revoked_engineer_orders_do_not_turn_into_computer_orders() {
+    let mut b = engineering_party();
+    assert!(b.capture(5, 6));
+    b.set_mission_controlled_houses([]);
+    b.tick_engineers();
+    assert_eq!(b.agents[4].engineer_target, None);
+    assert_eq!(b.engineer_target(5, 6), None);
+    assert!(!b.capture(5, 6));
+    assert!(b.campaign_events().is_empty());
+    assert_eq!(b.mission_house(6), Some(40));
+    b.set_mission_controlled_houses([20]);
+    b.tick_engineers();
+    assert!(b.campaign_events().is_empty());
+    assert!(b.capture(5, 6));
+    b.set_house_alliance(20, 40, true);
+    b.tick_engineers();
+    assert_eq!(b.units[5].hp, 50);
+    assert_eq!(b.engineer_target(5, 6), Some(false));
+    assert!(b.engineer_service_site(&[5], 6));
+    assert!(b.repair_building(5, 6));
+    b.set_house_alliance(20, 40, false);
+    b.tick_engineers();
+    assert_eq!(b.mission_house(6), Some(40));
+    assert!(b.campaign_events().is_empty());
+    b.set_house_alliance(20, 40, true);
+    assert!(b.repair_building(5, 6));
+    b.tick_engineers();
+    assert_eq!(b.units[5].hp, b.unit_max_hp(5));
+    assert_eq!(b.units[4].hp, 0);
+}
+
+#[test]
+fn completing_repairs_preserves_another_houses_capture_order() {
+    let mut b = engineering_party();
+    b.set_house_alliance(20, 40, true);
+    b.agents[6].special.engineer = true;
+    b.units[6].x = 8;
+    b.units[6].y = 4;
+    assert!(b.repair_building(5, 6));
+    assert!(b.capture(7, 6));
+    b.tick_engineers();
+    assert_eq!(b.units[5].hp, b.unit_max_hp(5));
+    assert_eq!(b.mission_house(6), Some(50));
+    assert_eq!(b.units[4].hp, 0);
+    assert_eq!(b.units[6].hp, 0);
+}

@@ -2438,9 +2438,9 @@ impl BattleSession {
 
     /// Friendly structures, neutral shelters and bridge huts use the service
     /// cursor even when at full health. Other houses use the capture cursor.
-    pub fn engineer_service_site(&self, target: u32) -> bool {
+    pub fn engineer_service_site(&self, ids: &[u32], target: u32) -> bool {
         self.battle.as_ref().is_some_and(|battle| {
-            battle.engineer_service_site(target)
+            battle.engineer_service_site(ids, target)
                 && unit_by_sorted_id(battle.units(), target)
                     .is_some_and(|u| unit_visible(u, self.vision.as_ref(), battle))
         })
@@ -5570,28 +5570,12 @@ impl BattleSession {
         if self.battle.is_none() {
             return BattleResponse::error("no_session");
         }
-        {
-            let battle = self.battle.as_ref().expect("checked above");
-            if !player_owned(battle, &[id]) {
-                return BattleResponse::error("invalid_capture");
-            }
-            // Hostile combatant bases or neutral capturable sites (side 3).
-            // Shelters stay on garrison — never admitted here.
-            let Some(tgt) = battle.units().iter().find(|unit| {
-                unit.id == target
-                    && unit.hp > 0
-                    && (battle.hostile(0, unit.side) || unit.side == SIDE_NEUTRAL)
-            }) else {
-                return BattleResponse::error("invalid_capture");
-            };
-            if tgt.side == SIDE_NEUTRAL && battle.is_shelter(target) {
-                return BattleResponse::error("invalid_capture");
-            }
-            if let Some(vision) = self.vision.as_ref()
-                && !unit_visible(tgt, Some(vision), battle)
-            {
-                return BattleResponse::error("invalid_capture");
-            }
+        // Use the same live house, visibility and target checks as the cursor.
+        if !matches!(
+            self.contextual_order(&[id], target),
+            Some(Request::Capture { .. })
+        ) {
+            return BattleResponse::error("invalid_capture");
         }
         let battle = self.battle.as_mut().expect("checked above");
         if !battle.capture(id, target) {

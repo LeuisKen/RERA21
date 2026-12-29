@@ -14,7 +14,8 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
-PROFILES = {"RA2": ("language", "ra2", "multi"), "Yuri": ("langmd", "ra2md", "multimd")}
+BASE_PACKS = ("language", "ra2", "multi")
+PROFILES = {"RA2": BASE_PACKS, "Yuri": BASE_PACKS + ("langmd", "ra2md", "multimd")}
 SYSTEM = {"darwin": "macos", "win32": "windows", "linux": "linux"}[sys.platform]
 EXT = ".exe" if SYSTEM == "windows" else ""
 
@@ -102,12 +103,12 @@ def archive(folder, dest, extracted):
 
 
 def smoke(folder, work, number):
-    # Exercise both launchers from an unrelated working directory. Each one
-    # only has the three archives for its own profile available during its run.
-    env = dict(os.environ, RERA21_AUDIO="silent", RERA21_CONFIG_DIR=str(work / "config"))
+    # Exercise each launcher with only its required archives and no saved roots.
+    env = dict(os.environ, RERA21_AUDIO="silent")
     for key in ("RERA21_PROFILE", "RERA21_ASSETS"):
         env.pop(key, None)
     for profile, packs in PROFILES.items():
+        env["RERA21_CONFIG_DIR"] = str(work / "config" / profile)
         exe = launcher(folder, profile)
         if SYSTEM == "macos":
             command("codesign", "--verify", "--strict", "--deep", exe.parents[2])
