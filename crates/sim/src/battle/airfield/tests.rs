@@ -107,6 +107,41 @@ fn production_rejects_occupied_pads_and_respects_inbound_flights() {
 }
 
 #[test]
+fn fixed_wing_salvo_uses_one_round_of_ammo_and_one_reload_draw() {
+    use crate::battle::Ballistics;
+    for burst in [1, 2, 5] {
+        let mut b = battle(6);
+        b.seed_scenario(166);
+        let i = b.index_of(2).unwrap();
+        let craft = b.airfield.aircraft.get_mut(&2).unwrap();
+        craft.state.leg = Leg::Release;
+        craft.state.height = 1500;
+        craft.rule.ammo = 2;
+        craft.state.ammo = 2;
+        let gun = Ballistics {
+            burst,
+            ..Default::default()
+        };
+        assert!(b.configure_ballistics(2, gun, Default::default()));
+        let mut expected = b.scenario_rng.clone();
+        let reload = 10 + expected.range(0..=2) as u16;
+        b.collect_weapon_shot(i, 0, 3, 15, 10);
+        b.fire_collected_shots(0);
+        assert_eq!(b.shots().len(), usize::from(burst));
+        assert_eq!(b.aircraft_sight().len(), 1);
+        assert_eq!(b.aircraft_sight()[0].viewer, SIDE_PLAYER);
+        assert_eq!(b.scenario_rng, expected);
+        assert_eq!(b.agents[i].cooldown, reload);
+        assert!(!b.bursting(i));
+        assert_eq!(b.aircraft_ammo(2), Some((1, 2)));
+        assert!(matches!(
+            b.airfield.aircraft[&2].state.leg,
+            Leg::BreakAway { .. }
+        ));
+    }
+}
+
+#[test]
 fn pad_fighter_waits_for_orders_then_returns_and_reloads_at_its_slot() {
     // Exercise both the alternate approach and an initially out-of-range
     // direct approach that has to retry before it can release.
@@ -137,6 +172,18 @@ fn pad_fighter_waits_for_orders_then_returns_and_reloads_at_its_slot() {
             b.tick();
             let (launch_position, launch_yaw, _) = b.airfield.previous_launch(2).unwrap();
             assert_eq!(launch_position, mount);
+            let released = b.shots().iter().any(|s| s.from == 2);
+            assert_eq!(b.aircraft_sight().len(), usize::from(released));
+            if let Some(sample) = b.aircraft_sight().first() {
+                assert_eq!(
+                    sample.origin,
+                    [
+                        (mount[0] + CELL / 2).div_euclid(CELL),
+                        (mount[1] + CELL / 2).div_euclid(CELL),
+                        mount[2],
+                    ]
+                );
+            }
             let height = b.air_height(2);
             top = top.max(height);
             if age <= 2 {

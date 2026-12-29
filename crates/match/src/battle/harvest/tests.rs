@@ -922,6 +922,68 @@ fn ore_pick_skips_refinery_footprint_and_conserves_stock() {
 }
 
 #[test]
+fn only_a_returning_truck_approaches_a_stocked_patch_under_a_vehicle() {
+    use rera21_sim::map::terrain::{Grid, LandKind};
+    let worker = Unit {
+        id: 1,
+        side: SIDE_PLAYER,
+        kind: KIND_TANK,
+        x: 2,
+        y: 4,
+        hp: 100,
+    };
+    let rules = profile_rules("50");
+    let step = MinerStep {
+        id: 1,
+        pos: (2, 4),
+        side: SIDE_PLAYER,
+        tick: 1,
+    };
+    for (kind, side, river, can_return) in [
+        (KIND_TANK, SIDE_PLAYER, false, true),
+        (KIND_TANK, SIDE_ENEMY, false, true),
+        (KIND_TANK, SIDE_ENEMY, true, false),
+        (KIND_BASE, SIDE_PLAYER, false, false),
+    ] {
+        let blocker = Unit {
+            id: 2,
+            x: 8,
+            kind,
+            side,
+            ..worker
+        };
+        let mut b = open_battle(vec![worker, blocker]);
+        let mut grid = Grid::default();
+        grid.resize(12, 12);
+        if river {
+            for row in grid.cells_mut().chunks_exact_mut(12) {
+                row[5].land = LandKind::Water;
+            }
+        }
+        assert!(b.bind_terrain(grid));
+        let mut h = Harvest::new(&[[8, 4, 100]]);
+        h.miners.insert(
+            1,
+            Miner::new(2, 4, 0, SIDE_PLAYER, rules.miner_profile("CMIN")),
+        );
+        assert_eq!(h.claim_ore(&mut b, step, 10), None);
+        h.miners.get_mut(&1).unwrap().last_ore = Some((8, 4));
+        assert_eq!(
+            h.select_patch(&mut b, step, 10),
+            can_return.then_some((8, 4))
+        );
+        if can_return {
+            assert!(!h.drive_to_ore(&mut b, &rules, step));
+            assert_eq!(h.miners[&1].target_ore, Some((8, 4)));
+            assert!(h.miners[&1].is_empty());
+            assert_eq!(h.field.stock((8, 4)), 100);
+            h.field.ore.remove(&(8, 4));
+            assert_eq!(h.claim_ore(&mut b, step, 10), None);
+        }
+    }
+}
+
+#[test]
 fn stuck_ore_target_is_skipped_for_alternative() {
     let rules = test_rules();
     let mut meta = HashMap::new();

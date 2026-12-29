@@ -192,6 +192,8 @@ impl Leg {
 #[derive(Clone, Copy, Default)]
 struct Flight {
     leg: Leg,
+    /// An off-map strike uses the normal attack run but has no local berth.
+    strike: bool,
     home: Option<Berth>,
     enter_check: u32,
     course: Heading,
@@ -625,14 +627,58 @@ impl Battle {
                     return phase.can_fire() && self.agents[i].naval.ammo != 0;
                 }
                 (craft.state.leg == Leg::Release
-                    || (craft.state.leg == Leg::Airlift(AirliftStage::Inbound)
+                    || (!craft.state.strike
+                        && craft.state.leg == Leg::Airlift(AirliftStage::Inbound)
                         && craft.rule.ammo != 0))
                     && craft.state.height != 0
                     && (craft.rule.ammo == 0 || craft.state.ammo > 0)
             })
     }
 
+    /// A strike or pad sortie releases one complete salvo per pass.
+    /// Deck aircraft strafe and have a separate magazine and release cadence.
+    pub(super) fn fixed_wing_salvo(&self, id: u32) -> bool {
+        self.airfield.aircraft.get(&id).is_some_and(|craft| {
+            matches!(
+                craft.state.leg,
+                Leg::Release | Leg::Airlift(AirliftStage::Inbound)
+            )
+        })
+    }
+
     pub(super) fn fixed_wing_fired(&mut self, i: usize, recipient: Option<usize>) {
+        if self.person_controlled(i)
+            && let Some(([x, y, h], _, _)) = self.airfield.previous_launch(self.units[i].id)
+        {
+            // Sample the airframe before movement, not the new cell or a wing hardpoint.
+            let cell = |v: i32| (v + CELL / 2).div_euclid(CELL);
+            let (cx, cy) = (cell(x), cell(y));
+            let z = self.ground_aim_point(cx, cy)[2].saturating_add(h);
+            let origin = [cx, cy, z];
+            let target = if let Some(ti) = recipient {
+                let [tx, ty, tz] = self.object_center_256(ti);
+                [cell(tx), cell(ty), tz]
+            } else if let Order::AttackGround { x, y, .. } = self.agents[i].order {
+                [x, y, self.ground_aim_point(x, y)[2]]
+            } else {
+                origin
+            };
+            let viewer = if self.campaign {
+                super::SIDE_PLAYER
+            } else {
+                self.units[i].side
+            };
+            let sight = super::AircraftSight {
+                viewer,
+                origin,
+                target,
+            };
+            // A salvo can release several rounds in the same visit.
+            let pending = &mut self.projectiles.aircraft_sight;
+            if pending.last() != Some(&sight) {
+                pending.push(sight);
+            }
+        }
         if self.bursting(i) {
             return;
         }
@@ -916,7 +962,10 @@ impl Battle {
             return true;
         }
         if let Leg::Airlift(stage) = craft.state.leg {
-            if self.agents[i].naval.crash_left == 0 {
+            if craft.state.strike && stage == AirliftStage::Inbound {
+                // The pending attack replaces the formation entry mission.
+                self.airfield.aircraft.get_mut(&unit.id).unwrap().state.leg = Leg::Outbound;
+            } else if self.agents[i].naval.crash_left == 0 {
                 self.advance_airlift(i, stage);
             }
             return true;
@@ -1025,7 +1074,12 @@ impl Battle {
             let speed = (i32::from(rule.speed) * CELL / 100).clamp(1, 255);
             let turn = rule.turn_step32;
             if dest.is_none() && !f.leg.unordered() {
-                self.stand_down(i, &mut f, &rule, (px, py));
+                if f.strike {
+                    // The formation owner will supply the withdrawal route.
+                    f.leg = Leg::Egress { remaining: 0 };
+                } else {
+                    self.stand_down(i, &mut f, &rule, (px, py));
+                }
             } else if dest.is_some()
                 && (target != f.target || f.leg.unordered())
                 && (target == 0 || armed)
@@ -1168,7 +1222,9 @@ impl Battle {
                     f.leg = Leg::Outbound;
                 }
             } else if let Leg::Egress { remaining } = f.leg {
-                if remaining <= 1 {
+                if remaining <= 1 && f.strike {
+                    f.leg = Leg::Egress { remaining: 0 };
+                } else if remaining <= 1 {
                     self.stand_down(i, &mut f, &rule, (nx, ny));
                     f.enter_check = self.tick.saturating_add(2);
                 } else {

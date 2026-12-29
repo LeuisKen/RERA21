@@ -55,6 +55,114 @@ fn dual_wing_primary() -> UnitSpec {
 }
 
 #[test]
+fn airstrike_exclusions_use_the_gun_and_keep_a_positive_demolition_resistant_hit() {
+    use crate::battle::{KIND_BASE, MemberAction, Quarters};
+    let mut b = Battle::new(
+        6,
+        3,
+        vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+            u(2, SIDE_ENEMY, KIND_BASE, 3, 1),
+        ],
+        open_map(6, 3),
+    );
+    let mut dual = dual_wing_primary();
+    dual.damage = 65;
+    dual.verses = [10; 11];
+    let marker = dual.secondary.as_mut().unwrap();
+    marker.damage = 1;
+    marker.verses = [10; 11];
+    assert!(b.configure(1, dual));
+    assert!(b.configure_wing(1, WING_SECONDARY));
+    b.agents[0].ballistics[1].designate = true;
+    b.agents[0].ballistics[1].mig_attack_cursor = true;
+    assert!(b.configure_c4(2, None, true));
+    assert_eq!(b.attack_slot(1, 2), Some(1));
+    assert_eq!(b.hit_damage(0, 1), 0);
+    assert!(b.can_force_attack(&[1], 2));
+    assert_eq!(b.group_pointer(&[1], 2), Some(MemberAction::Airstrike));
+    assert!(b.configure_quarters(
+        2,
+        Quarters {
+            gathering_destination: true,
+            ..Default::default()
+        }
+    ));
+    assert_eq!(b.attack_slot(1, 2), Some(0));
+    assert_eq!(b.hit_damage(0, 1), 0);
+    assert_eq!(b.group_pointer(&[1], 2), Some(MemberAction::Fire));
+    assert!(b.configure_c4(2, None, false));
+    assert!(b.configure_quarters(
+        2,
+        Quarters {
+            resists_demolition: true,
+            ..Default::default()
+        }
+    ));
+    assert_eq!(b.attack_slot(1, 2), Some(0));
+    assert_eq!(b.group_pointer(&[1], 2), Some(MemberAction::Fire));
+    assert_eq!(b.armor_damage(1, 0, 10), 0);
+    assert_eq!(b.armor_damage(1, 65, 0), 0);
+    assert_eq!(b.armor_damage(1, 65, 500), 32);
+    assert_eq!(b.hit_damage(0, 1), 1);
+    assert!(b.can_force_attack(&[1], 2));
+    b.attack(&[1], 2);
+    for _ in 0..6 {
+        b.tick();
+        assert!(b.air_launches().is_empty());
+        if b.units[1].hp < 100 {
+            break;
+        }
+    }
+    assert_eq!(b.units[1].hp, 99);
+}
+
+#[test]
+fn airstrike_flare_rearms_once_on_release_independently_of_cursor_and_slot() {
+    use crate::battle::VeteranRate;
+    for slot in 0..=1u8 {
+        for designates in [false, true] {
+            let mut b = Battle::new(
+                4,
+                1,
+                vec![
+                    u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                    u(2, SIDE_ENEMY, KIND_TANK, 2, 0),
+                ],
+                open_map(4, 1),
+            );
+            b.set_campaign(true);
+            b.seed_scenario(7);
+            let rate = VeteranRate::from_parts(VeteranRate::SCALE / 2);
+            b.set_campaign_reload_rates(rate, rate);
+            assert!(b.configure(1, dual_wing_primary()));
+            assert!(b.configure_wing(1, 1 << slot));
+            let shot = &mut b.agents[0].ballistics[usize::from(slot)];
+            shot.designate = designates;
+            shot.mig_attack_cursor = !designates;
+            let mut expected = b.scenario_rng.clone();
+            b.agents[0].wing_command = WingCommand::Admitted;
+            assert!(b.dispatch_air_launch(0, Some(1), slot, 60));
+            assert_eq!(b.agents[0].cooldown, 0);
+            assert!(b.air_launches().is_empty());
+            assert_eq!(b.scenario_rng, expected);
+            b.agents[0].wing_command.admit();
+            assert!(b.dispatch_air_launch(0, Some(1), slot, 60));
+            let interval = if designates {
+                30 + expected.range(0..=2) as u16
+            } else {
+                60
+            };
+            assert_eq!(b.agents[0].cooldown, interval);
+            assert_eq!(b.air_launches(), &[AirLaunch { host: 1, target: 2 }]);
+            assert_eq!(b.scenario_rng, expected);
+            b.stop(&[1]);
+            assert_eq!(b.agents[0].cooldown, interval);
+        }
+    }
+}
+
+#[test]
 fn wing_fire_emits_launch_not_shot_and_applies_rof() {
     let mut b = Battle::new(
         4,

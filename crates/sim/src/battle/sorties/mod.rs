@@ -479,7 +479,13 @@ impl Battle {
             0
         };
         self.launches.push(AirLaunch { host, target });
-        self.agents[ai].cooldown = rof;
+        // A designation fires a real weapon. Only a hangar request uses
+        // the launcher's unmodified interval.
+        self.agents[ai].cooldown = if self.agents[ai].ballistics[usize::from(slot)].designate {
+            self.full_rearm(host, None, rof)
+        } else {
+            rof
+        };
         self.agents[ai].burst = Default::default();
         true
     }

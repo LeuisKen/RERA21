@@ -1971,7 +1971,7 @@ impl Battle {
             .enumerate()
             .take(self.units.len())
         {
-            if !row.self_heal.enabled {
+            if !row.self_heal.enabled || self.chrono_source_held(ui) {
                 continue;
             }
             let hp = self.units[ui].hp;

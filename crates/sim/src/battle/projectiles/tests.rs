@@ -2648,6 +2648,47 @@ fn wide_blast_chooses_a_single_traffic_layer_at_a_high_bridge() {
 }
 
 #[test]
+fn demolition_resistance_only_rounds_positive_blast_hits() {
+    use crate::battle::Quarters;
+    for (resists, spread, edge, verse, loss) in [
+        (true, 256, 500, 10, 1),
+        (false, 256, 500, 10, 0),
+        (true, 256, 500, 0, 0),
+        (true, 256, 0, 10, 0),
+        (true, 128, 500, 10, 0),
+        (true, 256, 500, 1000, 32),
+    ] {
+        let mut b = Battle::new(
+            6,
+            6,
+            vec![u(1, SIDE_ENEMY, KIND_BASE, 2, 2)],
+            open_map(6, 6),
+        );
+        assert!(b.reserve_structure(1, 1, 1));
+        assert!(b.configure_quarters(
+            1,
+            Quarters {
+                resists_demolition: resists,
+                ..Default::default()
+            }
+        ));
+        let blast = crate::combat::debris::Blast {
+            damage: 65,
+            spread_256: spread,
+            edge_1000: edge,
+            verses: [verse; 11],
+            ..Default::default()
+        };
+        b.ensure_occupancy();
+        let hits = b.scripted_hits([256, 512, 0], blast, Default::default());
+        assert_eq!(hits.first().copied(), (loss > 0).then_some((1, loss)));
+        let before = hp(&b, 1);
+        b.detonate_power(SIDE_PLAYER, 0, (1, 2), blast, Default::default());
+        assert_eq!(before - hp(&b, 1), loss);
+    }
+}
+
+#[test]
 fn blast_visits_each_occupied_foundation_cell_but_not_the_diagonal_outside_the_radius() {
     let mut b = Battle::new(
         10,

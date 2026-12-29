@@ -1644,7 +1644,8 @@ impl BattleSession {
     /// Fixed-wing stores, including an empty load while returning to the pad.
     pub fn aircraft_ammo(&self, id: u32) -> Option<(u16, u16)> {
         let b = self.visible_capacity_owner(id)?;
-        if b.sortie_home(id).is_some() {
+        // Airstrike teams share a sortie owner but spend their fixed-wing load.
+        if b.sortie_home(id).is_some() && b.airlift_stage(id).is_none() {
             b.craft_load(id)
         } else {
             b.aircraft_ammo(id)
@@ -2586,6 +2587,17 @@ impl BattleSession {
             .iter()
             .filter_map(|&id| Some((id, techno_for(&self.unit_meta, rules, id)?.size)));
         battle.boarding_refused(target, host.passengers, host.size_limit, riders)
+    }
+
+    pub fn attack_pointer(&self, ids: &[u32], target: u32) -> Option<MemberAction> {
+        let action = self.battle.as_ref()?.attack_pointer(ids, target)?;
+        if action == MemberAction::Sabotage
+            && ids.len() > 1
+            && !self.demolition_approach(ids, target)
+        {
+            return Some(MemberAction::Fire);
+        }
+        Some(action)
     }
 
     pub fn demolition_approach(&self, ids: &[u32], target: u32) -> bool {
@@ -7523,8 +7535,13 @@ impl BattleSession {
             bank.refresh_side(0, &self.sight_scratch);
         }
         if let (Some(battle), Some(world)) = (&self.battle, &mut self.vision) {
+            let aircraft_radius = self.rules.as_ref().map_or(0, |rules| {
+                self.observer_rings
+                    .ring(rules.general.attacking_aircraft_sight_range)
+            });
             ScreenSight::fire(
                 battle,
+                aircraft_radius,
                 world,
                 self.screen_sight.as_mut(),
                 self.bindings.vision_bank_mut(),

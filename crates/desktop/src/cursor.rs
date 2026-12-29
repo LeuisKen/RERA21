@@ -21,6 +21,7 @@ pub enum Icon {
     Dynamite,
     Disarm,
     Demolish,
+    Airstrike,
     EngineerRepair,
     NoDeploy,
     NoEnter,
@@ -53,6 +54,8 @@ impl Icon {
             Self::Attack | Self::AttackInRange | Self::Gather | Self::AttackMove => {
                 Self::Small(63, 5)
             }
+            // The airstrike strip has no separate radar frames.
+            Self::Airstrike => self,
             Self::Enter => Self::Small(100, 10),
             Self::NoEnter => Self::Small(63, 1),
             Self::SpyPlane => Self::Small(512, 1),
@@ -128,6 +131,7 @@ impl Icon {
             Self::Storm => (279, 20),
             Self::Shield(ok) => (if ok { 450 } else { 460 }, 10),
             Self::Mutate => (470, 10),
+            Self::Airstrike => (480, 8),
             Self::Dominator => (488, 8),
             Self::Reveal => (496, 8),
             Self::SpyPlane => (504, 8),
@@ -201,6 +205,7 @@ impl Pointer {
                 Icon::Move
                 | Icon::Attack
                 | Icon::AttackInRange
+                | Icon::Airstrike
                 | Icon::Gather
                 | Icon::Small(..) => 4.0 * 16.0,
                 Icon::Storm
@@ -244,6 +249,22 @@ impl Pointer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn airstrike_uses_one_centered_loop_on_both_views() {
+        let mut p = Pointer::default();
+        let icon = Icon::Airstrike;
+        assert_eq!(icon.small(), icon);
+        assert_eq!(icon.hotspot(55, 43), (27, 21));
+        assert_eq!(p.advance(icon, 0.0), 480);
+        assert_eq!(p.advance(icon, 63.0), 480);
+        assert_eq!(p.advance(icon, 1.0), 481);
+        for frame in 482..=487 {
+            assert_eq!(p.advance(icon, 64.0), frame);
+        }
+        assert_eq!(p.advance(icon.small(), 64.0), 480);
+        assert_eq!(p.advance(Icon::AttackInRange, 0.0), 53);
+    }
+
     #[test]
     fn harvest_keeps_the_moving_sword_without_changing_the_order() {
         assert_eq!(Icon::attack(true).frames(), (53, 5));

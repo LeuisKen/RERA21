@@ -259,8 +259,59 @@ impl ScreenSight {
         }
     }
 
+    /// An aircraft checks the shroud around its release point and over its
+    /// target. Its own map keeps what it saw even after it leaves the area.
+    fn observe_release(
+        battle: &Battle,
+        shot: &rera21_sim::battle::AircraftSight,
+        radius: i32,
+        world: &mut VisionState,
+        mut screen: Option<&mut Self>,
+    ) {
+        if radius <= 0 {
+            return;
+        }
+        let [x, y, z] = shot.origin;
+        let [tx, ty, tz] = shot.target;
+        let visible = |x, y, z| {
+            if let Some(layer) = screen.as_ref() {
+                layer.shows(x, y, z / LEVEL)
+            } else {
+                let floor = super::super::observer_floor(battle, x, y);
+                let shift = Self::height_shift(z) - Self::height_shift(floor);
+                world.is_explored(x - shift, y - shift)
+            }
+        };
+        // These are the distinct samples of the attack check, independent
+        // of the configured radius. The opposite lateral corner is not sampled.
+        if visible(x, y, z)
+            && visible(x + 2, y + 2, z)
+            && visible(x - 2, y - 2, z)
+            && visible(x + 2, y - 2, z)
+            && visible(tx, ty, tz)
+        {
+            return;
+        }
+        let floor = super::super::observer_floor(battle, x, y);
+        let shift = Self::height_shift(z) - Self::height_shift(floor);
+        world.reveal_building(x - shift, y - shift, 1, 1, radius);
+        if let Some(layer) = screen.as_mut()
+            && Self::paint::<false>(
+                &mut layer.plane,
+                layer.by_height,
+                battle,
+                SightSource::observer(x, y, radius),
+                z,
+                None,
+            )
+        {
+            layer.plane.bump();
+        }
+    }
+
     pub(in crate::battle) fn fire(
         battle: &Battle,
+        aircraft_radius: i32,
         world: &mut VisionState,
         mut screen: Option<&mut Self>,
         mut bank: Option<&mut super::VisionBank>,
@@ -278,6 +329,17 @@ impl ScreenSight {
                 for layer in &mut layers.layers {
                     layer.1.expire_fire();
                 }
+            }
+        }
+        for shot in battle.aircraft_sight() {
+            if let Some(plane) = bank
+                .as_deref_mut()
+                .and_then(|layers| layers.get_mut(shot.viewer))
+            {
+                Self::observe_release(battle, shot, aircraft_radius, plane, None);
+            }
+            if shot.viewer == super::SIDE_PLAYER {
+                Self::observe_release(battle, shot, aircraft_radius, world, screen.as_deref_mut());
             }
         }
         for shot in battle.fire_sight() {
@@ -366,6 +428,52 @@ mod tests {
     use crate::mission::SightEffect;
     use rera21_sim::battle::KIND_TANK;
     use rera21_sim::map::terrain::Grid;
+
+    #[test]
+    fn aircraft_release_explores_the_projected_cell_permanently_at_the_rule_radius() {
+        let mut battle = Battle::new(40, 40, vec![], vec![false; 1600]);
+        let mut grid = Grid::default();
+        grid.resize(40, 40);
+        grid.get_mut(20, 20).unwrap().z = 2;
+        assert!(battle.bind_terrain(grid));
+        let shot = rera21_sim::battle::AircraftSight {
+            viewer: 0,
+            origin: [20, 20, 2 * LEVEL + 1500],
+            target: [22, 21, 0],
+        };
+        for radius in [0, 2, 5] {
+            let mut world = VisionState::new(40, 40);
+            let mut layer = ScreenSight::new(40, 40, true);
+            ScreenSight::observe_release(&battle, &shot, radius, &mut world, Some(&mut layer));
+            world.expire_fire();
+            layer.plane.expire_fire();
+            for (plane, c) in [(&world, 13), (&layer.plane, 12)] {
+                assert_eq!(plane.is_explored(c + radius, c), radius != 0);
+                assert!(!plane.is_explored(c + radius + 1, c));
+                assert!(!plane.is_explored(20, 20));
+                assert!(!plane.is_explored(22, 21));
+            }
+        }
+    }
+
+    #[test]
+    fn fully_seen_release_skips_a_new_disk_but_a_shrouded_target_triggers_it() {
+        let battle = Battle::new(40, 40, vec![], vec![false; 1600]);
+        let mut world = VisionState::new(40, 40);
+        for (x, y) in [(12, 12), (14, 14), (10, 10), (14, 10)] {
+            world.reveal_building(x, y, 1, 1, 0);
+        }
+        let mut shot = rera21_sim::battle::AircraftSight {
+            viewer: 0,
+            origin: [20, 20, 16 * LEVEL],
+            target: [12, 12, 0],
+        };
+        ScreenSight::observe_release(&battle, &shot, 5, &mut world, None);
+        assert!(!world.is_explored(11, 12));
+        shot.target = [20, 20, 0];
+        ScreenSight::observe_release(&battle, &shot, 5, &mut world, None);
+        assert!(world.is_explored(11, 12));
+    }
 
     #[test]
     fn sight_moves_up_with_the_viewer_and_stays_blocked_behind_a_high_cliff() {

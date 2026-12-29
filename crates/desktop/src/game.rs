@@ -588,9 +588,7 @@ impl Game {
                             Some(Capture::Field)
                         }
                     }
-                    PressOrigin::Hud if self.radar_order(x, y, shift, ctrl).is_some() => {
-                        Some(Capture::Radar)
-                    }
+                    PressOrigin::Hud if self.radar_order(x, y).is_some() => Some(Capture::Radar),
                     PressOrigin::Hud if self.center_on_radar(x, y) => None,
                     PressOrigin::Hud => {
                         let press = self.hud.begin_control(x, y);
@@ -614,7 +612,7 @@ impl Game {
                 }
                 Some(Capture::Field) if !block_field => self.field_up(fx, fy, shift, ctrl),
                 Some(Capture::Radar) if !block_field => {
-                    if let Some((input, mut request)) = self.radar_order(x, y, shift, ctrl) {
+                    if let Some((input, mut request)) = self.radar_order(x, y) {
                         self.nav.interrupt();
                         self.input = input;
                         self.plan.deselect();
@@ -1830,7 +1828,7 @@ impl Game {
     }
 
     /// Order that a click on the small map gives, with the input state after it.
-    fn radar_order(&self, x: i32, y: i32, shift: bool, ctrl: bool) -> Option<(Input, Request)> {
+    fn radar_order(&self, x: i32, y: i32) -> Option<(Input, Request)> {
         if self.hud.paused {
             return None;
         }
@@ -1838,8 +1836,7 @@ impl Game {
         let spot = self.hud.radar_spot(land, x, y)?;
         let cell = Some(spot.cell).filter(|&(x, y)| land.in_playable(x, y));
         let mut input = self.input.clone();
-        let request =
-            input.order_on_map(spot.unit, cell, shift, ctrl, state, self.session.as_ref()?)?;
+        let request = input.order_on_map(spot.unit, cell, state, self.session.as_ref()?)?;
         Some((input, request))
     }
 
@@ -1867,7 +1864,7 @@ impl Game {
         {
             return Icon::Arrow;
         }
-        let Some((_, request)) = self.radar_order(x, y, false, false) else {
+        let Some((_, request)) = self.radar_order(x, y) else {
             return Icon::SmallArrow;
         };
         let icon = match request {
@@ -1903,6 +1900,24 @@ impl Game {
             | Request::EnterFacility { .. }
             | Request::Board { .. }
             | Request::Dock { .. } => Icon::Enter,
+            Request::Attack { ref ids, target } | Request::ForceAttack { ref ids, target }
+                if self
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.attack_pointer(ids, target))
+                    == Some(rera21_match::battle::MemberAction::Airstrike) =>
+            {
+                Icon::Airstrike
+            }
+            Request::GroupTarget { ref ids, target }
+                if self
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.group_pointer(ids, target))
+                    == Some(rera21_match::battle::MemberAction::Airstrike) =>
+            {
+                Icon::Airstrike
+            }
             _ => Icon::Attack,
         };
         icon.small()

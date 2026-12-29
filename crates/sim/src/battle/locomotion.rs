@@ -502,6 +502,11 @@ impl Battle {
         self.agents[i].warp_until > self.tick || self.is_warped(self.units[i].id)
     }
 
+    /// Source protection ends at settlement, before recovery at the destination.
+    pub(in crate::battle) fn chrono_source_held(&self, i: usize) -> bool {
+        self.agents[i].chrono_source && self.agents[i].warp_until > self.tick
+    }
+
     pub fn in_chrono_transition(&self, id: u32) -> bool {
         self.index_of(id).is_some_and(|i| self.chrono_frozen(i))
     }
@@ -510,6 +515,10 @@ impl Battle {
     /// navigation request cannot reset a warp that has already committed.
     pub fn hold_chrono(&mut self, id: u32, until: u32) {
         if let Some(i) = self.index_of(id) {
+            if until > self.tick {
+                self.release_naval_grip(id);
+            }
+            self.agents[i].chrono_source = until > self.tick;
             self.agents[i].warp_until = until;
         }
     }
@@ -532,7 +541,7 @@ impl Battle {
             return LocoStep::Held;
         };
         if self.winner.is_some()
-            || self.units[i].hp <= 0
+            || !self.units[i].has_combat_position()
             || self.units[i].kind == KIND_BASE
             || self.agents[i].motion.kind != LocomotorKind::Chrono as u8
             || self.agents[i].mobility == MOBILITY_FLY
@@ -799,6 +808,11 @@ impl Battle {
         spot: Option<u8>,
     ) -> u32 {
         let origin = self.begin_warp(ui);
+        let host = self.units[ui];
+        if (host.x, host.y) != (x, y) {
+            self.break_boarding_lock(host);
+            self.leave_parasite_behind(host.id, (x, y));
+        }
         // Capture the old physical position first. The destination claims
         // this new spot as part of the same occupation update.
         if let Some(spot) = spot {
@@ -831,6 +845,7 @@ impl Battle {
     ) -> [i32; 3] {
         let u = self.units[ui];
         let mode = self.agents[ui].mobility;
+        self.agents[ui].chrono_source = false;
         self.leave_stance(ui);
         self.occ_clear_unit_cells(ui);
         let scale = self.agents[ui].motion.scale;

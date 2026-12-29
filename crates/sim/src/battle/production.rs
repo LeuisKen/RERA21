@@ -19,6 +19,7 @@ const STALEMATE_LIMIT: u32 = 90;
 #[derive(Clone, Copy)]
 pub(super) enum ArrivalSite {
     Deck(u32),
+    Airborne(u16),
     Shared { cell: usize, mark: u32 },
 }
 
@@ -353,6 +354,35 @@ impl Battle {
         )
     }
 
+    /// A designated formation arrives in a shared air column. Each member
+    /// enters at flight level without reserving or displacing a ground unit.
+    pub fn place_airstrike(&mut self, unit: Unit, host: u32, height: u16) -> bool {
+        let Some(i) = self.index_of(host) else {
+            return false;
+        };
+        if self.units[i].hp <= 0
+            || self.units[i].side != unit.side
+            || height == 0
+            || unit.kind == KIND_BASE
+        {
+            return false;
+        }
+        let house = self.controlling_house(i);
+        let id = unit.id;
+        if !self.place_arrival(
+            unit,
+            super::MOBILITY_FLY,
+            None,
+            Some(ArrivalSite::Airborne(height)),
+        ) {
+            return false;
+        }
+        if let Some(slot) = house {
+            self.assign_mission_house(id, slot);
+        }
+        true
+    }
+
     /// Transport creation precedes selecting a map entrance.
     pub fn allocate_unit_report(&mut self) -> u16 {
         if self.campaign {
@@ -398,6 +428,12 @@ impl Battle {
         self.ensure_occupancy();
         let mut agent = agent_with_mobility(mode);
         let (x, y) = if let Some(ArrivalSite::Shared { .. }) = site {
+            (unit.x, unit.y)
+        } else if let Some(ArrivalSite::Airborne(height)) = site {
+            if !self.cell_playable(unit.x, unit.y) || !self.terrain_passable(unit.x, unit.y, mode) {
+                return false;
+            }
+            agent.motion.air_height = u32::from(height);
             (unit.x, unit.y)
         } else if let Some(ArrivalSite::Deck(id)) = site {
             let Some(i) = self.index_of(id) else {

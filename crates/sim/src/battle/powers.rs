@@ -507,7 +507,7 @@ impl Battle {
 
     pub fn chrono_eligible(&self, id: u32) -> bool {
         self.index_of(id).is_some_and(|i| {
-            self.units[i].hp > 0
+            self.units[i].has_combat_position()
                 && self.units[i].kind != KIND_BASE
                 && self.agents[i].mobility != MOBILITY_FLY
                 && !self.is_carried(id)
@@ -550,7 +550,7 @@ impl Battle {
     fn can_relocate(&self, ui: usize) -> bool {
         let u = self.units[ui];
         self.winner.is_none()
-            && u.hp > 0
+            && u.has_combat_position()
             && u.kind != KIND_BASE
             && self.unit_mobile(ui)
             && !self.is_carried(u.id)
@@ -615,6 +615,7 @@ impl Battle {
         self.agents[ui].warp_until = self
             .tick
             .saturating_add(self.agents[ui].sphere_recovery.max(1));
+        self.resume_transferred_parasite(ui);
         None
     }
 

@@ -1236,6 +1236,8 @@ pub(crate) fn parse_ballistics(
     ballistics.terrain_fire = parse_bool(lookup.value(weapon, "TerrainFire").unwrap_or(""), false);
     ballistics.sabotage_cursor =
         parse_bool(lookup.value(weapon, "SabotageCursor").unwrap_or(""), false);
+    ballistics.mig_attack_cursor =
+        parse_bool(lookup.value(weapon, "MigAttackCursor").unwrap_or(""), false);
     ballistics.cell_rangefinding = parse_bool(
         lookup.value(weapon, "CellRangefinding").unwrap_or(""),
         false,

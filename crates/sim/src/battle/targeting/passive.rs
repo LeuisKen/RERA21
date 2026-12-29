@@ -206,6 +206,12 @@ impl Battle {
     pub(in crate::battle) fn stamp_mission_visits(&self, state: &mut super::super::SyncStamp) {
         for (i, a) in self.agents.iter().enumerate() {
             let scan = &a.scan;
+            if a.disabled_until > self.tick || a.warp_until > self.tick {
+                state.word(self.units[i].id);
+                state.word(a.disabled_until.saturating_sub(self.tick));
+                state.word(a.warp_until.saturating_sub(self.tick));
+                state.word(u32::from(self.chrono_source_held(i)));
+            }
             state.word(u32::from(a.commissioned));
             if self.units[i].kind == KIND_BASE {
                 state.word(a.grid_visit_hp as u32);

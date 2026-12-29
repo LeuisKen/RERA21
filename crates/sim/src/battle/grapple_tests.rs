@@ -294,3 +294,23 @@ fn invisible_grapple_uses_the_first_landing_visit_for_both_animation_and_damage(
         assert_eq!(b.units[hull].hp, 300 - hits * 15);
     }
 }
+
+#[test]
+fn a_chrono_field_releases_a_naval_grip_before_moving_the_host() {
+    let mut b = encounter(13);
+    let squid = b.index_of(SQUID).unwrap();
+    let hull = b.index_of(HULL).unwrap();
+    b.agents[hull].spec.as_mut().unwrap().speed = 1;
+    b.hold_chrono(HULL, 64);
+    assert!(!b.grip_blocks_action(hull));
+    assert!(!b.is_infested(HULL));
+    assert!(b.units[squid].has_combat_position());
+    assert!(b.grip_blocks_action(squid));
+    let origin = (b.units[squid].x, b.units[squid].y);
+    assert_ne!(origin, (6, 2));
+    assert_eq!(b.settle_chrono(HULL, 1, 1, None), None);
+    assert_eq!((b.units[hull].x, b.units[hull].y), (1, 1));
+    assert_eq!((b.units[squid].x, b.units[squid].y), origin);
+    b.tick = 39;
+    assert!(!b.grip_blocks_action(squid));
+}

@@ -268,6 +268,26 @@ fn unarmed_members_approach_a_mobile_contact_without_a_shooter() {
 }
 
 #[test]
+fn airstrike_pointer_follows_the_representative_and_the_building() {
+    let mut b = squad(0);
+    assert!(b.configure_c4(4, None, true));
+    let ui = b.index_of(2).unwrap();
+    b.agents[ui].ballistics[0].mig_attack_cursor = true;
+    assert_eq!(b.group_pointer(&[2], 5), Some(MemberAction::Fire));
+    assert_eq!(b.group_pointer(&[1, 2], 4), Some(MemberAction::Airstrike));
+    assert_eq!(b.attack_pointer(&[1, 2], 4), Some(MemberAction::Airstrike));
+    assert_eq!(b.group_pointer(&[3, 2], 4), Some(MemberAction::Fire));
+    assert_eq!(b.group_pointer(&[2, 3], 4), Some(MemberAction::Airstrike));
+    assert_eq!(b.order_group_target(vec![1, 2], 4), [1, 2]);
+    assert!(matches!(b.agents[ui].order, Order::Attack { target: 4 }));
+    b.agents[ui].ballistics[0].sabotage_cursor = true;
+    assert_eq!(b.group_pointer(&[2], 4), Some(MemberAction::Sabotage));
+    b.agents[ui].ballistics[0].sabotage_cursor = false;
+    assert!(b.configure_c4(4, None, false));
+    assert_eq!(b.group_pointer(&[2], 4), Some(MemberAction::Fire));
+}
+
+#[test]
 fn sabotage_reticle_follows_the_selected_slot_without_changing_the_order() {
     let mut b = squad(0);
     let ui = b.index_of(2).unwrap();

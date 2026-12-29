@@ -27,7 +27,7 @@ impl Battle {
 
     pub(super) fn resolve_clusters(&mut self, mut flight: Flight) {
         let count = flight.cluster.unwrap_or(1);
-        if count == 0 && flight.boarding {
+        if flight.boarding && (count == 0 || flight.to_id == 0) {
             self.boarding_contact(flight, false);
             return;
         }

@@ -45,13 +45,21 @@ impl Battle {
                             && self.can_designate_target(ui, ti, true)
                             && self.attack_order_allowed(ui, ti)
                             && self.tracked_target_visible(ui, ti)
-                            // A control round follows object eligibility. Its
-                            // nominal damage need not inflict any HP loss.
-                            && (self.control_primary(&self.agents[ui])
-                                || self.hit_damage(ui, ti) > 0)
+                            && self.force_payload_allowed(ui, ti)
                             && !self.charge_weapon_vs(ui, ti)
                     })
             })
+    }
+
+    // Control and aircraft launches consume a valid shot before direct damage
+    // is applied. A marker can have positive Verses yet round to zero HP.
+    fn force_payload_allowed(&self, ui: usize, ti: usize) -> bool {
+        let agent = &self.agents[ui];
+        if self.control_primary(agent) {
+            return true;
+        }
+        let (slot, damage) = self.slot_damage(ui, ti);
+        damage > 0 || agent.wing_slots & (1 << slot) != 0
     }
 
     pub(super) fn ground_weapon(&self, ui: usize, x: i32, y: i32) -> Option<(u8, WeaponRef<'_>)> {
@@ -349,7 +357,7 @@ impl Battle {
             {
                 return;
             }
-            self.collect_shot(ui, 0, x, y);
+            self.collect_weapon_shot(ui, slot, 0, x, y);
         }
     }
 }

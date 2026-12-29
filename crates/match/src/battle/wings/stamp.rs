@@ -45,15 +45,12 @@ impl Wings {
         stamp.word(self.strikes.len() as u32);
         for (&host, strike) in &self.strikes {
             stamp.word(host);
-            stamp.word(strike.target);
+            stamp.optional(strike.target);
             stamp.point(strike.edge);
-            stamp.word(strike.ready_at);
-            stamp.word(strike.recharge.into());
+            stamp.word(strike.returned_at);
             stamp.word(strike.planes.len() as u32);
-            for plane in &strike.planes {
-                stamp.word(plane.id);
-                stamp.word(plane.rounds.into());
-                stamp.word(plane.departing.into());
+            for &id in &strike.planes {
+                stamp.word(id);
             }
         }
         stamp.word(self.crashing.len() as u32);

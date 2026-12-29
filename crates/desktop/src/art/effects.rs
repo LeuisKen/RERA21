@@ -22,7 +22,7 @@ use super::{
 };
 use crate::audio::AnimationKey;
 use crate::canvas::{Canvas, Image};
-use crate::library::Library;
+use crate::library::{Library, ProfileId};
 use crate::motion::Pose;
 use crate::scene::View;
 use crate::terrain::Terrain;
@@ -1004,11 +1004,19 @@ impl Art {
         clip
     }
 
+    /// Both the placement loop and the relocation effects belong to the
+    /// animation section of the active ruleset, including map overrides.
+    fn chrono_animation(&self, profile: ProfileId, key: &str) -> Option<&str> {
+        let section = match profile {
+            ProfileId::Ra2 => "AudioVisual",
+            ProfileId::Yuri => "General",
+        };
+        let name = self.rules.get(section, key)?.trim();
+        (!name.is_empty() && !name.eq_ignore_ascii_case("none")).then_some(name)
+    }
+
     fn chrono_clip(&mut self, lib: &Library, key: &str) -> Option<Rc<Clip>> {
-        let name = self.rules.get("General", key)?.trim();
-        if name.is_empty() || name.eq_ignore_ascii_case("none") {
-            return None;
-        }
+        let name = self.chrono_animation(lib.profile(), key)?;
         if let Some(cached) = self.effects.clips.get(name) {
             return cached.clone();
         }
@@ -1019,10 +1027,7 @@ impl Art {
     /// Releasing a held animation plays the frames following LoopEnd.
     /// Only End or the SHP frame count bounds the full sequence.
     fn held_clip(&self, lib: &Library, field: &str) -> Option<(Rc<Clip>, usize, usize)> {
-        let name = self.rules.get("General", field)?.trim();
-        if name.is_empty() || name.eq_ignore_ascii_case("none") {
-            return None;
-        }
+        let name = self.chrono_animation(lib.profile(), field)?;
         let palette = self.clip_palette(lib, name)?;
         let clip = Clip::load_range(
             lib,
@@ -1501,6 +1506,38 @@ impl Art {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chrono_effects_follow_the_active_rules_section_and_map() {
+        let mut art = Art::bare_beams_host();
+        art.rules = Ini::parse(
+            b"[AudioVisual]\nWarpOut=EXIT\nChronoPlacement=SITE\n[General]\nWarpOut=RING\nChronoPlacement=AREA\n",
+        )
+        .unwrap();
+        assert_eq!(
+            art.chrono_animation(ProfileId::Ra2, "WarpOut"),
+            Some("EXIT")
+        );
+        assert_eq!(
+            art.chrono_animation(ProfileId::Yuri, "WarpOut"),
+            Some("RING")
+        );
+        assert_eq!(
+            art.chrono_animation(ProfileId::Ra2, "ChronoPlacement"),
+            Some("SITE")
+        );
+        assert_eq!(
+            art.chrono_animation(ProfileId::Yuri, "ChronoPlacement"),
+            Some("AREA")
+        );
+        art.rules
+            .merge(&Ini::parse(b"[audiovisual]\nwarpout=None\n[general]\nWarpOut=ALT\n").unwrap());
+        assert_eq!(art.chrono_animation(ProfileId::Ra2, "WarpOut"), None);
+        assert_eq!(
+            art.chrono_animation(ProfileId::Yuri, "WarpOut"),
+            Some("ALT")
+        );
+    }
 
     #[test]
     fn control_link_frames_follow_the_profile() {

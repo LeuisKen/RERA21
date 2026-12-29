@@ -14,6 +14,8 @@ pub enum MemberAction {
     Fire,
     /// Weapon attack with a demolition pointer, distinct from entering a building.
     Sabotage,
+    /// Weapon attack with the airstrike pointer, independent of the warhead effect.
+    Airstrike,
     Approach,
     NoEnter,
     NoFire,
@@ -186,11 +188,7 @@ impl Battle {
                 return (self.armed(ui) && self.unit_mobile(ui)).then_some(Approach);
             }
             if self.accepts_player_attack(ui, ti) {
-                return Some(if self.sabotage_weapon(ui, ti) {
-                    Sabotage
-                } else {
-                    Fire
-                });
+                return Some(self.weapon_action(ui, ti));
             }
             let mobile = self.unit_mobile(ui);
             // An armed unit that cannot fire on the structure still gets a
@@ -210,11 +208,43 @@ impl Battle {
         None
     }
 
-    pub(super) fn sabotage_weapon(&self, ui: usize, ti: usize) -> bool {
-        self.units[ui].kind == super::KIND_INFANTRY
-            && self
-                .selected_ballistics(ui, ti)
-                .is_some_and(|gun| gun.sabotage_cursor)
+    fn weapon_action(&self, ui: usize, ti: usize) -> MemberAction {
+        if self.units[ui].kind == super::KIND_INFANTRY
+            && self.agents[ui]
+                .ballistics
+                .iter()
+                .any(|gun| gun.sabotage_cursor || gun.mig_attack_cursor)
+            && let Some(gun) = self.selected_ballistics(ui, ti)
+        {
+            if gun.sabotage_cursor {
+                return MemberAction::Sabotage;
+            }
+            if gun.mig_attack_cursor && self.units[ti].kind == KIND_BASE && self.agents[ti].can_c4 {
+                return MemberAction::Airstrike;
+            }
+        }
+        MemberAction::Fire
+    }
+
+    /// Resolve the artwork for an admitted attack, including forced fire.
+    /// The chosen member only supplies a pointer. Orders still use each member's weapon.
+    pub fn attack_pointer(&self, ids: &[u32], target: u32) -> Option<MemberAction> {
+        let ti = self.index_of(target)?;
+        if self.units[ti].hp <= 0 {
+            return None;
+        }
+        let ui = match ids {
+            [id] => self.index_of(*id)?,
+            _ => self.index_of(self.pointer_member_at(ids, self.object_center_256(ti))?)?,
+        };
+        if !self.player_controls_at(ui) {
+            return None;
+        }
+        Some(if self.c4_pair(ui, ti) {
+            MemberAction::Sabotage
+        } else {
+            self.weapon_action(ui, ti)
+        })
     }
 
     pub fn attack_slot(&self, id: u32, target: u32) -> Option<u8> {
@@ -340,7 +370,7 @@ impl Battle {
             Some(Demolish) => self.demolish(id, target),
             Some(Plant) => self.order_place_bomb(&[id], target, false) > 0,
             Some(Disarm) => !self.order_disarm_charge(&[id], target).is_empty(),
-            Some(Fire | Sabotage) => {
+            Some(Fire | Sabotage | Airstrike) => {
                 attacks.push(id);
                 false
             }

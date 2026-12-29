@@ -280,6 +280,41 @@ fn scanner_and_approach_are_read_independently_of_the_unit_name() {
 }
 
 #[test]
+fn airstrike_pointer_and_designation_are_independent() {
+    for (flag, expected) in [("yes", true), ("no", false)] {
+        let rules = Rules::new(&sections(&[
+            ("InfantryTypes", &[("0", "Spotter")]),
+            ("Spotter", &[("Primary", "Marker"), ("Secondary", "Gun")]),
+            (
+                "Marker",
+                &[
+                    ("Damage", "1"),
+                    ("Range", "6"),
+                    ("Warhead", "Signal"),
+                    ("Projectile", "Shot"),
+                ],
+            ),
+            (
+                "Signal",
+                &[("Airstrike", "yes"), ("MigAttackCursor", "yes")],
+            ),
+            ("Shot", &[("MigAttackCursor", "yes")]),
+            (
+                "Gun",
+                &[("Damage", "30"), ("Range", "4"), ("MigAttackCursor", flag)],
+            ),
+        ]));
+        let unit = rules.get("Spotter").unwrap();
+        let primary = &unit.primary.as_ref().unwrap().ballistics;
+        let secondary = &unit.secondary.as_ref().unwrap().ballistics;
+        assert!(primary.designate);
+        assert!(!primary.mig_attack_cursor);
+        assert!(!secondary.designate);
+        assert_eq!(secondary.mig_attack_cursor, expected);
+    }
+}
+
+#[test]
 fn sabotage_cursor_belongs_to_each_weapon_and_defaults_off() {
     for (flag, expected) in [("yes", true), ("no", false)] {
         let rules = Rules::new(&sections(&[

@@ -229,6 +229,12 @@ impl Miner {
         }
     }
 
+    /// An unloaded truck can revisit its last deposit even when a
+    /// vehicle is standing on it. This is not a fresh resource claim.
+    fn returning_to_patch(&self, cell: (i32, i32)) -> bool {
+        self.profile.is_some() && self.is_empty() && self.last_ore == Some(cell)
+    }
+
     fn is_full(&self) -> bool {
         match self.profile {
             Some(p) => self.loads >= p.storage,
@@ -546,6 +552,7 @@ impl Harvest {
             income.credit(b, id, side, gained);
         }
         self.docks.flush_pass_releases();
+        b.finish_recall_bites();
         let mut pass = OrePass {
             field: &mut self.field,
             docks: &self.docks,
@@ -731,9 +738,11 @@ impl Harvest {
                     }
                     _ => false,
                 };
-                if (m.phase == Phase::MoveToClaim
-                    || (m.phase == Phase::MovingToOre && matches!(m.clock, WorkClock::Cutting(_))))
-                    && let Some(cell) = m.target_ore
+                if let Some(cell) = m.target_ore
+                    && (m.phase == Phase::MoveToClaim
+                        || (m.phase == Phase::MovingToOre
+                            && (matches!(m.clock, WorkClock::Cutting(_))
+                                || m.returning_to_patch(cell))))
                 {
                     b.prepare_mining_approach(id, cell);
                 }
@@ -804,6 +813,20 @@ impl Harvest {
                 self.maybe_move(b, id, tick, target.0, target.1);
             }
         }
+        // The worker's Enter visit is split across the movement and economy
+        // passes. A passenger due this turn must see its result first.
+        b.prepare_recall_bites(|id| {
+            self.miners.get(&id).is_some_and(|m| {
+                m.profile.is_some_and(|p| p.teleporter && p.max_recall > 0)
+                    && match (m.phase, m.clock) {
+                        (Phase::Idle, WorkClock::Returning(due)) => {
+                            tick >= due && !m.may_seek_ore()
+                        }
+                        (Phase::MovingToRefinery, WorkClock::Ready) => true,
+                        _ => false,
+                    }
+            })
+        });
     }
 
     /// Player GatherOrder / OrderEffect::GatherAt: pin ore cell and resume mining.
@@ -1593,12 +1616,12 @@ impl Harvest {
             && b.mineral_occupant(ox, oy)
                 .is_some_and(|kind| kind != rera21_sim::battle::KIND_BASE);
         if (depleted || occupied)
-            && self
-                .miners
-                .get(&id)
-                .is_some_and(|m| m.profile.is_some() && matches!(m.clock, WorkClock::Cutting(_)))
+            && self.miners.get(&id).is_some_and(|m| {
+                (m.profile.is_some() && matches!(m.clock, WorkClock::Cutting(_)))
+                    || (occupied && !depleted && m.returning_to_patch((ox, oy)))
+            })
         {
-            // A live cutter finishes its approach even if a peer reaches
+            // A cutter or returning truck finishes its approach even if a peer reaches
             // the same patch first. A reserved cell is not physical arrival.
             let reached = (x, y) == (ox, oy) || (occupied && chebyshev(x, y, ox, oy) == 1);
             if b.worker_in_transit(id) {
@@ -2419,20 +2442,20 @@ impl Harvest {
 
     /// Prefer a standable ore cell, temporarily honoring `skip_ore`; if nothing
     /// else remains, clear the skip and retry so a failed pad can be reconsidered.
-    /// After unload, `last_ore` wins when still stocked and standable.
+    /// A truck may head back to its stocked patch while a vehicle is
+    /// still on it. The approach resolves occupancy before cutting.
     fn claim_ore(&mut self, b: &mut Battle, step: MinerStep, radius: u16) -> Option<(i32, i32)> {
         let MinerStep {
             id, pos: (x, y), ..
         } = step;
-        let (skip, last) = self
-            .miners
-            .get(&id)
-            .map(|m| (m.skip_ore, m.last_ore))
-            .unwrap_or((None, None));
-        if let Some((ox, oy)) = last
+        let miner = self.miners.get(&id)?;
+        let skip = miner.skip_ore;
+        if let Some((ox, oy)) = miner.last_ore
             && skip != Some((ox, oy))
             && self.field.ore.get(&(ox, oy)).copied().unwrap_or(0) > 0
-            && ore_cell_standable(b, x, y, ox, oy)
+            && (ore_cell_standable(b, x, y, ox, oy)
+                || (b.mineral_occupant(ox, oy) == Some(rera21_sim::battle::KIND_TANK)
+                    && miner.returning_to_patch((ox, oy))))
             && (b.terrain_grid().is_none()
                 || b.same_island(
                     CellLevel {

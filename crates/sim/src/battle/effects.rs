@@ -235,7 +235,7 @@ impl Battle {
                 continue;
             };
             let u = self.units[i];
-            if u.hp <= 0 || u.kind == KIND_BASE {
+            if !u.has_combat_position() || u.kind == KIND_BASE {
                 continue;
             }
             if self.agents[i].mobility == MOBILITY_FLY {
@@ -367,7 +367,7 @@ impl Battle {
             return false;
         };
         let u = self.units[ui];
-        if u.hp <= 0 || u.kind == KIND_BASE || !self.unit_mobile(ui) {
+        if !u.has_combat_position() || u.kind == KIND_BASE || !self.unit_mobile(ui) {
             return false;
         }
         if !self.agents[ui].worker {

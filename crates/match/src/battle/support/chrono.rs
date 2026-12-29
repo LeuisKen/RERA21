@@ -102,7 +102,6 @@ impl ChronoEffect {
                     continue;
                 }
                 battle.power_clear_orders(u.id);
-                battle.hold_chrono(u.id, until);
                 powers.set_warped(u.id, until);
                 battle.power_arm_invulnerable(u.id, until);
                 self.pending.push(Pending {
@@ -110,6 +109,11 @@ impl ChronoEffect {
                     slot,
                     destination: (self.x2 + u.x - self.x, self.y2 + u.y - self.y),
                 });
+            }
+            // Freeze the completed snapshot. A swimmer ejected by the field
+            // must not join the transfer just because it has a later roster ID.
+            for entry in &self.pending {
+                battle.hold_chrono(entry.id, until);
             }
             self.pending.sort_unstable_by_key(|p| (p.slot, p.id));
             return self.pending.is_empty();

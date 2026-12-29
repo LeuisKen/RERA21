@@ -125,6 +125,10 @@ pub struct Quarters {
     pub click_repairable: bool,
     /// Building has an UndeploysInto link to a vehicle type.
     pub undeploys_to_vehicle: bool,
+    /// This facility both gathers and receives ore, unlike a plain refinery.
+    pub gathering_destination: bool,
+    /// Explicit CanC4=no, independent of visibility and immunity.
+    pub resists_demolition: bool,
     /// Engineers restore a nearby broken span instead of healing this building.
     pub bridge_repair_hut: bool,
     /// An idle vehicle must leave the footprint of a newly restored high span.
@@ -186,6 +190,8 @@ impl Default for Quarters {
             repairable: false,
             click_repairable: true,
             undeploys_to_vehicle: false,
+            gathering_destination: false,
+            resists_demolition: false,
             bridge_repair_hut: false,
             too_big_to_fit_under_bridge: false,
             spyable: false,
