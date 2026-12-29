@@ -1432,24 +1432,28 @@ fn damage_releases_both_sides_from_one_door_before_and_after_culling() {
 }
 
 #[test]
-fn emergency_exit_tries_the_east_wall_before_the_south_wall() {
+fn party_exit_tries_the_east_wall_before_the_south_wall() {
     let mut b = open_battle(vec![]);
-    let first = |b: &mut Battle| door::first_free_ring(b, 2, 2, 3, 3, MOBILITY_LAND);
-    assert_eq!(first(&mut b), Some((5, 5)));
+    let walker = b.recruit_facts(MOBILITY_LAND, None, SIDE_PLAYER);
+    let first = |b: &Battle| door::first_free_ring(b, 2, 2, 3, 3, &walker);
+    assert_eq!(first(&b), Some((5, 5)));
     for y in (1..=5).rev() {
-        assert_eq!(first(&mut b), Some((5, y)));
+        assert_eq!(first(&b), Some((5, y)));
         let cell = b.cell_index(5, y).unwrap();
         b.blocked[cell] = true;
     }
-    assert_eq!(first(&mut b), Some((4, 5)));
+    assert_eq!(first(&b), Some((4, 5)));
     b.blocked.fill(true);
-    assert_eq!(first(&mut b), None);
+    assert_eq!(first(&b), None);
 }
 
 #[test]
 fn trapped_party_survives_together_and_keeps_every_receiver() {
-    for health in [0, 200] {
+    for health in [0, 200, 800] {
         let mut b = surrounded_door(health);
+        if health == 800 {
+            assert!(b.begin_shelter_exit(11));
+        }
         let cell = b.cell_index(8, 8).unwrap();
         let mut ids = Vec::new();
         let all: Vec<_> = (1..=10).collect();
@@ -1794,9 +1798,8 @@ fn group_exit_restores_neutral_once() {
     );
 }
 
-#[test]
-fn blocked_door_retries_the_group_when_cleared() {
-    let mut b = open_battle(vec![
+fn occupied_shelter_with_traffic(kind: u8, side: u8, count: u32) -> Battle {
+    let mut units = vec![
         Unit {
             id: 1,
             side: SIDE_NEUTRAL,
@@ -1821,21 +1824,82 @@ fn blocked_door_retries_the_group_when_cleared() {
             hp: 100,
             kind: KIND_INFANTRY,
         },
-    ]);
+    ];
+    units.extend((0..count).map(|n| Unit {
+        id: 4 + n,
+        side,
+        x: 5,
+        y: 5,
+        hp: 100,
+        kind,
+    }));
+    let mut b = open_battle(units);
     assert!(b.configure_quarters(1, quarters_building(3, false, 25)));
     assert!(b.configure_quarters(2, quarters_occupier(5, 10)));
     assert!(b.configure_quarters(3, quarters_occupier(5, 10)));
     assert!(b.garrison(&[2, 3], 1));
     b.tick_garrisons();
-    let blocker = b.units.iter().position(|u| u.id != 1).unwrap();
-    let saved = b.units[blocker];
-    b.units[blocker].x = 5;
-    b.units[blocker].y = 5;
-    b.occ_dirty = true;
+    assert_eq!(b.shelter_cargo_count(1), 2);
+    b
+}
+
+#[test]
+fn ordered_exit_shares_an_open_foot_spot_or_passes_the_blocker() {
+    for (kind, side, count, door) in [
+        (KIND_INFANTRY, SIDE_PLAYER, 1, (5, 5)),
+        (KIND_INFANTRY, SIDE_PLAYER, 2, (5, 5)),
+        (KIND_INFANTRY, SIDE_PLAYER, 3, (5, 4)),
+        (KIND_INFANTRY, SIDE_ENEMY, 1, (5, 4)),
+        (KIND_TANK, SIDE_PLAYER, 1, (5, 4)),
+        (KIND_TANK, SIDE_ENEMY, 1, (5, 4)),
+    ] {
+        let mut b = occupied_shelter_with_traffic(kind, side, count);
+        assert!(b.begin_shelter_exit(1));
+        assert_eq!(b.shelter_cargo_count(1), 0);
+        let exits: Vec<_> = b.drain_shelter_exits().collect();
+        assert_eq!(exits.len(), 2);
+        for (_, x, y) in exits {
+            assert_eq!((x, y), door, "{kind} {side} {count}");
+        }
+        for n in 0..count {
+            let u = b.units[b.index_of(4 + n).unwrap()];
+            assert_eq!((u.x, u.y, u.hp), (5, 5, 100));
+        }
+    }
+}
+
+#[test]
+fn releasing_a_party_keeps_the_door_and_landings_out_of_walls() {
+    for urgent in [false, true] {
+        let mut b = occupied_shelter_with_traffic(KIND_TANK, SIDE_PLAYER, 0);
+        for (x, y) in [(5, 5), (5, 4), (5, 3), (4, 5), (3, 5), (4, 3)] {
+            assert!(b.field_add_overlay(crate::battle::FieldOverlay {
+                x,
+                y,
+                overlay_id: 1,
+                value: 0,
+                wall_hp: 300,
+            }));
+        }
+        b.walk_out_garrison(1, (4, 4, 1, 1), urgent);
+        assert_eq!(b.shelter_cargo_count(1), 0);
+        let exits: Vec<_> = b.drain_shelter_exits().collect();
+        assert_eq!(exits.len(), 2);
+        for (id, x, y) in exits {
+            assert_eq!((x, y), (3, 4));
+            let u = b.units[b.index_of(id).unwrap()];
+            assert!(b.field_wall(u.x, u.y).is_none());
+        }
+    }
+}
+
+#[test]
+fn sealed_shelter_retries_the_group_when_cleared() {
+    let mut b = occupied_shelter_with_traffic(KIND_TANK, SIDE_PLAYER, 0);
+    b.blocked.fill(true);
     assert!(b.begin_shelter_exit(1));
     assert_eq!(b.shelter_cargo_count(1), 2);
-    b.units[blocker] = saved;
-    b.occ_dirty = true;
+    b.blocked.fill(false);
     b.tick += 1;
     b.tick_garrisons();
     assert_eq!(b.shelter_cargo_count(1), 0);
@@ -2655,7 +2719,7 @@ fn permanent_footprint_on_first_door_advances_to_next_ring_cell() {
     assert!(b.begin_shelter_exit(1));
     assert_eq!(b.shelter_cargo_count(1), 0);
     let infantry = b.units[b.index_of(2).unwrap()];
-    assert_eq!((infantry.x, infantry.y), (4, 5));
+    assert_eq!((infantry.x, infantry.y), (5, 4));
     let obstacle = b.units[b.index_of(3).unwrap()];
     assert_eq!((obstacle.x, obstacle.y, obstacle.hp), (5, 5, 50));
 }

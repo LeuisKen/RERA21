@@ -164,6 +164,12 @@ impl Bend {
 }
 
 impl Track {
+    /// Motion between samples is visual only. The first paid sample moves
+    /// the vehicle clear of the previous cell for following traffic.
+    pub(super) fn at_origin(self, elapsed: u16) -> bool {
+        self.bend.is_none() && self.budget(elapsed) <= 7
+    }
+
     /// The current leg keeps its own payment even when the final cell has
     /// already been reserved and the next leg's momentum was cleared.
     pub(super) fn speed(&self) -> u16 {
@@ -376,6 +382,40 @@ impl Battle {
         }
     }
 
+    /// The first half of a rolling turn holds the next square as well.
+    /// Its owner still occupies the corner, at most one step away. No
+    /// additional map mark is needed when the turn completes or is cancelled.
+    pub(super) fn claimed_bend_exit(&self, ui: usize, (x, y): (i32, i32)) -> bool {
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let Some(mark) = self
+                    .cell_index(x - dx, y - dy)
+                    .and_then(|cell| self.occ[cell].checked_sub(1))
+                else {
+                    continue;
+                };
+                let oi = mark as usize;
+                if oi != ui
+                    && let Some(peer) = self.agents.get(oi)
+                    && let Some(turn) = peer.motion.track.bend
+                    && !turn.second
+                    && turn.exit == (dx as i8, dy as i8)
+                    && (peer.move_cooldown != 0 || peer.motion.track.handoff_tick == self.tick)
+                    && self.units[oi].hp > 0
+                    && self.same_owner(ui, oi)
+                    && self.is_ground_drive(oi)
+                    && !self.unit_on_bridge(self.units[oi].id)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub(super) fn admit_drive_bend(&mut self, ui: usize, at: (i32, i32)) {
         if !(self.fixed_ground_drive(ui) || self.is_ship_drive(ui))
             || !(matches!(self.agents[ui].order, Order::Move { .. })
@@ -393,6 +433,19 @@ impl Battle {
         let Some(next) = self.following_ground_step() else {
             return;
         };
+        // A planned bend always exits on the ground. Under a high bridge
+        // the road above has separate occupancy and cannot block this turn.
+        if self.fixed_ground_drive(ui)
+            && self.directed_move(ui)
+            && (self.claimed_bend_exit(ui, next)
+                || self.cell_index(next.0, next.1).is_some_and(|cell| {
+                    self.occ[cell]
+                        .checked_sub(1)
+                        .is_some_and(|mark| self.column_traffic(ui, mark as usize))
+                }))
+        {
+            return;
+        }
         let u = &self.units[ui];
         let entry = ((at.0 - u.x) as i8, (at.1 - u.y) as i8);
         let exit = ((next.0 - at.0) as i8, (next.1 - at.1) as i8);
@@ -403,11 +456,17 @@ impl Battle {
             && self.fixed_ground_drive(ui)
             && ((x - at.0).signum(), (y - at.1).signum())
                 == (i32::from(entry.0), i32::from(entry.1))
+            && !self.has_traffic_route(u.id)
             && let Some(ahead) =
                 self.cell_index(at.0 + i32::from(entry.0), at.1 + i32::from(entry.1))
             && let Some(mark) = self.occ[ahead].checked_sub(1)
             && self.agents.get(mark as usize).is_some_and(|a| {
-                a.move_cooldown != 0 || (self.tick != 0 && a.motion.track.handoff_tick == self.tick)
+                a.move_cooldown != 0
+                    || (self.tick != 0 && a.motion.track.handoff_tick == self.tick)
+                    || (self.tick != 0
+                        && self.agents[ui].motion.track.handoff_tick == self.tick
+                        && self.same_owner(ui, mark as usize)
+                        && self.directed_move(ui))
             })
             && self.is_ground_drive(mark as usize)
             && !self.unit_on_bridge(u.id)
@@ -719,6 +778,24 @@ impl Battle {
         Some(self.surface_position_at(self.index_of(id)?))
     }
 
+    /// Clocks are spent at the start of the tick. A vehicle whose turn
+    /// is pending still opens the sectors at its previous track sample.
+    pub(super) fn pending_drive_cell(&self, i: usize) -> Option<(i32, i32)> {
+        let a = &self.agents[i];
+        if a.ground_handoff || !a.motion.track_clock || !self.fixed_ground_drive(i) {
+            return None;
+        }
+        let u = self.units[i];
+        let (x, y) = self.travel_samples_with(i, |track, step, age, _| {
+            track.sample(step, age.saturating_sub(1))
+        })?[0]
+            .offset;
+        Some((
+            u.x + (i32::from(x) + 128).div_euclid(256),
+            u.y + (i32::from(y) + 128).div_euclid(256),
+        ))
+    }
+
     pub(super) fn surface_position_at(&self, i: usize) -> ([i32; 3], bool) {
         let u = self.units[i];
         let TravelSample { offset, contact } = self.surface_sample(i);
@@ -831,6 +908,49 @@ impl Battle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn underpass_bend_only_yields_to_traffic_on_its_floor() {
+        use crate::battle::{KIND_TANK, LocomotorKind, SIDE_PLAYER, Unit};
+        use crate::map::terrain::{BridgeDeck, Grid, LandKind};
+        use alloc::vec;
+
+        let tank = |id, x, y| Unit {
+            id,
+            side: SIDE_PLAYER,
+            x,
+            y,
+            kind: KIND_TANK,
+            hp: 100,
+        };
+        for upper in [true, false] {
+            // The only route turns southeast after one eastward step.
+            let mut blocked = vec![true; 15];
+            for (x, y) in [(0, 0), (1, 0), (2, 1), (3, 1), (3, 2), (4, 2)] {
+                blocked[y * 5 + x] = false;
+            }
+            let mut b = Battle::new(5, 3, vec![tank(1, 0, 0), tank(2, 2, 1)], blocked);
+            b.set_campaign(true);
+            let mut grid = Grid::default();
+            grid.resize(5, 3);
+            grid.get_mut(3, 2).unwrap().z = 4;
+            assert!(grid.set_bridge(2, 1, BridgeDeck::High, 4, Some(LandKind::Road)));
+            assert!(b.bind_terrain(grid));
+            for id in [1, 2] {
+                assert!(b.configure_locomotor(id, LocomotorKind::Drive));
+                assert!(b.configure_motion(id, 65));
+            }
+            assert!(b.configure_body_turn(1, 225));
+            assert!(b.seed_body_yaw(1, 64));
+            assert!(b.place_on_bridge(2, upper));
+            assert_eq!(b.order_move(&[2], if upper { 3 } else { 4 }, 2, false), 1);
+            assert_eq!(b.order_move(&[1], 4, 2, false), 1);
+            b.resolve_movers(0..1, false);
+            assert_eq!((b.units[0].x, b.units[0].y), (1, 0));
+            assert_eq!(b.following_ground_step(), Some((2, 1)));
+            assert_eq!(b.agents[0].motion.track.bending(), upper);
+        }
+    }
 
     #[test]
     fn wake_samples_the_water_lane_independently_of_the_reserved_cell() {

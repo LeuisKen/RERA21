@@ -382,6 +382,14 @@ impl Battle {
         self.ground_path.following
     }
 
+    /// A new destination on the first edge invalidates the old exit.
+    pub(super) fn drop_ground_lookahead(&mut self, id: u32) {
+        self.ground_path.following = None;
+        self.ground_path.next_floor = None;
+        self.ground_path.discard_route(id);
+        self.ground_path.discard_detour(id);
+    }
+
     /// Test one admitted ground edge. Two sloped cells can share a floor
     /// even when their base levels differ. A low span replaces that floor.
     fn drive_floor_joins(&self, from: usize, to: usize, (dx, dy): (i32, i32)) -> bool {
@@ -830,7 +838,9 @@ impl Battle {
             }
             self.ground_path.discard_detour(id);
         }
-        if retain && let Some(step) = self.retained_ground_step(start, goal, &mover) {
+        if (retain || (self.has_traffic_route(id) && self.probing_ground_traffic()))
+            && let Some(step) = self.retained_ground_step(start, goal, &mover)
+        {
             return Some(step);
         }
         if dual
@@ -880,7 +890,9 @@ impl Battle {
             }
             mover.strict_goal |= !island_sealed && ui.is_some_and(|ui| self.follows_order(ui));
         }
-        if let Some((step, on_bridge)) = self.ground_clear_line(start, goal, &mover) {
+        if !self.probing_overtake()
+            && let Some((step, on_bridge)) = self.ground_clear_line(start, goal, &mover)
+        {
             self.ground_path.last_arrive_bridge = on_bridge;
             self.ground_path.route = Some((0, 0));
             return Some(step);
@@ -897,7 +909,26 @@ impl Battle {
             self.ground_path.last_arrive_bridge = false;
             return Some(step);
         }
-        let corridor = if retain && !self.unit_on_bridge(id) {
+        // A vehicle may park across the original lane while we wait. Keep
+        // the new route past it, including the turn back into our lane.
+        let holding = best_effort
+            && !mover.deck_goal
+            && self.probing_ground_traffic()
+            && ui.is_some_and(|ui| {
+                let dx = (goal.0 - start.0).signum();
+                let dy = (goal.1 - start.1).signum();
+                (self.agents[ui].way.traffic_until.is_some()
+                    || self.agents[ui].motion.track.handoff_tick == self.tick)
+                    && self
+                        .cell_index(start.0 + dx, start.1 + dy)
+                        .and_then(|cell| self.occ[cell].checked_sub(1))
+                        .is_some_and(|mark| {
+                            self.same_owner(ui, mark as usize)
+                                && self.is_ground_drive(mark as usize)
+                                && !self.column_traffic(ui, mark as usize)
+                        })
+            });
+        let corridor = if (holding || retain || self.probing_pass()) && !self.unit_on_bridge(id) {
             self.flat_corridor(start, goal, &mover)
         } else {
             None
@@ -1134,7 +1165,7 @@ impl Battle {
     ///
     /// Returns `true` only when the goal component is fully exhausted within
     /// [`SEALED_PROBE_BUDGET`] without meeting `start` — proven sealed. Budget
-    /// hit, meeting `start`, or maps below [`SEALED_MAP_CELLS`] return `false`
+    /// hit, meeting `start`, or skipping an optional probe return `false`
     /// so ordinary A* keeps shortest-path semantics (no false sealed / truncation).
     fn ground_goal_sealed(
         &mut self,
@@ -1144,7 +1175,11 @@ impl Battle {
         mover: &MoverFacts,
         dual: bool,
     ) -> bool {
-        if self.cell_count() < SEALED_MAP_CELLS {
+        // Even when a full flood is cheap, distinguish a destination
+        // without an entry edge. A vehicle can stop on the near side
+        // instead of picking a closer slot across the whole formation.
+        let entry_only = self.cell_count() < SEALED_MAP_CELLS;
+        if entry_only && !mover.strict_goal {
             return false;
         }
         let cells = self.cell_count();
@@ -1253,7 +1288,7 @@ impl Battle {
                         {
                             continue;
                         }
-                        if visited >= SEALED_PROBE_BUDGET {
+                        if entry_only || visited >= SEALED_PROBE_BUDGET {
                             return false;
                         }
                         self.ground_path.seen[pred] = stamp;
@@ -1271,7 +1306,7 @@ impl Battle {
                     {
                         continue;
                     }
-                    if visited >= SEALED_PROBE_BUDGET {
+                    if entry_only || visited >= SEALED_PROBE_BUDGET {
                         return false;
                     }
                     self.bfs_seen[ni] = stamp;
@@ -1281,6 +1316,75 @@ impl Battle {
             }
         }
         true
+    }
+
+    /// After ordinary navigation fails, a free retreat need not lead
+    /// into the destination. Search with stationary allies as movable
+    /// obstacles. Only the first step may request clearance, never entry.
+    pub(super) fn request_drive_clearance(&mut self, ui: usize, goal: (i32, i32)) -> bool {
+        let u = self.units[ui];
+        // A timed-out queue is already searching for a clear detour.
+        // Do not send idle neighbours aside to extend that same queue.
+        if self.unit_on_bridge(u.id) || !self.may_wait_for_leader(ui) {
+            return false;
+        }
+        let mut obstructed = false;
+        let mut can_yield = false;
+        for (dx, dy) in NEIGH8 {
+            let Some(to) = self.cell_index(u.x + dx, u.y + dy) else {
+                continue;
+            };
+            if let Some(mark) = self.occ[to].checked_sub(1)
+                && self.friendly_roadblock(ui, mark as usize)
+            {
+                obstructed = true;
+                if self.guard_can_displace(mark as usize) {
+                    can_yield = true;
+                    break;
+                }
+            }
+        }
+        if !can_yield {
+            return obstructed;
+        }
+        let mover = self.ground_mover_at(u.id, self.agents[ui].mobility, Some(ui));
+        self.column_probe = Some(super::vehicle_column::Probe::Clearance(ui));
+        self.ground_path
+            .begin_facts(self.cell_count(), self.terrain_grid().is_some());
+        let step = self.ground_astar_step((u.x, u.y), goal, &mover, false, None);
+        self.column_probe = None;
+        let Some(cell) = step.and_then(|(x, y)| self.cell_index(x, y)) else {
+            return false;
+        };
+        if self.ground_path.last_arrive_bridge {
+            return false;
+        }
+        let Some(mark) = self.occ[cell].checked_sub(1) else {
+            return false;
+        };
+        if !self.friendly_roadblock(ui, mark as usize) {
+            return false;
+        }
+        // Only an accepted request starts a moving-traffic wait. A
+        // stationary guard may resume duty at any later visit.
+        if self.displace_guard_vehicle(mark as usize) {
+            self.wait_for_leader(ui);
+        }
+        true
+    }
+
+    pub(super) fn friendly_roadblock(&self, ui: usize, oi: usize) -> bool {
+        oi != ui
+            && self.units.get(oi).is_some_and(|other| {
+                other.hp > 0
+                    && self.is_ground_drive(oi)
+                    && !self.unit_on_bridge(other.id)
+                    && self.allied(self.units[ui].side, other.side)
+                    && self.agents[oi].move_cooldown == 0
+                    && !self.agents[oi].ground_handoff
+                    && !self.agents[oi].body.is_some_and(|body| body.turning)
+                    && !matches!(self.agents[oi].order, Order::Move { .. })
+            })
     }
 
     fn ground_astar_step(
@@ -1450,7 +1554,12 @@ impl Battle {
                             if old <= g {
                                 continue;
                             }
-                            let step = terrain_cost(self.ground_path.fact_speed[node]) + bias;
+                            let step = self.traffic_cost(
+                                ni,
+                                (nx, ny),
+                                want_bridge,
+                                terrain_cost(self.ground_path.fact_speed[node]),
+                            ) + bias;
                             let ng = g.saturating_add(step);
                             if ng >= old {
                                 continue;
@@ -1487,7 +1596,10 @@ impl Battle {
                             if !standable {
                                 continue;
                             }
-                            let Some(ng) = g.checked_add(terrain_cost(speed) + bias) else {
+                            let Some(ng) = g.checked_add(
+                                self.traffic_cost(ni, (nx, ny), want_bridge, terrain_cost(speed))
+                                    + bias,
+                            ) else {
                                 continue;
                             };
                             ng
@@ -1531,9 +1643,14 @@ impl Battle {
                 }
             }
         }
-        if corridor.is_some() || (span.is_some() && !found) {
+        if (corridor.is_some() && (!found || !self.probing_pass())) || (span.is_some() && !found) {
             if found {
                 return self.retain_ground_route(start_node, found_node, dual, mover);
+            }
+            // The optional refinement already has a validated straight
+            // route to use if its restricted search runs out of openings.
+            if corridor.is_some() && self.probing_ground_traffic() && !best_effort {
+                return None;
             }
             // Live blockers can seal the entire corridor. Search the full
             // terrain graph before considering a best-effort destination.
@@ -1579,8 +1696,9 @@ impl Battle {
             && mover.facility == 0
             && !mover.lone
             && !mover.infantry
-            && expanded >= detour::MIN_EXPANDED
-            && self.ground_path.g[end_node] > h0.saturating_add(detour::MIN_EXTRA_COST)
+            && (self.probing_pass()
+                || (expanded >= detour::MIN_EXPANDED
+                    && self.ground_path.g[end_node] > h0.saturating_add(detour::MIN_EXTRA_COST)))
             && let Some(i) = self.index_of(mover.id)
             && self.detour_move(i, start, goal)
         {
@@ -1907,7 +2025,17 @@ impl Battle {
             self.bfs_parent[next_node] = cur as i32;
         }
         self.ground_path.g[next_node] = ng;
-        let h = remaining_cost(nxy, goal);
+        // A passing lane may rejoin with one diagonal at the far end.
+        // Bounding by the actual minimum stride count keeps equally short
+        // routes from cutting straight back in front of moving traffic.
+        let h = if self.probing_pass() && !self.probing_overtake() {
+            nxy.0
+                .abs_diff(goal.0)
+                .max(nxy.1.abs_diff(goal.1))
+                .saturating_mul(CELL_COST)
+        } else {
+            remaining_cost(nxy, goal)
+        };
         if h < *best_h {
             *best_h = h;
             *best_node = next_node;

@@ -1217,6 +1217,35 @@ impl Game {
     }
 }
 
+/// Only player orders create local effects. A request can return unchanged
+/// state when all recipients refuse it, so moves and attacks also need a receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OrderCue {
+    Move(i32, i32),
+    Attack(u32),
+    Enter(u32),
+    None,
+}
+
+impl OrderCue {
+    fn from_request(request: &Request, session: &BattleSession) -> Self {
+        match *request {
+            Request::Move { ref ids, .. } if matches!(ids.as_slice(), [id] if session.building_ground(*id).is_some()) => {
+                Self::None
+            }
+            Request::Move { x, y, .. } | Request::AttackMove { x, y, .. } => Self::Move(x, y),
+            Request::Attack { target, .. }
+            | Request::ForceAttack { target, .. }
+            | Request::GroupTarget { target, .. }
+            | Request::Escort { target, .. } => Self::Attack(target),
+            Request::Garrison { target, .. }
+            | Request::Board { target, .. }
+            | Request::EnterFacility { target, .. } => Self::Enter(target),
+            _ => Self::None,
+        }
+    }
+}
+
 impl Game {
     pub(crate) fn in_shell(&self) -> bool {
         self.session.is_none() && !self.is_loading()
@@ -2219,6 +2248,8 @@ impl Game {
             | Request::DisarmCharge { ids, .. }
             | Request::Dock { ids, .. }
             | Request::Board { ids, .. }
+            | Request::GuardArea { ids, .. }
+            | Request::Escort { ids, .. }
             | Request::Guard { ids }
             | Request::Attack { ids, .. }
             | Request::ForceAttack { ids, .. }
@@ -2239,6 +2270,7 @@ impl Game {
         self.saves
             .record(tick, &request, self.cfg.campaign, session);
         let announced = debrief::announced(session);
+        let cue = OrderCue::from_request(&request, session);
         let resp = session.dispatch(request);
         if let BattleResponse::State { tick: now, .. } = &resp {
             self.saves.checkpoint(tick, *now, session);
@@ -2247,7 +2279,27 @@ impl Game {
         match resp {
             BattleResponse::State { .. } => {
                 if !stepping {
-                    self.audio.accepted(sound, &session.drain_feedback());
+                    let receipts = session.drain_feedback();
+                    self.audio.accepted(sound, &receipts);
+                    match cue {
+                        OrderCue::Move(x, y)
+                            if !receipts.is_empty() && session.explored_cell(x, y) =>
+                        {
+                            if let Some(art) = &mut self.art {
+                                art.note_move(
+                                    &self.lib,
+                                    (x, y),
+                                    session.bridge_height(x, y).unwrap_or(0),
+                                    tick,
+                                );
+                            }
+                        }
+                        OrderCue::Attack(target) if receipts.iter().any(|f| f.target == target) => {
+                            self.motion.flash_object(target, tick);
+                        }
+                        OrderCue::Enter(target) => self.motion.flash_object(target, tick),
+                        _ => {}
+                    }
                 }
                 if let Some(land) = &self.land {
                     for cue in session.drain_sale_cues() {
@@ -2362,7 +2414,7 @@ impl Game {
                             self.hud.power_notice(phase, art);
                         }
                         if event.kind == rera21_match::battle::CombatVisualKind::Restored {
-                            self.motion.note_restored(event.target, event.tick);
+                            self.motion.flash_object(event.target, event.tick);
                         }
                         self.audio.loss(
                             &mut self.hud,

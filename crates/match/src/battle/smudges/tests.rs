@@ -36,6 +36,43 @@ fn death_codes_bind_by_animation_name_without_consuming_other_loss_slots() {
 }
 
 #[test]
+fn lightning_rolls_the_ground_effect_on_low_bridges_even_when_water_rejects_it() {
+    use rera21_sim::battle::{Battle, PowerPhase, SIDE_PLAYER};
+
+    let mut marks = GroundMarks::new(8, vec![false; 64], vec![template(1, 1, false)]);
+    marks.animation(
+        "Strike",
+        GroundEffect {
+            crater: true,
+            scorch: true,
+            ..Default::default()
+        },
+    );
+    marks.lightning("Strike");
+    let mut session = BattleSession::new();
+    let mut battle = Battle::new(8, 8, vec![], vec![false; 64]);
+    battle.field_seed_bridges(&[(2, 3, 74, 1), (5, 3, 24, 0)], 1500);
+    battle.seed_scenario(42);
+    for x in [2, 5] {
+        battle.power_visual(SIDE_PLAYER, x, 3, PowerPhase::StormImpact { animation: 0 });
+    }
+    session.battle = Some(battle);
+    session.configure_ground_marks(marks);
+    session.settle_ground_marks();
+    assert!(session.ground_marks().is_empty());
+
+    // Only the low bridge is close enough to the ground for the family
+    // choice. Neither location admits a mark or a subsequent variant draw.
+    let mut expected = Battle::new(8, 8, vec![], vec![false; 64]);
+    expected.seed_scenario(42);
+    expected.field_mark_is_burn(true, true);
+    assert_eq!(
+        session.battle.as_mut().unwrap().power_variant(65536),
+        expected.power_variant(65536)
+    );
+}
+
+#[test]
 fn shared_cell_and_family_draws_follow_animation_creation_order() {
     let mut marks = GroundMarks::new(
         4,

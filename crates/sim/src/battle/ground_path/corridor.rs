@@ -3,6 +3,7 @@
 mod shortcut;
 
 use super::{Battle, MoverFacts, NEIGH8, unpack_deck};
+use crate::battle::{Order, vehicle_column::Probe};
 use alloc::vec::Vec;
 
 type Point = (i32, i32);
@@ -148,6 +149,7 @@ mod chain_tests {
 pub(super) struct RetainedRoute {
     cells: Vec<u32>,
     lane_assist: bool,
+    traffic: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -212,7 +214,8 @@ impl Battle {
         // A reservation blocks a stride, but it is the registered position
         // which opens neighbouring sectors. A moving unit may still be
         // in the cell behind the reserved head.
-        self.near_corridor_object((x, y), mover)
+        (!self.probing_pass() || self.probing_overtake())
+            && self.near_corridor_object((x, y), mover)
             && self.route_floor((x, y), i, mover) == Some((lane.floor, lane.speed))
     }
 
@@ -278,6 +281,10 @@ impl Battle {
             let pos = if self.is_walking_infantry(index) {
                 let m = &self.agents[index].motion;
                 (i32::from(m.from_x), i32::from(m.from_y))
+            } else if matches!(self.column_probe, Some(Probe::Move(ui)) if index > ui)
+                && let Some(pos) = self.pending_drive_cell(index)
+            {
+                pos
             } else {
                 let ([px, py, _], _) = self.surface_position_at(index);
                 ((px + 128).div_euclid(256), (py + 128).div_euclid(256))
@@ -363,16 +370,26 @@ impl Battle {
             };
             node = usize::try_from(parent).ok()?;
         }
+        // Moving peers are traversable in the broad search. A replacement
+        // edge still needs an actual opening before it can shorten a turn.
+        let traffic = self.probing_ground_traffic();
+        let probe = self.column_probe;
+        if traffic {
+            self.column_probe = None;
+        }
         self.straighten_ground_route(&mut route, mover);
         let lane_assist = self.uses_miner_lane_assist(mover);
         self.shortcut_ground_route(&mut route, mover, lane_assist);
+        self.column_probe = probe;
         let at = self.cell_xy(*route.last()? as usize);
         let goal = self.cell_xy(*route.first()? as usize);
+        self.ground_path.discard_detour(mover.id);
         self.ground_path.routes.insert(
             mover.id,
             RetainedRoute {
                 cells: route,
                 lane_assist,
+                traffic,
             },
         );
         self.retained_ground_step(at, goal, mover)
@@ -420,6 +437,91 @@ impl Battle {
             }
         }
         Some(at)
+    }
+
+    pub(super) fn probing_ground_traffic(&self) -> bool {
+        matches!(self.column_probe, Some(Probe::Move(ui)) if self.fixed_ground_drive(ui))
+    }
+
+    pub(in crate::battle) fn has_traffic_route(&self, id: u32) -> bool {
+        self.ground_path.routes.get(&id).is_some_and(|r| r.traffic)
+    }
+
+    pub(in crate::battle) fn traffic_step_to(&self, id: u32, cell: usize) -> bool {
+        self.ground_path.routes.get(&id).is_some_and(|route| {
+            route.traffic && route.cells.iter().rev().nth(1) == Some(&(cell as u32))
+        })
+    }
+
+    pub(in crate::battle) fn stamp_traffic_routes(&self, mix: &mut impl FnMut(u32)) {
+        for (&id, route) in &self.ground_path.routes {
+            if route.traffic {
+                mix(u32::MAX - 2);
+                mix(id);
+                mix(route.cells.len() as u32);
+                for &cell in &route.cells {
+                    mix(cell);
+                }
+            }
+        }
+    }
+
+    /// At a blocked stride boundary, refine a clear line through the sector
+    /// chain. Moving traffic participates in smoothing and may prevent the
+    /// shortcut back onto the straight line. Keep the result across the wait.
+    pub(in crate::battle) fn replan_traffic_handoff(
+        &mut self,
+        ui: usize,
+        goal: Point,
+        retry: bool,
+    ) {
+        let u = self.units[ui];
+        let a = &self.agents[ui];
+        // While the selected step stays blocked the rest of a retained
+        // route can change. Recheck at the normal path interval without
+        // extending the deadline for giving up on the traffic.
+        let retry = retry
+            || a.way.traffic_until.is_some_and(|until| {
+                let waited = self
+                    .blockage_path_delay
+                    .max(1)
+                    .saturating_sub(until.get().saturating_sub(self.tick));
+                waited > 0
+                    && waited.is_multiple_of(self.path_delay.max(1))
+                    && self.has_traffic_route(u.id)
+            });
+        if self.tick == 0
+            || (!retry && a.motion.track.handoff_tick != self.tick)
+            || !self.fixed_ground_drive(ui)
+            || self.unit_on_bridge(u.id)
+            || self.ground_path.terrain.is_none()
+            || self.ground_path.detours.contains_key(&u.id)
+            || !matches!(a.order, Order::Move { x, y } if (x, y) == goal)
+        {
+            return;
+        }
+        let start = (u.x, u.y);
+        let mover = self.ground_mover_at(u.id, a.mobility, Some(ui));
+        let Some(corridor) = self.flat_corridor(start, goal, &mover) else {
+            return;
+        };
+        // A retry needs a fresh route even when all cells of the direct
+        // line still fit inside the sector chain.
+        let direct = Sectors::new(start, goal, 1);
+        if !retry
+            && (1..direct.length).all(|step| {
+                let (x, y) = direct.at(step);
+                self.ground_path.sectors.contains((x / 2, y / 2))
+            })
+        {
+            return;
+        }
+        self.column_probe = Some(Probe::Move(ui));
+        self.ground_path.begin_facts(self.cell_count(), true);
+        if retry || self.ground_clear_line(start, goal, &mover).is_some() {
+            self.ground_astar_step(start, goal, &mover, false, Some(corridor));
+        }
+        self.column_probe = None;
     }
 
     pub(in crate::battle) fn consume_ground_step(&mut self, ui: usize) {

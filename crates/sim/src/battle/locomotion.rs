@@ -29,6 +29,23 @@ pub const FLAG_STEP_PENDING: u8 = 1 << 6;
 /// Motion.flags bit: Drive accelerates (AccelerationFactor path).
 pub const FLAG_ACCELERATES: u8 = 1 << 7;
 
+/// The drive table stores each rate with a 24-bit binary significand.
+/// Round the rate once, before multiplying by speed. Even an exact decimal
+/// product can then fall just below an integer when the pace is truncated.
+fn drive_rate(permille: u16) -> (u64, u64) {
+    match permille {
+        0 => (0, 1),
+        // Land alone cannot raise the limit. Downhill and rank still can.
+        1000.. => (1, 1),
+        _ => {
+            // Scaling by 2^10 makes even the lowest nonzero rate >= 1.
+            let n = u64::from(permille);
+            let shift = 23 + 10 - (n * 1024 / 1000).ilog2();
+            (((n << shift) + 500) / 1000, 1 << shift)
+        }
+    }
+}
+
 /// Drive / Hover waypoint class (baseline DriveWaypointType / Hover WaypointType).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -689,9 +706,9 @@ impl Battle {
             .map_or(surface, |kind| grid.surface_speed(kind, speed))
     }
 
-    /// Budget for an admitted ground drive segment. Combine land, grade
-    /// and damage as one fraction so only the final pace is truncated.
-    pub(in crate::battle) fn drive_track_pace(&self, ui: usize, speed: u16) -> u16 {
+    /// Both constant and variable drives retain the same land precision.
+    /// Combine grade and damage before truncating the resulting pace.
+    pub(in crate::battle) fn drive_surface_ratio(&self, ui: usize) -> (u64, u64) {
         let u = self.units[ui];
         let m = &self.agents[ui].motion;
         let downhill = m.flags & FLAG_STEP_PENDING != 0
@@ -702,15 +719,27 @@ impl Battle {
                     from.height(m.from_bridge) > to.height(m.flags & FLAG_ON_BRIDGE != 0)
                 })
             });
-        let land = u32::from(self.raw_tile_speed(ui));
+        let land = self.raw_tile_speed(ui);
         // Stock grades are 1 uphill and 6/5 downhill. A zero product
         // substitutes half speed here only, never for path admission.
-        let grade = if downhill { 6 } else { 5 };
-        let terrain = if land == 0 { 2500 } else { land * grade };
+        let grade = if downhill && land != 0 { 6 } else { 5 };
+        let (rate, scale) = if land == 0 {
+            (1, 2)
+        } else if self.is_ground_drive(ui) {
+            drive_rate(land)
+        } else {
+            // Water travel keeps the authored permille limit.
+            (u64::from(land), 1000)
+        };
         let yellow = i64::from(self.ability_globals().condition_yellow_1000);
         let damaged = i64::from(u.hp) * 1000 <= i64::from(self.unit_max_hp(ui)) * yellow;
         let health = if damaged { 3 } else { 4 };
-        let pace = u64::from(speed) * u64::from(terrain) * health / (1000 * 5 * 4);
+        (rate * grade * health, scale * 5 * 4)
+    }
+
+    pub(in crate::battle) fn drive_track_pace(&self, ui: usize, speed: u16) -> u16 {
+        let (rate, scale) = self.drive_surface_ratio(ui);
+        let pace = u64::from(speed) * rate / scale;
         pace.clamp(1, u64::from(u16::MAX)) as u16
     }
 
@@ -733,7 +762,7 @@ impl Battle {
     /// Facing hold gate for Drive / Hover (Foot / Chrono never block here).
     /// Read-only probe — does not stash a pending from-cell (use
     /// [`Battle::drive_facing_blocks`] before a real commit).
-    pub(super) fn loco_facing_blocks(&self, ui: usize, dx: i32, dy: i32) -> bool {
+    pub(in crate::battle) fn loco_facing_blocks(&self, ui: usize, dx: i32, dy: i32) -> bool {
         if dx == 0 && dy == 0 {
             return false;
         }

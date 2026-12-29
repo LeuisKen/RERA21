@@ -98,12 +98,12 @@ impl<'de> Deserialize<'de> for PlannedOrder {
                 let kind = OrderKind::from_u8(k)
                     .ok_or_else(|| D::Error::custom("invalid waypoint action"))?;
                 let focus = match (kind, cell, unit) {
-                    (Move | ForceAttack | AttackMove | Gather, Some((x, y)), None) => {
+                    (Move | ForceAttack | AttackMove | GuardArea | Gather, Some((x, y)), None) => {
                         OrderFocus::Cell { x, y }
                     }
                     (
                         Attack | ForceAttack | Repair | Capture | PlaceBomb | EnterTransport | Dock
-                        | Occupy,
+                        | Occupy | GuardArea,
                         None,
                         Some(id),
                     ) => OrderFocus::Unit { id },
@@ -129,6 +129,14 @@ impl PlannedOrder {
                 Unit { id: target },
             ),
             Request::Move { ids, x, y } => (ids, Action::Order(OrderKind::Move), Cell { x, y }),
+            Request::GuardArea { ids, x, y } => {
+                (ids, Action::Order(OrderKind::GuardArea), Cell { x, y })
+            }
+            Request::Escort { ids, target } => (
+                ids,
+                Action::Order(OrderKind::GuardArea),
+                Unit { id: target },
+            ),
             Request::AttackMove { ids, x, y } => {
                 (ids, Action::Order(OrderKind::AttackMove), Cell { x, y })
             }
@@ -173,7 +181,8 @@ impl PlannedOrder {
     fn new(mut ids: Vec<u32>, action: Action, focus: OrderFocus) -> Self {
         let selection = if matches!(
             action,
-            Action::Order(OrderKind::Move | OrderKind::AttackMove) | Action::Patrol
+            Action::Order(OrderKind::Move | OrderKind::AttackMove | OrderKind::GuardArea)
+                | Action::Patrol
         ) && !ids.is_sorted()
         {
             let mut seen = HashSet::with_capacity(ids.len());
@@ -264,6 +273,37 @@ impl PlannedOrder {
     }
 }
 impl BattleSession {
+    /// A live wall click can send non-shooters toward the wall. Recording a
+    /// waypoint must never start that movement or grant them forced fire.
+    pub fn plan_order(&self, request: Request) -> Result<PlannedOrder, Request> {
+        let request = match request {
+            Request::AttackTerrain {
+                mut ids,
+                x,
+                y,
+                force: false,
+            } if self.wall_at(x, y) => {
+                ids.retain(|id| {
+                    matches!(
+                        self.scenery_action(std::slice::from_ref(id), x, y, false),
+                        Some(super::SceneryAction::Attack { .. })
+                    )
+                });
+                if ids.is_empty() {
+                    return Err(Request::AttackTerrain {
+                        ids,
+                        x,
+                        y,
+                        force: false,
+                    });
+                }
+                Request::AttackGround { ids, x, y }
+            }
+            other => other,
+        };
+        PlannedOrder::from_request(request)
+    }
+
     pub fn can_patrol(&self, id: u32) -> bool {
         let Some(battle) = self.battle.as_ref() else {
             return false;
@@ -373,6 +413,7 @@ impl BattleSession {
                     (Action::Order(OrderKind::Move | OrderKind::AttackMove), _) => {
                         !battle.infantry_holds_ground(id)
                     }
+                    (Action::Order(OrderKind::GuardArea), focus) => battle.can_guard(&[id], focus),
                     (Action::Patrol, _) => self.can_patrol(id),
                     (Action::Order(OrderKind::Attack), OrderFocus::Unit { id: target }) => {
                         !battle.infantry_holds_ground(id) || battle.can_player_attack(&[id], target)

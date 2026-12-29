@@ -1707,6 +1707,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
             || (kind == 2
                 && (wall || marquee.is_none() || is_explicit_yes(lookup.value(section, "Immune")))),
         insignificant,
+        unarmed: primary.is_none() && secondary.is_none(),
         harmless: kind == 2
             && !folded_vehicle
             && (threat_posed.unwrap_or(0) == 0 || (primary.is_none() && secondary.is_none())),

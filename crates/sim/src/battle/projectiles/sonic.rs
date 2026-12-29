@@ -200,21 +200,11 @@ impl Battle {
         position
     }
 
-    // The cell endpoint follows the deck while damage in each crossed
-    // cell selects its layer from the emitter's height.
-    pub(in crate::battle) fn sonic_cell_point(&self, x: i32, y: i32) -> [i32; 3] {
-        let z = self
-            .terrain_grid()
-            .and_then(|grid| grid.get(x, y))
-            .map_or(0, |tile| tile.surface_z(tile.is_high_bridge(), 0, 0));
-        [x * 256, y * 256, z]
-    }
-
     pub(super) fn emit_wave(&mut self, round: Flight, ai: usize, ti: Option<usize>, gravity: u16) {
         let origin = self.wave_point(ai);
         let target = match ti {
             Some(ti) => self.wave_point(ti),
-            None => self.sonic_cell_point(round.aim_x, round.aim_y),
+            None => self.cell_aim_point(round.aim_x, round.aim_y),
         };
         // A level projectile leaves the muzzle horizontally. Its body falls
         // independently of the wave, towards the original, fixed aim cell.
@@ -296,7 +286,7 @@ impl Battle {
                         if target == round.to_id),
                 ),
                 None => (
-                    self.sonic_cell_point(round.aim_x, round.aim_y),
+                    self.cell_aim_point(round.aim_x, round.aim_y),
                     matches!(order, Order::AttackGround { x, y, .. }
                         if (x, y) == (round.aim_x, round.aim_y)),
                 ),

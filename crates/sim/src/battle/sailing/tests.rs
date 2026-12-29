@@ -192,10 +192,33 @@ fn the_last_crossing_retains_its_approach_speed_for_aim() {
 }
 
 #[test]
+fn accelerating_drive_keeps_the_surface_fraction_until_payment() {
+    use crate::map::terrain::{LandSpeeds, SpeedClass};
+
+    let mut b = ground_worker_at(2, 2);
+    let mut grid = Grid::default();
+    grid.resize(16, 16);
+    let mut rates = LandSpeeds::default();
+    rates.set(LandKind::Tiberium, SpeedClass::Track, 700);
+    grid.set_land_speeds(rates);
+    assert!(b.bind_terrain(grid));
+    for x in 3..14 {
+        b.set_mineral_present(x, 2, true);
+    }
+    b.move_to(&[1], 14, 2);
+    for _ in 0..100 {
+        b.tick();
+    }
+    let sail = b.agents[0].motion.sail;
+    assert_eq!(sail.ground_speed(10), Some(6));
+    assert_eq!(sail.ground_speed(20), Some(13));
+}
+
+#[test]
 fn braking_quantizes_the_product_after_the_per_tick_subtraction() {
     let rules = ShipRules::new(true, 30_000, 2_000, 500);
     let mut s = Sailing {
-        limit_permille: 1000,
+        limit: DRIVE_FULL,
         throttle: DRIVE_FULL,
         ..Sailing::default()
     };
@@ -204,7 +227,7 @@ fn braking_quantizes_the_product_after_the_per_tick_subtraction() {
         s.pay(rules, 10, 10, Throttle::Approach, true);
         assert_eq!(s.balance, expected);
     }
-    s.limit_permille = u16::MAX;
+    s.limit = (u128::from(u16::MAX) * u128::from(DRIVE_FULL) / 1000) as u64;
     s.balance = 0;
     s.pay(
         ShipRules::new(false, 0, 0, 0),
@@ -549,7 +572,7 @@ fn ship_turns_then_pays_acceleration_and_braking_on_the_live_track() {
 fn diagonal_midpoint_stays_on_departure_side_and_final_payment_can_leave_debt() {
     let mut s = Sailing {
         phase: Phase::Crossing,
-        limit_permille: 1000,
+        limit: SEA_FULL,
         ..Sailing::default()
     };
     let fixed = ShipRules::new(false, 0, 0, 0);

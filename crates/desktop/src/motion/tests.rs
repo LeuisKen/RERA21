@@ -520,11 +520,11 @@ fn target_click_flash_starts_once_and_expires() {
 fn each_restored_dose_restarts_the_flash_of_a_live_track() {
     let mut motion = Motion::default();
     let u = infantry(1, 2, 2);
-    motion.note_restored(1, 9);
+    motion.flash_object(1, 9);
     assert!(motion.tracks.is_empty());
     motion.update(&state_with(10, vec![u.clone()]));
     for tick in [10, 13] {
-        motion.note_restored(1, tick);
+        motion.flash_object(1, tick);
         let land = flat_land();
         let pose =
             |now| motion.poses(&state_with(now, vec![u.clone()]), &land, (0, 0), 0.0)[0].flash_q8;

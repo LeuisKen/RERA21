@@ -240,8 +240,10 @@ impl Battle {
         if !self.player_controls_at(ui) {
             return None;
         }
-        Some(if self.c4_pair(ui, ti) {
+        Some(if self.c4_target(ui, ti, true) {
             MemberAction::Sabotage
+        } else if self.is_bridge_hut(ti) && self.can_plant_charge(self.units[ui].id, target) {
+            MemberAction::Plant
         } else {
             self.weapon_action(ui, ti)
         })

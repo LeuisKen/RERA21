@@ -11,6 +11,7 @@ pub const SCALE: i32 = 1_000;
 pub struct StrikeSite {
     pub(crate) occupant: Option<u32>,
     pub(crate) height: u8,
+    pub(crate) deck: u8,
     pub(crate) infantry: bool,
     pub(crate) loose_material: bool,
 }

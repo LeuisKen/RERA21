@@ -420,8 +420,8 @@ impl Battle {
         })
     }
 
-    /// A player Stop ends pursuit. The pilot finishes centering independently
-    /// of the sentry's target and reload, even if it finds a contact in flight.
+    /// A player Stop ends pursuit. Finish centering even after a plain Move,
+    /// but only continue a drop over a contact already in reach at Stop.
     pub(in crate::battle) fn stop_bomb_run(&mut self, ui: usize) {
         let unit = self.units[ui];
         let a = &self.agents[ui];
@@ -434,13 +434,14 @@ impl Battle {
         {
             return;
         }
+        let keep_contact = self.hover_target_in_range(ui) == Some(true);
         let rate = self.jet_profile(ui).guard_ticks;
         let a = &mut self.agents[ui];
         if let Some(turn) = &mut a.motion.jet_leg.turn {
             turn.destination = (unit.x, unit.y);
             turn.stopping = true;
         }
-        if a.ground_guard.is_none() {
+        if keep_contact && a.ground_guard.is_none() {
             a.ground_guard = Some(crate::battle::targeting::GroundGuard::new(rate));
             a.scan.visit = self.tick.saturating_add(1);
         }

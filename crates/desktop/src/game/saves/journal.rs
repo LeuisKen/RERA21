@@ -81,6 +81,8 @@ decisions! {
     Support { key: String, x: i32, y: i32 },
     ChronoShift { key: String, source: [i32; 2], target: [i32; 2] },
     SellWall { x: i32, y: i32 },
+    GuardArea { ids: Vec<u32>, x: i32, y: i32 },
+    Escort { ids: Vec<u32>, target: u32 },
 }
 
 impl Decision {
@@ -91,6 +93,7 @@ impl Decision {
             | Self::Gather { x, y, .. }
             | Self::AttackGround { x, y, .. }
             | Self::AttackTerrain { x, y, .. }
+            | Self::GuardArea { x, y, .. }
             | Self::AttackMove { x, y, .. }
             | Self::SellWall { x, y }
             | Self::Place { x, y, .. }

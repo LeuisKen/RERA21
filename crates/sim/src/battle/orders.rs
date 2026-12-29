@@ -135,10 +135,12 @@ impl OrderBank {
             return false;
         };
         let queue = self.units.entry(id).or_default();
-        // Move orders arrive in selection order. Suppress duplicate recipients
+        // Formation orders arrive in selection order. Suppress duplicate recipients
         // in this command only, without merging consecutive identical moves.
-        if pending.kind == QueuedKind::Standard(OrderKind::Move)
-            && queue.back().is_some_and(|p| p.sequence == pending.sequence)
+        if matches!(
+            pending.kind,
+            QueuedKind::Standard(OrderKind::Move | OrderKind::GuardArea)
+        ) && queue.back().is_some_and(|p| p.sequence == pending.sequence)
         {
             return false;
         }
@@ -229,6 +231,8 @@ impl Battle {
             // Recheck every recipient before replacing waypoints, even when
             // the pointer represented a different member of the selection.
             selected.retain(|&id| !self.infantry_holds_ground(id));
+        } else if spec.kind == OrderKind::GuardArea {
+            selected.retain(|&id| self.can_post_guard(id, spec.focus));
         } else if spec.kind == OrderKind::Stop {
             // Reject before cancellation so queued waypoints survive the crossing.
             selected.retain(|&id| {
@@ -245,20 +249,24 @@ impl Battle {
         {
             // Filter before queue cancellation. Other members may still drive into range.
             selected.retain(|&id| {
-                self.index_of(id)
-                    .is_some_and(|ui| self.attack_order_allowed(ui, ti))
+                self.index_of(id).is_some_and(|ui| {
+                    self.object_order_allowed(ui, ti, spec.kind == OrderKind::ForceAttack)
+                })
             });
         }
         if !spec.queued
             && matches!(
                 spec.kind,
-                OrderKind::Move | OrderKind::ForceMove | OrderKind::AttackMove
+                OrderKind::Move
+                    | OrderKind::ForceMove
+                    | OrderKind::AttackMove
+                    | OrderKind::GuardArea
             )
             && let OrderFocus::Cell { x, y } = spec.focus
         {
             selected = self.units_with_a_way(&selected, (x, y));
         }
-        if !(spec.queued && spec.kind == OrderKind::Move) {
+        if !(spec.queued && matches!(spec.kind, OrderKind::Move | OrderKind::GuardArea)) {
             selected.sort_unstable();
             selected.dedup();
         }
@@ -306,9 +314,12 @@ impl Battle {
         if !spec.kind.target_optional() && spec.focus.is_none() {
             return 0;
         }
-        // Attack and Gather resolve eligibility per actor. Only recipients
-        // should interrupt their previous work, including pending waypoints.
-        if !matches!(spec.kind, OrderKind::Attack | OrderKind::Gather) {
+        // These orders interrupt only admitted actors. A guard route can
+        // still be refused when resolving the protected object's cell.
+        if !matches!(
+            spec.kind,
+            OrderKind::Attack | OrderKind::Gather | OrderKind::GuardArea
+        ) {
             self.cancel_unit_orders(ids);
         }
         match spec.kind {
@@ -388,15 +399,7 @@ impl Battle {
                 }
                 n
             }
-            OrderKind::GuardArea => {
-                let mut n = 0u32;
-                for &id in ids {
-                    if self.exec_guard_area(id, spec.focus) {
-                        n = n.saturating_add(1);
-                    }
-                }
-                n
-            }
+            OrderKind::GuardArea => self.send_guards(ids, spec.focus, selection),
             OrderKind::Gather => {
                 let mut n = 0u32;
                 for &id in ids {
@@ -991,12 +994,21 @@ impl Battle {
                 let spec = OrderSpec::immediate(kind, head.focus);
                 if matches!(
                     spec.kind,
-                    OrderKind::Move | OrderKind::AttackMove | OrderKind::Scatter
+                    OrderKind::Move
+                        | OrderKind::AttackMove
+                        | OrderKind::Scatter
+                        | OrderKind::GuardArea
                 ) {
                     ids.clear();
                     ids.extend(group.iter().filter_map(|&(id, _)| {
-                        (kind == OrderKind::Scatter || !self.infantry_holds_ground(id))
-                            .then_some(id)
+                        let valid = match kind {
+                            OrderKind::Scatter => true,
+                            OrderKind::GuardArea => {
+                                !self.is_berserk(id) && self.can_post_guard(id, head.focus)
+                            }
+                            _ => !self.infantry_holds_ground(id),
+                        };
+                        valid.then_some(id)
                     }));
                     self.execute_group_orders(&ids, spec, &ids);
                 } else {
@@ -1064,7 +1076,10 @@ impl Battle {
             OrderKind::ForceAttack => self.exec_attack(id, spec.focus, true),
             OrderKind::AttackMove => self.exec_attack_move(id, spec.focus),
             OrderKind::Guard => self.exec_guard(id),
-            OrderKind::GuardArea => self.exec_guard_area(id, spec.focus),
+            OrderKind::GuardArea => {
+                self.can_post_guard(id, spec.focus)
+                    && self.send_guards(&[id], spec.focus, &[id]) != 0
+            }
             OrderKind::Capture | OrderKind::RepeatCapture => self.exec_capture(id, spec.focus),
             OrderKind::Occupy => self.exec_occupy(id, spec.focus),
             OrderKind::Deploy | OrderKind::DeploySelected => self.exec_deploy(id),
@@ -1188,7 +1203,7 @@ impl Battle {
         let Some(ui) = self.index_of(id) else {
             return false;
         };
-        if !self.attack_order_allowed(ui, ti) {
+        if !self.object_order_allowed(ui, ti, force) {
             return false;
         }
         if !force {
@@ -1256,47 +1271,74 @@ impl Battle {
         true
     }
 
-    fn exec_guard_area(&mut self, id: u32, focus: OrderFocus) -> bool {
-        let Some((x, y)) = focus.cell() else {
-            return false;
-        };
-        if !self.in_bounds(x, y) || !self.player_dest_playable(x, y) {
-            return false;
-        }
+    pub(in crate::battle) fn valid_escort(&self, i: usize, target: usize) -> bool {
+        i != target && self.units[target].has_combat_position() && self.declared_ally(i, target)
+    }
+
+    fn can_post_guard(&self, id: u32, focus: OrderFocus) -> bool {
         let Some(i) = self.index_of(id) else {
             return false;
         };
-        let here = self.units[i].x == x && self.units[i].y == y;
-        if here {
-            self.set_guard(&[id], true);
-        } else {
-            self.move_to(&[id], x, y);
-            if let Some(i) = self.index_of(id) {
-                // Approach the post with attack-move before starting the watch.
-                if let Order::Move { x, y } = self.agents[i].order {
-                    self.agents[i].maneuver = Maneuver::Advance { x, y };
-                }
-                // Anchor the watch where the unit actually stops.
-                let sequence = self.order_bank.new_sequence();
-                self.order_bank.enqueue(
-                    id,
-                    Pending {
-                        kind: QueuedKind::Standard(OrderKind::Guard),
-                        rank: 0,
-                        focus: OrderFocus::None,
-                        sequence,
-                    },
-                );
-            }
+        if !self.can_watch_area(i)
+            || !self.accepts_move_destination(i)
+            || self.chrono_frozen(i)
+            || self.deployment_blocks_move(i)
+            || self.infantry_holds_ground_at(i)
+            || self.agents[i].search.unarmed
+        {
+            return false;
         }
-        self.order_bank
-            .effects
-            .push(OrderEffect::HarvestStop { unit: id });
-        // Harvester area-guard: resume gather after hold (match binds effect).
-        self.order_bank
-            .effects
-            .push(OrderEffect::GatherAt { unit: id, x, y });
-        true
+        match focus {
+            OrderFocus::Unit { id } => self.index_of(id).is_some_and(|t| self.valid_escort(i, t)),
+            OrderFocus::Cell { x, y } => self.in_bounds(x, y) && self.player_dest_playable(x, y),
+            _ => false,
+        }
+    }
+
+    pub fn can_guard(&self, ids: &[u32], focus: OrderFocus) -> bool {
+        ids.iter()
+            .any(|&id| self.player_controls(id) && self.can_post_guard(id, focus))
+    }
+
+    /// Route the group only once. Each sentry holds its assigned formation
+    /// cell, or keeps a stable object id when guarding a moving unit.
+    fn send_guards(&mut self, ids: &[u32], focus: OrderFocus, selection: &[u32]) -> u32 {
+        let protected = focus.unit().and_then(|id| self.index_of(id));
+        let Some((x, y)) = focus.cell().or_else(|| {
+            let target = self.units[protected?];
+            Some((target.x, target.y))
+        }) else {
+            return 0;
+        };
+        if !self.move_mobile_group(ids, x, y, Some(selection)) {
+            return 0;
+        }
+        let mut sent = 0;
+        for k in 0..self.order_ids.len() {
+            let id = self.order_ids[k];
+            let Some(i) = self.index_of(id) else { continue };
+            // A unit already touching the protected footprint has arrived.
+            // Do not drive it around an occupied cell to find a different slot.
+            if protected.is_some_and(|ti| self.adjacent_to_capture_target(i, ti)) {
+                self.agents[i].order = Order::Idle;
+                self.agents[i].maneuver = Maneuver::None;
+            }
+            let a = &mut self.agents[i];
+            let post = match a.order {
+                Order::Move { x, y } => {
+                    a.maneuver = Maneuver::GuardMove;
+                    (x, y)
+                }
+                Order::Idle => (self.units[i].x, self.units[i].y),
+                _ => continue,
+            };
+            self.post_guard(i, post, focus.unit());
+            self.order_bank
+                .effects
+                .push(OrderEffect::HarvestStop { unit: id });
+            sent += 1;
+        }
+        sent
     }
 
     fn exec_capture(&mut self, id: u32, focus: OrderFocus) -> bool {

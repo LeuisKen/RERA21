@@ -14,6 +14,56 @@ impl Battle {
         self.drive_stop_radius = radius;
     }
 
+    /// A pivot reserves neither edge. Once facing the chosen entry, a
+    /// parked vehicle on the exit can invalidate the whole bend. The path
+    /// request compares the hull's world position to a planar destination,
+    /// independently of the height check when the drive itself is blocked.
+    pub(super) fn finish_blocked_turn(
+        &mut self,
+        ui: usize,
+        (dx, dy): (i32, i32),
+        (gx, gy): (i32, i32),
+    ) -> bool {
+        if self.agents[ui].way.arrival_turn != Some((dx as i8, dy as i8)) || !self.directed_move(ui)
+        {
+            self.agents[ui].way.arrival_turn = None;
+            return false;
+        }
+        if self.loco_facing_blocks(ui, dx, dy) {
+            return false;
+        }
+        self.agents[ui].way.arrival_turn = None;
+        let Some(cell) = self.cell_index(gx, gy) else {
+            return false;
+        };
+        if self.high_deck_at(cell)
+            || !self.occ[cell]
+                .checked_sub(1)
+                .is_some_and(|mark| self.friendly_roadblock(ui, mark as usize))
+        {
+            return false;
+        }
+        let u = self.units[ui];
+        let ([x, y, z], _) = self.surface_position_at(ui);
+        let ax = u64::from(x.abs_diff(gx * 256));
+        let ay = u64::from(y.abs_diff(gy * 256));
+        let az = u64::from(z.unsigned_abs());
+        let distance = (ax * ax).saturating_add(ay * ay).saturating_add(az * az);
+        self.drop_ground_lookahead(u.id);
+        if distance.isqrt() <= u64::from(self.drive_stop_radius)
+            && self.drive_can_settle(ui, gx, gy)
+        {
+            self.end_order(ui);
+            return true;
+        }
+        // The entry is still clear and adjacent to the obstructed exit.
+        self.agents[ui].order = Order::Move {
+            x: u.x + dx,
+            y: u.y + dy,
+        };
+        false
+    }
+
     /// Only a blocked move may settle short of its destination. Compare
     /// three-dimensional cell centres, with a strict upper bound.
     pub(super) fn drive_can_settle(&self, ui: usize, gx: i32, gy: i32) -> bool {
@@ -180,6 +230,148 @@ mod tests {
             assert!(b.configure_motion(id, 65));
         }
         b
+    }
+
+    #[test]
+    fn surrounded_drive_requests_a_free_step_from_one_idle_peer() {
+        for refusal in [false, true] {
+            let mut b = boxed_vehicle();
+            let mut grid = Grid::default();
+            grid.resize(10, 7);
+            assert!(b.bind_terrain(grid));
+            let east = b.index_of(6).unwrap();
+            assert!(b.configure_guard(6, 1, true));
+            b.agents[east].sleeping = refusal;
+            assert_eq!(b.order_move(&[1], 7, 3, false), 1);
+            b.tick();
+            assert_eq!((b.units[0].x, b.units[0].y), (3, 3));
+            if refusal {
+                assert!(b.order_idle(6));
+                assert!(!b.order_idle(1));
+                // No new command to the trapped vehicle. A change of duty
+                // unblocks the exit even after a long refusal.
+                for _ in 0..=b.blockage_path_delay {
+                    b.tick();
+                }
+                assert_eq!((b.units[0].x, b.units[0].y), (3, 3));
+                assert!(b.order_idle(6));
+                assert!(!b.order_idle(1));
+                assert!(b.agents[0].way.traffic_until.is_none());
+                assert_eq!(b.order_stop(&[6]), 1);
+                b.tick();
+                assert!(b.agents[east].sleeping);
+                assert!(b.order_idle(6));
+                assert!(!b.order_idle(1));
+                assert_eq!(b.order_guard(&[6], false), 1);
+                b.tick();
+            }
+            assert!(
+                matches!(b.agents[east].order, Order::Move { x: 5, y: 2..=4 })
+                    || b.units[east].x == 5
+            );
+            for _ in 0..120 {
+                b.tick();
+            }
+            assert_eq!((b.units[0].x, b.units[0].y), (7, 3));
+            for i in 1..9 {
+                if i != east {
+                    assert!(b.order_idle(b.units[i].id));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn surrounded_goal_can_require_clearance_even_with_an_open_retreat() {
+        for sleep in [false, true] {
+            let mut units = vec![tank(1, 2, 4)];
+            let mut front = 0;
+            for y in 2..=6 {
+                for x in 5..=9 {
+                    if (x, y) == (7, 4) {
+                        continue;
+                    }
+                    let id = units.len() as u32 + 1;
+                    if (x, y) == (5, 4) {
+                        front = id;
+                    }
+                    units.push(tank(id, x, y));
+                }
+            }
+            let mut b = Battle::new(12, 9, units, vec![false; 108]);
+            b.set_campaign(true);
+            let mut grid = Grid::default();
+            grid.resize(12, 9);
+            assert!(b.bind_terrain(grid));
+            let last = b.units.len() as u32;
+            for id in 1..=last {
+                assert!(b.configure_motion(id, 65));
+                if sleep && id != 1 {
+                    b.scenario_sleep(&[id]);
+                }
+            }
+            assert_eq!(b.order_move(&[1], 7, 4, false), 1);
+            for _ in 0..160 {
+                b.tick();
+            }
+            let mover = b.units[b.index_of(1).unwrap()];
+            let blocker = b.units[b.index_of(front).unwrap()];
+            assert_eq!((mover.x, mover.y), if sleep { (4, 4) } else { (5, 4) });
+            assert_eq!((blocker.x, blocker.y) == (5, 4), sleep);
+            assert_eq!(b.order_idle(1), !sleep);
+            for id in 2..=last {
+                assert!(b.order_idle(id));
+            }
+        }
+    }
+
+    #[test]
+    fn blocked_drive_inside_stopping_radius_keeps_the_near_side() {
+        let mut units = vec![tank(1, 2, 4)];
+        for y in 3..=5 {
+            for x in 6..=8 {
+                if (x, y) != (7, 4) {
+                    units.push(tank(units.len() as u32 + 1, x, y));
+                }
+            }
+        }
+        units.push(tank(units.len() as u32 + 1, 5, 4));
+        let mut b = Battle::new(12, 9, units, vec![false; 108]);
+        b.set_campaign(true);
+        let mut grid = Grid::default();
+        grid.resize(12, 9);
+        assert!(b.bind_terrain(grid));
+        for id in 1..=b.units.len() as u32 {
+            assert!(b.configure_motion(id, 65));
+        }
+        assert_eq!(b.order_move(&[1], 7, 4, false), 1);
+        for _ in 0..160 {
+            b.tick();
+        }
+        let mover = b.units[b.index_of(1).unwrap()];
+        assert_eq!(mover.x, 5);
+        assert_eq!(mover.y.abs_diff(4), 1);
+        assert!(b.order_idle(1));
+    }
+
+    #[test]
+    fn an_expired_queue_cannot_recruit_parked_neighbours_for_a_detour() {
+        let mut b = boxed_vehicle();
+        let mut grid = Grid::default();
+        grid.resize(10, 7);
+        assert!(b.bind_terrain(grid));
+        assert_eq!(b.order_move(&[1], 7, 3, false), 1);
+        b.wait_for_leader(0);
+        b.tick = b.agents[0].way.traffic_until.unwrap().get();
+        b.tick();
+        for id in 2..=9 {
+            assert!(b.order_idle(id));
+        }
+        assert!(b.configure_body_turn(6, 225));
+        let i = b.index_of(6).unwrap();
+        assert!(b.friendly_roadblock(0, i));
+        b.agents[i].body.as_mut().unwrap().turning = true;
+        assert!(!b.friendly_roadblock(0, i));
     }
 
     #[test]

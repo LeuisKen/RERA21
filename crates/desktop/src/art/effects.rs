@@ -494,6 +494,19 @@ impl Placements {
     }
 }
 
+struct MoveFlash {
+    start: u32,
+    cell: (i32, i32),
+    lift: u8,
+    clip: Rc<Clip>,
+}
+
+impl MoveFlash {
+    fn frame(&self, now: u32) -> Option<usize> {
+        self.clip.index(now.saturating_sub(self.start), false)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Effects {
     hidden: hidden::Hidden,
@@ -534,6 +547,7 @@ pub(super) struct Effects {
     flicker: u32,
     chrono_source: Option<Option<(Rc<Clip>, usize, usize)>>,
     placements: Placements,
+    moves: Vec<MoveFlash>,
     sounds: Vec<(AnimationKey, Rc<Clip>, (i32, i32))>,
     audible_attachments: [bool; 3],
 }
@@ -757,6 +771,7 @@ impl Art {
         self.effects.runners.retain(|r| r.alive(now));
         self.effects.active.retain(keep);
         self.effects.top.retain(keep);
+        self.effects.moves.retain(|m| m.frame(now).is_some());
         self.effects.wakes.expire(now);
         self.effects.airborne.expire(now);
         self.expire_strikes(now);
@@ -1012,7 +1027,7 @@ impl Art {
         (!name.is_empty() && !name.eq_ignore_ascii_case("none")).then_some(name)
     }
 
-    fn chrono_clip(&mut self, lib: &Library, key: &str) -> Option<Rc<Clip>> {
+    fn rules_clip(&mut self, lib: &Library, key: &str) -> Option<Rc<Clip>> {
         let name = self.effect_animation(lib.profile(), key)?;
         if let Some(cached) = self.effects.clips.get(name) {
             return cached.clone();
@@ -1113,9 +1128,9 @@ impl Art {
             // Self-warp and sphere relocation use the same configured ring
             // at both endpoints. Audio distinguishes arrival from departure.
             CombatVisualKind::WarpOut(_) | CombatVisualKind::WarpArrival { .. } => {
-                self.chrono_clip(lib, "WarpOut")
+                self.rules_clip(lib, "WarpOut")
             }
-            CombatVisualKind::WarpAway => self.chrono_clip(lib, "WarpAway"),
+            CombatVisualKind::WarpAway => self.rules_clip(lib, "WarpAway"),
             // These events have no animation here. The water pass draws the hull
             // of a sinking ship.
             CombatVisualKind::ReactorTransfer { .. }
@@ -1135,10 +1150,10 @@ impl Art {
             | CombatVisualKind::CrashImpact
             | CombatVisualKind::Promoted { .. }
             | CombatVisualKind::BunkerWalls { .. } => return,
-            CombatVisualKind::ChronoSparkle(_) => self.chrono_clip(lib, "ChronoSparkle1"),
+            CombatVisualKind::ChronoSparkle(_) => self.rules_clip(lib, "ChronoSparkle1"),
             CombatVisualKind::InfantryRemains { .. } => tid.and_then(|name| self.clip(lib, name)),
             CombatVisualKind::WreckSmoke(_) => self.clip(lib, "SGRYSMK1"),
-            CombatVisualKind::ChronoBlast { destination } => self.chrono_clip(
+            CombatVisualKind::ChronoBlast { destination } => self.rules_clip(
                 lib,
                 if destination {
                     "ChronoBlastDest"
@@ -1346,10 +1361,33 @@ impl Art {
         });
     }
 
+    /// A move acknowledges the requested cell once, before formation offsets.
+    pub(crate) fn note_move(&mut self, lib: &Library, cell: (i32, i32), lift: u8, start: u32) {
+        if let Some(clip) = self.rules_clip(lib, "MoveFlash") {
+            self.effects.moves.push(MoveFlash {
+                start,
+                cell,
+                lift,
+                clip,
+            });
+        }
+    }
+
     pub(crate) fn paint_top_effects(&mut self, c: &mut Canvas, view: &View<'_>) {
         let fx = &mut self.effects;
         fx.top.retain(|p| p.paint(c, &mut fx.drawn, view));
         fx.paint_markers(c, view, mission::Layer::Top);
+        fx.moves.retain(|m| {
+            let Some(frame) = m.frame(view.tick) else {
+                return false;
+            };
+            let (x, y) = m.cell;
+            if view.session.is_none_or(|s| s.explored_cell(x, y)) {
+                let at = view.on_canvas(view.land.world_lifted(x, y, m.lift));
+                paint_at(c, &mut fx.drawn, &m.clip, 0, frame, at, None);
+            }
+            true
+        });
     }
 
     pub(crate) fn control_link_frames(&self) -> Option<u32> {

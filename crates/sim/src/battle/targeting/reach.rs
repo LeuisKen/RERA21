@@ -81,6 +81,10 @@ impl VehicleReach {
         self.planar < (limit + 1).saturating_pow(2)
     }
 
+    pub(in crate::battle) fn within_spatial(self, limit: u64) -> bool {
+        self.spatial < (limit + 1).saturating_pow(2)
+    }
+
     pub(in crate::battle) fn below_minimum(self, minimum: u32) -> bool {
         self.spatial < u64::from(minimum).pow(2)
     }

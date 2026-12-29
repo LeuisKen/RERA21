@@ -391,6 +391,31 @@ fn stopping_a_bomb_run_leaves_the_released_round_on_course() {
 }
 
 #[test]
+fn stopping_a_balloon_after_a_move_does_not_arm_a_new_bomb_run() {
+    for campaign in [true, false] {
+        let mut b = vertical_bomber(23);
+        b.set_campaign(campaign);
+        b.set_base_ai(!campaign);
+        b.set_infantry_guard_ticks(26, 35, 26, 36);
+        assert_eq!(b.order_move(&[1], 8, 10, false), 1);
+        for _ in 0..220 {
+            b.tick();
+        }
+        assert!(b.air_height(1) > 0);
+        assert_eq!(b.order_stop(&[1]), 1);
+        let mut arriving = unit(3, KIND_TANK, b.units[0].x + 1);
+        arriving.y = b.units[0].y;
+        assert!(b.reinforce_exact(arriving, MOBILITY_LAND));
+        b.agents[2].sleeping = true;
+        for _ in 0..180 {
+            b.tick();
+            assert_eq!(b.agents[0].order, Order::Idle);
+            assert!(!b.shots().iter().any(|s| s.from == 1));
+        }
+    }
+}
+
+#[test]
 fn stopping_a_bomb_run_guards_the_stop_cell_without_resuming_pursuit() {
     for passive in [true, false] {
         let mut b = vertical_bomber(8);
@@ -1762,23 +1787,68 @@ fn idle_jumpjets_search_again_after_a_move_an_attack_or_reinforcement() {
 }
 
 #[test]
+fn stopping_before_the_first_vertical_step_keeps_a_hovering_unit_quiet() {
+    for (kind, opportunity) in [
+        (KIND_INFANTRY, false),
+        (KIND_TANK, false),
+        (KIND_TANK, true),
+    ] {
+        let mut b = idle_hover(kind);
+        b.agents[0].opportunity_fire = opportunity;
+        assert!(b.set_air_height(1, 0));
+        b.scenario_jumpjet_guard(1);
+        assert_eq!(b.order_move(&[1], 8, 0, false), 1);
+        assert_eq!(b.air_height(1), 0);
+        assert_eq!(b.order_stop(&[1]), 1);
+        for _ in 0..80 {
+            b.tick();
+        }
+        assert!(b.air_height(1) > 0);
+        assert!(b.reinforce_exact(unit(2, KIND_TANK, 4), MOBILITY_LAND));
+        b.scenario_sleep(&[2]);
+        let fired = (0..180).any(|_| {
+            b.tick();
+            b.shots().iter().any(|s| s.from == 1 && s.to == 2)
+        });
+        assert_eq!(fired, opportunity);
+    }
+}
+
+#[test]
 fn stop_silences_local_hover_until_a_new_order() {
-    let mut b = idle_hover(KIND_INFANTRY);
-    for _ in 0..60 {
-        b.tick();
+    for campaign in [true, false] {
+        for (kind, opportunity) in [
+            (KIND_INFANTRY, false),
+            (KIND_TANK, false),
+            (KIND_TANK, true),
+        ] {
+            let mut b = idle_hover(kind);
+            b.agents[0].opportunity_fire = opportunity;
+            // Keep both sides in the skirmish before the close contact arrives.
+            assert!(b.reinforce_exact(unit(2, KIND_TANK, 12), MOBILITY_LAND));
+            b.scenario_sleep(&[2]);
+            b.set_campaign(campaign);
+            b.set_base_ai(!campaign);
+            for _ in 0..60 {
+                b.tick();
+            }
+            assert_eq!(b.order_stop(&[1]), 1);
+            assert!(b.reinforce_exact(unit(3, KIND_TANK, 4), MOBILITY_LAND));
+            b.agents[2].sleeping = true;
+            let fired = (0..350).any(|_| {
+                b.tick();
+                b.shots().iter().any(|s| s.from == 1 && s.to == 3)
+            });
+            assert_eq!(fired, opportunity, "campaign={campaign}, kind={kind}");
+            if !opportunity {
+                assert_eq!(b.order_guard(&[1], false), 1);
+                assert!((0..90).any(|_| {
+                    b.tick();
+                    b.shots().iter().any(|s| s.from == 1 && s.to == 3)
+                }));
+            }
+        }
     }
-    assert_eq!(b.order_stop(&[1]), 1);
-    assert!(b.reinforce_exact(unit(2, KIND_TANK, 4), MOBILITY_LAND));
-    b.scenario_sleep(&[2]);
-    for _ in 0..350 {
-        b.tick();
-        assert!(b.shots().is_empty());
-    }
-    assert_eq!(b.order_guard(&[1], false), 1);
-    assert!((0..90).any(|_| {
-        b.tick();
-        b.shots().iter().any(|s| s.from == 1 && s.to == 2)
-    }));
 }
 
 #[test]

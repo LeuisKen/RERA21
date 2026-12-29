@@ -85,6 +85,33 @@ fn lightning_throws_metal_only_for_disturbed_ground_or_exposed_material() {
 }
 
 #[test]
+fn lightning_sees_the_live_roadway_and_launches_debris_before_the_bridge_falls() {
+    use crate::map::terrain::LandKind;
+    let profile = Profile {
+        pieces: vec![Launch::shp(15_000, 3_500, 900, None)],
+        ..Default::default()
+    };
+    for (id, data, levels) in [(74, 1, 0), (24, 0, 4)] {
+        let mut b = flat(8, 8, vec![]);
+        b.terrain_grid_mut().unwrap().get_mut(3, 4).unwrap().land = LandKind::Water;
+        b.field_seed_bridges(&[(3, 4, id, data)], 1500);
+        let point = b.cell_aim_point(3, 4);
+        let before = b.strike_site(3, 4);
+        assert!(before.loose_material);
+        assert_eq!(before.deck, levels);
+        assert!(b.field_destroy_bridge_at(3, 4));
+        b.finish_lightning(SIDE_PLAYER, 3, 4, before, &profile);
+        let (event, _, burst) = b.drain_impact_debris().next().unwrap();
+        assert_eq!(event.deck, levels);
+        assert_eq!(burst.origin, point);
+        let water = b.strike_site(3, 4);
+        assert!(!water.loose_material);
+        b.finish_lightning(SIDE_PLAYER, 3, 4, water, &profile);
+        assert!(b.drain_impact_debris().next().is_none());
+    }
+}
+
+#[test]
 fn nonlethal_detonations_throw_independent_parts_without_vehicle_loss() {
     let mut b = flat(
         8,

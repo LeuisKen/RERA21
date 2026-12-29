@@ -30,6 +30,7 @@ pub enum Icon {
     Sell(bool),
     Repair(bool),
     AttackMove,
+    Guard,
     Support,
     Chrono,
     Nuke,
@@ -108,6 +109,7 @@ impl Icon {
             Self::Pan => (385, 1),
             Self::Select => (18, 13),
             Self::Move => (31, 10),
+            Self::Guard => (68, 5),
             Self::Blocked => (41, 1),
             Self::AttackInRange => (53, 5),
             Self::Attack | Self::Gather => (58, 5),
@@ -206,6 +208,7 @@ impl Pointer {
                 | Icon::Attack
                 | Icon::AttackInRange
                 | Icon::Airstrike
+                | Icon::Guard
                 | Icon::Gather
                 | Icon::Small(..) => 4.0 * 16.0,
                 Icon::Storm

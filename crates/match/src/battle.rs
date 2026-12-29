@@ -444,6 +444,10 @@ pub enum Request {
     AttackMove { ids: Vec<u32>, x: i32, y: i32 },
     #[serde(rename = "guard")]
     Guard { ids: Vec<u32> },
+    #[serde(rename = "guardArea")]
+    GuardArea { ids: Vec<u32>, x: i32, y: i32 },
+    #[serde(rename = "escort")]
+    Escort { ids: Vec<u32>, target: u32 },
     #[serde(rename = "scatter")]
     Scatter { ids: Vec<u32> },
     #[serde(rename = "state")]
@@ -3148,7 +3152,11 @@ impl BattleSession {
             Request::Repair { id } => self.repair_unit(id),
             Request::Stop { ids } => self.stop_units(&ids),
             Request::AttackMove { ids, x, y } => self.move_units(ids, x, y, OrderKind::AttackMove),
-            Request::Guard { ids } => self.guard_units(&ids),
+            Request::Guard { ids } => self.guard_units(ids, OrderFocus::None),
+            Request::GuardArea { ids, x, y } => self.guard_units(ids, OrderFocus::Cell { x, y }),
+            Request::Escort { ids, target } => {
+                self.guard_units(ids, OrderFocus::Unit { id: target })
+            }
             Request::Scatter { ids } => self.scatter_units(&ids),
             Request::State {} => self.state(),
             Request::Build { type_id } => self.build_unit(&type_id),
@@ -3299,6 +3307,7 @@ impl BattleSession {
                 hover.boost_q16,
             );
             prepared.set_drive_stop_radius(rules.general.close_enough_256);
+            prepared.set_guard_distances(rules.general.guard_mode_stray_256, base_game);
             prepared.set_missile_safety_altitude(rules.general.missile_safety_altitude);
             prepared.set_ground_move_ticks(rules.general.move_ticks);
             prepared.set_chrono_rules(rules.general.chrono);
@@ -5367,7 +5376,11 @@ impl BattleSession {
         if battle.issue_player_orders(ids, OrderSpec::immediate(kind, focus)) == 0 {
             return BattleResponse::error("invalid_request");
         }
-        if kind == OrderKind::Move {
+        if matches!(kind, OrderKind::Move | OrderKind::AttackMove)
+            && ids.iter().any(|&id| {
+                unit_by_sorted_id(battle.units(), id).is_some_and(|u| u.kind != KIND_BASE)
+            })
+        {
             battle.note_player_move_flash();
         }
         battle.cancel_boarding(ids);
@@ -5543,15 +5556,40 @@ impl BattleSession {
         self.snapshot_shots(Vec::new(), Vec::new())
     }
 
-    fn guard_units(&mut self, ids: &[u32]) -> BattleResponse {
-        if !valid_ids_len(ids) {
+    pub fn can_escort(&self, ids: &[u32], target: u32) -> bool {
+        self.visible_body(target)
+            .is_some_and(|b| b.can_guard(ids, OrderFocus::Unit { id: target }))
+    }
+
+    pub fn can_guard_area(&self, ids: &[u32], x: i32, y: i32) -> bool {
+        self.battle
+            .as_ref()
+            .is_some_and(|b| b.can_guard(ids, OrderFocus::Cell { x, y }))
+    }
+
+    fn guard_units(&mut self, mut ids: Vec<u32>, focus: OrderFocus) -> BattleResponse {
+        if !valid_ids_len(&ids)
+            || focus
+                .unit()
+                .is_some_and(|id| self.visible_body(id).is_none())
+        {
             return BattleResponse::error("invalid_request");
         }
         let Some(battle) = self.battle.as_mut() else {
             return BattleResponse::error("no_session");
         };
+        let kind = if focus.is_none() {
+            OrderKind::Guard
+        } else {
+            if !player_owned(battle, &ids) {
+                return BattleResponse::error("invalid_request");
+            }
+            ids.retain(|id| battle.can_guard(core::slice::from_ref(id), focus));
+            OrderKind::GuardArea
+        };
+        let ids = ids.as_slice();
         let tick = battle.tick_count();
-        let spec = OrderSpec::immediate(OrderKind::Guard, OrderFocus::None);
+        let spec = OrderSpec::immediate(kind, focus);
         let result = orders::dispatch_order(battle, ids, spec, self.width, self.height);
         if let Some(code) = result.err() {
             return BattleResponse::error(code);
@@ -5562,8 +5600,7 @@ impl BattleSession {
             mission.detach_orders(ids);
         }
         let unit = ids.first().copied().unwrap_or(0);
-        self.feedback
-            .record_order(OrderKind::Guard, tick, unit, OrderFocus::None, false);
+        self.feedback.record_order(kind, tick, unit, focus, false);
         self.snapshot_shots(Vec::new(), Vec::new())
     }
 

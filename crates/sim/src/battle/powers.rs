@@ -420,14 +420,14 @@ impl Battle {
         let deck = self
             .terrain_grid()
             .and_then(|g| g.get(x, y))
-            .is_some_and(|c| c.has_bridge());
+            .map_or(0, |cell| cell.bridge_elev);
         let event = super::CombatVisual {
             tick: self.tick,
             target: 0,
             x,
             y,
             side,
-            deck: u8::from(deck) * 4,
+            deck,
             footprint: (1, 1),
             kind: super::CombatVisualKind::Power(phase),
         };

@@ -10,6 +10,33 @@ fn open(units: Vec<Unit>) -> Battle {
 }
 
 #[test]
+fn lightning_effects_follow_the_live_low_or_high_bridge_surface() {
+    use crate::battle::PowerPhase;
+
+    for (overlay, data, levels) in [(74, 1, 0), (24, 0, 4)] {
+        let mut b = open(vec![]);
+        b.field_seed_bridges(&[(3, 4, overlay, data)], 1500);
+        let impact = PowerPhase::StormImpact { animation: 2 };
+        b.power_visual(
+            SIDE_PLAYER,
+            3,
+            4,
+            PowerPhase::StormCloud {
+                variant: 0,
+                lift: 185,
+                animation: 1,
+            },
+        );
+        assert_eq!(b.combat_visuals().last().unwrap().deck, levels);
+        b.power_visual(SIDE_PLAYER, 3, 4, impact);
+        assert_eq!(b.combat_visuals().last().unwrap().deck, levels);
+        assert!(b.field_destroy_bridge_at(3, 4));
+        b.power_visual(SIDE_PLAYER, 3, 4, impact);
+        assert_eq!(b.combat_visuals().last().unwrap().deck, 0);
+    }
+}
+
+#[test]
 fn mutation_blast_hits_each_slot_once_and_births_use_the_casting_house() {
     use crate::battle::{CombatVisualKind, UnitAbilityBind, WarheadEffects};
     use crate::combat::debris::Blast;

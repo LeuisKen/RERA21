@@ -743,3 +743,99 @@ fn overlay_land_follows_deduplicated_slots_and_restores_the_tile() {
     assert_eq!(b.terrain_grid().unwrap().cells()[0].land, LandKind::Road);
     assert_ne!(b.terrain_grid().unwrap().generation(), first);
 }
+
+#[test]
+fn a_wall_click_splits_the_group_without_forcing_the_launchers_payload() {
+    use super::super::{BattleSession, Request};
+    use rera21_sim::battle::{Ballistics, KIND_TANK, OrderTarget, WallMaterial};
+    use rera21_sim::map::terrain::Grid;
+    let actor = |id, side| Unit {
+        id,
+        side,
+        kind: KIND_TANK,
+        x: 1,
+        y: id as i32,
+        hp: 100,
+    };
+    let mut b = Battle::new(
+        10,
+        10,
+        vec![
+            actor(1, SIDE_PLAYER),
+            actor(2, SIDE_PLAYER),
+            actor(3, SIDE_ENEMY),
+        ],
+        vec![false; 100],
+    );
+    let mut grid = Grid::default();
+    grid.resize(10, 10);
+    assert!(b.bind_terrain(grid));
+    let wall = WallMaterial {
+        overlay: 1,
+        strength: 200,
+        ..Default::default()
+    };
+    b.bind_wall_types(&[WallMaterial::default(), wall]);
+    let gun = Ballistics {
+        wall: true,
+        ..Default::default()
+    };
+    assert!(b.configure_ballistics(1, gun, Ballistics::default()));
+    assert!(b.configure_ballistics(
+        2,
+        Ballistics {
+            launcher_wall: Some((false, false)),
+            ..gun
+        },
+        Ballistics::default()
+    ));
+    assert!(b.build_wall(wall, SIDE_ENEMY, 5, 1));
+    let mut session = BattleSession::new();
+    session.width = 10;
+    session.height = 10;
+    session.battle = Some(b);
+    let step = session
+        .plan_order(Request::AttackTerrain {
+            ids: vec![1, 2],
+            x: 5,
+            y: 1,
+            force: false,
+        })
+        .unwrap();
+    assert_eq!(step.ids(), &[1]);
+    assert_eq!(step.cell(), Some((5, 1)));
+    assert!(session.player_order_target(2).is_none());
+    assert!(
+        session
+            .plan_order(Request::AttackTerrain {
+                ids: vec![2],
+                x: 5,
+                y: 1,
+                force: false,
+            })
+            .is_err()
+    );
+    session.dispatch(Request::AttackTerrain {
+        ids: vec![1, 2],
+        x: 5,
+        y: 1,
+        force: false,
+    });
+    assert_eq!(
+        session.player_order_target(1),
+        Some(OrderTarget::AttackGround { x: 5, y: 1 })
+    );
+    assert!(matches!(
+        session.player_order_target(2),
+        Some(OrderTarget::Move { .. })
+    ));
+    session.dispatch(Request::AttackGround {
+        ids: vec![2],
+        x: 5,
+        y: 1,
+    });
+    assert_eq!(
+        session.player_order_target(2),
+        Some(OrderTarget::AttackGround { x: 5, y: 1 })
+    );
+}

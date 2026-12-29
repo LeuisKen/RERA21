@@ -131,6 +131,29 @@ fn a_later_stop_or_retarget_supersedes_the_plan_in_the_same_tick() {
 }
 
 #[test]
+fn guard_waypoints_keep_the_first_selection_order_across_a_round_trip() {
+    for request in [
+        Request::GuardArea {
+            ids: vec![2, 1, 2],
+            x: 20,
+            y: 15,
+        },
+        Request::Escort {
+            ids: vec![2, 1, 2],
+            target: 4,
+        },
+    ] {
+        let order = step(request);
+        assert_eq!(order.ids(), &[1, 2]);
+        assert_eq!(order.members(), &[2, 1]);
+        let saved = serde_json::to_vec(&order).unwrap();
+        let restored: PlannedOrder = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(restored.members(), &[2, 1]);
+        assert_eq!(restored.focus, order.focus);
+    }
+}
+
+#[test]
 fn waypoints_keep_a_sorted_member_index_and_move_in_selection_order() {
     use super::super::OrderTarget;
     use rera21_sim::{battle::LocomotorKind, map::terrain::Grid};

@@ -37,6 +37,258 @@ fn bind_drive(b: &mut Battle, id: u32, spec: UnitSpec) {
     assert!(b.configure_drive_accel(id, false, 30));
 }
 
+fn marching_hunter(kind: u8) -> Battle {
+    let mut b = Battle::new(
+        42,
+        12,
+        vec![unit(1, SIDE_ENEMY, kind, 3, 6)],
+        vec![false; 42 * 12],
+    );
+    b.set_campaign(true);
+    b.set_passive_search(27, None);
+    b.set_infantry_guard_ticks(26, 35, 26, 36);
+    b.set_infantry_attack_ticks(14);
+    if kind == KIND_TANK {
+        bind_drive(&mut b, 1, spec(5 * 256));
+    } else {
+        assert!(b.configure(1, spec(4 * 256)));
+        assert!(b.configure_locomotor(1, LocomotorKind::Foot));
+        assert!(b.configure_motion(1, 100));
+        b.seed_infantry_spots(&[(1, 2)]);
+    }
+    b.configure_ground_hunt(14, 1, &[]);
+    b
+}
+
+#[test]
+fn hunt_keeps_a_lost_targets_approach_and_only_completed_drives_return_to_guard() {
+    use crate::battle::{KIND_INFANTRY, MOBILITY_LAND};
+    for kind in [KIND_TANK, KIND_INFANTRY] {
+        let mut b = marching_hunter(kind);
+        assert!(b.reinforce_exact(unit(2, SIDE_PLAYER, KIND_TANK, 34, 6), MOBILITY_LAND));
+        b.scenario_sleep(&[2]);
+        b.scenario_hunt(&[1]);
+        for _ in 0..75 {
+            b.tick();
+        }
+        let (x, y) = b.agents[0].firing_goal.expect("hunter is on its way");
+        let goal = (i32::from(x), i32::from(y));
+        let left = b.units[0].x;
+        assert!(left > 3 && left < goal.0);
+        b.scenario_destroy(&[2]);
+        for _ in 0..1100 {
+            b.tick();
+            if b.agents[0].move_cooldown > 0 {
+                assert!(b.agents[0].hunting);
+            }
+        }
+        assert_eq!((b.units[0].x, b.units[0].y), goal);
+        assert_eq!(b.agents[0].hunting, kind == KIND_INFANTRY);
+        assert!(b.reinforce_exact(unit(3, SIDE_PLAYER, KIND_TANK, 3, 6), MOBILITY_LAND));
+        b.scenario_sleep(&[3]);
+        for _ in 0..50 {
+            b.tick();
+        }
+        assert_eq!(b.units[0].x < goal.0, kind == KIND_INFANTRY);
+    }
+}
+
+#[test]
+fn hunt_keeps_navigation_if_reissued_just_before_a_loss() {
+    use crate::battle::{KIND_INFANTRY, MOBILITY_LAND};
+    for kind in [KIND_TANK, KIND_INFANTRY] {
+        let mut b = marching_hunter(kind);
+        assert!(b.reinforce_exact(unit(2, SIDE_PLAYER, KIND_TANK, 34, 6), MOBILITY_LAND));
+        b.scenario_sleep(&[2]);
+        b.scenario_hunt(&[1]);
+        for _ in 0..75 {
+            b.tick();
+        }
+        let (x, y) = b.agents[0].firing_goal.unwrap();
+        b.scenario_hunt(&[1]);
+        b.scenario_destroy(&[2]);
+        for _ in 0..1100 {
+            b.tick();
+        }
+        assert_eq!((b.units[0].x, b.units[0].y), (i32::from(x), i32::from(y)));
+    }
+}
+
+#[test]
+fn hunt_keeps_navigation_when_an_escorted_target_boards() {
+    use crate::battle::{KIND_INFANTRY, MOBILITY_LAND};
+    for kind in [KIND_TANK, KIND_INFANTRY] {
+        let mut b = marching_hunter(kind);
+        assert!(b.reinforce_exact(unit(2, SIDE_PLAYER, KIND_INFANTRY, 34, 6), MOBILITY_LAND));
+        b.scenario_sleep(&[2]);
+        b.scenario_hunt(&[1]);
+        for _ in 0..75 {
+            b.tick();
+        }
+        let (x, y) = b.agents[0].firing_goal.unwrap();
+        let remaining = b.agents[0].move_cooldown;
+        assert!(b.reinforce_exact(unit(3, SIDE_PLAYER, KIND_TANK, 35, 6), MOBILITY_LAND));
+        assert!(b.reinforce_exact(unit(4, SIDE_PLAYER, KIND_TANK, 39, 6), MOBILITY_LAND));
+        b.post_guard(3, (34, 6), Some(2));
+        b.agents[3].order = Order::Move { x: 34, y: 6 };
+        b.agents[3].maneuver = crate::battle::maneuvers::Maneuver::GuardMove;
+        b.embark_at(1, 1, 3, true);
+        assert_eq!(
+            b.agents[0].order,
+            Order::Move {
+                x: i32::from(x),
+                y: i32::from(y),
+            }
+        );
+        assert_eq!(b.agents[0].move_cooldown, remaining);
+        assert!(b.agents[0].hunting);
+        assert_eq!(b.agents[0].firing_goal, None);
+        let escort = &b.agents[b.index_of(4).unwrap()];
+        assert_eq!(escort.escorted_object(), None);
+        assert_eq!(escort.order, Order::Idle);
+    }
+}
+
+#[test]
+fn hunt_preserves_a_team_destination_and_can_redirect_before_arrival() {
+    use crate::battle::MOBILITY_LAND;
+    for redirect in [false, true] {
+        let mut b = marching_hunter(KIND_TANK);
+        b.script_move(SIDE_ENEMY, &[1], 35, 6);
+        for _ in 0..75 {
+            b.tick();
+        }
+        assert!((4..35).contains(&b.units[0].x));
+        b.scenario_hunt(&[1]);
+        for _ in 0..40 {
+            b.tick();
+        }
+        assert_eq!(b.agents[0].order, Order::Move { x: 35, y: 6 });
+        if redirect {
+            assert!(b.reinforce_exact(unit(2, SIDE_PLAYER, KIND_TANK, 2, 6), MOBILITY_LAND));
+            b.scenario_sleep(&[2]);
+            for _ in 0..30 {
+                b.tick();
+            }
+            assert_eq!(b.agents[0].order, Order::Attack { target: 2 });
+        } else {
+            for _ in 0..600 {
+                b.tick();
+            }
+            assert_eq!((b.units[0].x, b.units[0].y), (35, 6));
+            assert!(!b.agents[0].hunting);
+            assert!(b.agents[0].ground_guard.is_some());
+        }
+    }
+}
+
+#[test]
+fn close_range_walkers_reach_bodies_from_every_side_on_attack_and_hunt() {
+    use crate::battle::KIND_INFANTRY;
+    for (kind, range) in [(KIND_TANK, 281), (KIND_INFANTRY, 358)] {
+        for hunt in [false, true] {
+            let (owner, foe) = if hunt {
+                (SIDE_ENEMY, SIDE_PLAYER)
+            } else {
+                (SIDE_PLAYER, SIDE_ENEMY)
+            };
+            for (dx, dy) in perimeter((0, 0), 2) {
+                let mut b = Battle::new(
+                    21,
+                    21,
+                    vec![
+                        unit(1, owner, KIND_INFANTRY, 10 + 3 * dx, 10 + 3 * dy),
+                        unit(2, foe, kind, 10, 10),
+                    ],
+                    vec![false; 21 * 21],
+                );
+                b.set_campaign(true);
+                b.set_infantry_attack_ticks(14);
+                assert!(b.configure(1, spec(range)));
+                assert!(b.configure(2, spec(0)));
+                assert!(b.configure_close_range(1, true));
+                for id in 1..=if kind == KIND_INFANTRY { 2 } else { 1 } {
+                    assert!(b.configure_locomotor(id, LocomotorKind::Foot));
+                    assert!(b.configure_motion(id, 100));
+                }
+                b.seed_infantry_spots(&[(1, 2), (2, 2)]);
+                b.scenario_sleep(&[2]);
+                if hunt {
+                    b.scenario_hunt(&[1]);
+                } else {
+                    assert_eq!(b.order_attack(&[1], 2, false), 1);
+                }
+                let hit = (0..500).any(|_| {
+                    b.tick();
+                    b.units[1].hp < 400
+                });
+                let a = b.units[0];
+                assert!(hit, "kind={kind} hunt={hunt} from={dx},{dy} at={a:?}");
+                assert_eq!(b.agents[0].move_cooldown, 0);
+                // A clear quadrant in a diagonal neighbour can also reach.
+                assert!(b.vehicle_reach(0, 1).within_horizontal(range as u64));
+                if kind == KIND_TANK {
+                    assert_eq!(chebyshev(a.x, a.y, 10, 10), 1);
+                    assert!((a.x - 10) * dx + (a.y - 10) * dy >= 0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn close_range_walkers_share_only_free_spots_within_weapon_reach() {
+    use crate::battle::KIND_INFANTRY;
+    let mut units = vec![Unit {
+        hp: 20_000,
+        ..unit(1, SIDE_ENEMY, KIND_TANK, 10, 10)
+    }];
+    let mut ids = Vec::new();
+    let mut slots = Vec::new();
+    for (dx, dy) in perimeter((0, 0), 1) {
+        let id = units.len() as u32 + 1;
+        ids.push(id);
+        slots.push((id, 2));
+        units.push(unit(
+            id,
+            SIDE_PLAYER,
+            KIND_INFANTRY,
+            10 + dx * 5,
+            10 + dy * 5,
+        ));
+    }
+    let mut b = Battle::new(21, 21, units, vec![false; 21 * 21]);
+    b.set_campaign(true);
+    b.set_infantry_attack_ticks(14);
+    b.scenario_sleep(&[1]);
+    for &id in &ids {
+        assert!(b.configure(id, spec(281)));
+        assert!(b.configure_close_range(id, true));
+        assert!(b.configure_locomotor(id, LocomotorKind::Foot));
+        assert!(b.configure_motion(id, 100));
+    }
+    b.seed_infantry_spots(&slots);
+    assert_eq!(b.order_attack(&ids, 1, false), 8);
+    let mut hitters = Vec::new();
+    for _ in 0..500 {
+        b.tick();
+        for shot in b.shots() {
+            if shot.to == 1 && !hitters.contains(&shot.from) {
+                let i = b.index_of(shot.from).unwrap();
+                assert!(b.vehicle_reach(i, 0).within_horizontal(281));
+                hitters.push(shot.from);
+            }
+        }
+    }
+    let mut occupied = Vec::new();
+    for u in &b.units[1..] {
+        let place = (u.x, u.y, b.unit_sub_cell(u.id).unwrap());
+        assert!(!occupied.contains(&place));
+        occupied.push(place);
+    }
+    assert!(hitters.len() >= 6, "{hitters:?} from {occupied:?}");
+}
+
 fn water_battery() -> Battle {
     use crate::battle::{MOBILITY_WATER, NavalProfile, ShipRules};
     use crate::map::terrain::{Grid, LandKind};

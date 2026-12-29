@@ -579,6 +579,16 @@ impl Battle {
         self.missile_target(None, x, y)
     }
 
+    /// A designated map cell is on the deck. A target object, a terrain
+    /// collision and a distance above water each have their own elevation.
+    pub(in crate::battle) fn cell_aim_point(&self, x: i32, y: i32) -> [i32; 3] {
+        let z = self
+            .terrain_grid()
+            .and_then(|grid| grid.get(x, y))
+            .map_or(0, |cell| cell.surface_z(true, 0, 0));
+        [x.saturating_mul(CELL), y.saturating_mul(CELL), z]
+    }
+
     pub(super) fn missile_target(&self, ti: Option<usize>, x: i32, y: i32) -> [i32; 3] {
         if let Some(i) = ti
             && self.agents[i].mobility != super::super::MOBILITY_FLY
@@ -643,7 +653,10 @@ impl Battle {
         }
         let release = if aircraft.is_some() && rules.turn == 1 {
             let (ti, x, y) = target;
-            let aim = self.missile_target(ti, x, y);
+            let aim = ti.map_or_else(
+                || self.cell_aim_point(x, y),
+                |i| self.missile_target(Some(i), x, y),
+            );
             missile.aircraft_release(base, aim, self.agents[ai].ballistics[0].speed_256)
         } else {
             None
@@ -701,6 +714,8 @@ impl Battle {
         });
         let target = if matches!(kind, Target::LostAirContact { .. }) {
             missile.initial_aim
+        } else if flight.to_id == 0 && flight.collision == super::ImpactCollision::OnBridge {
+            self.cell_aim_point(flight.aim_x, flight.aim_y)
         } else {
             self.missile_target(ti, flight.aim_x, flight.aim_y)
         };

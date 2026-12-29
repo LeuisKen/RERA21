@@ -45,8 +45,13 @@ impl Battle {
         if let Some(probe) = self.column_probe {
             use super::vehicle_column::Probe;
             let clear = match probe {
-                Probe::Entry(ui) => self.units[ui].id == id && self.column_traffic(ui, oi),
                 Probe::Firing(ui) => self.units[ui].id == id && self.firing_traffic(ui, oi),
+                Probe::Move(ui) => self.units[ui].id == id && self.move_traffic(ui, oi),
+                Probe::Entry(ui) | Probe::Overtake { ui, .. } => {
+                    self.units[ui].id == id && self.column_traffic(ui, oi)
+                }
+                Probe::Clearance(ui) => self.units[ui].id == id && self.friendly_roadblock(ui, oi),
+                Probe::Passing => false,
             };
             if clear {
                 return false;

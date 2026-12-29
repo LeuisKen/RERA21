@@ -234,19 +234,73 @@ impl Battle {
         self.agents[i].engineer_target = None;
         self.agents[i].sleeping = false;
         self.agents[i].hunting = true;
-        self.agents[i].firing_goal = None;
         self.agents[i].retaliate = false;
         self.agents[i].maneuver = Maneuver::None;
+        // Leaving a team replaces the mission, but not a journey already
+        // under way. A successful search will redirect it on the next visit.
+        let prior = self.agents[i].order;
+        let approach = self.agents[i].firing_goal;
+        if matches!(prior, Order::Attack { .. }) {
+            self.drop_attack_target(i);
+        } else if !self.moving_hunter(i) {
+            self.agents[i].order = Order::Idle;
+        }
+        self.agents[i].firing_goal = None;
         // Engineers visit the same Hunt mission with their capture scanner.
         if self.agents[i].special.engineer || self.timed_hunter(i) {
             self.agents[i].scan.visit = self.tick.saturating_add(1);
-            self.agents[i].order = Order::Idle;
             return;
         }
         if let Some(target) = self.hunt_nearest_foe(i) {
+            // A repeated Hunt may arrive mid-stride. Retain the last
+            // approach until the walker can recalculate it at footfall.
+            if prior == (Order::Attack { target }) && self.moving_hunter(i) {
+                self.agents[i].firing_goal = approach;
+            }
             self.agents[i].order = Order::Attack { target };
+        }
+    }
+
+    fn land_hunter(&self, i: usize) -> bool {
+        let a = &self.agents[i];
+        a.hunting
+            && self.campaign
+            && !a.special.engineer
+            && (self.is_ground_drive(i) || self.is_walking_infantry(i))
+            && !self.is_berserk(self.units[i].id)
+    }
+
+    fn moving_hunter(&self, i: usize) -> bool {
+        matches!(self.agents[i].order, Order::Move { .. }) && self.land_hunter(i)
+    }
+
+    /// A lost weapon contact leaves the ground hunter's navigation cell
+    /// intact. Keep searching on the same clock while travelling there.
+    pub(super) fn drop_attack_target(&mut self, i: usize) {
+        if self.agents[i].firing_goal.is_some() && self.land_hunter(i) {
+            self.resume_firing_approach(i);
         } else {
             self.agents[i].order = Order::Idle;
+        }
+    }
+
+    pub(super) fn finishing_hunt_drive(&self, i: usize) -> bool {
+        self.moving_hunter(i) && self.is_ground_drive(i)
+    }
+
+    /// Only an actual vehicle arrival ends a targetless Hunt. A foot unit
+    /// or a vehicle stalled short of its destination keeps its mission.
+    pub(super) fn finish_hunt_drive(&mut self, i: usize) {
+        if !self.finishing_hunt_drive(i) {
+            return;
+        }
+        self.agents[i].hunting = false;
+        if self.agents[i].ground_guard.is_none()
+            && !self.agents[i].worker
+            && !self.abilities.rows[i].guard_area
+            && let Some(rate) = self.infantry_guard_ticks
+        {
+            self.scenario_ground_guard(self.units[i].id, rate);
         }
     }
 
@@ -283,9 +337,9 @@ impl Battle {
                 {
                     continue;
                 }
-                self.agents[ui].order = Order::Idle;
+                self.drop_attack_target(ui);
             }
-            if !matches!(self.agents[ui].order, Order::Idle) {
+            if self.agents[ui].order != Order::Idle && !self.moving_hunter(ui) {
                 continue;
             }
             if !self.has_weapon(ui) {
@@ -309,7 +363,7 @@ impl Battle {
         if a.sleeping
             || a.motion.descent.is_some()
             || self.tick < a.scan.visit
-            || !matches!(a.order, Order::Attack { .. } | Order::Idle)
+            || (!matches!(a.order, Order::Attack { .. } | Order::Idle) && !self.moving_hunter(ui))
         {
             return;
         }
@@ -348,8 +402,8 @@ impl Battle {
                 self.agents[ui].firing_goal =
                     self.hunt_approach(ui, ti, previous, self.approach_reset);
             }
-        } else {
-            self.agents[ui].order = Order::Idle;
+        } else if !self.moving_hunter(ui) {
+            self.drop_attack_target(ui);
             self.agents[ui].firing_goal = None;
         }
         let interval = self.next_mission_interval(rate);

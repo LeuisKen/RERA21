@@ -2213,6 +2213,152 @@ fn sonic_cell_order_uses_water_rules_and_releases_on_a_different_cell_or_stop() 
     }
 }
 
+fn high_bridge_firing_range() -> Battle {
+    let mut b = Battle::new(
+        8,
+        5,
+        vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 1, 2),
+            u(2, SIDE_ENEMY, KIND_INFANTRY, 7, 4),
+        ],
+        open_map(8, 5),
+    );
+    b.set_campaign(true);
+    let mut grid = crate::map::terrain::Grid::default();
+    grid.resize(8, 5);
+    for y in 0..5 {
+        for x in [0, 1, 2, 6, 7] {
+            grid.get_mut(x, y).unwrap().z = 4;
+        }
+    }
+    assert!(b.bind_terrain(grid));
+    b.field_seed_bridges(&[(3, 2, 24, 0), (4, 2, 24, 0), (5, 2, 24, 0)], 1500);
+    b.configure_bridge_damage(true, 1);
+    assert!(b.configure(1, gunner(90, 12)));
+    assert!(b.configure(2, unarmed()));
+    b
+}
+
+#[test]
+fn high_bridge_roof_blocks_direct_fire_until_the_infantry_leaves_cover() {
+    check_underpass_fire(false);
+    check_underpass_fire(true);
+}
+
+fn check_underpass_fire(sentry: bool) {
+    use crate::map::terrain::{BridgeDeck, Grid, LandKind};
+    let mut b = Battle::new(
+        9,
+        9,
+        vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 4, 5),
+            u(2, SIDE_ENEMY, KIND_TANK, 4, 4),
+        ],
+        open_map(9, 9),
+    );
+    b.set_campaign(true);
+    let mut grid = Grid::default();
+    grid.resize(9, 9);
+    for y in 0..9 {
+        for x in 3..=5 {
+            assert!(grid.set_bridge(x, y, BridgeDeck::High, 4, Some(LandKind::Road)));
+        }
+    }
+    assert!(b.bind_terrain(grid));
+    assert!(b.configure(1, gunner(15, 25)));
+    assert!(b.configure_locomotor(1, crate::battle::LocomotorKind::Foot));
+    assert!(b.configure_motion(1, 100));
+    b.seed_infantry_spots(&[(1, 2)]);
+    assert!(b.configure(2, unarmed()));
+    let gun = Ballistics {
+        subject_to_cliffs: true,
+        ..instant_burst(1, [0; 7], [0; 16])
+    };
+    assert!(b.configure_ballistics(1, gun, Ballistics::default()));
+    assert!(b.has_clear_shot(0, 1, gun));
+    assert!(b.set_unit_on_bridge(2, true));
+    assert!(!b.has_clear_shot(0, 1, gun));
+    assert!(!b.clear_from(4, 4, false, 1, gun));
+    assert!(!b.clear_to_cell(4, 5, false, (4, 4), gun));
+    assert!(b.clear_from(4, 5, true, 1, gun));
+    assert!(b.has_clear_shot(0, 1, Ballistics::default()));
+    let before = hp(&b, 2);
+    if sentry {
+        b.scenario_ground_guard(1, 12);
+        b.set_passive_search(27, None);
+    } else {
+        assert_eq!(b.order_attack(&[1], 2, false), 1);
+    }
+    for _ in 0..150 {
+        b.tick();
+        if hp(&b, 2) < before {
+            break;
+        }
+    }
+    assert!(hp(&b, 2) < before, "{:?}", b.units[0]);
+    assert!(!(3..=5).contains(&b.units[0].x));
+}
+
+#[test]
+fn high_bridge_cell_orders_land_direct_and_arcing_hits_on_the_deck() {
+    for gun in [
+        instant_burst(1, [0; 7], [0; 16]),
+        Ballistics {
+            gravity: 6,
+            ..arc_burst(1, [0; 7])
+        },
+    ] {
+        let mut b = high_bridge_firing_range();
+        assert!(b.configure_ballistics(1, gun, Ballistics::default()));
+        assert!(b.configure_impact(
+            1,
+            0,
+            ImpactProfile {
+                wall: true,
+                ..Default::default()
+            }
+        ));
+        assert!(b.order_ground_one(1, 4, 2));
+        for _ in 0..120 {
+            b.tick();
+            if !b.field_bridge_overlay(4, 2).unwrap().2 {
+                break;
+            }
+        }
+        assert!(!b.field_bridge_overlay(4, 2).unwrap().2);
+        assert_eq!(b.cell_aim_point(4, 2)[2], 0);
+    }
+}
+
+#[test]
+fn high_bridge_power_hits_respect_map_and_warhead_then_crack_and_collapse() {
+    use crate::combat::debris::Blast;
+    let mut b = high_bridge_firing_range();
+    let strike = |b: &mut Battle, wall| {
+        b.detonate_power(
+            SIDE_PLAYER,
+            0,
+            (4, 2),
+            Blast {
+                damage: 250,
+                wall,
+                ..Default::default()
+            },
+            Default::default(),
+        );
+    };
+    assert_eq!(b.cell_aim_point(4, 2)[2], 416);
+    assert_eq!(b.ground_aim_point(4, 2)[2], 0);
+    b.configure_bridge_damage(false, 1);
+    strike(&mut b, true);
+    b.configure_bridge_damage(true, 1);
+    strike(&mut b, false);
+    strike(&mut b, true);
+    assert!(b.field_bridge_overlay(4, 2).unwrap().2);
+    strike(&mut b, true);
+    assert!(!b.field_bridge_overlay(4, 2).unwrap().2);
+}
+
 #[test]
 fn sonic_cell_order_uses_deck_height_for_reach_and_emitter_height_for_damage() {
     use crate::map::terrain::{BridgeDeck, Grid, LandKind};
@@ -2630,7 +2776,7 @@ fn wide_blast_chooses_a_single_traffic_layer_at_a_high_bridge() {
     assert!(b.bind_terrain(grid));
     assert!(b.set_mobility(2, super::super::MOBILITY_WATER));
     assert_eq!(b.settle_chrono(1, 1, 0, None), None);
-    for (height, expected) in [(0, 2), (128, 2), (129, 1), (416, 1)] {
+    for (height, expected) in [(0, 2), (129, 2), (208, 2), (209, 1), (416, 1)] {
         b.projectiles.candidates.clear();
         b.collect_spread_candidates(
             &Flight {

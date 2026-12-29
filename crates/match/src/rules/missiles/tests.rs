@@ -40,7 +40,8 @@ fn air_defense_uses_the_spawned_aircraft_profile() {
             ],
         ),
         ("CombatDamage", &[("CMislWarhead", "Blast")]),
-        ("Blast", &[("Verses", "100%")]),
+        ("Blast", &[("Verses", "100%"), ("Wall", "yes")]),
+        ("Guide", &[("Wood", "yes")]),
         (
             "Ship",
             &[
@@ -58,6 +59,7 @@ fn air_defense_uses_the_spawned_aircraft_profile() {
                 ("Range", "20"),
                 ("ROF", "55"),
                 ("Spawner", "yes"),
+                ("Warhead", "Guide"),
             ],
         ),
         (
@@ -77,6 +79,8 @@ fn air_defense_uses_the_spawned_aircraft_profile() {
     ]);
     let rules = Rules::new(&ini);
     let battery = rules.get("Ship").unwrap().secondary.as_ref().unwrap();
+    assert_eq!(battery.ballistics.launcher_wall, Some((false, true)));
+    assert!(battery.ballistics.wall && !battery.ballistics.wood);
     let rocket = battery.ballistics.rocket.unwrap();
     assert_eq!(
         (

@@ -36,10 +36,40 @@ pub(in crate::battle) struct GroundGuard {
 enum Watch {
     Local,
     Area((i32, i32)),
+    Posted((i32, i32)),
+    Escort {
+        target: u32,
+        last: (i32, i32),
+    },
+    /// An escort resumes an area watch from its next mission visit.
+    Detached,
     Sticky,
     /// A temporary drive clock. The post is the eventual arrival cell,
     /// including a factory's automatic step away from the exit.
     InTransit,
+}
+
+impl super::super::Agent {
+    pub(in crate::battle) fn escorted_object(&self) -> Option<u32> {
+        match self.ground_guard?.watch {
+            Watch::Escort { target, .. } => Some(target),
+            _ => None,
+        }
+    }
+
+    pub(in crate::battle) fn detach_escort(&mut self) {
+        use super::super::maneuvers::Maneuver;
+        if let Some(g) = &mut self.ground_guard {
+            g.watch = Watch::Detached;
+        }
+        // Navigation to the lost object is stale. A separate combat contact
+        // is still valid, and keeps both its reload and its mission clock.
+        if self.maneuver == Maneuver::GuardMove {
+            self.maneuver = Maneuver::None;
+            self.order = Order::Idle;
+            self.firing_goal = None;
+        }
+    }
 }
 
 impl GroundGuard {
@@ -74,8 +104,9 @@ pub(in crate::battle) struct PassiveScan {
     /// An automatic interception owns the mission timer through its final visit.
     intercepting: bool,
     pub(in crate::battle) flight: FlightContact,
-    /// Airborne infantry given Stop await another order instead of standing guard.
-    pub(super) hover_stopped: bool,
+    /// Stop cancels horizontal travel but keeps an accepted lift. Only
+    /// opportunity fire can search for a new contact during the wait.
+    pub(in crate::battle) hover_stopped: bool,
     /// A weapon contact never takes the place of a navigation order.
     opportunity: u32,
     /// A computer-led Move may search on its next visit, independently of the unit flag.
@@ -269,6 +300,16 @@ impl Battle {
                         state.word(1);
                         state.point(post);
                     }
+                    Watch::Posted(post) => {
+                        state.word(5);
+                        state.point(post);
+                    }
+                    Watch::Escort { target, last } => {
+                        state.word(4);
+                        state.word(target);
+                        state.point(last);
+                    }
+                    Watch::Detached => state.word(6),
                     Watch::Sticky => state.word(2),
                     Watch::InTransit => state.word(3),
                 }
@@ -308,25 +349,36 @@ impl Battle {
                 {
                     self.target_watch.push((id, unit.id));
                 }
+                if unit.hp > 0
+                    && let Some(id) = a.escorted_object()
+                {
+                    self.target_watch.push((id, unit.id));
+                }
             }
             self.target_watch.sort_unstable();
             self.target_watch_ready = true;
         }
         let start = self.target_watch.partition_point(|&(id, _)| id < target);
-        for &(id, observer) in &self.target_watch[start..] {
+        for n in start..self.target_watch.len() {
+            let (id, observer) = self.target_watch[n];
             if id != target {
                 break;
             }
             let Some(i) = self.index_of(observer) else {
                 continue;
             };
-            let a = &mut self.agents[i];
+            if self.agents[i].escorted_object() == Some(target) {
+                self.agents[i].detach_escort();
+            }
+            let a = &self.agents[i];
             if self.units[i].hp > 0 && a.scan.tracking(a.order) == Some(target) {
-                // Only a dedicated combat order ends with the target.
+                // Expiry can precede the next mission visit. Preserve any
+                // independent navigation before releasing the contact.
                 if matches!(a.order, Order::Attack { .. } | Order::Guard { .. }) {
-                    a.order = Order::Idle;
-                    a.firing_goal = None;
+                    self.drop_attack_target(i);
+                    self.agents[i].firing_goal = None;
                 }
+                let a = &mut self.agents[i];
                 if self.targeting_delay == 0 {
                     a.scan.ordered();
                 } else {
@@ -364,12 +416,16 @@ impl Battle {
     }
 
     fn watch_area(&mut self, i: usize, post: (i32, i32), visit: u32) {
+        self.start_watch(i, post, visit, Watch::Area(post));
+    }
+
+    fn start_watch(&mut self, i: usize, post: (i32, i32), visit: u32, watch: Watch) {
         let a = &mut self.agents[i];
         // A parked sentry polls for a nearby hover station. The area mission
         // owns both the search and the approach, including the first lift.
         a.motion.parked_guard = false;
         a.ground_guard = Some(GroundGuard {
-            watch: Watch::Area(post),
+            watch,
             ..GroundGuard::new(self.area_guard_ticks)
         });
         a.scan.visit = visit;
@@ -377,10 +433,57 @@ impl Battle {
         self.set_sentry_post(i, Some(post));
     }
 
+    /// Moving anchors use the rule in leptons. Fixed posts use a fraction
+    /// of the area's search range, which differs between game profiles.
+    pub fn set_guard_distances(&mut self, distance_256: u32, base_game: bool) {
+        self.guard_mode_stray_256 = distance_256;
+        self.stationary_guard_percent = if base_game { 75 } else { 110 };
+    }
+
+    pub(in crate::battle) fn post_guard(
+        &mut self,
+        i: usize,
+        post: (i32, i32),
+        target: Option<u32>,
+    ) {
+        let watch = if let Some((target, ti)) = target.and_then(|id| Some((id, self.index_of(id)?)))
+        {
+            self.target_watch_ready = false;
+            Watch::Escort {
+                target,
+                last: (self.units[ti].x, self.units[ti].y),
+            }
+        } else {
+            Watch::Posted(post)
+        };
+        self.start_watch(i, post, self.tick.saturating_add(1), watch);
+    }
+
+    pub(in crate::battle) fn commanded_post(&self, i: usize) -> Option<super::super::OrderTarget> {
+        use super::super::OrderTarget;
+        match self.agents[i].ground_guard?.watch {
+            Watch::Posted((x, y)) => Some(OrderTarget::Move { x, y }),
+            Watch::Escort { target, .. } => Some(OrderTarget::Approach { target }),
+            _ => None,
+        }
+    }
+
+    fn repost(&mut self, i: usize, rate: u32, explored: &dyn Fn(u8, i32, i32) -> bool) {
+        let post = (self.units[i].x, self.units[i].y);
+        if let Some(g) = &mut self.agents[i].ground_guard {
+            g.watch = Watch::Area(post);
+        }
+        self.set_sentry_post(i, Some(post));
+        self.visit_area_watch(i, post, rate, explored);
+    }
+
     pub(in crate::battle) fn is_area_watch(&self, i: usize) -> bool {
-        self.agents[i]
-            .ground_guard
-            .is_some_and(|g| matches!(g.watch, Watch::Area(_)))
+        self.agents[i].ground_guard.is_some_and(|g| {
+            matches!(
+                g.watch,
+                Watch::Area(_) | Watch::Posted(_) | Watch::Escort { .. } | Watch::Detached
+            )
+        })
     }
 
     pub(in crate::battle) fn is_sticky_watch(&self, i: usize) -> bool {
@@ -680,13 +783,18 @@ impl Battle {
 
     pub(in crate::battle) fn stop_drive_mission(&mut self, i: usize) {
         let a = &self.agents[i];
-        if self.campaign
-            && a.motion.jet != 0
-            && a.motion.air_height != 0
-            && self.units[i].kind == super::super::KIND_INFANTRY
+        // A flight order can own the locomotor for a visit at height zero.
+        // A parked unit without such an order still has its ground mission.
+        if a.motion.jet != 0
             && !self.is_area_watch(i)
+            && (a.motion.air_height != 0
+                || self.jumpjet_in_motion(i)
+                || matches!(a.order, Order::Move { .. }))
+            && (self.jet_profile(i).balloon_hover || self.jet_profile(i).deploy_to_land)
         {
-            self.agents[i].ground_guard = None;
+            if !a.opportunity_fire {
+                self.agents[i].ground_guard = None;
+            }
             self.agents[i].scan.hover_stopped = true;
         }
         if let Some(g) = self.agents[i].ground_guard.as_mut()
@@ -844,7 +952,7 @@ impl Battle {
             && !a.hunting
             && a.order == Order::Idle
             && a.maneuver == Maneuver::None
-            && let Watch::Area((x, y)) = watch
+            && let Watch::Area((x, y)) | Watch::Posted((x, y)) = watch
             && (self.units[i].x, self.units[i].y) != (x, y)
         {
             a.order = Order::Move { x, y };
@@ -862,7 +970,26 @@ impl Battle {
                 self.agents[i].scan.visit = self.tick.saturating_add(delay);
                 return;
             }
-            if let Watch::Area(post) = watch {
+            if let Watch::Escort { target, last } = watch {
+                if let Some(ti) = self.index_of(target).filter(|&ti| self.valid_escort(i, ti)) {
+                    let post = (self.units[ti].x, self.units[ti].y);
+                    if last != post
+                        && let Some(g) = &mut self.agents[i].ground_guard
+                    {
+                        g.watch = Watch::Escort { target, last: post };
+                    }
+                    self.visit_escort(i, ti, last, rate, explored);
+                } else {
+                    self.agents[i].detach_escort();
+                    self.repost(i, rate, explored);
+                }
+                return;
+            }
+            if watch == Watch::Detached {
+                self.repost(i, rate, explored);
+                return;
+            }
+            if let Watch::Area(post) | Watch::Posted(post) = watch {
                 self.visit_area_watch(i, post, rate, explored);
                 return;
             }
@@ -1113,7 +1240,7 @@ impl Battle {
         if a.scan.opportunity != 0 && matches!(a.order, Order::Idle | Order::Move { .. }) {
             a.scan.opportunity = 0;
         } else {
-            a.order = Order::Idle;
+            self.drop_attack_target(ui);
         }
     }
 
@@ -1288,6 +1415,7 @@ impl Battle {
         // A failed Hunt search still owns the next visit. Falling back to
         // Guard here would admit contacts outside the hunter's region.
         if self.agents[ui].hunting
+            || (self.agents[ui].scan.hover_stopped && !self.agents[ui].opportunity_fire)
             || self.guard_unavailable(ui)
             || self.finishing_drive(ui)
             || self.agents[ui]

@@ -11,6 +11,33 @@ impl Battle {
         self.clear_from(a.x, a.y, self.unit_on_bridge(a.id), ti, gun)
     }
 
+    /// A walking sentry can notice a unit within range on the roadway
+    /// overhead, but has to step out from under it before firing.
+    pub(in crate::battle) fn can_leave_underpass(&self, ai: usize, ti: usize) -> bool {
+        let a = self.units[ai];
+        if self.agents[ti].motion.flags & super::super::FLAG_ON_BRIDGE == 0
+            || !self.is_walking_infantry(ai)
+            || self.is_braced(ai)
+            || self.is_sticky_watch(ai)
+            || self.unit_on_bridge(a.id)
+            || !self
+                .terrain_grid()
+                .and_then(|grid| grid.get(a.x, a.y))
+                .is_some_and(|cell| cell.is_high_bridge())
+        {
+            return false;
+        }
+        self.tracked_weapon(ai, ti).is_some_and(|(slot, weapon)| {
+            let gun = self.agents[ai].ballistics[usize::from(slot)];
+            gun.subject_to_cliffs
+                && self.weapon_reach(ai, ti, gun.cell_rangefinding).allows_gun(
+                    weapon.range_256,
+                    &gun,
+                    &self.elevation,
+                )
+        })
+    }
+
     /// Pursuit normally follows the path to the victim. If a weapon is
     /// already within reach but obstructed, stop at a reachable adjacent
     /// firing position instead of driving through it to attack at point blank.
@@ -103,7 +130,7 @@ impl Battle {
         gun: Ballistics,
     ) -> bool {
         let t = self.units[ti];
-        self.clear_to_cell(ax, ay, deck, (t.x, t.y), gun)
+        self.clear_to_layer(ax, ay, deck, (t.x, t.y, self.unit_on_bridge(t.id)), gun)
     }
 
     pub(in crate::battle) fn clear_to_cell(
@@ -114,16 +141,37 @@ impl Battle {
         (tx, ty): (i32, i32),
         gun: Ballistics,
     ) -> bool {
+        self.clear_to_layer(ax, ay, deck, (tx, ty, true), gun)
+    }
+
+    fn clear_to_layer(
+        &self,
+        ax: i32,
+        ay: i32,
+        deck: bool,
+        (tx, ty, target_deck): (i32, i32, bool),
+        gun: Ballistics,
+    ) -> bool {
         let Some(grid) = self.terrain_grid() else {
             return true;
         };
+        let Some(origin) = grid.get(ax, ay) else {
+            return true;
+        };
+        // A round fired from the underpass cannot travel through the
+        // roadway overhead, even for two units in the same map cell.
+        if gun.subject_to_cliffs
+            && !deck
+            && target_deck
+            && origin.is_high_bridge()
+            && grid.get(tx, ty).is_some_and(|cell| cell.is_high_bridge())
+        {
+            return false;
+        }
         let steps = (tx - ax).abs().max((ty - ay).abs());
         if steps < 2 {
             return true;
         }
-        let Some(origin) = grid.get(ax, ay) else {
-            return true;
-        };
         let source = origin.height(deck);
         let walls = gun.subject_to_walls && grid.get(tx, ty).is_some_and(|cell| cell.z >= origin.z);
         let mut last = source;

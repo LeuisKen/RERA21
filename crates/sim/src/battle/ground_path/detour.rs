@@ -15,6 +15,9 @@ pub(super) const MIN_EXTRA_COST: u32 = 8 * super::CELL_COST;
 
 pub(super) struct Plan {
     goal: usize,
+    /// A driver that replans around moving traffic may change course
+    /// again only after the path retry interval.
+    pass_retry: Option<u32>,
     gated: bool,
     speed: SpeedClass,
     walls: WallPass,
@@ -45,6 +48,10 @@ impl Battle {
         for (&id, plan) in plans {
             mix(id);
             mix(plan.goal as u32);
+            if let Some(retry) = plan.pass_retry {
+                mix(u32::MAX - 1);
+                mix(retry);
+            }
             mix(u32::from(plan.gated));
             mix(plan.speed as u32);
             mix(plan.walls as u32);
@@ -61,10 +68,19 @@ impl Battle {
         }
     }
 
+    pub(in crate::battle) fn has_passing_detour(&self, id: u32) -> bool {
+        self.ground_path
+            .detours
+            .get(&id)
+            .is_some_and(|plan| plan.pass_retry.is_some())
+    }
+
     pub(super) fn detour_move(&self, i: usize, start: Point, goal: Point) -> bool {
         self.is_ground_drive(i)
             && !self.is_ship_drive(i)
-            && start.0.abs_diff(goal.0).max(start.1.abs_diff(goal.1)) >= MIN_DISTANCE
+            && (start.0.abs_diff(goal.0).max(start.1.abs_diff(goal.1)) >= MIN_DISTANCE
+                || self.probing_pass()
+                || self.has_passing_detour(self.units[i].id))
             && (self.units[i].x, self.units[i].y) == start
             && matches!(self.agents[i].order, Order::Move { x, y } if (x, y) == goal)
     }
@@ -106,7 +122,6 @@ impl Battle {
             if !upper || cells.len() < 2 {
                 return;
             }
-            self.ground_path.routes.remove(&mover.id);
             Some(Crossing {
                 through: mover.through,
                 remaining: self.ground_path.g[end],
@@ -115,10 +130,16 @@ impl Battle {
         } else {
             None
         };
+        // A successful search replaces the previous plan for this mover.
+        // Never let a retained approach shadow a newer passing route.
+        self.ground_path.routes.remove(&mover.id);
         self.ground_path.detours.insert(
             mover.id,
             Plan {
                 goal: unpack_deck(end).0,
+                pass_retry: self
+                    .probing_pass()
+                    .then(|| self.tick.saturating_add(self.path_delay)),
                 gated: self.path_playable_gate,
                 speed: mover.speed,
                 walls: mover.crush_walls,
@@ -126,6 +147,20 @@ impl Battle {
                 crossing,
             },
         );
+    }
+
+    pub(in crate::battle) fn retry_blocked_pass(&mut self, id: u32) -> bool {
+        if self
+            .ground_path
+            .detours
+            .get(&id)
+            .and_then(|plan| plan.pass_retry)
+            .is_some_and(|retry| self.tick >= retry)
+        {
+            self.ground_path.discard_detour(id);
+            return true;
+        }
+        false
     }
 
     /// A distant reservation must not divert a walker at the other bank.

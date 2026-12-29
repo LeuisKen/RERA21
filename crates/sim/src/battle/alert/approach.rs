@@ -103,10 +103,12 @@ impl Battle {
         let sentry = matches!(self.agents[ai].order, Order::Guard { .. }) && self.is_area_watch(ai);
         let walking = self.is_walking_infantry(ai)
             && (sentry
+                || self.agents[ai].close_range
                 || (t.kind == KIND_BASE && self.pursuing_order(ai))
                 || self.tracked_weapon(ai, ti).is_some_and(|(slot, _)| {
                     self.agents[ai].ballistics[usize::from(slot)].cell_rangefinding
-                }));
+                })
+                || self.can_leave_underpass(ai, ti));
         // A ship needs a firing cell to approach a foundation along its
         // centre line, or to brake at a sentry's chosen firing position.
         // Direct pursuit of moving hulls keeps tracking the hull itself.
@@ -123,8 +125,16 @@ impl Battle {
             || self.air_target(ti)
             || self.agents[ti].mobility == crate::battle::MOBILITY_FLY
         {
-            self.agents[ai].firing_goal = None;
-            return self.firing_step(ai, ti).or(Some((t.x, t.y)));
+            // Direct pursuit on foot follows the contact's cell. Remember
+            // that route across a loss without steering ordinary infantry
+            // toward a different firing position while the target is alive.
+            let point = self.firing_step(ai, ti).unwrap_or((t.x, t.y));
+            self.agents[ai].firing_goal = if self.land_hunter(ai) && self.is_walking_infantry(ai) {
+                Some((point.0.try_into().ok()?, point.1.try_into().ok()?))
+            } else {
+                None
+            };
+            return Some(point);
         }
         let prior = self.agents[ai]
             .firing_goal
@@ -176,6 +186,8 @@ impl Battle {
                 let reach = self.vehicle_reach_from(ai, ti, origin);
                 if self.hunt_cell_open(ai, point)
                     && !reach.below_minimum(gun.minimum_256)
+                    && (!self.agents[ai].close_range
+                        || self.hunt_firing_cell(ai, Some(ti), centre, point, range, gun))
                     && Self::hunt_separation(origin, centre) <= threshold
                 {
                     return previous;
@@ -227,8 +239,15 @@ impl Battle {
         else {
             return false;
         };
-        let mark = self.deck_mark(cell, deck && self.high_deck_at(cell));
-        if !self.cell_playable(x, y) || (mark != 0 && mark != ai as u32 + 1) {
+        let upper = deck && self.high_deck_at(cell);
+        let mark = self.deck_mark(cell, upper);
+        if !self.cell_playable(x, y)
+            || (mark != 0
+                && mark != ai as u32 + 1
+                && !(self.agents[ai].close_range
+                    && self.is_walking_infantry(ai)
+                    && self.walk_cell_open(cell, upper, a.id, a.side)))
+        {
             return false;
         }
         self.terrain_grid().is_none()
@@ -298,6 +317,12 @@ impl Battle {
         } else {
             0
         };
+        // CloseRange reserves a position on the near side even when the
+        // infantry margin consumed the entire radius. Only the search ring
+        // grows to 1.3 cells. The selected weapon still checks every shot.
+        if ti.is_some() && self.agents[ai].close_range && self.is_walking_infantry(ai) {
+            radius = radius.max(13 * 256 / 10);
+        }
         let extent = self.width.saturating_add(self.height).saturating_mul(256);
         if radius > extent {
             radius -= ((radius - extent) / 256) * 256;
@@ -373,8 +398,17 @@ impl Battle {
                         gun,
                     ));
         };
-        self.vehicle_reach_from(ai, ti, origin)
-            .allows_gun(range, &gun, &self.elevation)
+        let reaches = if self.agents[ai].close_range
+            && !gun.cell_rangefinding
+            && self.is_walking_infantry(ai)
+        {
+            self.close_firing_spot(ai, ti, point, deck, range, &gun)
+                .is_some()
+        } else {
+            self.vehicle_reach_from(ai, ti, origin)
+                .allows_gun(range, &gun, &self.elevation)
+        };
+        reaches
             && (!(gun.subject_to_cliffs || gun.subject_to_walls)
                 || self.clear_from(point.0, point.1, deck, ti, gun))
     }

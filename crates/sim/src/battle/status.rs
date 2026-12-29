@@ -2241,6 +2241,10 @@ impl Battle {
         if self.status_blocks_demolition(row.target) {
             return;
         }
+        if self.is_bridge_hut(ti) {
+            let hut = self.units[ti];
+            self.sabotage_bridge(hut.x, hut.y);
+        }
         self.queue_charge(ti, row.attacker, row.owner);
         self.resolve_death_chain();
     }

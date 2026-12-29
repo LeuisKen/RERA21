@@ -1164,6 +1164,8 @@ pub struct Battle {
     targeting_delay: u16,
     infantry_guard_ticks: Option<u32>,
     area_guard_ticks: u32,
+    guard_mode_stray_256: u32,
+    stationary_guard_percent: u8,
     sticky_ticks: u32,
     area_search_ticks: u16,
     auto_deploy_delay: [u32; diplomacy::SKIRMISH_SIDE_SLOTS],
@@ -1346,6 +1348,8 @@ impl Battle {
             targeting_delay: 0,
             infantry_guard_ticks: None,
             area_guard_ticks: 0,
+            guard_mode_stray_256: 2 * 256,
+            stationary_guard_percent: 110,
             sticky_ticks: 0,
             area_search_ticks: 0,
             auto_deploy_delay: [u32::MAX; diplomacy::SKIRMISH_SIDE_SLOTS],
@@ -2254,6 +2258,12 @@ impl Battle {
                 mix(until.get());
                 mix(target);
             }
+            if let Some((dx, dy)) = a.way.arrival_turn {
+                mix(u32::from(u16::from_le_bytes([dx as u8, dy as u8])));
+            }
+            if let Some(until) = a.way.traffic_until {
+                mix(until.get());
+            }
             if let Some(deadline) = a.area_profile.as_ref().and_then(|area| area.deadline()) {
                 mix(deadline);
                 mix(u32::from(a.area_pending));
@@ -2295,6 +2305,7 @@ impl Battle {
         }
         self.stamp_rockets(&mut mix);
         self.stamp_detours(&mut mix);
+        self.stamp_traffic_routes(&mut mix);
         self.stamp_allowances(&mut mix);
         if let Some(grid) = self.terrain_grid() {
             for piece in grid.objects() {
@@ -2544,14 +2555,23 @@ impl Battle {
             self.cancel_unloading(&ids);
         }
         for &id in &ids {
+            if self.has_traffic_route(id) || self.has_passing_detour(id) {
+                self.ground_path.discard_route(id);
+            }
             if let Some(i) = self.index_of(id) {
                 self.agents[i].garrison_target = None;
                 self.agents[i].ingress_visit = 0;
-                self.agents[i].sleeping = false;
+                // Stop cancels navigation. An idle sleeper has no navigation
+                // to cancel and keeps its mission until given a new one.
+                if !stopping || self.agents[i].order != Order::Idle {
+                    self.agents[i].sleeping = false;
+                }
                 self.agents[i].hunting = false;
                 self.agents[i].landing_search = false;
                 self.agents[i].firing_goal = None;
                 self.agents[i].motion.track.retry = None;
+                self.agents[i].way.traffic_until = None;
+                self.agents[i].way.arrival_turn = None;
                 self.agents[i].motion.parked_guard = false;
                 self.agents[i].motion.guard_station = None;
                 self.agents[i].motion.mining_approach = 0;
@@ -2775,6 +2795,8 @@ impl Battle {
         for k in 0..n {
             let id = self.order_ids[k];
             if let Some(i) = self.index_of(id) {
+                // A scripted mission replacement explicitly releases Sleep.
+                self.agents[i].sleeping = false;
                 turret::cancel_body_turning(&mut self.agents[i].body);
                 self.agents[i].order = Order::Idle;
                 self.agents[i].retaliate = false;
@@ -2819,10 +2841,13 @@ impl Battle {
             return None;
         }
         match self.agents[i].order {
+            Order::Move { .. } if self.agents[i].maneuver == maneuvers::Maneuver::GuardMove => {
+                self.commanded_post(i)
+            }
             Order::Move { .. }
                 if matches!(
                     self.agents[i].maneuver,
-                    maneuvers::Maneuver::GuardMove | maneuvers::Maneuver::C4Retreat { .. }
+                    maneuvers::Maneuver::C4Retreat { .. }
                 ) =>
             {
                 None
@@ -3292,11 +3317,11 @@ impl Battle {
                     let guard = matches!(self.agents[ui].order, Order::Guard { .. });
                     let braced = self.is_braced(ui);
                     let Some(ti) = self.index_of(target) else {
-                        self.agents[ui].order = Order::Idle;
+                        self.drop_attack_target(ui);
                         continue;
                     };
                     if !self.units[ti].has_combat_position() {
-                        self.agents[ui].order = Order::Idle;
+                        self.drop_attack_target(ui);
                         continue;
                     }
                     if guard && self.mends(ui) {
@@ -3339,12 +3364,12 @@ impl Battle {
                     } else {
                         // Mind-control / team flip: drop chase when the target is no longer hostile.
                         if !self.combat_may_target(ui, ti) && !self.directed_fire(ui, ti) {
-                            self.agents[ui].order = Order::Idle;
+                            self.drop_attack_target(ui);
                             continue;
                         }
                         if !self.can_engage_target(ui, ti) {
                             if !self.finish_boarding_approach(ui, ti) {
-                                self.agents[ui].order = Order::Idle;
+                                self.drop_attack_target(ui);
                             }
                             continue;
                         }
@@ -3391,9 +3416,16 @@ impl Battle {
                             self.leave_stance(ui);
                             continue;
                         }
+                        if self.agents[ui].close_range
+                            && !braced
+                            && (!guard || patrol)
+                            && self.step_within_reach(ui, ti, immediate_walk)
+                        {
+                            continue;
+                        }
                         if patrol {
                             self.area_destination(ui, ti)
-                        } else if guard || braced {
+                        } else if braced || (guard && !self.can_leave_underpass(ui, ti)) {
                             self.agents[ui].order = Order::Idle;
                             continue;
                         } else if self.timed_ground_hunter(ui) {
@@ -3444,6 +3476,7 @@ impl Battle {
                         maneuvers::Maneuver::C4Retreat { .. }
                     )
                 {
+                    self.finish_hunt_drive(ui);
                     self.agents[ui].order = Order::Idle;
                     self.agents[ui].path_outside = false;
                     self.clear_maneuver(ui);
@@ -3486,6 +3519,8 @@ impl Battle {
                 continue;
             }
             self.ground_path.obstacle = None;
+            let mut following = false;
+            let mut passing = false;
             let (stepped, entering) = self.with_path_playable_gate(restrict, |b| {
                 if let Some(transport::BoardingStep::Approach(x, y)) = board {
                     return (b.next_step_ungated(ux, uy, x, y, uid), false);
@@ -3510,17 +3545,9 @@ impl Battle {
                 match b.building_ingress_step(ui) {
                     Some(n) => (Some(n), true),
                     None => {
-                        if (!b.column_drives.is_empty() || b.agents[ui].firing_goal.is_some())
-                            && b.is_ground_drive(ui)
-                        {
-                            b.column_probe = if b.column_may_follow(uid) {
-                                Some(vehicle_column::Probe::Entry(ui))
-                            } else if b.agents[ui].firing_goal.is_some() {
-                                Some(vehicle_column::Probe::Firing(ui))
-                            } else {
-                                None
-                            };
-                        }
+                        b.column_probe = b.drive_probe(ui);
+                        passing = b.probing_pass();
+                        following = matches!(b.column_probe, Some(vehicle_column::Probe::Move(_)));
                         let step = b.next_step_ungated(ux, uy, gx, gy, uid);
                         b.column_probe = None;
                         (step, false)
@@ -3528,15 +3555,53 @@ impl Battle {
                 }
             });
             if let Some((nx, ny)) = stepped {
+                if passing {
+                    self.wait_for_leader(ui);
+                    continue;
+                }
                 let (dx, dy) = routes::cell_step_delta((ux, uy), (nx, ny));
+                let to = self.cell_index(nx, ny);
+                // A follower may turn while waiting. Once aligned, let the
+                // leader release its reservation before preparing a stride.
+                if following
+                    && let Some(cell) = to
+                    && self.following_blocked(ui, cell, (dx, dy))
+                    && !self.loco_facing_blocks(ui, dx, dy)
+                {
+                    // A turn in place can outlast the opening chosen at
+                    // handoff. Recheck the route on the first blocked visit.
+                    let turned = self.occ[cell] != 0
+                        && self.agents[ui].way.traffic_until.is_none()
+                        && self.agents[ui].motion.track.handoff_tick < self.tick;
+                    if turned && self.has_traffic_route(uid) {
+                        self.ground_path.discard_route(uid);
+                    }
+                    let retry = self.retry_blocked_pass(uid) && turned;
+                    self.with_path_playable_gate(restrict, |b| {
+                        b.replan_traffic_handoff(ui, (gx, gy), retry);
+                    });
+                    self.wait_for_leader(ui);
+                    continue;
+                }
+                if self.agents[ui].way.arrival_turn.is_some()
+                    && self.finish_blocked_turn(ui, (dx, dy), (gx, gy))
+                {
+                    continue;
+                }
                 // DriveLocomotor: hold the cell until the bound hull faces the step.
                 // Hovering sentries can strafe while facing their target.
                 if station.is_none() && !self.prepare_drive_step(ui, dx, dy) {
+                    if self.following_ground_step() == Some((gx, gy))
+                        && self.fixed_ground_drive(ui)
+                        && self.directed_move(ui)
+                        && !self.unit_on_bridge(uid)
+                    {
+                        self.agents[ui].way.arrival_turn = Some((dx as i8, dy as i8));
+                    }
                     self.defer_blocked_approach(ui, (gx, gy));
                     continue;
                 }
                 let from = self.cell_index(ux, uy);
-                let to = self.cell_index(nx, ny);
                 if self.agents[ui].firing_goal.is_some()
                     && let Some(cell) = to
                     && let Some(oi) = self.occ[cell].checked_sub(1)
@@ -3679,6 +3744,8 @@ impl Battle {
                 }
                 self.units[ui].x = nx;
                 self.units[ui].y = ny;
+                self.agents[ui].way.traffic_until = None;
+                self.agents[ui].way.arrival_turn = None;
                 // Claim destination sub-cell before on_cell_entered (path tiles sync).
                 if infantry {
                     let _ = self.infantry_claim_at(uid, nx, ny, walk.map(|leg| leg.spot));
@@ -3686,7 +3753,10 @@ impl Battle {
                 if station.is_none() {
                     self.note_turret_body_step(ui, dx, dy);
                 }
-                if walk.is_some() || self.agents[ui].facility_ingress.is_some() {
+                if walk.is_some()
+                    || self.agents[ui].facility_ingress.is_some()
+                    || self.has_traffic_route(uid)
+                {
                     self.consume_ground_step(ui);
                 }
                 self.agents[ui].move_cooldown = match walk {
@@ -3708,6 +3778,7 @@ impl Battle {
                         maneuvers::Maneuver::C4Retreat { .. } | maneuvers::Maneuver::WalkMove
                     )
                     && matches!(self.agents[ui].order, Order::Move { x, y } if x == nx && y == ny)
+                    && !self.finishing_hunt_drive(ui)
                 {
                     self.agents[ui].order = Order::Idle;
                     self.agents[ui].path_outside = false;
@@ -3751,17 +3822,35 @@ impl Battle {
                 let dist = chebyshev(ux, uy, gx, gy);
                 let driving = self.is_ground_drive(ui);
                 if driving && self.wait_for_friendly_traffic(ui, gx, gy) {
-                    continue;
+                    // A search with no path head must respect the same
+                    // traffic deadline as a blocked first step.
+                    if !self.directed_move(ui) {
+                        continue;
+                    }
+                    if self.may_wait_for_leader(ui) {
+                        self.wait_for_leader(ui);
+                        continue;
+                    }
                 }
                 let near = if driving {
                     self.drive_can_settle(ui, gx, gy)
                 } else {
                     dist <= 4
                 };
-                // Near plain Move sealed by unit formation: retarget to a better
-                // reachable empty cell so the next tick uses ordinary pathing.
-                // Terrain seals / already-on-open yield None and fall through.
-                if !on_open && dist <= 7 {
+                if !near
+                    && ordered
+                    && self.fixed_ground_drive(ui)
+                    && self.with_path_playable_gate(restrict, |b| {
+                        b.request_drive_clearance(ui, (gx, gy))
+                    })
+                {
+                    continue;
+                }
+                // A blocked drive already within the stopping radius is
+                // complete. Picking another slot first can send it around
+                // the entire group to reach the opposite side.
+                let settle_here = driving && ordered && near;
+                if !on_open && !settle_here && dist <= 7 && !self.finishing_hunt_drive(ui) {
                     let slot = self.with_path_playable_gate(restrict, |b| {
                         b.nearby_slot((ux, uy), (gx, gy), uid)
                     });
@@ -4250,19 +4339,31 @@ impl Battle {
         // Scripted removals and non-combat deaths bypass the combat expiry
         // notification. Include buildings waiting for their guard visit.
         self.target_watch_ready = false;
-        for a in &mut self.agents {
-            let Some(target) = a.scan.tracking(a.order) else {
-                continue;
+        for i in 0..self.agents.len() {
+            let missing = |id| {
+                !self
+                    .units
+                    .binary_search_by_key(&id, |u| u.id)
+                    .is_ok_and(|ti| self.units[ti].has_combat_position())
             };
-            if !self
-                .units
-                .binary_search_by_key(&target, |u| u.id)
-                .is_ok_and(|ti| self.units[ti].has_combat_position())
-            {
-                a.order = Order::Idle;
-                if self.targeting_delay != 0 {
-                    a.scan.lost(self.tick, &mut self.scenario_rng);
-                }
+            let a = &mut self.agents[i];
+            if a.escorted_object().is_some_and(missing) {
+                a.detach_escort();
+            }
+            if !a.scan.tracking(a.order).is_some_and(missing) {
+                continue;
+            }
+            // Boarding removes the object, not a hunter's destination or
+            // the navigation order behind an opportunity shot.
+            if matches!(a.order, Order::Attack { .. } | Order::Guard { .. }) {
+                self.drop_attack_target(i);
+                self.agents[i].firing_goal = None;
+            }
+            let scan = &mut self.agents[i].scan;
+            if self.targeting_delay == 0 {
+                scan.ordered();
+            } else {
+                scan.lost(self.tick, &mut self.scenario_rng);
             }
         }
     }
@@ -4498,12 +4599,19 @@ impl Battle {
         gy: i32,
         self_id: u32,
     ) -> Option<(i32, i32)> {
-        // A lead vehicle may have reserved our shared firing point.
-        // Plan to the point itself and let the stride recheck the head.
-        if let Some(vehicle_column::Probe::Firing(ui)) = self.column_probe
+        // A lead vehicle may briefly reserve our destination. Plan to the
+        // point itself and let the stride recheck the head.
+        if let Some(probe) = self.column_probe
             && let Some(cell) = self.cell_index(gx, gy)
             && let Some(oi) = self.occ[cell].checked_sub(1)
-            && self.firing_traffic(ui, oi as usize)
+            && match probe {
+                vehicle_column::Probe::Firing(ui) => self.firing_traffic(ui, oi as usize),
+                vehicle_column::Probe::Move(ui) => self.move_traffic(ui, oi as usize),
+                vehicle_column::Probe::Entry(_)
+                | vehicle_column::Probe::Clearance(_)
+                | vehicle_column::Probe::Passing
+                | vehicle_column::Probe::Overtake { .. } => false,
+            }
         {
             return self.ground_step((sx, sy), (gx, gy), self_id);
         }

@@ -1231,6 +1231,7 @@ impl Battle {
             let id = self.order_ids[k];
             self.drain_stop(id);
             if let Some(i) = self.index_of(id) {
+                self.stop_bomb_run(i);
                 self.agents[i].order = Order::Idle;
                 self.agents[i].retaliate = false;
                 // Stop clears navigation. While parachuting, an assigned stance
@@ -1239,7 +1240,6 @@ impl Battle {
                     self.cancel_deploy_landing(i);
                 }
                 self.clear_maneuver(i);
-                self.stop_bomb_run(i);
             }
         }
     }

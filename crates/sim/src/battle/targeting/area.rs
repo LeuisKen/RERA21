@@ -39,7 +39,7 @@ impl Battle {
             || a.worker
             || a.sleeping
             || a.hunting
-            || a.scan.hover_stopped
+            || (a.scan.hover_stopped && !a.opportunity_fire)
             || a.move_cooldown != 0
             || !self.can_watch_area(i)
             || self.units[i].in_parasite_limbo()
@@ -130,12 +130,60 @@ impl Battle {
         }
     }
 
+    /// Follow a living friendly object on the guard mission clock. The
+    /// assigned object and a temporary weapon contact are independent.
+    pub(super) fn visit_escort(
+        &mut self,
+        i: usize,
+        ti: usize,
+        last: (i32, i32),
+        rate: u32,
+        explored: &dyn Fn(u8, i32, i32) -> bool,
+    ) {
+        let target = self.units[ti];
+        let post = (target.x, target.y);
+        if target.kind != KIND_BASE {
+            let moving = self.walking_to_post(i);
+            let follow = if moving {
+                last != post
+            } else {
+                !self.is_braced(i)
+                    && self.agents[i].firing_goal.is_none()
+                    && !self
+                        .vehicle_reach(i, ti)
+                        .within_spatial(u64::from(self.guard_mode_stray_256))
+            };
+            if follow {
+                let a = &mut self.agents[i];
+                a.order = Order::Move {
+                    x: post.0,
+                    y: post.1,
+                };
+                a.maneuver = Maneuver::GuardMove;
+                a.firing_goal = None;
+                self.mark_way(i, post);
+            }
+        }
+        self.area_visit(i, post, rate, explored, target.kind == KIND_BASE);
+    }
+
     pub(super) fn visit_area_watch(
         &mut self,
         i: usize,
         post: (i32, i32),
         rate: u32,
         explored: &dyn Fn(u8, i32, i32) -> bool,
+    ) {
+        self.area_visit(i, post, rate, explored, true);
+    }
+
+    fn area_visit(
+        &mut self,
+        i: usize,
+        post: (i32, i32),
+        rate: u32,
+        explored: &dyn Fn(u8, i32, i32) -> bool,
+        stationary: bool,
     ) {
         if self.units[i].in_parasite_limbo() {
             return;
@@ -145,8 +193,9 @@ impl Battle {
         let agent = &self.agents[i];
         let dx = i64::from(unit.x - post.0) * 256;
         let dy = i64::from(unit.y - post.1) * 256;
-        let leash = i64::from(search.radius) * 11 / 10;
-        if agent.maneuver == Maneuver::None
+        let leash = i64::from(search.radius) * i64::from(self.stationary_guard_percent) / 100;
+        if stationary
+            && agent.maneuver == Maneuver::None
             && agent.move_cooldown == 0
             && dx * dx + dy * dy > leash * leash
             && search.radius > 0
