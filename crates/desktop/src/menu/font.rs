@@ -1120,13 +1120,13 @@ fn system_regular() -> Option<(Vec<u8>, usize)> {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if name.starts_with("com_apple_MobileAsset_Font") {
-                if let Ok(dir) = std::fs::read_dir(entry.path()) {
-                    for sub in dir.flatten() {
-                        let asset = sub.path();
-                        if asset.extension().is_some_and(|s| s == "asset") {
-                            roots.push(asset.join("AssetData"));
-                        }
+            if name.starts_with("com_apple_MobileAsset_Font")
+                && let Ok(dir) = std::fs::read_dir(entry.path())
+            {
+                for sub in dir.flatten() {
+                    let asset = sub.path();
+                    if asset.extension().is_some_and(|s| s == "asset") {
+                        roots.push(asset.join("AssetData"));
                     }
                 }
             }
