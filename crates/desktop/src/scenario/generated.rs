@@ -157,12 +157,13 @@ impl Layout {
             .skip(view.y as usize)
             .take(view.h as usize)
         {
-            for pixel in row
-                .chunks_exact_mut(3)
+            let (pixels, _) = row.as_chunks_mut::<3>();
+            for pixel in pixels
+                .iter_mut()
                 .skip(2 * view.x as usize)
                 .take(2 * view.w as usize)
             {
-                pixel.copy_from_slice(&[91, 109, 62]);
+                *pixel = [91, 109, 62];
             }
         }
         for (x, y) in self.ore {

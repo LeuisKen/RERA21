@@ -123,10 +123,7 @@ impl Art {
         while self.house_palettes.len() <= id as usize + 2 {
             let mut pal = base.clone();
             let rgb = seat_rgb((self.house_palettes.len() - 2) as u8);
-            for i in 16..32 {
-                let [r, g, b, _] = base.rgba(i as u8, Some(rgb));
-                pal.colors[i] = [r, g, b];
-            }
+            pal.colors[16..32].copy_from_slice(&fallback_ramp(base, rgb));
             self.house_palettes.push(pal);
         }
     }
@@ -347,6 +344,13 @@ pub(crate) fn civilian_dot(rules: &Ini) -> Option<[u8; 4]> {
     Some([r, g, b, 255])
 }
 
+fn fallback_ramp(base: &Palette, rgb: [u8; 3]) -> [[u8; 3]; 16] {
+    std::array::from_fn(|i| {
+        let [r, g, b, _] = base.rgba(16 + i as u8, Some(rgb));
+        [r, g, b]
+    })
+}
+
 /// Index the result of a VPL lookup just like a native SHP texel. Neither
 /// the base palette nor the owner ramp needs to change while drawing.
 pub(super) fn palettes(base: Option<&Palette>, rules: &Ini, neutral: [u8; 3]) -> Vec<Palette> {
@@ -356,12 +360,7 @@ pub(super) fn palettes(base: Option<&Palette>, rules: &Ini, neutral: [u8; 3]) ->
         let shades = key
             .and_then(|k| rules.get("Colors", k))
             .and_then(ramp)
-            .unwrap_or_else(|| {
-                std::array::from_fn(|i| {
-                    let [r, g, b, _] = base.rgba(16 + i as u8, Some(fallback));
-                    [r, g, b]
-                })
-            });
+            .unwrap_or_else(|| fallback_ramp(base, fallback));
         palette.colors[16..32].copy_from_slice(&shades);
         palette
     };
