@@ -2877,6 +2877,24 @@ fn planning_balances_large_rosters_without_delaying_the_opening_or_changing_smal
                 assert_eq!(ai.planning_due(tick), tick == SKIRMISH_PLAN_MOD);
             }
         }
+        let period = rera21_sim::battle::TICKS_PER_SECOND;
+        let revisits: Vec<_> = (0..period)
+            .map(|t| ais.iter().filter(|ai| ai.mission_refresh_due(t)).count())
+            .collect();
+        assert_eq!(revisits.iter().sum::<usize>(), seats - 1);
+        if seats <= CLASSIC_MAX_SEATS {
+            assert_eq!(revisits[0], seats - 1);
+        } else {
+            assert!(revisits.iter().max().unwrap() - revisits.iter().min().unwrap() <= 1);
+        }
+        for ai in &ais {
+            let slots: Vec<_> = (0..3 * period)
+                .filter(|&t| ai.mission_refresh_due(t))
+                .collect();
+            assert_eq!(slots.len(), 3);
+            assert_eq!(slots[1] - slots[0], period);
+            assert_eq!(slots[2] - slots[1], period);
+        }
         let window = 2 * SKIRMISH_PLAN_MOD..3 * SKIRMISH_PLAN_MOD;
         for ai in &ais {
             assert_eq!(window.clone().filter(|&t| ai.planning_due(t)).count(), 1);

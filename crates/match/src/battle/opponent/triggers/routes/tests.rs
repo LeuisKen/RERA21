@@ -59,6 +59,7 @@ fn rules_for_scouts(flag: &str, scouts: &str) -> Rules {
         &[
             ("TaskForce", "Guards"),
             ("Script", "Defend"),
+            ("OnlyTargetHouseEnemy", "yes"),
             ("IsBaseDefense", "yes"),
         ],
     );
@@ -150,6 +151,7 @@ fn primary_and_support_use_distinct_slots_and_only_attack_the_requested_objectiv
     assert_eq!(engine.deployed[0].ids, [5, 6]);
     assert_eq!(engine.deployed[1].ids, [7]);
     engine.run_scripts(&mut ScriptContext {
+        refresh_missions: true,
         b: &mut b,
         rules: &rules,
         programs: p,
@@ -165,6 +167,7 @@ fn primary_and_support_use_distinct_slots_and_only_attack_the_requested_objectiv
         Phase::Mission(11)
     ));
     engine.run_scripts(&mut ScriptContext {
+        refresh_missions: true,
         b: &mut b,
         rules: &rules,
         programs: p,
@@ -184,6 +187,7 @@ fn primary_and_support_use_distinct_slots_and_only_attack_the_requested_objectiv
     assert!(b.order_idle(8));
     b.ai_team_stop(4, &[5, 6]);
     engine.run_scripts(&mut ScriptContext {
+        refresh_missions: true,
         b: &mut b,
         rules: &rules,
         programs: p,
@@ -195,6 +199,7 @@ fn primary_and_support_use_distinct_slots_and_only_attack_the_requested_objectiv
     });
     assert!(engine.deployed[0].route.as_ref().unwrap().success);
     engine.run_scripts(&mut ScriptContext {
+        refresh_missions: true,
         b: &mut b,
         rules: &rules,
         programs: p,
@@ -294,6 +299,7 @@ fn branch_loop_and_lost_member_conserve_the_team_slot() {
     engine.launch(p, 3, None, false, &mut vec![(7, 0), (4, 0), (255, 1)]);
     for _ in 0..3 {
         engine.run_scripts(&mut ScriptContext {
+            refresh_missions: true,
             b: &mut b,
             rules: &rules,
             programs: p,
@@ -313,6 +319,7 @@ fn branch_loop_and_lost_member_conserve_the_team_slot() {
     for _ in 0..15 {
         b.tick();
         engine.run_scripts(&mut ScriptContext {
+            refresh_missions: true,
             b: &mut b,
             rules: &rules,
             programs: p,
@@ -325,6 +332,7 @@ fn branch_loop_and_lost_member_conserve_the_team_slot() {
     }
     assert_eq!(engine.deployed[0].route.as_ref().unwrap().pc, 0);
     engine.run_scripts(&mut ScriptContext {
+        refresh_missions: true,
         b: &mut b,
         rules: &rules,
         programs: p,
@@ -339,6 +347,42 @@ fn branch_loop_and_lost_member_conserve_the_team_slot() {
         Phase::Guard(30)
     ));
     assert_eq!(engine.total_team_count(), 1);
+}
+
+#[test]
+fn route_house_filter_distinguishes_the_rival_from_other_opponents() {
+    let rules = rules();
+    let programs = &rules.ai_plan.as_ref().unwrap().programs;
+    let open = programs.team("Hit").unwrap();
+    let limited = programs.team("Cover").unwrap();
+    for allied in [false, true] {
+        let (mut b, mut meta) = arena();
+        let team = u8::from(allied);
+        assert!(b.set_skirmish_seats([(0, 0, false), (1, team, false), (4, team, true)]));
+        let mut context = ScriptContext {
+            refresh_missions: true,
+            b: &mut b,
+            rules: &rules,
+            programs,
+            meta: &mut meta,
+            powers: &mut crate::battle::support::Support::default(),
+            side: 4,
+            enemy: Some(0),
+            share: &StrategyShare::default(),
+        };
+        for (kind, arg) in [(0, 9), (46, 131073), (47, 131073)] {
+            let anchor = (1, 4);
+            let rival = Some((2, 17, 4));
+            let nearest = if allied { rival } else { Some((4, 5, 4)) };
+            context.enemy = Some(0);
+            assert_eq!(context.objective(limited, anchor, kind, arg), rival);
+            assert_eq!(context.objective(open, anchor, kind, arg), nearest);
+            context.enemy = None;
+            assert_eq!(context.objective(limited, anchor, kind, arg), None);
+            assert_eq!(context.objective(open, anchor, kind, arg), nearest);
+        }
+        assert_eq!(context.objective(open, (1, 4), 58, 131073), None);
+    }
 }
 
 #[test]
@@ -402,6 +446,7 @@ fn charged_team_actions_wait_spend_and_reach_the_battle_once() {
         let mut engine = TriggerEngine::default();
         engine.launch(&p, 0, None, false, &mut vec![(5, 0), (6, 0)]);
         engine.run_scripts(&mut ScriptContext {
+            refresh_missions: true,
             b: &mut b,
             rules: &rules,
             programs: &p,
@@ -415,6 +460,7 @@ fn charged_team_actions_wait_spend_and_reach_the_battle_once() {
         assert!(b.combat_visuals().is_empty());
         assert!(powers.gift_by_index(4, weapon, true));
         engine.run_scripts(&mut ScriptContext {
+            refresh_missions: true,
             b: &mut b,
             rules: &rules,
             programs: &p,
@@ -451,6 +497,7 @@ fn charged_team_actions_wait_spend_and_reach_the_battle_once() {
             assert_eq!(blasts, [(false, 2, 4), (true, 17, 4)]);
         }
         engine.run_scripts(&mut ScriptContext {
+            refresh_missions: true,
             b: &mut b,
             rules: &rules,
             programs: &p,
@@ -480,6 +527,7 @@ fn unavailable_power_and_missing_destination_never_spend_another_charge() {
     engine.launch(&p, 0, None, false, &mut vec![(5, 0)]);
     for pc in 1..=2 {
         engine.run_scripts(&mut ScriptContext {
+            refresh_missions: true,
             b: &mut b,
             rules: &rules,
             programs: &p,
@@ -556,6 +604,7 @@ fn formation_deployment_waits_for_conversion_then_keeps_the_escort() {
     let share = StrategyShare::default();
     for _ in 0..120 {
         engine.run_scripts(&mut ScriptContext {
+            refresh_missions: true,
             b: &mut b,
             rules: &rules,
             programs: &p,
@@ -652,6 +701,7 @@ fn facility_handoff_detaches_only_the_accepted_member_and_finishes_in_world() {
         let mut meta = HashMap::new();
         let mut powers = crate::battle::support::Support::default();
         engine.run_scripts(&mut ScriptContext {
+            refresh_missions: true,
             b: &mut b,
             rules: &rules,
             programs: &p,
@@ -666,6 +716,7 @@ fn facility_handoff_detaches_only_the_accepted_member_and_finishes_in_world() {
         assert!(b.order_idle(6));
         b.tick();
         engine.run_scripts(&mut ScriptContext {
+            refresh_missions: true,
             b: &mut b,
             rules: &rules,
             programs: &p,
@@ -737,6 +788,7 @@ fn skirmish_reinforcements_join_the_live_attack_without_borrowing_another_roster
         engine.launch(p, 0, None, false, &mut vec![(5, 0), (6, 0)]);
         engine.launch(p, 2, None, false, &mut vec![(7, 0)]);
         let mut c = ScriptContext {
+            refresh_missions: true,
             b: &mut b,
             rules: &rules,
             programs: p,
@@ -776,6 +828,7 @@ fn depleted_skirmish_team_waits_and_reopens_one_factory_slot() {
     };
     engine.launch(p, 0, None, false, &mut vec![(5, 0), (6, 0)]);
     let mut c = ScriptContext {
+        refresh_missions: true,
         b: &mut b,
         rules: &rules,
         programs: p,
@@ -828,6 +881,7 @@ fn depleted_skirmish_force_regroups_until_full_even_after_crossing_the_threshold
     };
     engine.launch(p, 0, None, false, &mut vec![(5, 0), (6, 0), (7, 0), (8, 0)]);
     let mut c = ScriptContext {
+        refresh_missions: true,
         b: &mut b,
         rules: &rules,
         programs: p,
@@ -887,6 +941,7 @@ fn fear_and_scatter_advance_on_successive_team_visits() {
     let mut powers = crate::battle::support::Support::default();
     let share = StrategyShare::default();
     let mut c = ScriptContext {
+        refresh_missions: true,
         b: &mut b,
         rules: &rules,
         programs: &p,

@@ -105,7 +105,7 @@ pub(super) struct Opponent {
     low_power_skip: bool,
     ticks_since_plan: u32,
     /// Frozen at session creation. A defeat never changes another house's turn.
-    plan_phase: u32,
+    schedule_rank: u32,
     faction: u8,
     country: Option<String>,
     observed_types: Vec<[i32; 3]>,
@@ -201,8 +201,8 @@ impl Opponent {
     pub(super) fn set_plan_order(ais: &mut [Self], seats: usize) {
         ais.sort_unstable_by_key(Self::side);
         for (rank, ai) in ais.iter_mut().enumerate() {
-            ai.plan_phase = if seats > rera21_profiles::seats::CLASSIC_MAX_SEATS {
-                rank as u32 % SKIRMISH_PLAN_MOD
+            ai.schedule_rank = if seats > rera21_profiles::seats::CLASSIC_MAX_SEATS {
+                rank as u32
             } else {
                 0
             };
@@ -215,8 +215,15 @@ impl Opponent {
         if tick < 2 * SKIRMISH_PLAN_MOD {
             tick.is_multiple_of(SKIRMISH_PLAN_MOD)
         } else {
-            tick % SKIRMISH_PLAN_MOD == self.plan_phase
+            tick % SKIRMISH_PLAN_MOD == self.schedule_rank % SKIRMISH_PLAN_MOD
         }
+    }
+
+    // Scripted missions run immediately on entry. Subsequent checks keep
+    // their own period, independent of construction and recruitment.
+    fn mission_refresh_due(&self, tick: u32) -> bool {
+        use rera21_sim::battle::TICKS_PER_SECOND;
+        tick % TICKS_PER_SECOND == self.schedule_rank % TICKS_PER_SECOND
     }
 
     /// Refresh parsed seat parameters without resetting active teams or timers.
@@ -246,7 +253,8 @@ impl Opponent {
         state.word(u32::from(self.level));
         state.word(self.credits);
         state.word(self.next_repair);
-        state.word(self.plan_phase);
+        state.word(self.schedule_rank);
+        self.triggers.stamp_team_queue(state);
         state.word(self.ticks_since_plan);
         state.word(self.threat.next_strategy_tick());
         state.optional(self.threat.enemy().map(u32::from));
@@ -265,6 +273,11 @@ impl Opponent {
                 state.word(u32::from(job.ready));
             }
         }
+    }
+
+    #[cfg(feature = "skirmish-probe")]
+    pub(super) fn opening_team_times(&self) -> (Option<u32>, Option<u32>) {
+        (self.triggers.first_check, self.triggers.first_order)
     }
 
     pub(super) fn side(&self) -> u8 {
@@ -475,6 +488,7 @@ impl Opponent {
         }
         if let Some(plan) = rules.ai_plan.as_ref()
             && self.triggers.run_scripts(&mut ScriptContext {
+                refresh_missions: self.mission_refresh_due(live.battle.tick_count()),
                 b: live.battle,
                 rules,
                 programs: &plan.programs,

@@ -6,6 +6,9 @@ use super::{P_AIR, P_INFANTRY, P_SHIP, P_WAR, Techno, product_primary_slot};
 use super::{legal_produce_with, meets_prerequisites, techno_armed};
 use std::collections::HashMap;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct HouseSample {
     pub(super) credits: u32,
@@ -169,7 +172,7 @@ impl Opponent {
                 }
                 // Do not strand the production queue on an unavailable factory
                 // or an unbuildable member. Each row is checked as a whole.
-                let mut armed = false;
+                let mut can_dispatch = team.team_base_defense || team.base_defense;
                 let mut used = 0;
                 for m in &team.members {
                     let Some(t) = m.index.and_then(|i| rules.get_by_index(i)) else {
@@ -192,10 +195,17 @@ impl Opponent {
                     {
                         return false;
                     }
-                    // Passive acquisition does not restrict an explicit script attack.
-                    armed |= !t.special.engineer && (techno_armed(t) || t.wing.is_some());
+                    // Bound team scripts can direct engineers without a damaging
+                    // weapon. The unscripted assault path still needs a fighter.
+                    can_dispatch |= if t.special.engineer {
+                        t.kind == super::KIND_INFANTRY
+                            && team.script.is_some()
+                            && rules.ai_plan.is_some()
+                    } else {
+                        techno_armed(t) || t.wing.is_some()
+                    };
                 }
-                if !armed && !team.team_base_defense && !team.base_defense {
+                if !can_dispatch {
                     return false;
                 }
                 if let Some(object) = team.object.as_deref() {

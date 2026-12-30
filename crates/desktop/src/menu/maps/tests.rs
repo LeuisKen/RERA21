@@ -455,7 +455,7 @@ fn generated_picker_keeps_capacity_on_reroll_and_restores_the_same_map() {
         let mut cat = Catalog::new(&lib, &cfg);
         cat.open(&cfg, false);
         let original = cat.name(false).to_owned();
-        cat.random_map(13);
+        cat.roll_candidate(13);
         assert_eq!(cat.players(true), SOLO_MAX_SEATS);
         assert_eq!(cat.name(false), original);
         assert_eq!(
@@ -471,7 +471,7 @@ fn generated_picker_keeps_capacity_on_reroll_and_restores_the_same_map() {
         cat.press((mid + 142, top + 106), 1);
         let n = rera21_profiles::seats::ONLINE_INITIAL_SEATS;
         assert_eq!(cat.players(true), n);
-        cat.random_map(21);
+        cat.roll_candidate(21);
         assert_eq!(cat.name(true), generated::name(n, 21));
         assert_eq!(cat.name(false), original);
         assert!(cat.commit(&mut cfg));
@@ -490,13 +490,13 @@ fn generated_picker_keeps_capacity_on_reroll_and_restores_the_same_map() {
             battlefield_label(&lib, &cfg, &HashMap::new(), None)
         );
         restored.open(&cfg, false);
-        restored.random_map(22);
+        restored.roll_candidate(22);
         restored.press((mid + 90, top + 230), 2);
         assert!(restored.random.is_none());
         assert_eq!(restored.name(false), cfg.map);
         restored.open(&cfg, true);
         let campaign_pick = restored.name(true).to_owned();
-        restored.random_map(14);
+        restored.roll_candidate(14);
         assert_eq!(restored.name(true), campaign_pick);
         assert!(restored.random.is_none());
     }

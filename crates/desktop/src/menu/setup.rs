@@ -520,7 +520,7 @@ impl Panel {
             .open
             .filter(|drop| self.roster.visible(n).contains(&drop.row))
         {
-            if let Some(picker) = self.roster.picker(open, n) {
+            if let Some(picker) = self.roster.picker_grid(open, n) {
                 picker.draw(c, &cfg.setup.rows[..n], hover, &self.roster.locked);
             } else {
                 self.draw_dropdown(c, cfg, n, open, hover);
@@ -579,7 +579,7 @@ impl Panel {
                 self.open = None;
                 return true;
             }
-            if let Some(picker) = self.roster.picker(open, n) {
+            if let Some(picker) = self.roster.picker_grid(open, n) {
                 self.pick_cell(picker, cfg, (x, y));
                 return true;
             }

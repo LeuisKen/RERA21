@@ -322,24 +322,27 @@ fn more_than_sixty_four_effective_hits_are_kept() {
 
 #[test]
 fn side_roster_covers_high_seat_indices() {
+    use rera21_profiles::seats::{SOLO_MAX_SEATS, side_for_row};
+    let last = side_for_row(SOLO_MAX_SEATS - 1).unwrap();
+    let previous = side_for_row(SOLO_MAX_SEATS - 2).unwrap();
     let units = vec![
         unit(1, 0, 1, 1, 2),
-        unit(2, 160, 4, 4, 1),
-        unit(3, SIDE_MAX, 8, 8, 2),
+        unit(2, previous, 4, 4, 1),
+        unit(3, last, 8, 8, 2),
     ];
     let mut b = Battle::new(32, 32, units, vec![false; 1024]);
-    assert!(b.set_skirmish_teams(&[(0, 0), (160, 1), (SIDE_MAX, 2)]));
+    assert!(b.set_skirmish_teams(&[(0, 0), (previous, 1), (last, 2)]));
     let mut roster = SideRoster::default();
     let mut bases = BaseIndex::default();
     roster.rebuild(&b, 3, &mut bases);
     assert_eq!(roster.for_side(0).len(), 1);
-    assert_eq!(roster.for_side(160).len(), 1);
-    assert_eq!(roster.for_side(160)[0].id, 2);
-    assert_eq!(roster.for_side(SIDE_MAX).len(), 1);
+    assert_eq!(roster.for_side(previous).len(), 1);
+    assert_eq!(roster.for_side(previous)[0].id, 2);
+    assert_eq!(roster.for_side(last).len(), 1);
     assert_eq!(roster.entries.len(), 3);
 
-    assert_eq!(bases.cell(160), Some((4, 4)));
-    assert_eq!(bases.cell(SIDE_MAX), Some((8, 8)));
+    assert_eq!(bases.cell(previous), Some((4, 4)));
+    assert_eq!(bases.cell(last), Some((8, 8)));
 }
 
 #[test]

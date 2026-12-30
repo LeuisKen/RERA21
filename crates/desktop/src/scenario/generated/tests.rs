@@ -123,7 +123,13 @@ fn mounted_inland_full_roster_is_repeatable() {
             .expect("positive RERA21_SOAK_STEPS")
     });
     let teams = SOLO_MAX_SEATS.div_ceil(TARGET_TEAM_SIZE);
-    for profile in ["ra2", "yuri"] {
+    let profiles: &[&str] = match std::env::var("RERA21_SOAK_PROFILE").as_deref() {
+        Ok("ra2") => &["ra2"],
+        Ok("yuri") => &["yuri"],
+        Err(std::env::VarError::NotPresent) => &["ra2", "yuri"],
+        _ => panic!("RERA21_SOAK_PROFILE must be ra2 or yuri"),
+    };
+    for &profile in profiles {
         let play = |run: u8| {
             let args = [
                 "--direct".to_owned(),
@@ -209,10 +215,11 @@ fn mounted_inland_full_roster_is_repeatable() {
             let n = elapsed.len();
             let percentile = |p: usize| elapsed[(n * p).div_ceil(100) - 1].as_secs_f64() * 1_000.;
             eprintln!(
-                "{profile} run={run} steps={n} step_ms p50={:.3} p95={:.3} max={:.3}",
+                "{profile} run={run} steps={n} step_ms p50={:.3} p95={:.3} max={:.3} p99={:.3}",
                 percentile(50),
                 percentile(95),
-                percentile(100)
+                percentile(100),
+                percentile(99)
             );
             let final_rows = session.skirmish_census();
             assert_eq!(final_rows.len(), SOLO_MAX_SEATS);
@@ -229,11 +236,11 @@ fn mounted_inland_full_roster_is_repeatable() {
         assert_eq!(initial, second_initial, "{profile} initial census");
         assert_eq!(final_rows, second_final, "{profile} terminal census");
         eprintln!(
-            "profile,seat,side,team,opening_mobiles,live_structures,live_mobiles,placed,trained,killed,lost,score,defeated"
+            "profile,seat,side,team,opening_mobiles,live_structures,live_mobiles,placed,trained,killed,lost,score,defeated,first_check,first_order"
         );
         for (row, (start, end)) in initial.iter().zip(&final_rows).enumerate() {
             eprintln!(
-                "{profile},{},{},{},{},{},{},{},{},{},{},{},{}",
+                "{profile},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 row + 1,
                 end.side,
                 row % teams + 1,
@@ -245,7 +252,9 @@ fn mounted_inland_full_roster_is_repeatable() {
                 end.killed,
                 end.lost,
                 end.score,
-                end.defeated
+                end.defeated,
+                end.first_check.map_or(-1, i64::from),
+                end.first_order.map_or(-1, i64::from)
             );
         }
         eprintln!(

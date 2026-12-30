@@ -2736,6 +2736,7 @@ impl Battle {
             return;
         }
         self.cancel_boarding_for_orders();
+        self.cancel_engineer_for_orders();
         // Campaign script: full map. Skirmish AI: respect playable when masked.
         let allow_outside = self.campaign;
         // A script moves the team toward one waypoint. Each locomotor
@@ -2843,6 +2844,7 @@ impl Battle {
             return;
         }
         self.reset_order_context(true);
+        self.cancel_engineer_for_orders();
         let n = self.order_ids.len();
         for k in 0..n {
             let id = self.order_ids[k];

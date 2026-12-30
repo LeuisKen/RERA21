@@ -401,7 +401,7 @@ impl Catalog {
 
     /// The first roll opens the capacity picker. Re-rolls preserve the chosen
     /// size. Only "Use map" can change the active map or the lobby roster.
-    pub(super) fn random_map(&mut self, seed: u32) {
+    pub(super) fn roll_candidate(&mut self, seed: u32) {
         if !self.opened || self.campaign {
             return;
         }
@@ -416,7 +416,7 @@ impl Catalog {
         self.list.cancel();
         self.random = Some(random::Panel::new(self.list.layout, players, seed));
         self.candidate_name = generated::name(players, seed);
-        self.candidate_label = random::title(players);
+        self.candidate_label = random::inland_label(players);
         self.candidate_players = players;
         self.candidate_preview = random::image(&self.candidate_name);
     }
@@ -820,7 +820,7 @@ pub(super) fn load_preview(
         return MapPreview {
             image: random::image(name),
             seats,
-            title: Some(random::title(seats)),
+            title: Some(random::inland_label(seats)),
             game_mode: None,
         };
     }
@@ -1131,7 +1131,7 @@ pub(crate) fn battlefield_label(
     if !cfg.campaign
         && let Some((players, _)) = generated::parse(&cfg.map)
     {
-        return random::title(players);
+        return random::inland_label(players);
     }
     let pkt = read_missions(lib, &cfg.profile);
     let stem = stem_of(&cfg.map);

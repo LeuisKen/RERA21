@@ -64,7 +64,7 @@ fn stamp(row: usize) -> Rect {
 fn lock(row: usize) -> Rect {
     (590, row_y(row) + 2, 23, ROW_H - 4)
 }
-fn tab(page: usize, n: usize) -> Rect {
+fn roster_tab(page: usize, n: usize) -> Rect {
     let (x, y, w, h) = INDEX;
     let edge = |i: usize| i as i32 * w / n.div_ceil(COMPACT_ROWS) as i32;
     (x + edge(page), y, edge(page + 1) - edge(page), h)
@@ -159,7 +159,7 @@ impl Roster {
         self.selected.contains(&true)
     }
 
-    fn writable(&self, row: usize, scoped: bool) -> bool {
+    fn editable_by_batch(&self, row: usize, scoped: bool) -> bool {
         !Self::marked(&self.locked, row) && (!scoped || Self::marked(&self.selected, row))
     }
 
@@ -182,7 +182,7 @@ impl Roster {
         let previous = rows.to_vec();
         if let Batch::Cpu(cpu) = batch {
             for (i, seat) in rows.iter_mut().enumerate().skip(1) {
-                if self.writable(i, scoped) {
+                if self.editable_by_batch(i, scoped) {
                     super::set_cpu(seat, cpu);
                 }
             }
@@ -203,12 +203,12 @@ impl Roster {
             // A tie always goes to the lower numbered team.
             let mut sizes = [0usize; MAX_TEAMS + 1];
             for (i, &seat) in rows.iter().enumerate() {
-                if !self.writable(i, scoped) && seat_active(i, seat) {
+                if !self.editable_by_batch(i, scoped) && seat_active(i, seat) {
                     sizes[seat.team as usize] += 1;
                 }
             }
             for (i, seat) in rows.iter_mut().enumerate() {
-                if !seat_active(i, *seat) || !self.writable(i, scoped) {
+                if !seat_active(i, *seat) || !self.editable_by_batch(i, scoped) {
                     continue;
                 }
                 let id = (1..=teams)
@@ -249,7 +249,8 @@ impl Roster {
             return true;
         }
         if contains(xy, INDEX) {
-            if let Some(i) = (0..n.div_ceil(COMPACT_ROWS)).find(|&i| contains(xy, tab(i, n))) {
+            if let Some(i) = (0..n.div_ceil(COMPACT_ROWS)).find(|&i| contains(xy, roster_tab(i, n)))
+            {
                 self.page = i;
             }
             return true;
@@ -277,7 +278,7 @@ impl Roster {
             }
             locked += usize::from(Self::marked(&self.locked, i));
             selected += usize::from(Self::marked(&self.selected, i));
-            changed += usize::from(i != 0 && self.writable(i, scoped));
+            changed += usize::from(i != 0 && self.editable_by_batch(i, scoped));
         }
         let team_count = teams[1..].iter().filter(|&&t| t).count();
         let status = format!(
@@ -361,7 +362,8 @@ impl Roster {
             format!("第 {} 席    {mode}  {}", i + 1, color_name(color))
         } else if self.protected_at(hover, n) || range.clone().any(|i| contains(hover, lock(i))) {
             "已鎖定的席位不參與修改，點選右側鎖頭切換".to_owned()
-        } else if let Some(i) = (0..n.div_ceil(COMPACT_ROWS)).find(|&i| contains(hover, tab(i, n)))
+        } else if let Some(i) =
+            (0..n.div_ceil(COMPACT_ROWS)).find(|&i| contains(hover, roster_tab(i, n)))
         {
             let a = i * COMPACT_ROWS;
             format!(
@@ -376,7 +378,7 @@ impl Roster {
         };
         label(c, &detail, 27, 473, 578, 13, false, INK);
         for (i, page) in rows.chunks(COMPACT_ROWS).enumerate() {
-            let r = tab(i, n);
+            let r = roster_tab(i, n);
             let (x, y, w, h) = r;
             let current = i == range.start / COMPACT_ROWS;
             c.rect(x, y, w - 1, h, if current { SELECTED } else { BLACK });
@@ -437,7 +439,7 @@ fn color_name(id: u8) -> &'static str {
 const COLOR_PAGE: usize = 30;
 
 impl Panel {
-    fn navigate(&mut self, n: usize, key: &str) -> bool {
+    fn navigate_roster(&mut self, n: usize, key: &str) -> bool {
         let color = self.open.is_some_and(|d| d.field == Field::Color);
         let (at, last) = if color {
             (&mut self.roster.color_page, (COLOR_COUNT - 1) / COLOR_PAGE)
@@ -470,7 +472,7 @@ impl Panel {
                 "PageDown"
             };
             self.roster.wheel_remainder = self.roster.wheel_remainder.fract();
-            self.navigate(super::seat_count(players), key);
+            self.navigate_roster(super::seat_count(players), key);
         }
         true
     }
@@ -519,7 +521,7 @@ impl Panel {
             self.open = None;
             return true;
         }
-        self.navigate(n, key)
+        self.navigate_roster(n, key)
     }
 }
 
@@ -548,7 +550,7 @@ impl Roster {
         };
     }
 
-    pub(super) fn picker(&self, open: OpenDrop, n: usize) -> Option<Picker> {
+    pub(super) fn picker_grid(&self, open: OpenDrop, n: usize) -> Option<Picker> {
         if n <= COMPACT_ROWS {
             return None;
         }
@@ -764,11 +766,11 @@ impl Panel {
     pub(super) fn pick_cell(&mut self, picker: Picker, cfg: &mut Config, xy: (i32, i32)) {
         if picker.open.field == Field::Color {
             if contains(xy, PREV_COLOR) {
-                self.navigate(picker.n, "PageUp");
+                self.navigate_roster(picker.n, "PageUp");
                 return;
             }
             if contains(xy, NEXT_COLOR) {
-                self.navigate(picker.n, "PageDown");
+                self.navigate_roster(picker.n, "PageDown");
                 return;
             }
         }

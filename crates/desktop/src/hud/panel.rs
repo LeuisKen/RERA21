@@ -194,7 +194,7 @@ struct Graphics {
     up: Option<Image>,
 }
 // Keep the sheet edges and faction insignia. The field is wider than the
-// original dialog. Fit the visible pixels just once per extended match.
+// compact dialog. Fit the visible pixels just once per extended match.
 fn panel_background(image: Image, extended: bool) -> Image {
     use crate::canvas::{as_pixels, as_pixels_mut};
     let w = BATTLE_W as usize;

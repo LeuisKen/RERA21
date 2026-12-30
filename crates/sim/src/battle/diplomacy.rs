@@ -670,7 +670,7 @@ impl Battle {
         let mut player_seats = 0u8;
         for (side, team, computer) in seats {
             // Reserved campaign / neutral owner ids stay out of skirmish seats.
-            if side == SIDE_ALLY || side == SIDE_NEUTRAL || side > SKIRMISH_SIDE_MAX {
+            if rera21_profiles::seats::row_for_side(side).is_none() {
                 return false;
             }
             if usize::from(team) > rera21_profiles::seats::MAX_TEAMS {

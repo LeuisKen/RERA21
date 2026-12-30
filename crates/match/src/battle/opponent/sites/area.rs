@@ -185,11 +185,11 @@ impl BaseArea {
 
     fn mark(&mut self, rect: Rect, value: bool) {
         for (x, y) in cells(grown(rect, self.gap)) {
-            self.set_cell(x, y, value);
+            self.mark_claim(x, y, value);
         }
     }
 
-    fn set_cell(&mut self, x: i32, y: i32, value: bool) {
+    fn mark_claim(&mut self, x: i32, y: i32, value: bool) {
         let Some((block, row, bit)) = self.index(x, y) else {
             return;
         };
@@ -252,7 +252,7 @@ impl BaseArea {
                 Some(mask) if mask != 0 => self.join_rim(cell),
                 _ => {
                     self.leave_rim(cell);
-                    self.set_cell(cell.0, cell.1, false);
+                    self.mark_claim(cell.0, cell.1, false);
                 }
             }
         }

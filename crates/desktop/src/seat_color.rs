@@ -144,7 +144,7 @@ const NAMED_ZH: [&str; NAMED as usize] = [
 ];
 
 impl NamedColor {
-    fn from_id(id: u8) -> Option<Self> {
+    fn from_swatch(id: u8) -> Option<Self> {
         if id >= NAMED {
             return None;
         }
@@ -199,7 +199,7 @@ pub(crate) fn rgba(id: u8) -> [u8; 4] {
     if id == RANDOM_COLOR {
         return [128, 128, 128, 255];
     }
-    if let Some(named) = NamedColor::from_id(id) {
+    if let Some(named) = NamedColor::from_swatch(id) {
         return named.rgba();
     }
     vivid(id)
@@ -214,7 +214,7 @@ pub(crate) fn label(id: u8, chinese: bool) -> String {
             "Random".into()
         };
     }
-    if let Some(named) = NamedColor::from_id(id) {
+    if let Some(named) = NamedColor::from_swatch(id) {
         return named.label(chinese).into();
     }
     let [r, g, b, _] = rgba(id);
@@ -258,7 +258,7 @@ fn hsv_rgb(h: u32, s: u32, v: u32) -> [u8; 3] {
 mod tests {
     use super::*;
 
-    /// Lobby swatches from `menu/setup.rs` — must stay byte-identical for 0..8.
+    /// Keep the eight classic lobby swatches stable.
     const SETUP_SWATCHES: [[u8; 4]; 8] = [
         [41, 117, 230, 255],
         [255, 24, 24, 255],
@@ -296,7 +296,7 @@ mod tests {
     fn thirty_named_bilingual_and_distinct() {
         let mut seen = std::collections::BTreeSet::new();
         for id in 0..NAMED {
-            let named = NamedColor::from_id(id).expect("named id");
+            let named = NamedColor::from_swatch(id).expect("named id");
             assert_eq!(named as u8, id);
             let ink = rgba(id);
             assert_eq!(ink[3], 255);

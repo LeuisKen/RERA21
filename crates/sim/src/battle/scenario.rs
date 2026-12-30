@@ -1106,14 +1106,23 @@ impl Battle {
     }
 
     fn assign_mission_at(&mut self, ui: usize, mission: i32, foe: Option<u8>) {
+        // An engineer can have an idle navigation order while finishing
+        // the last stride. A recurring script line must not restart entry.
+        let engineer = self.agents[ui].special.engineer && self.computer_controlled(ui);
+        if engineer && self.entering_structure(ui) {
+            return;
+        }
         match mission {
+            MISSION_HUNT if engineer => self.begin_hunt(ui),
             MISSION_SLEEP | MISSION_WAIT | MISSION_STOP => {
                 self.agents[ui].order = Order::Idle;
                 self.agents[ui].retaliate = false;
                 self.agents[ui].maneuver = Maneuver::None;
             }
             MISSION_AREA_GUARD | MISSION_STICKY | MISSION_GUARD
-                if self.foot_deployment(ui).is_some() || self.abilities.rows[ui].guard_area =>
+                if self.foot_deployment(ui).is_some()
+                    || self.abilities.rows[ui].guard_area
+                    || (engineer && mission != MISSION_STICKY) =>
             {
                 let id = self.units[ui].id;
                 match mission {

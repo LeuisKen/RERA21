@@ -173,6 +173,9 @@ fn empty_seat_skip_and_illegal_inputs() {
     assert!(!bad.set_skirmish_teams(&[(0, 0), (1, 0), (1, 2)])); // duplicate side
     assert!(!bad.set_skirmish_teams(&[(0, 0), (3, 0)])); // neutral seat
     assert!(!bad.set_skirmish_teams(&[(0, 0), (1, 0), (200, 0)])); // side too high
+    let extra = rera21_profiles::seats::SIDE_MAX;
+    assert!(!bad.set_skirmish_seats([(0, 0, false), (1, 0, true), (extra, 0, true)]));
+    assert!(!bad.skirmish_configured());
     // Coverage: side-1 unit present but seats omit it.
     assert!(!bad.set_skirmish_teams(&[(0, 0), (4, 0)]));
     bad.set_campaign(true);

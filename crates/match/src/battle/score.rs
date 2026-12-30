@@ -119,6 +119,8 @@ pub struct SeatCensus {
     pub lost: u32,
     pub score: u32,
     pub defeated: bool,
+    pub first_check: Option<u32>,
+    pub first_order: Option<u32>,
 }
 
 #[cfg(feature = "skirmish-probe")]
@@ -131,6 +133,10 @@ impl BattleSession {
             return Vec::new();
         };
         let players = self.settlement.players();
+        let mut timing = [(None, None); SIDE_SLOTS];
+        for ai in &self.opponents {
+            timing[usize::from(ai.side())] = ai.opening_team_times();
+        }
         let mut live = [(0, 0); SIDE_SLOTS];
         for unit in battle.units().iter().filter(|u| u.hp > 0) {
             if let Some((structures, mobiles)) = live.get_mut(usize::from(unit.side)) {
@@ -158,6 +164,8 @@ impl BattleSession {
                     lost: seat.units_lost(),
                     score: seat.score,
                     defeated: self.settlement.defeated(side),
+                    first_check: timing[usize::from(side)].0,
+                    first_order: timing[usize::from(side)].1,
                 }
             })
             .collect()

@@ -25,7 +25,7 @@ const PRESETS: [usize; 12] = [
 const GOLD: [u8; 4] = [247, 212, 144, 255];
 const DIM: [u8; 4] = [135, 118, 104, 255];
 
-pub(super) fn title(players: usize) -> String {
+pub(super) fn inland_label(players: usize) -> String {
     format!("隨機平原 ({players})")
 }
 

@@ -12,7 +12,7 @@ pub(super) struct SideRows {
 }
 
 impl SideRows {
-    fn bucket(&mut self, side: u8) -> &mut Vec<usize> {
+    fn side_bucket_mut(&mut self, side: u8) -> &mut Vec<usize> {
         let i = usize::from(side);
         if self.by_side.len() <= i {
             self.by_side.resize_with(i + 1, Vec::new);
@@ -21,7 +21,7 @@ impl SideRows {
     }
 
     fn push(&mut self, i: usize, u: &Unit) {
-        self.bucket(u.side).push(i);
+        self.side_bucket_mut(u.side).push(i);
         if u.kind == KIND_BASE {
             self.buildings.push(i);
         }
@@ -43,14 +43,14 @@ impl SideRows {
         }
     }
 
-    pub(super) fn transfer(&mut self, i: usize, old: u8, new: u8) {
+    pub(super) fn reindex_owner(&mut self, i: usize, old: u8, new: u8) {
         if self.ready && old != new {
-            remove(self.bucket(old), i);
-            insert(self.bucket(new), i);
+            remove(self.side_bucket_mut(old), i);
+            insert(self.side_bucket_mut(new), i);
         }
     }
 
-    pub(super) fn convert(&mut self, i: usize, old: u8, new: u8) {
+    pub(super) fn reindex_kind(&mut self, i: usize, old: u8, new: u8) {
         if self.ready && old != new {
             if old == KIND_BASE {
                 remove(&mut self.buildings, i);
@@ -165,8 +165,8 @@ mod tests {
         sides.dedup();
         assert!(b.unit_sides().eq(sides));
         for side in 0..=u8::MAX {
-            let reference = b.units().iter().enumerate().filter(|(_, u)| u.side == side);
-            assert!(b.units_on_side(side).eq(reference), "side {side}");
+            let expected = b.units().iter().enumerate().filter(|(_, u)| u.side == side);
+            assert!(b.units_on_side(side).eq(expected), "side {side}");
         }
         let buildings = b
             .units()

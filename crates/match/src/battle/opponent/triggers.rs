@@ -1,6 +1,5 @@
 //! Skirmish AITriggerTypes selection and team recruitment intents.
-//! Integer stand-in for ScenarioTeamRuntime.runAiTriggers / startAiTriggerTeam /
-//! chooseNativeTeamProduction need emission — no preset wave counters.
+//! Each controller tracks eligibility deadlines and outstanding orders.
 
 mod routes;
 pub(super) use routes::{ScriptContext, TeamOwner};
@@ -230,6 +229,10 @@ pub(super) struct TriggerEngine {
     support: Option<routes::Support>,
     authored: bool,
     next_tick: u32,
+    #[cfg(feature = "skirmish-probe")]
+    pub(super) first_check: Option<u32>,
+    #[cfg(feature = "skirmish-probe")]
+    pub(super) first_order: Option<u32>,
     team_delays: [u32; 3],
     total_cap: [u32; 3],
     min_defense: [u32; 3],
@@ -260,6 +263,10 @@ impl Default for TriggerEngine {
             support: None,
             authored: false,
             next_tick: 0,
+            #[cfg(feature = "skirmish-probe")]
+            first_check: None,
+            #[cfg(feature = "skirmish-probe")]
+            first_order: None,
             team_delays: DEFAULT_TEAM_DELAYS,
             total_cap: DEFAULT_TOTAL_CAP,
             min_defense: DEFAULT_MIN_DEFENSE,
@@ -314,8 +321,36 @@ impl TriggerEngine {
         }
         // Count enabled seats before this one, including the human. Owner ids
         // can contain holes for closed seats and campaign-only owners.
+        use rera21_profiles::seats::{CLASSIC_MAX_SEATS, SIDE_MAX};
         let ordinal = (0..side).filter(|&owner| b.is_combatant(owner)).count() as u32;
-        self.next_tick = self.team_delays[row].saturating_add(ordinal * OPENING_SEAT_SPACING);
+        let last = ordinal
+            + (side..=SIDE_MAX)
+                .filter(|&owner| b.is_combatant(owner))
+                .count()
+                .saturating_sub(1) as u32;
+        let classic_last = CLASSIC_MAX_SEATS as u32 - 1;
+        // Hold the first and last computer checks at the edges of the
+        // classic window. Spread the other checks over distinct ticks so
+        // deep rosters neither wait for extra rounds nor fire in waves.
+        let offset = if ordinal > 0 && last > classic_last {
+            OPENING_SEAT_SPACING
+                + (ordinal - 1) * (classic_last - 1) * OPENING_SEAT_SPACING / (last - 1)
+        } else {
+            ordinal * OPENING_SEAT_SPACING
+        };
+        self.next_tick = self.team_delays[row].saturating_add(offset);
+    }
+
+    pub(super) fn stamp_team_queue(&self, state: &mut rera21_sim::battle::SyncStamp) {
+        state.word(self.next_tick);
+        state.word(self.total_teams);
+        state.word(self.defense_teams);
+        state.optional(self.active.as_ref().map(|a| a.trigger_slot as u32));
+        if let Some(active) = &self.active {
+            state.word(active.created_tick);
+            state.word(active.produced);
+            state.word(active.desired);
+        }
     }
 
     pub(super) fn set_team_delays(&mut self, delays: [u32; 3]) {
@@ -722,6 +757,8 @@ impl TriggerEngine {
         let row = difficulty_row(level);
         let delay = self.team_delays[row].max(1);
         self.next_tick = tick.saturating_add(delay);
+        #[cfg(feature = "skirmish-probe")]
+        self.first_check.get_or_insert(tick);
 
         let team_total = self.total_teams.max(obs.team_total);
         let team_defense = self.defense_teams.max(obs.team_defense);
@@ -797,6 +834,8 @@ impl TriggerEngine {
                 member.type_name = Some(if index == 0 { inf } else { veh }.into());
             }
         }
+        #[cfg(feature = "skirmish-probe")]
+        self.first_order.get_or_insert(tick);
         self.active = Some(ActiveRecruit {
             trigger_slot: trigger.slot,
             created_tick: tick,

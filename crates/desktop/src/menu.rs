@@ -962,7 +962,7 @@ impl Menu {
                 }
                 1 => {
                     self.maps
-                        .random_map(rera21_match::battle::fresh_skirmish_seed());
+                        .roll_candidate(rera21_match::battle::fresh_skirmish_seed());
                     false
                 }
                 8 => {

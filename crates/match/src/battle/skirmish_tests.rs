@@ -735,7 +735,7 @@ mod loopback {
         s
     }
 
-    fn scheduled(tick: u32) -> Option<Value> {
+    fn scripted_input_at(tick: u32) -> Option<Value> {
         // Canonicalize this fixture's unordered selection before transmission.
         let mut ids = vec![102, 101, 102];
         ids.sort_unstable();
@@ -784,7 +784,7 @@ mod loopback {
             for tick in 1..=STEPS {
                 assert!(Instant::now() < deadline, "peer timeout at tick {tick}");
                 if host {
-                    let input = scheduled(tick);
+                    let input = scripted_input_at(tick);
                     let wire = if change == Some(tick) {
                         Some(json!({"op":"build","typeId":"GAPOWR"}))
                     } else {

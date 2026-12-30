@@ -73,6 +73,53 @@ fn skirmish_start_binds_seat_difficulty_and_staggers_only_first_team_check() {
 }
 
 #[test]
+fn extended_rosters_share_one_opening_window_and_keep_the_authored_interval() {
+    use rera21_profiles::seats::{CLASSIC_MAX_SEATS, SOLO_MAX_SEATS, side_for_row};
+    let rules = Rules::new(&Sections::from([(
+        "General".into(),
+        vec![("TeamDelays".into(), "2000,2500,3500".into())],
+    )]));
+    let window_end = OPENING_SEAT_SPACING * (CLASSIC_MAX_SEATS as u32 - 1);
+    for count in 2..=SOLO_MAX_SEATS {
+        let mut b = rera21_sim::battle::Battle::new(2, 2, vec![], vec![false; 4]);
+        assert!(b.set_skirmish_seats((0..count).rev().map(|row| (
+            side_for_row(row).unwrap(),
+            0,
+            row != 0
+        ))));
+        let mut prior = 2500;
+        for rank in 1..count {
+            let side = side_for_row(rank).unwrap();
+            let mut eng = TriggerEngine::default();
+            eng.bind_loaded(&rules.general);
+            eng.arm_opening(&b, side, 2, &rules.general);
+            let first = eng.next_tick;
+            assert!(first > prior && first <= 2500 + window_end);
+            if count <= CLASSIC_MAX_SEATS || rank == 1 {
+                assert_eq!(first, 2500 + rank as u32 * OPENING_SEAT_SPACING);
+            }
+            prior = first;
+        }
+        if count >= CLASSIC_MAX_SEATS {
+            assert_eq!(prior, 2500 + window_end);
+        }
+        let mut engine = TriggerEngine::default();
+        engine.bind_loaded(&rules.general);
+        engine.ensure_default_assault("A", "B", 50, 100, 0);
+        let last = side_for_row(count - 1).unwrap();
+        engine.arm_opening(&b, last, 2, &rules.general);
+        assert!(
+            engine
+                .tick(prior - 1, 2, TriggerObs::default(), true)
+                .is_none()
+        );
+        assert!(engine.tick(prior, 2, TriggerObs::default(), true).is_some());
+        engine.arm_opening(&b, last, 2, &rules.general);
+        assert_eq!(engine.next_tick, prior + 2500);
+    }
+}
+
+#[test]
 fn sparse_team_parameters_override_only_present_difficulty_rows() {
     let rules = Rules::new(&Sections::from([(
         "General".into(),
