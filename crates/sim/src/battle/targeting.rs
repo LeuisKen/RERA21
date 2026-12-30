@@ -378,26 +378,30 @@ impl Battle {
             // from the sentry itself. Partition by layer even if buckets
             // overlap, so each contact participates in scoring exactly once.
             let split = area.is_some() && (ax, ay) != (origin.x, origin.y);
-            let mut visit = |gx: i32, gy: i32, ground: bool| {
-                for p in state.grid.candidates(gx as u16, gy as u16, bound) {
-                    let i = p.id as usize;
-                    let u = self.units.get(i)?;
-                    if (u.x != i32::from(p.x) || u.y != i32::from(p.y))
-                        && (!self.agents[i].walk_visited
-                            || state.walk_margin == 0
-                            || chebyshev(u.x, u.y, i32::from(p.x), i32::from(p.y)) > 1)
-                    {
-                        return None;
-                    }
-                    if !split || is_ground(i) == ground {
-                        collect(i);
+            let validate = |i: usize, x: i32, y: i32| {
+                let u = self.units.get(i)?;
+                if (u.x != x || u.y != y)
+                    && (!self.agents[i].walk_visited
+                        || state.walk_margin == 0
+                        || chebyshev(u.x, u.y, x, y) > 1)
+                {
+                    return None;
+                }
+                Some(i)
+            };
+            if split {
+                for (x, y, ground) in [(ax, ay, true), (origin.x, origin.y, false)] {
+                    for p in state.grid.candidates(x as u16, y as u16, bound) {
+                        let i = validate(p.id as usize, i32::from(p.x), i32::from(p.y))?;
+                        if is_ground(i) == ground {
+                            collect(i);
+                        }
                     }
                 }
-                Some(())
-            };
-            visit(ax, ay, true)?;
-            if split {
-                visit(origin.x, origin.y, false)?;
+            } else {
+                for p in state.grid.candidates(ax as u16, ay as u16, bound) {
+                    collect(validate(p.id as usize, i32::from(p.x), i32::from(p.y))?);
+                }
             }
             // Each live unit belongs to exactly one source at rebuild. The
             // common contact sort below decides ties across the two sources.

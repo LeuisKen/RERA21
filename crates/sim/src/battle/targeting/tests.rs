@@ -1814,3 +1814,76 @@ fn moving_sentry_checks_aircraft_near_its_body_and_ground_near_its_post() {
         }
     }
 }
+
+#[test]
+fn area_guard_rejects_a_stale_point_in_either_search_bucket() {
+    let mut b = Battle::new(
+        64,
+        16,
+        vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 4, 6),
+            u(2, SIDE_ENEMY, KIND_TANK, 6, 6),
+            u(3, SIDE_ENEMY, KIND_TANK, 49, 6),
+        ],
+        open_map(64, 16),
+    );
+    assert!(b.configure(1, ground_primary_air_secondary(3, 4)));
+    assert!(b.set_mobility(2, MOBILITY_FLY));
+    let area = Some(area::Search {
+        post: (48, 6),
+        radius: 8 * 256,
+        explored: None,
+        island: None,
+    });
+    let scan =
+        |b: &Battle, source| b.scan_guard_contacts(0, SIDE_ENEMY, &mut Vec::new(), source, area);
+    // A stale aircraft in the second bucket must discard even a valid first pass.
+    for (id, x) in [(3, 49), (2, 6)] {
+        b.prepare_targeting_index();
+        assert_eq!(scan(&b, ContactSource::Spatial), Some(Some(2)));
+        b.test_set_unit_xy(id, x + 2, 6);
+        assert_eq!(scan(&b, ContactSource::Spatial), None);
+        let full = scan(&b, ContactSource::Roster);
+        assert_eq!(full, Some(Some(2)));
+        assert_eq!(acquire(&mut b, 0, SIDE_ENEMY, area), full.flatten());
+        b.test_set_unit_xy(id, x, 6);
+    }
+}
+
+#[test]
+fn area_guard_merges_off_grid_air_and_ground_once_with_shared_or_split_centres() {
+    let mut b = Battle::new(
+        64,
+        16,
+        vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 1, 6),
+            u(2, SIDE_ENEMY, KIND_TANK, 2, 6),
+            u(3, SIDE_ENEMY, KIND_TANK, 3, 6),
+            u(4, SIDE_ENEMY, KIND_TANK, 7, 6),
+        ],
+        open_map(64, 16),
+    );
+    assert!(b.configure(1, ground_primary_air_secondary(3, 4)));
+    assert!(b.set_mobility(3, MOBILITY_FLY));
+    for id in [2, 3] {
+        b.test_set_unit_xy(id, -1, 6);
+    }
+    b.prepare_targeting_index();
+    for post in [(1, 6), (2, 6)] {
+        let area = Some(area::Search {
+            post,
+            radius: 8 * 256,
+            explored: None,
+            island: None,
+        });
+        let scan = |source| {
+            let mut contacts = Vec::new();
+            let found = b.scan_guard_contacts(0, SIDE_ENEMY, &mut contacts, source, area);
+            assert!(contacts.iter().map(|c| b.units[c.index].id).eq([3, 2, 4]));
+            found
+        };
+        let full = scan(ContactSource::Roster);
+        assert!(matches!(full, Some(Some(2 | 3))));
+        assert_eq!(scan(ContactSource::Spatial), full);
+    }
+}
