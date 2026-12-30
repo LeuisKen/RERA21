@@ -2,7 +2,7 @@
 //! embarked gunner) determines the eligible armor, dose, reach and reload.
 use super::{
     Battle, CombatVisualKind, ExplicitFire, KIND_BASE, MOBILITY_FLY, Order, SIDE_NEUTRAL,
-    SIDE_PLAYER, WeaponRef, maneuvers::Maneuver, select_slot, targets_match, turret,
+    WeaponRef, maneuvers::Maneuver, select_slot, targets_match, turret,
 };
 
 impl Battle {
@@ -12,8 +12,7 @@ impl Battle {
         let Some(ui) = self.index_of(id) else {
             return false;
         };
-        let unit = self.units[ui];
-        unit.side == SIDE_PLAYER && unit.hp > 0 && self.mends(ui)
+        self.player_controls_at(ui) && self.mends(ui)
     }
 
     /// The armament restores and never harms. On watch such a unit looks for
@@ -50,7 +49,7 @@ impl Battle {
     }
 
     fn accepts_repair_order(&self, ui: usize, ti: usize) -> bool {
-        self.units[ui].side == SIDE_PLAYER
+        self.player_controls_at(ui)
             && self.repair_allies(ui, ti)
             && self.repair_armament(ui, ti).is_some()
     }
@@ -93,8 +92,9 @@ impl Battle {
         &self.order_ids
     }
 
-    /// A new repair must follow the acting house's declaration even when
-    /// several houses share a tactical side. Anonymous seats keep their treaties.
+    /// A new repair follows the current houses, including temporary owners,
+    /// even when several houses share a tactical side. Anonymous seats keep
+    /// their treaties.
     fn repair_allies(&self, ui: usize, ti: usize) -> bool {
         if self.campaign
             && self.controlling_house(ui).is_some()
@@ -144,7 +144,6 @@ impl Battle {
             || source.motion.bridge_fall != 0
             || self.agents[ti].motion.bridge_fall != 0
             || self.factory_delivering(ui)
-            || self.is_controlled(u.id)
             || !self.weapon_powered(ui)
         {
             return None;

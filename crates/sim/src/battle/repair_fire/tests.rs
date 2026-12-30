@@ -1,6 +1,6 @@
 use super::super::{
-    Ballistics, KIND_INFANTRY, KIND_TANK, OrderTarget, SIDE_ENEMY, ScriptTarget, TARGETS_GROUND,
-    Unit, UnitSpec, WeaponSpec,
+    Ballistics, KIND_INFANTRY, KIND_TANK, OrderTarget, SIDE_ENEMY, SIDE_PLAYER, ScriptTarget,
+    TARGETS_GROUND, Unit, UnitSpec, WeaponSpec,
 };
 use super::*;
 use alloc::vec;
@@ -82,6 +82,63 @@ fn restorative_fire_rechecks_alliances_and_rejects_ineligible_receivers() {
     b.tick();
     assert_eq!(b.player_order_target(1), None);
     assert_eq!(b.units[b.index_of(4).unwrap()].hp, 125);
+}
+
+#[test]
+fn repairs_follow_the_current_owners_of_both_vehicles_until_release() {
+    for (captives, release) in [
+        (&[1][..], 1),
+        (&[2][..], 2),
+        (&[1, 2][..], 1),
+        (&[1, 2][..], 2),
+    ] {
+        let mut b = fixture(3, 3);
+        b.configure_mission_houses(Some(5), []);
+        b.scenario_transfer(captives, SIDE_ENEMY);
+        for &id in captives {
+            b.assign_mission_house(id, 7);
+            let i = b.index_of(id).unwrap();
+            b.transfer_control(3, SIDE_PLAYER, Some(5), 2, i);
+        }
+        assert!(b.can_repair_target(1, 2));
+        assert!(!b.can_repair_target(1, 4));
+        assert_eq!(b.order_repair_target(&[1], 2), &[1]);
+        b.tick();
+        assert_eq!(b.units[1].hp, 125);
+        b.release_controlled_target(release);
+        assert_eq!(b.mission_house(release), Some(7));
+        assert!(!b.can_repair_target(1, 2));
+        for _ in 0..5 {
+            b.tick();
+        }
+        assert_eq!(b.units[1].hp, 125);
+        assert_eq!(b.player_order_target(1), None);
+    }
+}
+
+#[test]
+fn automatic_repairs_do_not_require_player_command_rights() {
+    let mut b = fixture(3, 3);
+    // Include the nearby infantry so this exercises guard duty without combat.
+    b.scenario_transfer(&[1, 2, 3], SIDE_ENEMY);
+    b.configure_mission_houses(Some(5), []);
+    for id in [1, 2, 3] {
+        b.assign_mission_house(id, 7);
+    }
+    b.seed_scenario(7);
+    b.set_infantry_guard_ticks(26, 40, 5, 36);
+    b.set_passive_search(9, None);
+    assert!(b.configure_motion(1, 65));
+    assert!(b.configure_locomotor(1, crate::battle::LocomotorKind::Drive));
+    assert!(!b.player_repair_weapon(1));
+    assert!(!b.can_repair_target(1, 2));
+    assert!(b.order_repair_target(&[1], 2).is_empty());
+    // Computer houses receive their watch from the map's Guard mission.
+    b.scenario_ground_guard(1, 26);
+    for _ in 0..200 {
+        b.tick();
+    }
+    assert_eq!(b.units[b.index_of(2).unwrap()].hp, 300);
 }
 
 #[test]

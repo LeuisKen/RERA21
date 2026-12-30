@@ -12,7 +12,7 @@ use super::strikes::{
     PsychicRevealEffect, SpyPlaneEffect, StrikeGlobals,
 };
 use super::weather::{Clouds, LightningEffect, WeatherGlobals};
-use super::{Flights, Scan};
+use super::{Flights, PowerOwner, Scan};
 use crate::rules::Rules;
 
 /// Superweapon type discriminant aligned with baseline `SuperWeaponType`.
@@ -156,8 +156,8 @@ pub(super) struct Powers {
     storm_owner: Option<u8>,
     clouds: Clouds,
     opening_clouds: Vec<(i32, i32)>,
-    /// Force Shield blackout queued for the firing house: (side, frames).
-    pub(super) blackout_pending: Vec<(u8, u32)>,
+    /// Force Shield blackout queued for the firing house.
+    pub(super) blackout_pending: Vec<(PowerOwner, u32)>,
     /// Units held in chrono warp-out (untargetable / unmovable until settle).
     warped: Vec<WarpHold>,
 }
@@ -166,18 +166,16 @@ impl Powers {
     pub(super) fn shield_timers(
         &mut self,
         now: u32,
-        side: u8,
+        owner: PowerOwner,
         x: i32,
         y: i32,
         g: &super::strikes::StrikeGlobals,
     ) {
-        if g.force_blackout > 0 {
-            self.blackout_pending.push((side, g.force_blackout));
-        }
+        self.blackout_pending.push((owner, g.force_blackout));
         if g.force_fade > 0 && g.force_fade < g.force_frames {
             self.fade.push((
                 now.saturating_add(g.force_frames - g.force_fade),
-                side,
+                owner.side,
                 x,
                 y,
             ));
@@ -418,7 +416,7 @@ impl Powers {
                 Active::Storm(s) => ("storm", s.x, s.y, s.side),
                 Active::Nuke(n) => ("nuke", n.x, n.y, n.side),
                 Active::Iron(i) => ("iron", i.x, i.y, i.side),
-                Active::Shield(s) => ("shield", s.x, s.y, s.side),
+                Active::Shield(s) => ("shield", s.x, s.y, s.owner.side),
                 Active::Dominator(d) => ("dominator", d.x, d.y, d.side),
                 Active::Mutate(m) => ("mutate", m.x, m.y, m.owner.side),
                 Active::Reveal(r) if r.side == rera21_sim::battle::SIDE_PLAYER => {
@@ -825,10 +823,11 @@ mod sky_tests {
         globals.strike.force_frames = 500;
         globals.strike.force_fade = 75;
         globals.strike.force_blackout = 1000;
-        for side in [0, 1] {
-            powers.shield_timers(0, side, 1, 1, &globals.strike);
+        let casters = [PowerOwner::from(0), PowerOwner::from((1, Some(3)))];
+        for owner in casters {
+            powers.shield_timers(0, owner, 1, 1, &globals.strike);
         }
-        assert_eq!(powers.blackout_pending, [(0, 1000), (1, 1000)]);
+        assert_eq!(powers.blackout_pending, casters.map(|owner| (owner, 1000)));
         let mut meta = HashMap::new();
         let mut next = 10;
         for tick in 1..=426 {

@@ -1946,7 +1946,7 @@ impl Battle {
         let entry = &self.transport.cargo[slot];
         let (index, weapon, mut gun) = if paired {
             let faction = self
-                .passenger_faction(entry.unit.side, &entry.agent)
+                .owner_faction(entry.unit.side, &entry.agent)
                 .unwrap_or(entry.ability.disguise.house_side);
             if faction == 1
                 && let Some(&(weapon, gun)) = self

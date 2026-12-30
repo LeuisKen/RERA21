@@ -33,6 +33,7 @@ use self::queues::{
     Q_AIRCRAFT, QUEUE_COUNT, TabQueue, for_each_job, hud_tab, job_to_current, project_current,
     queue_capacity as fifo_capacity,
 };
+use rera21_sim::battle::houses::PowerBlackout;
 use rera21_sim::battle::{ExitRefusal, HomeBase, Trainee};
 
 use super::abilities::SessionAbilities;
@@ -205,8 +206,7 @@ pub(super) struct Factory {
     pads: PadBook,
     /// Spy-unlocked veteran factory bits ([`catalog::VET_INFANTRY`] / [`catalog::VET_UNIT`]).
     veteran_types: u8,
-    /// Remaining house power-blackout frames (spy on a positive-Power plant).
-    blackout_left: u32,
+    blackout: PowerBlackout,
     /// GetPowerOutput delta (ExtraPower buildings) folded after the HP-scaled scan.
     extra_output: i32,
     /// Stolen-tech bit changed since last catalog rebuild.
@@ -255,7 +255,7 @@ impl Default for Factory {
             lifetime_built: HashMap::new(),
             pads: PadBook::default(),
             veteran_types: 0,
-            blackout_left: 0,
+            blackout: PowerBlackout::default(),
             extra_output: 0,
             stolen_dirty: false,
             launch_ticks: HashMap::new(),
@@ -291,19 +291,11 @@ impl Factory {
         }
     }
 
-    /// Record a stolen-tech side (Allied / Soviet / Third). Idempotent.
-    /// Marks the catalog dirty so the next refresh admits newly unlocked types.
-    pub(super) fn add_stolen_tech(&mut self, side: u8) {
-        let before = self.stolen;
-        match side {
-            0 => self.stolen |= crate::rules::STOLEN_ALLIED,
-            1 => self.stolen |= crate::rules::STOLEN_SOVIET,
-            4 | 2 => self.stolen |= crate::rules::STOLEN_THIRD,
-            _ => {}
-        }
-        if self.stolen != before {
-            self.stolen_dirty = true;
-        }
+    /// The next refresh rebuilds the catalog only for a first acquisition.
+    pub(super) fn add_stolen_tech(&mut self, tech: crate::rules::StolenTech) {
+        let bit = tech as u8;
+        self.stolen_dirty |= self.stolen & bit == 0;
+        self.stolen |= bit;
     }
 
     /// Spy infiltrate of InfantryType / UnitType factory → veteran production unlock.
@@ -344,13 +336,11 @@ impl Factory {
 
     /// A power outage begins on the triggering tick, including post-production casts.
     pub(super) fn apply_power_blackout(&mut self, frames: u32) {
-        if frames > self.blackout_left {
-            self.blackout_left = frames;
-        }
+        self.blackout.restart(frames);
     }
 
     pub(super) fn blackout_frames(&self) -> u32 {
-        self.blackout_left
+        self.blackout.remaining()
     }
 
     /// Veteran factory bitset snapshot (tests / HUD).
@@ -413,7 +403,7 @@ impl Factory {
 
     /// True when grid power covers drain (`output >= drain`).
     /// Spy / DrainPower blackout zeroes `power.output` in [`Self::finalize_power`],
-    /// so production sees low-power cadence while `blackout_left` is live.
+    /// so production sees low-power cadence during the outage.
     pub(super) fn power_balance(&self) -> i32 {
         self.power.output.saturating_sub(self.power.drain)
     }
@@ -1499,7 +1489,7 @@ impl Factory {
             // Exotic negative ExtraPower trims rated output (floor at 0).
             power.output = power.output.saturating_add(self.extra_output).max(0);
         }
-        if drained || self.blackout_left > 0 {
+        if drained || self.blackout.remaining() > 0 {
             power.output = 0;
         }
         power
@@ -1507,9 +1497,7 @@ impl Factory {
 
     /// The house clock advances before this tick's new outages and grid refresh.
     pub(super) fn decay_blackout(&mut self) {
-        if self.blackout_left > 0 {
-            self.blackout_left = self.blackout_left.saturating_sub(1);
-        }
+        self.blackout.advance();
     }
 }
 

@@ -15,6 +15,7 @@ pub use warheads::{CombatDamage, WarheadEffects, WarheadHitResult};
 
 use alloc::{borrow::Cow, boxed::Box, vec::Vec};
 
+use super::houses::PowerBlackout;
 use super::{
     Agent, Battle, KIND_BASE, MOBILITY_FLY, Order, SIDE_NEUTRAL, SIDE_PLAYER, kind_stats,
     primary_weapon, select_weapon_pref,
@@ -150,7 +151,7 @@ pub(super) struct Control {
     /// Player power grid; powered controllers release when this is false.
     powered: bool,
     /// Distinct campaign houses can share a tactical side but never share energy.
-    house_balance: Vec<(u32, i64)>,
+    house_balance: Vec<HouseGrid>,
     changed_grids: Vec<(u8, Option<u32>)>,
     /// Optional C4-warhead verses for overload damage (millipercent).
     overload_verses: Option<[i32; 11]>,
@@ -158,6 +159,42 @@ pub(super) struct Control {
     warheads: warheads::Warheads,
     /// Hit-status clocks (berserk / parasite / temporal / Ivan / …).
     status: status::Status,
+}
+
+/// The blackout belongs to the house, not to the buildings counted this step.
+/// Keep the ordinary balance for immediate recovery, including changes during an outage.
+#[derive(Default)]
+struct HouseGrid {
+    slot: u32,
+    balance: i64,
+    has_load: bool,
+    blackout: PowerBlackout,
+    side: u8,
+}
+
+impl Control {
+    fn grid_mut(&mut self, slot: u32) -> &mut HouseGrid {
+        let rows = &mut self.house_balance;
+        let index = rows
+            .binary_search_by_key(&slot, |g| g.slot)
+            .unwrap_or_else(|index| {
+                rows.insert(
+                    index,
+                    HouseGrid {
+                        slot,
+                        ..Default::default()
+                    },
+                );
+                index
+            });
+        &mut rows[index]
+    }
+
+    fn grid(&self, slot: u32) -> Option<&HouseGrid> {
+        let rows = &self.house_balance;
+        let index = rows.binary_search_by_key(&slot, |g| g.slot).ok()?;
+        Some(&rows[index])
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -335,15 +372,52 @@ impl Battle {
     /// The campaign host supplies one signed contribution per live building.
     /// Retain the allocation in between steps. House slots need not be dense.
     pub fn begin_house_grid(&mut self) {
-        self.control.house_balance.clear();
+        self.control.house_balance.retain_mut(|grid| {
+            grid.balance = 0;
+            grid.has_load = false;
+            grid.blackout.remaining() > 0
+        });
     }
 
-    pub fn add_house_power(&mut self, slot: u32, net: i32) {
-        let rows = &mut self.control.house_balance;
-        match rows.binary_search_by_key(&slot, |p| p.0) {
-            Ok(i) => rows[i].1 += i64::from(net),
-            Err(i) => rows.insert(i, (slot, i64::from(net))),
+    /// Returns the contribution to the combined tactical side's detection grid.
+    pub fn add_house_power(&mut self, slot: u32, net: i32) -> i32 {
+        let grid = self.control.grid_mut(slot);
+        grid.balance += i64::from(net);
+        grid.has_load |= net < 0;
+        if grid.blackout.remaining() > 0 {
+            net.min(0)
+        } else {
+            net
         }
+    }
+
+    /// Each new outage restarts the house timer. Selling or capturing a plant
+    /// after infiltration cannot move the outage to another owner.
+    pub fn blackout_mission_house(&mut self, slot: u32, side: u8, frames: u32) {
+        let grid = self.control.grid_mut(slot);
+        grid.side = side;
+        grid.blackout.restart(frames);
+    }
+
+    /// Once per house visit, independently of how often the grid is rebuilt.
+    pub fn advance_mission_blackouts(&mut self) {
+        for grid in &mut self.control.house_balance {
+            grid.blackout.advance();
+        }
+    }
+
+    pub fn mission_blacked_out(&self, slot: u32) -> bool {
+        self.control
+            .grid(slot)
+            .is_some_and(|g| g.blackout.remaining() > 0)
+    }
+
+    /// Active (tactical side, campaign house, remaining logic steps) in slot order.
+    pub fn mission_blackouts(&self) -> impl Iterator<Item = (u8, u32, u32)> + '_ {
+        self.control.house_balance.iter().filter_map(|grid| {
+            let remaining = grid.blackout.remaining();
+            (remaining > 0).then_some((grid.side, grid.slot, remaining))
+        })
     }
 
     /// Whether the mission house that owns `id` covers its power drain. `None`
@@ -353,13 +427,8 @@ impl Battle {
     }
 
     pub(super) fn house_powered(&self, ui: usize) -> Option<bool> {
-        let rows = &self.control.house_balance;
-        if rows.is_empty() {
-            return None;
-        }
-        let slot = self.controlling_house(ui)?;
-        let i = rows.binary_search_by_key(&slot, |p| p.0).ok()?;
-        Some(rows[i].1 >= 0)
+        let grid = self.control.grid(self.controlling_house(ui)?)?;
+        Some(grid.balance >= 0 && (!grid.has_load || grid.blackout.remaining() == 0))
     }
 
     /// A drained building cannot fire or work, whatever its supply.

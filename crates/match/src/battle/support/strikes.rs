@@ -195,14 +195,14 @@ impl IronCurtainEffect {
 // ——— Force Shield ————————————————————————————————————————————————————————
 
 pub(super) struct ForceShieldEffect {
-    pub side: u8,
+    pub owner: super::PowerOwner,
     pub x: i32,
     pub y: i32,
 }
 
 impl ForceShieldEffect {
-    pub(super) fn new(side: u8, x: i32, y: i32) -> Self {
-        Self { side, x, y }
+    pub(super) fn new(owner: super::PowerOwner, x: i32, y: i32) -> Self {
+        Self { owner, x, y }
     }
 
     pub(super) fn run(
@@ -218,14 +218,20 @@ impl ForceShieldEffect {
             return;
         }
         let g = &globals.strike;
-        battle.force_shield(self.side, self.x, self.y, g.force_radius, g.force_frames);
+        battle.force_shield(
+            self.owner.side,
+            self.x,
+            self.y,
+            g.force_radius,
+            g.force_frames,
+        );
         battle.power_visual(
-            self.side,
+            self.owner.side,
             self.x,
             self.y,
             rera21_sim::battle::PowerPhase::Shield,
         );
-        powers.shield_timers(battle.tick_count(), self.side, self.x, self.y, g);
+        powers.shield_timers(battle.tick_count(), self.owner, self.x, self.y, g);
     }
 }
 

@@ -380,6 +380,15 @@ pub const STOLEN_ALLIED: u8 = 1 << 0;
 pub const STOLEN_SOVIET: u8 = 1 << 1;
 pub const STOLEN_THIRD: u8 = 1 << 2;
 
+/// Research awarded by one successful laboratory infiltration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub(crate) enum StolenTech {
+    Allied = STOLEN_ALLIED,
+    Soviet = STOLEN_SOVIET,
+    Third = STOLEN_THIRD,
+}
+
 /// Per-type production admission overlay (house lists, stolen tech, BuildLimit).
 #[derive(Clone, Debug, Default)]
 pub struct ProdGate {
@@ -3726,6 +3735,45 @@ pub(super) fn parse_millipercent(raw: &str) -> Option<i32> {
         (n * 1000.0).round() as i64
     };
     Some(clamp_i32(milli))
+}
+
+/// Read an integer prefix without scaling percentages or interpreting exponents.
+/// Hexadecimal keys use a leading dollar sign or a trailing H.
+pub(super) fn parse_ini_i32(raw: &str) -> Option<i32> {
+    let value = raw.trim_ascii();
+    if value.is_empty() || value.len() > MAX_VALUE {
+        return None;
+    }
+    let hex = value
+        .strip_prefix('$')
+        .or_else(|| value.strip_suffix(['h', 'H']));
+    let mut digits = hex.unwrap_or(value).trim_ascii_start();
+    let negative = digits.starts_with('-');
+    digits = digits.strip_prefix(['-', '+']).unwrap_or(digits);
+    let radix = if hex.is_some() {
+        digits = digits
+            .strip_prefix("0x")
+            .or_else(|| digits.strip_prefix("0X"))
+            .unwrap_or(digits);
+        if !digits.as_bytes().first().is_some_and(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        16
+    } else {
+        10
+    };
+    let mut result = 0i32;
+    for byte in digits.bytes() {
+        let Some(n) = char::from(byte).to_digit(radix) else {
+            break;
+        };
+        result = result.wrapping_mul(radix as i32).wrapping_add(n as i32);
+    }
+    Some(if negative {
+        result.wrapping_neg()
+    } else {
+        result
+    })
 }
 
 pub(super) fn parse_i32_floor(raw: &str) -> Option<i32> {

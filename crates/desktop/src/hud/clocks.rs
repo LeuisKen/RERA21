@@ -23,7 +23,7 @@ pub(super) struct Panel {
 }
 
 struct Row {
-    id: (u64, u8),
+    id: (u64, u8, Option<u32>),
     house: Option<u32>,
     label: String,
     ink: [u8; 4],
@@ -35,7 +35,7 @@ struct Row {
 }
 
 impl Row {
-    fn new(id: (u64, u8), mut label: String, ink: [u8; 4], now: Instant) -> Self {
+    fn new(id: (u64, u8, Option<u32>), mut label: String, ink: [u8; 4], now: Instant) -> Self {
         label.push_str("  ");
         Self {
             id,
@@ -85,7 +85,13 @@ impl Panel {
             row.present = false;
         }
         for clock in times {
-            let id = (clock.order, clock.side);
+            // Every outage follows the weapon clocks. Two campaign houses
+            // on the same side can lose power independently.
+            let id = (
+                clock.order,
+                clock.side,
+                clock.house.filter(|_| clock.weapon.is_none()),
+            );
             let index = self
                 .rows
                 .binary_search_by_key(&id, |r| r.id)
@@ -129,7 +135,7 @@ impl Panel {
             let title = key.map(label).unwrap_or_default();
             self.mission = Some((
                 key.map(str::to_owned),
-                Row::new((0, LOCAL_SIDE), title, ink(LOCAL_SIDE), now),
+                Row::new((0, LOCAL_SIDE, None), title, ink(LOCAL_SIDE), now),
             ));
         }
         if let Some((_, row)) = &mut self.mission {
@@ -282,6 +288,27 @@ mod tests {
         panel.sync([clock(1, Some(9), 1)].into_iter(), now, ink, |_| panic!());
         assert_eq!(inks(&panel), [[1, 9, 0, 255]]);
     }
+    #[test]
+    fn blackouts_on_a_shared_side_keep_independent_lines() {
+        let mut panel = Panel::default();
+        let times = [3, 6].map(|house| TacticalClock {
+            side: 1,
+            house: Some(house),
+            order: u64::MAX,
+            remaining: house * 15,
+            weapon: None,
+        });
+        panel.sync(
+            times.into_iter(),
+            Instant::now(),
+            |_, _| [0; 4],
+            |_| "power".into(),
+        );
+        assert_eq!(panel.rows.len(), 2);
+        assert_eq!(panel.rows[0].digits, "00:03");
+        assert_eq!(panel.rows[1].digits, "00:06");
+    }
+
     #[test]
     fn the_mission_line_is_steady_at_zero_and_leaves_when_the_countdown_stops() {
         let now = Instant::now();

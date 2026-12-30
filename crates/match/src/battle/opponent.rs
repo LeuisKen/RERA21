@@ -21,6 +21,7 @@ pub(crate) use tactics::under_strength;
 mod threat;
 mod triggers;
 
+use rera21_sim::battle::houses::PowerBlackout;
 use std::collections::HashMap;
 
 use super::factory::catalog::{
@@ -150,8 +151,7 @@ pub(super) struct Opponent {
     plan_ids: Vec<u32>,
     /// Ready building ids from the last ownership check.
     owned_building_ids: Vec<u32>,
-    /// Remaining spy power-blackout frames (forces low-power production cadence).
-    blackout_remain: u32,
+    blackout: PowerBlackout,
     /// Stolen-tech planning sides (bit0 Allied / bit1 Soviet / bit2 Third).
     stolen_mask: u8,
     /// Spy factory veteran unlocks: bit0 infantry / bit1 vehicle.
@@ -244,32 +244,33 @@ impl Opponent {
             .map_or(0, |team| team.capture_decision)
     }
 
+    fn grid_output(&self) -> i32 {
+        if self.blackout.remaining() > 0 {
+            0
+        } else {
+            self.power_out
+        }
+    }
+
     /// House power is independent of whether a production job exists.
     pub(super) fn grid_online(&self) -> bool {
-        self.blackout_remain == 0 && self.power_out >= self.power_drain
+        self.grid_output() >= self.power_drain
     }
 
     pub(super) fn apply_power_blackout(&mut self, frames: u32) {
-        self.blackout_remain = self.blackout_remain.max(frames);
+        self.blackout.restart(frames);
     }
 
     pub(super) fn blackout_frames(&self) -> u32 {
-        self.blackout_remain
+        self.blackout.remaining()
     }
 
     pub(super) fn decay_blackout(&mut self) {
-        self.blackout_remain = self.blackout_remain.saturating_sub(1);
+        self.blackout.advance();
     }
 
-    /// Spy BuildTech lab unlock for this seat's planning side.
-    pub(super) fn note_stolen_tech(&mut self, planning: u8) {
-        let bit = match planning {
-            0 => crate::rules::STOLEN_ALLIED,
-            1 => crate::rules::STOLEN_SOVIET,
-            2 | 4 => crate::rules::STOLEN_THIRD,
-            _ => return,
-        };
-        self.stolen_mask |= bit;
+    pub(super) fn note_stolen_tech(&mut self, tech: crate::rules::StolenTech) {
+        self.stolen_mask |= tech as u8;
     }
 
     /// Spy factory infiltrate → veteran production preference.
@@ -724,7 +725,7 @@ impl Opponent {
                     techno.id.as_str(),
                     techno.cost,
                     factories.max(1),
-                    self.power_out,
+                    self.grid_output(),
                     self.power_drain,
                 )
             })
@@ -1129,7 +1130,7 @@ impl Opponent {
     }
 
     fn note_production_exit(&mut self, b: &mut Battle, rules: &Rules, building_exit: bool) {
-        let has_power = self.power_out >= self.power_drain;
+        let has_power = self.grid_online();
         let has_pair = self.has_factory(rules, FACTORY_INFANTRY)
             && self.has_factory(rules, FACTORY_UNIT)
             && has_power;

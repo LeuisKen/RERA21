@@ -387,7 +387,7 @@ impl Opponent {
             let power_first = t.power < 0
                 && projected < plan.surplus
                 && !b.grid_drained(self.side)
-                && self.blackout_remain == 0;
+                && self.blackout_frames() == 0;
             if power_first && let Some(plant) = self.generator(rules, plan) {
                 return self.try_start(rules, &plant.id);
             }

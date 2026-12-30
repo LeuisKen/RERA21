@@ -1625,7 +1625,7 @@ fn infiltrate_pulse_queues_power_blackout() {
     b.tick(); // tick_engineers consumes spy → Infiltrated pulse
     fac.tick_by_side(&mut b, &meta, &mut income);
     let effects = fac.take_infiltrate_effects();
-    assert_eq!(effects.power_blackout, &[(SIDE_ENEMY, 120)]);
+    assert_eq!(effects.power_blackout, &[(SIDE_ENEMY.into(), 120)]);
     assert_eq!(
         effects.cues,
         [InfiltrationCue {
@@ -1641,6 +1641,50 @@ fn infiltrate_pulse_queues_power_blackout() {
     assert!(b.building_pulses().is_empty());
     fac.tick_by_side(&mut b, &meta, &mut income);
     assert!(fac.take_infiltrate_effects().cues.is_empty());
+}
+
+#[test]
+fn scripted_spies_obey_treaties_between_houses_sharing_a_side() {
+    let sections: Sections = serde_json::from_value(serde_json::json!({
+        "BuildingTypes":[["0","PLANT"]],
+        "InfantryTypes":[["0","AGENT"]],
+        "PLANT":[["Strength","800"],["Power","150"],["Spyable","yes"]],
+        "AGENT":[["Strength","100"],["Infiltrate","yes"]],
+        "General":[["SpyPowerBlackout","6"]]
+    }))
+    .unwrap();
+    let mut battle = open_battle(vec![
+        Unit {
+            id: 1,
+            side: SIDE_ENEMY,
+            x: 2,
+            y: 1,
+            hp: 100,
+            kind: KIND_INFANTRY,
+        },
+        Unit {
+            id: 2,
+            side: SIDE_ENEMY,
+            x: 3,
+            y: 1,
+            hp: 800,
+            kind: KIND_BASE,
+        },
+    ]);
+    battle.assign_mission_house(1, 3);
+    battle.assign_mission_house(2, 4);
+    let meta = HashMap::from([meta_entry(1, "AGENT"), meta_entry(2, "PLANT")]);
+    let mut fac = Facilities::new(Some(&sections), &battle, &meta);
+    let mut income = [0u32; 256];
+    fac.tick_by_side(&mut battle, &meta, &mut income);
+    battle.set_house_alliance(3, 4, true);
+    assert!(!battle.script_engage_structure(SIDE_ENEMY, &[1], 2));
+    battle.set_house_alliance(3, 4, false);
+    assert!(battle.script_engage_structure(SIDE_ENEMY, &[1], 2));
+    battle.tick();
+    fac.tick_by_side(&mut battle, &meta, &mut income);
+    let effects = fac.take_infiltrate_effects();
+    assert_eq!(effects.power_blackout, [((SIDE_ENEMY, Some(4)).into(), 6)]);
 }
 
 #[test]

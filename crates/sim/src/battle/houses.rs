@@ -1,9 +1,29 @@
-//! Per-house campaign strategy and mobile production decisions.
+//! House power, campaign strategy and mobile production decisions.
 
 use super::Battle;
 use crate::time::scenario::ScenarioRng;
 
 const PROBABILITY_MAX: u32 = i32::MAX as u32 - 1;
+
+/// A house has one outage clock. Sabotage and shields both replace its duration.
+/// The house restores production when it visits the final count, before the
+/// timer is published. A new outage also receives that check on its first visit.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PowerBlackout(u32);
+
+impl PowerBlackout {
+    pub fn restart(&mut self, frames: u32) {
+        self.0 = if frames == 1 { 0 } else { frames };
+    }
+
+    pub fn advance(&mut self) {
+        self.restart(self.0.saturating_sub(1));
+    }
+
+    pub fn remaining(self) -> u32 {
+        self.0
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FactoryClass {

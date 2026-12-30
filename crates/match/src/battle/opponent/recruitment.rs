@@ -47,7 +47,7 @@ impl Opponent {
             let chrono = support.team_super_gate(side, false);
             share.houses[usize::from(side)] = HouseSample {
                 credits: ai.credits.saturating_add(income[usize::from(side)]),
-                power: ai.power_out.saturating_sub(ai.power_drain),
+                power: ai.grid_output().saturating_sub(ai.power_drain),
                 iron: iron.ready || iron.nearly,
                 chrono: chrono.ready || chrono.nearly,
             };

@@ -2212,6 +2212,11 @@ impl Battle {
         };
         mix(self.tick);
         mix(self.credits());
+        for (side, slot, remaining) in self.mission_blackouts() {
+            mix(u32::from(side));
+            mix(slot);
+            mix(remaining);
+        }
         if !self.column_drives.is_empty() {
             mix(self.path_delay);
             mix(self.blockage_path_delay);

@@ -77,7 +77,14 @@ impl Mission {
             let house = &mut self.grid.houses[slot];
             if battle.is_building_turned_on(unit.id) {
                 let power = self.houses.supply.net(unit, techno);
-                house.power = house.power.saturating_add(power);
+                if power <= 0
+                    || !self
+                        .houses
+                        .supply
+                        .blacked_out(battle, unit.side, slot as u32)
+                {
+                    house.power = house.power.saturating_add(power);
+                }
             }
             if !techno.factory.is_empty() {
                 house.factories = house.factories.saturating_add(1);
