@@ -239,11 +239,15 @@ impl Battle {
         if walks {
             self.rearm_after_sabotage(ui);
         }
+        // A sale can start during the approach. Leave normally on arrival
+        // without planting a charge or returning to an existing one.
+        let selling = self.garrison_sale_pending(ti);
         let armed = self.agents[ti].charge_until.is_some();
         let Some(delay) = self.demolition_delay(ui) else {
             return;
         };
-        if !armed && delay != 0 {
+        let planted = !selling && !armed && delay != 0;
+        if planted {
             let target = self.units[ti].id;
             // A foot landing counts as the first update of the fuse.
             let remaining = delay.saturating_sub(u32::from(walks));
@@ -255,12 +259,10 @@ impl Battle {
         }
         self.agents[ui].retaliate = false;
         self.clear_maneuver(ui);
-        if walks && armed {
-            self.start_c4_retreat(ui, ti, true);
-        } else if walks && delay != 0 {
+        if walks && planted {
             self.agents[ui].maneuver = Maneuver::C4Planted;
         } else if walks {
-            self.start_c4_retreat(ui, ti, false);
+            self.start_c4_retreat(ui, ti, armed && !selling);
         } else {
             self.agents[ui].order = Order::Idle;
         }
