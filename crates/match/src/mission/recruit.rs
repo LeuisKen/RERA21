@@ -1630,7 +1630,7 @@ fn side_of_first(battle: &Battle, ids: &[u32]) -> u8 {
                 return u.side;
             }
         }
-        if let Some((_, u)) = battle.passengers().find(|(_, u)| u.id == id)
+        if let Some(u) = battle.passenger(id)
             && u.hp > 0
         {
             return u.side;
@@ -1644,7 +1644,7 @@ fn recruit_member_alive(battle: &Battle, id: u32) -> bool {
     if let Ok(i) = battle.units().binary_search_by_key(&id, |u| u.id) {
         return battle.units()[i].hp > 0;
     }
-    battle.passengers().any(|(_, u)| u.id == id && u.hp > 0)
+    battle.passenger(id).is_some_and(|u| u.hp > 0)
 }
 
 fn read_task_force(

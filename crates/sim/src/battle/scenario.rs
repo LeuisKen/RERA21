@@ -748,13 +748,7 @@ impl Battle {
         if capacity == 0 {
             return 0;
         }
-        let mut boarded: u32 = 0;
-        for (carrier, _) in self.passengers() {
-            if carrier == id {
-                boarded = boarded.saturating_add(1);
-            }
-        }
-        capacity.saturating_sub(boarded)
+        capacity.saturating_sub(self.passenger_count(id))
     }
 
     /// True when any listed living member still has transport vacancies.

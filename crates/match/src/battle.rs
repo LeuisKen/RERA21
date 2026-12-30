@@ -2505,8 +2505,7 @@ impl BattleSession {
         self.battle.as_ref().is_some_and(|b| {
             b.is_shelter(target)
                 && player_owned(b, &[target])
-                && b.passengers()
-                    .any(|(carrier, u)| carrier == target && u.hp > 0)
+                && b.passengers_of(target).any(|u| u.hp > 0)
         })
     }
 
@@ -6081,7 +6080,7 @@ impl BattleSession {
     }
 
     /// Inspect the same actionable units before either rejecting a planned
-    /// deployment or executing a group command. Cargo is indexed only once.
+    /// deployment or executing a group command. Consult the carrier index in selection order.
     fn deploy_actions<'a>(
         &'a self,
         battle: &'a Battle,
@@ -6089,7 +6088,6 @@ impl BattleSession {
         ids: &'a [u32],
     ) -> impl Iterator<Item = (u32, deploy::DeploySelectedAction)> + 'a {
         use deploy::DeploySelectedAction::*;
-        let loaded: HashSet<_> = battle.passengers().map(|(carrier, _)| carrier).collect();
         ids.iter().copied().filter_map(move |id| {
             let unit = unit_by_sorted_id(battle.units(), id)?;
             if unit.hp <= 0 || !battle.player_controls(id) || battle.sortie_home(id).is_some() {
@@ -6100,7 +6098,7 @@ impl BattleSession {
                 Some((id, Toggle))
             } else if captive {
                 None
-            } else if loaded.contains(&id) {
+            } else if battle.passengers_of(id).next().is_some() {
                 Some((id, Unload))
             } else if deploy::can_morph_unit(battle, rules, &self.unit_meta, unit) {
                 Some((id, Morph))

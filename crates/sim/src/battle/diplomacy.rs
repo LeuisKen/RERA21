@@ -955,14 +955,7 @@ impl Battle {
         }
         // Campaign-side cargo can still ride along when donor/beneficiary are 0/1/2.
         if matches!(to, SIDE_PLAYER | SIDE_ENEMY | SIDE_ALLY) {
-            let cargo_ids: alloc::vec::Vec<u32> = self
-                .passengers()
-                .filter(|(_, u)| u.hp > 0 && u.side == from)
-                .map(|(_, u)| u.id)
-                .collect();
-            if !cargo_ids.is_empty() {
-                let _ = self.scenario_cargo(&cargo_ids, Some(to));
-            }
+            self.transfer_living_passengers(from, to);
         }
         moved
     }

@@ -117,9 +117,23 @@ fn a_worker_walks_in_rests_and_leaves_healed() {
     }
     assert!(b.store_worker(DEPOT, 2));
     assert!(b.is_carried(2));
+    assert!(b.carrier_holds(DEPOT, 2));
+    assert_eq!(b.cargo_count(DEPOT), 1);
+    assert!(!b.can_append_unit_id(2));
+    assert!(b.passengers().next().is_none());
+    assert!(b.passengers_of(DEPOT).next().is_none());
+    assert!(b.passenger(2).is_none());
+    assert_eq!(b.max_roster_or_passenger_id(), DEPOT);
+    b.transfer_living_passengers(SIDE_PLAYER, SIDE_ENEMY);
+    assert_eq!(b.cargo_repair_view(2).unwrap().side, SIDE_PLAYER);
+    assert!(b.cargo_head(DEPOT).is_none());
+    assert!(b.transport.firing_occupant(DEPOT, 0).is_none());
+    assert!(!b.release_worker(99, 2));
     let cell = b.cell_index(DOOR.0, DOOR.1).unwrap();
     assert_eq!(b.depot_on(cell), Some(DEPOT));
     assert!(b.release_worker(DEPOT, 2));
+    assert!(!b.is_carried(2));
+    assert_eq!(b.cargo_count(DEPOT), 0);
     let u = b.units()[b.index_of(2).unwrap()];
     assert_eq!((u.x, u.y, u.hp), (DOOR.0, DOOR.1, 100));
     assert_eq!(standable(&mut b, 2), [(5, 4), DOOR]);

@@ -926,7 +926,7 @@ impl Battle {
     }
 
     fn carrier_has_cargo(&self, carrier_id: u32) -> bool {
-        self.passengers().any(|(c, _)| c == carrier_id)
+        self.passengers_of(carrier_id).next().is_some()
     }
 
     pub(super) fn primary_can_hit_target(&self, ai: usize, ti: usize) -> bool {

@@ -146,9 +146,11 @@ impl Battle {
     /// Workers rest inside until their depot sends them out again. They leave
     /// healed and step off the door. A full door keeps them in.
     pub fn release_worker(&mut self, carrier: u32, worker: u32) -> bool {
-        let Some(ci) = self.transport.cargo.iter().position(|e| {
-            e.admission == Admission::Depot && e.carrier_id == carrier && e.unit.id == worker
-        }) else {
+        let Some(ci) = self.transport.cargo.slot(worker) else {
+            return false;
+        };
+        let entry = &self.transport.cargo[ci];
+        if entry.admission != Admission::Depot || entry.carrier_id != carrier {
             return false;
         };
         let Some((x, y)) = self.open_depot_door(carrier) else {
