@@ -12,3 +12,6 @@ harness = false
 
 [lints]
 workspace = true
+
+[dependencies]
+rera21-profiles = { path = "../profiles" }

@@ -62,12 +62,13 @@ pub(in super::super) struct BaseArea {
     width: i32,
     height: i32,
     gap: i32,
-    claimed: Vec<bool>,
+    /// Most houses use only a few 32-by-32 blocks, even on large maps.
+    /// Each allocated block stores one word per row, one bit per cell.
+    claimed: Vec<Option<Box<[u32; 32]>>>,
     /// Claimed cells next to unclaimed ground, in the order they got there.
     /// This order decides between sites of equal preference.
     rim: Vec<Cell>,
     holdings: Vec<Holding>,
-    spare: Vec<Holding>,
     center: Option<Cell>,
 }
 
@@ -93,34 +94,16 @@ impl BaseArea {
                 width,
                 height,
                 gap,
-                claimed: vec![false; width.max(0) as usize * height.max(0) as usize],
+                claimed: empty_claims(width, height),
                 ..Self::default()
             };
         }
-        let before = core::mem::take(&mut self.holdings);
-        let mut now = core::mem::take(&mut self.spare);
-        now.clear();
+        let mut buildings = b
+            .building_rows()
+            .filter_map(|(_, u)| (u.hp > 0).then_some(u));
         let mut lost = Vec::new();
         let mut raised = Vec::new();
-        // Both rosters are in id order.
-        let mut old = before.iter().copied().peekable();
-        for unit in b.units() {
-            if unit.kind != KIND_BUILDING || unit.hp <= 0 {
-                continue;
-            }
-            while let Some(gone) = old.next_if(|h| h.id < unit.id) {
-                lost.push(gone);
-            }
-            if let Some(known) = old.next_if(|h| h.id == unit.id) {
-                if (known.rect.0, known.rect.1) == (unit.x, unit.y) {
-                    now.push(Holding {
-                        side: unit.side,
-                        ..known
-                    });
-                    continue;
-                }
-                lost.push(known);
-            }
+        let mut incoming = |unit: &rera21_sim::battle::Unit| {
             let name = meta.get(&unit.id).and_then(|m| m.type_id.as_deref());
             let (w, h) = live_foundation(b, unit.id, name);
             let building = name.and_then(|name| rules.get(name));
@@ -133,42 +116,107 @@ impl BaseArea {
                     plan.reserves_base(t.index, (w, h) == (1, 1), gatherer)
                 }),
             };
-            now.push(holding);
             if unit.side == side {
-                raised.push(holding);
+                if holding.claims {
+                    raised.push(holding.rect);
+                }
                 if building.is_some_and(|t| t.construction_yard) {
                     self.center = Some((unit.x, unit.y));
                 }
             }
-        }
-        lost.extend(old);
-        self.holdings = now;
-        self.spare = before;
-        for gone in lost {
-            if gone.side == side && gone.claims {
-                self.release(gone.rect, side);
+            holding
+        };
+
+        // Keep known foundations in place. Seeing another house's building
+        // before capture is significant, but it must not claim new ground
+        // just because its owner changed. New construction normally appends.
+        let mut inserted = Vec::new();
+        // Both lists are sorted by id. Advance the live cursor just once per
+        // building and leave unchanged rows in place until a gap opens.
+        let mut current = buildings.next();
+        let mut kept = 0;
+        for read in 0..self.holdings.len() {
+            let known = self.holdings[read];
+            while let Some(u) = current
+                && u.id < known.id
+            {
+                inserted.push(incoming(u));
+                current = buildings.next();
+            }
+            let live = current.filter(|u| u.id == known.id);
+            if live.is_some() {
+                current = buildings.next();
+            }
+            if let Some(u) = live
+                && (known.rect.0, known.rect.1) == (u.x, u.y)
+            {
+                if read != kept || known.side != u.side {
+                    self.holdings[kept] = Holding {
+                        side: u.side,
+                        ..known
+                    };
+                }
+                kept += 1;
+                continue;
+            }
+            if known.side == side && known.claims {
+                lost.push(known.rect);
+            }
+            if let Some(u) = live {
+                self.holdings[kept] = incoming(u);
+                kept += 1;
             }
         }
-        for new in raised {
-            if new.claims {
-                self.claim(new.rect);
-            }
+        self.holdings.truncate(kept);
+        if !inserted.is_empty() {
+            // An older mobile id can unfold into the middle of the list.
+            self.holdings.extend(inserted);
+            self.holdings.sort_unstable_by_key(|h| h.id);
+        }
+        self.holdings
+            .extend(current.into_iter().chain(buildings).map(incoming));
+        for rect in lost {
+            self.release(rect, side);
+        }
+        for rect in raised {
+            self.claim(rect);
         }
     }
 
-    fn index(&self, x: i32, y: i32) -> Option<usize> {
-        (x >= 0 && y >= 0 && x < self.width && y < self.height)
-            .then(|| y as usize * self.width as usize + x as usize)
+    fn index(&self, x: i32, y: i32) -> Option<(usize, usize, u32)> {
+        if x < 0 || y < 0 || x >= self.width || y >= self.height {
+            return None;
+        }
+        let (x, y) = (x as usize, y as usize);
+        let block = y / 32 * (self.width as usize).div_ceil(32) + x / 32;
+        Some((block, y % 32, 1 << (x % 32)))
     }
 
     fn is_claimed(&self, x: i32, y: i32) -> bool {
-        self.index(x, y).is_some_and(|i| self.claimed[i])
+        self.index(x, y).is_some_and(|(block, row, bit)| {
+            self.claimed[block]
+                .as_ref()
+                .is_some_and(|words| words[row] & bit != 0)
+        })
     }
 
     fn mark(&mut self, rect: Rect, value: bool) {
         for (x, y) in cells(grown(rect, self.gap)) {
-            if let Some(i) = self.index(x, y) {
-                self.claimed[i] = value;
+            self.mark_claim(x, y, value);
+        }
+    }
+
+    fn mark_claim(&mut self, x: i32, y: i32, value: bool) {
+        let Some((block, row, bit)) = self.index(x, y) else {
+            return;
+        };
+        let slot = &mut self.claimed[block];
+        if value {
+            slot.get_or_insert_with(Default::default)[row] |= bit;
+        } else if let Some(words) = slot {
+            words[row] &= !bit;
+            if words[row] == 0 && words.iter().all(|&word| word == 0) {
+                *slot = None;
             }
         }
     }
@@ -221,9 +269,7 @@ impl BaseArea {
                 Some(mask) if mask != 0 => self.join_rim(cell),
                 _ => {
                     self.leave_rim(cell);
-                    if let Some(i) = self.index(cell.0, cell.1) {
-                        self.claimed[i] = false;
-                    }
+                    self.mark_claim(cell.0, cell.1, false);
                 }
             }
         }
@@ -352,6 +398,12 @@ impl BaseArea {
             (cell, if back == 0 { margin } else { extra })
         })
     }
+}
+
+fn empty_claims(width: i32, height: i32) -> Vec<Option<Box<[u32; 32]>>> {
+    let cols = (width.max(0) as usize).div_ceil(32);
+    let rows = (height.max(0) as usize).div_ceil(32);
+    vec![None; cols * rows]
 }
 
 fn grown((x, y, w, h): Rect, by: i32) -> Rect {

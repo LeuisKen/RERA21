@@ -37,6 +37,7 @@ mod detour;
 mod direct;
 mod edit;
 pub use edit::{CellEdit, TerrainEdit};
+mod floor;
 mod idle;
 mod reach;
 use reach::Contact;
@@ -145,6 +146,7 @@ pub(super) struct Scratch {
     /// Bounded prefixes of complete detours and elevated crossings.
     detours: BTreeMap<u32, detour::Plan>,
     sectors: corridor::SectorChain,
+    floors: floor::Sectors,
     crossings: spans::Crossings,
     /// Per-search cell/deck fact generation (standable + land speed).
     fact_gen: u32,
@@ -173,6 +175,7 @@ impl Scratch {
         self.detours.clear();
         self.islands.invalidate();
         self.regions.clear();
+        self.floors.clear();
         self.crossings.invalidate();
         // Drop fact generation so a later search cannot read pre-edit standability.
         self.fact_gen = self.fact_gen.wrapping_add(1);
@@ -1256,6 +1259,7 @@ impl Battle {
                 (cur_u, false)
             };
             let (cx, cy) = self.cell_xy(cur_cell);
+            let level = dual && !cur_bridge && self.level_neighbours(cx, cy);
             for &(ox, oy) in &NEIGH8 {
                 let nx = cx + ox;
                 let ny = cy + oy;
@@ -1266,11 +1270,12 @@ impl Battle {
                 // predecessors count (formation walls seal); matches forward
                 // A* reachability without false sealed on one-way ramps.
                 if dual {
-                    let has_bridge = self
-                        .ground_path
-                        .terrain
-                        .as_ref()
-                        .is_some_and(|g| g.get(nx, ny).is_some_and(|c| c.has_bridge()));
+                    let has_bridge = !level
+                        && self
+                            .ground_path
+                            .terrain
+                            .as_ref()
+                            .is_some_and(|g| g.get(nx, ny).is_some_and(|c| c.has_bridge()));
                     for from_bridge in [false, true] {
                         if from_bridge && !has_bridge {
                             continue;
@@ -1282,10 +1287,12 @@ impl Battle {
                         // Every queued destination already passed the standability
                         // test for this mover. Only the incoming edge is new.
                         let grid = self.ground_path.terrain.as_ref().unwrap();
-                        if !matches!(
-                            grid.edge_ok((nx, ny), from_bridge, (cx, cy), cur_bridge),
-                            EdgeLink::Open { .. }
-                        ) || !self.ground_fact_get_at(ni, (nx, ny), from_bridge, mover).0
+                        if (!level
+                            && !matches!(
+                                grid.edge_ok((nx, ny), from_bridge, (cx, cy), cur_bridge),
+                                EdgeLink::Open { .. }
+                            ))
+                            || !self.ground_fact_get_at(ni, (nx, ny), from_bridge, mover).0
                         {
                             continue;
                         }
@@ -1515,6 +1522,8 @@ impl Battle {
             && self.terrain_grid().is_some_and(|grid| {
                 i32::from(grid.width()) == self.width && i32::from(grid.height()) == self.height
             });
+        let ordinary_floor =
+            dual && corridor.is_none() && span.is_none() && self.column_probe.is_none();
         let mut best_node = start_node;
         let mut best_h = h0;
         let mut found = false;
@@ -1543,6 +1552,55 @@ impl Battle {
             }
             expanded += 1;
             let (cx, cy) = self.cell_xy(cur_cell);
+            let level = dual && !flat_floor && !cur_bridge && self.level_neighbours(cx, cy);
+            // The sector and its border have no other deck or height edge.
+            // Keep directional bias, occupancy, and improved costs identical
+            // to the general search, without testing both layers per edge.
+            if level && ordinary_floor {
+                for (direction, &(ox, oy)) in NEIGH8.iter().enumerate() {
+                    let xy = (cx + ox, cy + oy);
+                    let Some(ni) = self.cell_index(xy.0, xy.1) else {
+                        continue;
+                    };
+                    let node = pack_deck(ni, false);
+                    let bias = direction as u32 + 1;
+                    let ng = if self.ground_path.seen[node] == stamp {
+                        let old = self.ground_path.g[node];
+                        if old <= g {
+                            continue;
+                        }
+                        let candidate = g
+                            .saturating_add(terrain_cost(self.ground_path.fact_speed[node]) + bias);
+                        if candidate >= old {
+                            continue;
+                        }
+                        candidate
+                    } else {
+                        let (open, speed) = self.ground_fact_get_at(ni, xy, false, mover);
+                        if !open {
+                            self.ground_path.seen[node] = stamp;
+                            self.ground_path.g[node] = 0;
+                            continue;
+                        }
+                        let Some(cost) = g.checked_add(terrain_cost(speed) + bias) else {
+                            continue;
+                        };
+                        cost
+                    };
+                    self.ground_astar_push(
+                        cur,
+                        node,
+                        ng,
+                        stamp,
+                        true,
+                        xy,
+                        goal,
+                        &mut best_h,
+                        &mut best_node,
+                    );
+                }
+                continue;
+            }
             for (direction, &(ox, oy)) in NEIGH8.iter().enumerate() {
                 let nx = cx + ox;
                 let ny = cy + oy;
@@ -1606,11 +1664,12 @@ impl Battle {
                     }
                 }
                 if dual {
-                    let has_bridge = self
-                        .ground_path
-                        .terrain
-                        .as_ref()
-                        .is_some_and(|g| g.get(nx, ny).is_some_and(|c| c.has_bridge()));
+                    let has_bridge = !level
+                        && self
+                            .ground_path
+                            .terrain
+                            .as_ref()
+                            .is_some_and(|g| g.get(nx, ny).is_some_and(|c| c.has_bridge()));
                     for want_bridge in [false, true] {
                         if want_bridge && !has_bridge {
                             continue;
@@ -1619,9 +1678,9 @@ impl Battle {
                         if span.is_some() && self.ground_path.seen[node] == stamp {
                             continue;
                         }
-                        // Reached nodes have a valid passability and speed fact
-                        // for this search. The start is the only exception and
-                        // its zero cost always rejects an incoming edge.
+                        // A positive score always has a valid speed fact.
+                        // The start and rejected cells have zero score, so
+                        // neither can be improved by an incoming edge.
                         let improved = if self.ground_path.seen[node] == stamp {
                             let old = self.ground_path.g[node];
                             if old <= g {
@@ -1644,10 +1703,12 @@ impl Battle {
                         // The destination may be known, but the incoming edge
                         // still needs its own elevation and deck check.
                         let grid = self.ground_path.terrain.as_ref().unwrap();
-                        if !matches!(
-                            grid.edge_ok((cx, cy), cur_bridge, (nx, ny), want_bridge),
-                            EdgeLink::Open { .. }
-                        ) {
+                        if !level
+                            && !matches!(
+                                grid.edge_ok((cx, cy), cur_bridge, (nx, ny), want_bridge),
+                                EdgeLink::Open { .. }
+                            )
+                        {
                             continue;
                         }
                         // The deck can extend well beyond the marked banks.
@@ -1667,6 +1728,10 @@ impl Battle {
                             let (standable, speed) =
                                 self.ground_fact_get_at(ni, (nx, ny), want_bridge, mover);
                             if !standable {
+                                // Only a node rejection is independent of direction.
+                                // Never close a cell for a blocked incoming edge.
+                                self.ground_path.seen[node] = stamp;
+                                self.ground_path.g[node] = 0;
                                 continue;
                             }
                             let Some(ng) = g.checked_add(

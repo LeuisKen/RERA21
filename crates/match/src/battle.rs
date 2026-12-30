@@ -52,6 +52,7 @@ mod opening;
 mod opponent;
 pub(crate) use opponent::under_strength;
 mod orders;
+mod parallel;
 mod reinforcement;
 mod score;
 mod settlement;
@@ -133,8 +134,7 @@ const SKIRMISH_ECONOMY_CREDITS: u32 = 10_000;
 const MIN_FOUNDATION: i32 = 1;
 const SIDE_NEUTRAL: u8 = 3;
 const SIDE_PASSIVE: u8 = 2;
-/// Highest skirmish owner side (computer seat 160 → side 162).
-const SKIRMISH_SIDE_MAX: u8 = 162;
+use rera21_profiles::seats::SIDE_MAX as SKIRMISH_SIDE_MAX;
 /// Superweapon id cap; matches rules section/techno name limit.
 const MAX_SUPPORT_KEY: usize = 256;
 
@@ -697,6 +697,9 @@ pub struct StartRequest {
     /// Multi-side skirmish seats. Empty → legacy 0/1 mode; non-empty rejects campaign.
     #[serde(default, rename = "skirmishSeats")]
     pub skirmish_seats: Vec<SkirmishSeat>,
+    /// Count every occupied slot against the online limit, including computers.
+    #[serde(default, rename = "online", skip_serializing_if = "std::ops::Not::not")]
+    pub online: bool,
     /// Short-game win/loss (buildings / base units). Omitted → false.
     #[serde(default, rename = "shortGame")]
     pub short_game: bool,
@@ -759,6 +762,7 @@ impl Default for StartRequest {
             foundations: BTreeMap::new(),
             starting_credits: None,
             skirmish_seats: Vec::new(),
+            online: false,
             short_game: false,
             mcv_redeploys: None,
             simulation_seed: 0,
@@ -3490,7 +3494,7 @@ impl BattleSession {
                 let mut list: Vec<_> = req
                     .skirmish_seats
                     .iter()
-                    .filter(|seat| seat.side != 0)
+                    .filter(|seat| seat.cpu != 0)
                     .map(|seat| {
                         let mut ai =
                             opponent::Opponent::for_side(start_credits, seat.side, seat.cpu);
@@ -3504,7 +3508,7 @@ impl BattleSession {
                         ai
                     })
                     .collect();
-                list.sort_by_key(opponent::Opponent::side);
+                opponent::Opponent::set_plan_order(&mut list, req.skirmish_seats.len());
                 list
             }
         } else {
@@ -4153,6 +4157,9 @@ impl BattleSession {
         state.word(self.next_id);
         self.wings.stamp(&mut state, battle);
         self.factory.stamp_production(&mut state);
+        for ai in &self.opponents {
+            ai.stamp_decisions(&mut state);
+        }
         self.facilities.stamp_income(&mut state);
         self.harvest.stamp_terrain(&mut state);
         Some(state.finish())
@@ -4240,15 +4247,13 @@ impl BattleSession {
                 && !self.opponents.is_empty()
                 && let Some(rules) = self.rules.as_ref()
             {
-                let sides: Vec<u8> = self
-                    .opponents
-                    .iter()
-                    .map(opponent::Opponent::side)
-                    .filter(|&side| !self.settlement.defeated(side))
-                    .collect();
                 let battle = self.battle.as_mut().unwrap();
-                for side in sides {
-                    deploy::deploy_idle_ai(battle, rules, &mut self.unit_meta, side);
+                battle.prepare_side_rows();
+                for opponent in &self.opponents {
+                    let side = opponent.side();
+                    if !self.settlement.defeated(side) {
+                        deploy::deploy_idle_ai(battle, rules, &mut self.unit_meta, side);
+                    }
                 }
             }
             {
@@ -4259,8 +4264,8 @@ impl BattleSession {
                 self.building_snap.clear();
                 {
                     let battle = self.battle.as_ref().unwrap();
-                    for u in battle.units() {
-                        if u.hp > 0 && u.kind == KIND_BASE {
+                    for (_, u) in battle.building_rows() {
+                        if u.hp > 0 {
                             self.building_snap.push((u.id, u.side, false, false));
                         }
                     }
@@ -6306,9 +6311,8 @@ impl BattleSession {
                 );
             }
             // One shared base/hit rebuild per logic tick; seats reuse it.
-            opponent::Opponent::prepare_strategy_share(&mut self.strategy_share, battle);
             if rules.has_skirmish_teams {
-                opponent::Opponent::sample_houses(
+                opponent::Opponent::prepare_team_strategy(
                     &mut self.strategy_share,
                     &self.opponents,
                     battle,
@@ -6316,26 +6320,30 @@ impl BattleSession {
                     &self.factory,
                     &self.support,
                 );
+            } else {
+                opponent::Opponent::prepare_strategy_share(&mut self.strategy_share, battle);
             }
-            for i in 0..self.opponents.len() {
-                let side = self.opponents[i].side();
-                if self.settlement.defeated(side) {
-                    continue;
+            battle.with_team_searches(|battle| {
+                for i in 0..self.opponents.len() {
+                    let side = self.opponents[i].side();
+                    if self.settlement.defeated(side) {
+                        continue;
+                    }
+                    let gained = income[usize::from(side)];
+                    self.opponents[i].tick_with_share(
+                        &mut LiveBattle::new(battle, rules, &mut self.unit_meta, &mut self.next_id),
+                        gained,
+                        &self.strategy_share,
+                        &mut self.support,
+                    );
+                    self.factory
+                        .doorway_births
+                        .append(&mut self.opponents[i].doorway_births);
+                    if let Some(producer) = self.opponents[i].ship_launch.take() {
+                        self.factory.record_launch(producer, battle.tick_count());
+                    }
                 }
-                let gained = income[usize::from(side)];
-                self.opponents[i].tick_with_share(
-                    &mut LiveBattle::new(battle, rules, &mut self.unit_meta, &mut self.next_id),
-                    gained,
-                    &self.strategy_share,
-                    &mut self.support,
-                );
-                self.factory
-                    .doorway_births
-                    .append(&mut self.opponents[i].doorway_births);
-                if let Some(producer) = self.opponents[i].ship_launch.take() {
-                    self.factory.record_launch(producer, battle.tick_count());
-                }
-            }
+            });
         }
         let spawned = produced || self.next_id > id_before;
         self.bind_additions(first_new_id);
@@ -7403,7 +7411,10 @@ impl BattleSession {
         if self.support.newly_granted() {
             if self.mission.is_some() {
                 self.sync_foreign_grid(true);
-            } else if let (Some(battle), Some(rules)) = (&self.battle, &self.rules) {
+            } else if !self.opponents.is_empty()
+                && let (Some(battle), Some(rules)) = (&mut self.battle, &self.rules)
+            {
+                battle.prepare_side_rows();
                 for opponent in &mut self.opponents {
                     opponent.refresh(battle, rules, &self.unit_meta);
                 }
@@ -8532,42 +8543,37 @@ fn ally_selected_on_field<'a>(battle: &Battle, selected: &'a [u32]) -> Cow<'a, [
 
 /// Structural seat checks before `prepare_battle`. Empty seats → legacy mode.
 fn validate_skirmish_seats(req: &StartRequest) -> Result<(), &'static str> {
-    if req.skirmish_seats.is_empty() {
+    if req.skirmish_seats.is_empty() && !req.online {
         return Ok(());
     }
     if req.campaign {
         return Err("invalid_request");
     }
-    // At most one seat per allowed side (0, 1, 4..=162) → 161.
-    if req.skirmish_seats.len() > 161 {
+    use rera21_profiles::seats::{MAX_TEAMS, SIDE_SLOTS, SessionKind, row_for_side};
+    let mode = if req.online {
+        SessionKind::Online
+    } else {
+        SessionKind::Solo
+    };
+    let n = req.skirmish_seats.len();
+    if n < 2 || n > mode.limit() {
         return Err("invalid_request");
     }
-    let mut seen = HashSet::with_capacity(req.skirmish_seats.len());
-    let mut has_player = false;
-    let mut has_enemy = false;
+    let mut seen = [false; SIDE_SLOTS];
     for seat in &req.skirmish_seats {
-        if !skirmish_side_allowed(seat.side) || seat.team > 4 {
-            return Err("invalid_request");
-        }
-        if seat.side == 0 {
-            if seat.cpu != 0 {
-                return Err("invalid_request");
-            }
-            has_player = true;
-        } else {
-            if !(1..=3).contains(&seat.cpu) {
-                return Err("invalid_request");
-            }
-            has_enemy = true;
-        }
-        if !seen.insert(seat.side) {
+        if row_for_side(seat.side).is_none_or(|row| row >= mode.limit())
+            || usize::from(seat.team) > MAX_TEAMS
+            || seat.cpu > 3
+            || (seat.side == 0 && seat.cpu != 0)
+            || (!req.online && seat.side != 0 && seat.cpu == 0)
+            || std::mem::replace(&mut seen[seat.side as usize], true)
+        {
             return Err("invalid_request");
         }
     }
-    if !has_player || !has_enemy {
+    if !seen[0] {
         return Err("invalid_request");
     }
-    // All seats on the same non-zero team → no hostiles; reject.
     let team0 = req.skirmish_seats[0].team;
     if team0 != 0 && req.skirmish_seats.iter().all(|seat| seat.team == team0) {
         return Err("invalid_request");
@@ -8575,20 +8581,14 @@ fn validate_skirmish_seats(req: &StartRequest) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn skirmish_side_allowed(side: u8) -> bool {
-    side == 0 || side == 1 || (4..=SKIRMISH_SIDE_MAX).contains(&side)
-}
-
 /// After prepare: each seat must field a living unit; then register diplomacy.
 fn apply_skirmish_teams(battle: &mut Battle, seats: &[SkirmishSeat]) -> Result<(), &'static str> {
     if seats.is_empty() {
         return Ok(());
     }
+    battle.prepare_side_rows();
     for seat in seats {
-        let present = battle
-            .units()
-            .iter()
-            .any(|unit| unit.hp > 0 && unit.side == seat.side);
+        let present = battle.units_on_side(seat.side).any(|(_, unit)| unit.hp > 0);
         if !present {
             return Err("invalid_request");
         }

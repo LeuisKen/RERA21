@@ -443,21 +443,20 @@ impl Battle {
 
     /// Eastern bib column of an apron factory (placement still held).
     pub(super) fn is_factory_apron_cell(&self, id: u32, x: i32, y: i32) -> bool {
-        if !self.has_factory_apron(id) {
-            return false;
+        self.has_factory_apron(id) && self.apron_owner_at(id, x, y).is_some()
+    }
+
+    /// Living owner of a registered apron whose east column covers the cell.
+    /// The caller vouches for the registration. Rows are tested before the
+    /// footprint lookup, since most aprons on a large map miss there.
+    fn apron_owner_at(&self, id: u32, x: i32, y: i32) -> Option<&Unit> {
+        let u = &self.units[self.index_of(id)?];
+        if u.hp <= 0 || y < u.y {
+            return None;
         }
-        let Some(ui) = self.index_of(id) else {
-            return false;
-        };
-        let u = self.units[ui];
-        if u.hp <= 0 {
-            return false;
-        }
-        let Some(fp) = self.footprint(id) else {
-            return false;
-        };
+        let fp = self.footprint(id)?;
         let east = u.x.saturating_add(fp.w).saturating_sub(1);
-        x == east && y >= u.y && y < u.y.saturating_add(fp.h)
+        (x == east && y < u.y.saturating_add(fp.h)).then_some(u)
     }
 
     /// Placement hold for apron east columns that are absent from ground `occ`.
@@ -465,11 +464,12 @@ impl Battle {
         self.apron_held_where(x, y, |unit| Some(unit.id) != ignore_id)
     }
 
+    /// Visit owners in id order and stop at the first accepted one. Read live
+    /// units and footprints: `apron_cells` lags behind while occupancy is dirty.
     pub(super) fn apron_held_where(&self, x: i32, y: i32, include: impl Fn(&Unit) -> bool) -> bool {
-        self.factory_aprons.iter().any(|&id| {
-            self.is_factory_apron_cell(id, x, y)
-                && self.index_of(id).is_some_and(|i| include(&self.units[i]))
-        })
+        self.factory_aprons
+            .iter()
+            .any(|&id| self.apron_owner_at(id, x, y).is_some_and(&include))
     }
 
     pub(super) fn prune_dead_factory_aprons(&mut self) {
@@ -1325,13 +1325,7 @@ impl Battle {
     /// Insert occupancy with structure stack preserve (factory interior exit).
     pub(super) fn occ_note_insert_stacked(&mut self, pos: usize, x: i32, y: i32) {
         let pos_u = pos as u32;
-        if pos.saturating_add(1) < self.units.len() {
-            for j in (pos.saturating_add(1)..self.units.len()).rev() {
-                let old_mark = j as u32;
-                let new_mark = (j as u32).saturating_add(1);
-                self.occ_remap_unit_marks(j, old_mark, new_mark);
-            }
-        }
+        self.occ_shift_for_insert(pos);
         if let Some(c) = self.cell_index(x, y) {
             let mode = self.unit_occ_mode(pos);
             let mark = pos_u.saturating_add(1);
@@ -1392,3 +1386,170 @@ fn factory_door_x(factory_x: i32, w: i32, apron: bool) -> i32 {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod apron_lookup_tests {
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use core::cell::RefCell;
+
+    use super::*;
+    use crate::battle::{SIDE_PLAYER, default_hp};
+
+    const WIDTH: i32 = 12;
+    const HEIGHT: i32 = 8;
+
+    /// Aprons 1, 2 and 4 are wider than their bib. Apron 3 is only a bib.
+    fn aprons() -> Battle {
+        let sites = [
+            (1, 1, 1, 3, 3),
+            (2, 5, 1, 3, 3),
+            (3, 5, 5, 1, 2),
+            (4, 8, 4, 2, 2),
+        ];
+        let units = sites
+            .iter()
+            .map(|&(id, x, y, _, _)| Unit {
+                id,
+                side: SIDE_PLAYER,
+                x,
+                y,
+                hp: default_hp(KIND_BASE),
+                kind: KIND_BASE,
+            })
+            .collect();
+        let mut b = Battle::new(WIDTH, HEIGHT, units, vec![false; (WIDTH * HEIGHT) as usize]);
+        for (id, _, _, w, h) in sites {
+            assert!(b.reserve_structure(id, w, h));
+        }
+        // Registration order must not leak into the visit order.
+        for id in [4, 2, 3, 1] {
+            assert!(b.set_factory_apron(id));
+        }
+        assert_eq!(b.factory_aprons, [1, 2, 3, 4]);
+        b
+    }
+
+    /// The former nested walk: registration, unit and footprint, then the unit again.
+    fn nested_cell(b: &Battle, id: u32, x: i32, y: i32) -> bool {
+        b.factory_aprons.binary_search(&id).is_ok()
+            && b.index_of(id).is_some_and(|i| {
+                let u = b.units[i];
+                u.hp > 0
+                    && b.footprint(id).is_some_and(|fp| {
+                        x == u.x.saturating_add(fp.w).saturating_sub(1)
+                            && y >= u.y
+                            && y < u.y.saturating_add(fp.h)
+                    })
+            })
+    }
+
+    fn nested_held(b: &Battle, x: i32, y: i32, include: impl Fn(&Unit) -> bool) -> bool {
+        b.factory_aprons.iter().any(|&id| {
+            nested_cell(b, id, x, y) && b.index_of(id).is_some_and(|i| include(&b.units[i]))
+        })
+    }
+
+    /// Result and the exact owners shown to the predicate, which accepts `stop`.
+    fn visits(
+        stop: Option<u32>,
+        held: impl FnOnce(&dyn Fn(&Unit) -> bool) -> bool,
+    ) -> (bool, Vec<u32>) {
+        let seen = RefCell::new(Vec::new());
+        let answer = held(&|u| {
+            seen.borrow_mut().push(u.id);
+            Some(u.id) == stop
+        });
+        (answer, seen.into_inner())
+    }
+
+    fn assert_matches_nested(b: &Battle, state: &str) {
+        for y in -1..=HEIGHT {
+            for x in -1..=WIDTH {
+                for id in 0..=9 {
+                    assert_eq!(
+                        b.is_factory_apron_cell(id, x, y),
+                        nested_cell(b, id, x, y),
+                        "{state}: apron {id} at ({x},{y})"
+                    );
+                }
+                for stop in [None, Some(1), Some(2), Some(3), Some(4)] {
+                    assert_eq!(
+                        visits(stop, |f| b.apron_held_where(x, y, f)),
+                        visits(stop, |f| nested_held(b, x, y, f)),
+                        "{state}: stop {stop:?} at ({x},{y})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn apron_walk_covers_only_the_east_column_of_each_owner() {
+        let b = aprons();
+        assert_matches_nested(&b, "live");
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let owner = match (x, y) {
+                    (3, 1..=3) => Some(1),
+                    (7, 1..=3) => Some(2),
+                    (5, 5..=6) => Some(3),
+                    (9, 4..=5) => Some(4),
+                    _ => None,
+                };
+                assert_eq!(b.apron_east_held(x, y, None), owner.is_some(), "({x},{y})");
+                if owner.is_some() {
+                    assert!(!b.apron_east_held(x, y, owner), "({x},{y})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_aprons_visit_owners_in_id_order_and_stop_early() {
+        let mut b = aprons();
+        b.set_campaign(true);
+        // Both east columns now cover (3, 1..=3).
+        b.units[1].x = b.units[0].x;
+        assert_matches_nested(&b, "overlap");
+        let at = |stop| visits(stop, |f| b.apron_held_where(3, 2, f));
+        assert_eq!(at(None), (false, vec![1, 2]));
+        assert_eq!(at(Some(1)), (true, vec![1]));
+        assert_eq!(at(Some(2)), (true, vec![1, 2]));
+        assert!(b.apron_east_held(3, 2, Some(1)));
+        b.rebuild_occupancy();
+        let cell = b.cell_index(3, 2).unwrap();
+        assert_eq!(b.apron_cells.get(&cell), Some(&2));
+        assert_eq!(b.sell_owned_structures(SIDE_PLAYER, &[2]), [2]);
+        assert_eq!(b.apron_cells.get(&cell), Some(&1));
+        assert!(b.structure_on_cell(3, 2));
+        assert_eq!(b.sell_owned_structures(SIDE_PLAYER, &[1]), [1]);
+        assert!(!b.structure_on_cell(3, 2));
+    }
+
+    #[test]
+    fn inactive_aprons_release_their_cells_before_and_after_pruning() {
+        let mut b = aprons();
+        b.units[0].hp = 0;
+        assert_matches_nested(&b, "dead owner");
+        assert!(!b.apron_east_held(3, 2, None));
+
+        b.structures.retain(|s| s.id != 2);
+        assert_matches_nested(&b, "missing footprint");
+        assert!(!b.apron_east_held(7, 2, None));
+
+        b.factory_aprons.push(9);
+        assert_matches_nested(&b, "missing unit");
+
+        // The lookup never tested the kind. Only pruning drops this owner.
+        b.units[3].kind = KIND_TANK;
+        assert_matches_nested(&b, "converted owner");
+        assert!(b.apron_east_held(9, 4, None));
+
+        b.prune_dead_factory_aprons();
+        assert_eq!(b.factory_aprons, [3]);
+        assert_matches_nested(&b, "pruned");
+        assert!(!b.apron_east_held(9, 4, None));
+        assert!(b.apron_east_held(5, 5, None));
+    }
+}

@@ -98,17 +98,53 @@ impl LaunchModule for classic::ClassicRts {
         {
             return Err("invalid_unit_count");
         }
-        if opts.seats.len() > usize::from(self.opening.max_seats) {
+        use rera21_profiles::seats::{
+            COLOR_COUNT, INLAND_SUFFIX, RANDOM_COLOR, SIDE_SLOTS, SOLO_MAX_SEATS, SessionKind,
+            inland_recipe, row_for_side, team_limit,
+        };
+        let recipe = inland_recipe(&opts.map_id);
+        if recipe.is_none() && opts.map_id.ends_with(INLAND_SUFFIX) {
+            return Err("invalid_map");
+        }
+        let classic = self.opening.max_seats as usize;
+        let map = recipe.map_or(classic, |(count, _)| count);
+        let limit = SessionKind::Online.capacity(map, map);
+        let mut seen = [false; SIDE_SLOTS];
+        let mut starts = [false; SOLO_MAX_SEATS + 1];
+        let mut colors = [false; COLOR_COUNT];
+        if opts.seats.len() > limit {
             return Err("invalid_seats");
         }
-        for seat in &opts.seats {
-            // [side, team, cpu, country, color, start]
-            if !self.opening.validate_country(seat[3]) {
+        for &[side, team, cpu, country, color, start] in &opts.seats {
+            if row_for_side(side).is_none_or(|i| i >= limit)
+                || std::mem::replace(&mut seen[side as usize], true)
+                || team as usize > team_limit(map)
+                || cpu > 3
+                || (side == 0 && cpu != 0)
+                || usize::from(start) > map
+                || (start != 0 && std::mem::replace(&mut starts[usize::from(start)], true))
+            {
+                return Err("invalid_seats");
+            }
+            if !self.opening.validate_country(country) {
                 return Err("invalid_country");
             }
-            if !self.opening.validate_color(seat[4]) {
+            let color_limit = if map > classic {
+                COLOR_COUNT
+            } else {
+                usize::from(self.opening.color_count)
+            };
+            let random =
+                color == RANDOM_COLOR || (map <= classic && color == self.opening.color_count);
+            if !random
+                && (usize::from(color) >= color_limit
+                    || std::mem::replace(&mut colors[usize::from(color)], true))
+            {
                 return Err("invalid_color");
             }
+        }
+        if !opts.seats.is_empty() && !seen[0] {
+            return Err("invalid_seats");
         }
         Ok(opts)
     }
@@ -153,7 +189,11 @@ impl ClassicOptions {
             seats,
             country_count: opening.country_count,
             start_count,
-            color_count: opening.color_count,
+            color_count: if start_count > opening.max_seats {
+                rera21_profiles::seats::COLOR_COUNT as u8
+            } else {
+                opening.color_count
+            },
             stock_economy: module.uses_stock_opening_budget(),
             allow_pause,
         }

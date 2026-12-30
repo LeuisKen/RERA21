@@ -6,6 +6,9 @@ use super::{P_AIR, P_INFANTRY, P_SHIP, P_WAR, Techno, product_primary_slot};
 use super::{legal_produce_with, meets_prerequisites, techno_armed};
 use std::collections::HashMap;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct HouseSample {
     pub(super) credits: u32,
@@ -21,7 +24,7 @@ impl Opponent {
 
     /// Sample all seats before the first can spend money this tick. No AI
     /// may see a different balance just because it runs later in seat order.
-    pub(in crate::battle) fn sample_houses(
+    pub(in crate::battle) fn prepare_team_strategy(
         share: &mut StrategyShare,
         ais: &[Self],
         b: &Battle,
@@ -29,29 +32,44 @@ impl Opponent {
         factory: &super::super::factory::Factory,
         support: &super::super::support::Support,
     ) {
-        if !b.tick_count().is_multiple_of(super::SKIRMISH_PLAN_MOD) {
-            return;
+        let tick = b.tick_count();
+        if !ais.iter().any(|ai| ai.planning_due(tick)) {
+            return Self::prepare_strategy_share(share, b);
         }
-        let last = ais.iter().map(|ai| ai.side).max().unwrap_or(0);
-        share
-            .houses
-            .resize(usize::from(last) + 1, HouseSample::default());
-        share.houses[0] = HouseSample {
-            credits: b.credits(),
-            power: factory.power_balance(),
-            ..HouseSample::default()
-        };
-        for ai in ais {
-            let side = ai.side;
-            let iron = support.team_super_gate(side, true);
-            let chrono = support.team_super_gate(side, false);
-            share.houses[usize::from(side)] = HouseSample {
-                credits: ai.credits.saturating_add(income[usize::from(side)]),
-                power: ai.grid_output().saturating_sub(ai.power_drain),
-                iron: iron.ready || iron.nearly,
-                chrono: chrono.ready || chrono.nearly,
-            };
-        }
+        // Read both views of the same pre-order world. Neither side touches
+        // the decision stream or observes an earlier house spending funds.
+        let mut houses = std::mem::take(&mut share.houses);
+        super::super::parallel::join(
+            b.units().len(),
+            || Self::prepare_strategy_share(share, b),
+            || {
+                let last = ais.iter().map(|ai| ai.side).max().unwrap_or(0);
+                houses.resize(usize::from(last) + 1, HouseSample::default());
+                houses[0] = HouseSample {
+                    credits: b.credits(),
+                    power: factory.power_balance(),
+                    ..HouseSample::default()
+                };
+                for ai in ais {
+                    let side = ai.side;
+                    // Every house can be a rival. Only the planning house consults
+                    // its own superweapon gates when choosing a team.
+                    let mut sample = HouseSample {
+                        credits: ai.credits.saturating_add(income[usize::from(side)]),
+                        power: ai.grid_output().saturating_sub(ai.power_drain),
+                        ..HouseSample::default()
+                    };
+                    if ai.planning_due(tick) {
+                        let iron = support.team_super_gate(side, true);
+                        let chrono = support.team_super_gate(side, false);
+                        sample.iron = iron.ready || iron.nearly;
+                        sample.chrono = chrono.ready || chrono.nearly;
+                    }
+                    houses[usize::from(side)] = sample;
+                }
+            },
+        );
+        share.houses = houses;
     }
 
     #[cfg(test)]
@@ -162,7 +180,7 @@ impl Opponent {
                 }
                 // Do not strand the production queue on an unavailable factory
                 // or an unbuildable member. Each row is checked as a whole.
-                let mut armed = false;
+                let mut can_dispatch = team.team_base_defense || team.base_defense;
                 let mut used = 0;
                 for m in &team.members {
                     let Some(t) = m.index.and_then(|i| rules.get_by_index(i)) else {
@@ -185,37 +203,48 @@ impl Opponent {
                     {
                         return false;
                     }
-                    // Passive acquisition does not restrict an explicit script attack.
-                    armed |= !t.special.engineer && (techno_armed(t) || t.wing.is_some());
+                    // Bound team scripts can direct engineers without a damaging
+                    // weapon. The unscripted assault path still needs a fighter.
+                    can_dispatch |= if t.special.engineer {
+                        t.kind == super::KIND_INFANTRY
+                            && team.script.is_some()
+                            && rules.ai_plan.is_some()
+                    } else {
+                        techno_armed(t) || t.wing.is_some()
+                    };
                 }
-                if !armed && !team.team_base_defense && !team.base_defense {
+                if !can_dispatch {
                     return false;
                 }
                 if let Some(object) = team.object.as_deref() {
                     if !counted {
                         counts.fill([0; 3]);
-                        for u in b.units().iter().filter(|u| u.hp > 0) {
-                            let col = if u.side == self.side {
+                        // The object condition observes counts, never cross-side
+                        // ordering. Do not visit unrelated armies or lose passive houses.
+                        for side in b.unit_sides() {
+                            let col = if side == self.side {
                                 0
-                            } else if Some(u.side) == enemy {
+                            } else if Some(side) == enemy {
                                 1
-                            } else if u.side == SIDE_NEUTRAL || !b.is_combatant(u.side) {
+                            } else if side == SIDE_NEUTRAL || !b.is_combatant(side) {
                                 2
                             } else {
                                 continue;
                             };
-                            let Some(t) = meta
-                                .get(&u.id)
-                                .and_then(|m| m.type_id.as_deref())
-                                .and_then(|name| rules.get(name))
-                            else {
-                                continue;
-                            };
-                            let i = usize::from(t.index);
-                            if counts.len() <= i {
-                                counts.resize(i + 1, [0; 3]);
+                            for (_, u) in b.units_on_side(side).filter(|(_, u)| u.hp > 0) {
+                                let Some(t) = meta
+                                    .get(&u.id)
+                                    .and_then(|m| m.type_id.as_deref())
+                                    .and_then(|name| rules.get(name))
+                                else {
+                                    continue;
+                                };
+                                let i = usize::from(t.index);
+                                if counts.len() <= i {
+                                    counts.resize(i + 1, [0; 3]);
+                                }
+                                counts[i][col] += 1;
                             }
-                            counts[i][col] += 1;
                         }
                         counted = true;
                     }

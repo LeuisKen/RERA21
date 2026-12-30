@@ -1,5 +1,5 @@
 //! Folder for the settings the player changes in the client. It is separate from the mounted game data.
-use crate::config::{Config, MAX_SPEED, Seat, seat_country_valid};
+use crate::config::{Config, MAX_SPEED, Seat};
 use rera21_match::battle::SkirmishAssists;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -37,7 +37,7 @@ pub(crate) struct SkirmishMap {
 #[derive(Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Skirmish {
     pub map: SkirmishMap,
-    pub rows: [Seat; 8],
+    pub rows: Vec<Seat>,
     pub credits: u32,
     pub unit_count: u32,
     pub flags: [bool; 5],
@@ -58,17 +58,19 @@ impl Skirmish {
 
     pub(crate) fn load(folder: &Path, cfg: &Config) -> Option<Self> {
         let bytes = std::fs::read(folder.join(Self::filename(cfg).ok()?)).ok()?;
-        let saved: Self = serde_json::from_slice(&bytes).ok()?;
+        let mut saved: Self = serde_json::from_slice(&bytes).ok()?;
+        let capacity = crate::scenario::generated::parse(&saved.map.name)
+            .map_or(rera21_profiles::seats::CLASSIC_MAX_SEATS, |(n, _)| n);
+        if capacity <= rera21_profiles::seats::CLASSIC_MAX_SEATS {
+            for seat in &mut saved.rows {
+                if seat.color as usize == rera21_profiles::seats::CLASSIC_COLORS {
+                    seat.color = crate::seat_color::RANDOM_COLOR;
+                }
+            }
+        }
         if saved.map.name.is_empty()
-            || saved.rows[0].cpu != 0
             || saved.speed > MAX_SPEED
-            || saved.rows.iter().any(|seat| {
-                seat.cpu > 3
-                    || seat.color > 8
-                    || seat.team > 4
-                    || seat.start > 8
-                    || !seat_country_valid(&cfg.profile, seat.country)
-            })
+            || !crate::config::valid_rows(&saved.rows, &cfg.profile, capacity)
         {
             return None;
         }

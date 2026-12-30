@@ -97,6 +97,7 @@ impl Battle {
         if side != u.side && self.agents[ui].wing_slots != 0 {
             self.wing_missions.remove(&u.id);
         }
+        self.side_rows.reindex_owner(ui, u.side, side);
         self.units[ui].side = side;
         self.agents[ui].house = house;
         if transfer {
@@ -516,6 +517,7 @@ impl Battle {
         if !place_ok {
             return false;
         }
+        self.invalidate_targeting_index();
         match self.structures.iter().position(|s| s.id == id) {
             Some(si) => {
                 self.structures[si].w = w;
@@ -1076,6 +1078,8 @@ impl Battle {
 
         self.units[ui].x = x;
         self.units[ui].y = y;
+        self.invalidate_targeting_index();
+        self.side_rows.reindex_kind(ui, self.units[ui].kind, kind);
         self.units[ui].kind = kind;
         self.units[ui].hp = hp;
 
@@ -1342,6 +1346,32 @@ impl Battle {
         self.occ_dirty = false;
     }
 
+    /// A map can seed overlapping factories. Restore the same last living
+    /// owner as an ordered occupancy repaint, only when an apron is removed.
+    pub(super) fn release_apron_cell(&mut self, cell: usize, x: i32, y: i32, leaving: u32) {
+        let prior = self.factory_aprons.iter().rev().copied().find(|&id| {
+            if id == leaving {
+                return false;
+            }
+            let Some(u) = self.index_of(id).map(|i| self.units[i]) else {
+                return false;
+            };
+            if u.hp <= 0 || u.y > y || u.x >= x {
+                return false;
+            }
+            self.footprint(id).is_some_and(|fp| {
+                x == u.x.saturating_add(fp.w - 1)
+                    && y < u.y.saturating_add(fp.h)
+                    && (fp.dock != DockAccess::Berth || y == u.y + fp.h / 2)
+            })
+        });
+        if let Some(id) = prior {
+            self.apron_cells.insert(cell, id);
+        } else {
+            self.apron_cells.remove(&cell);
+        }
+    }
+
     fn paint_structure_occ(&mut self, ui: usize, x: i32, y: i32, w: i32, h: i32) {
         let mark = (ui as u32).saturating_add(1);
         let id = self.units.get(ui).map(|u| u.id).unwrap_or(0);
@@ -1518,8 +1548,11 @@ impl Battle {
                 }
                 let mark = self.occ.get(c).copied().unwrap_or(0);
                 if mark == 0 {
-                    // Apron east columns are absent from occ but still block placement.
-                    return self.apron_held_where(x, y, include);
+                    // The paint pass records every omitted apron cell. A
+                    // negative lookup rejects empty ground without probing
+                    // every factory. Check current owners on a positive hit.
+                    return self.apron_cells.contains_key(&c)
+                        && self.apron_held_where(x, y, include);
                 }
                 let ui = (mark as usize).saturating_sub(1);
                 if let Some(u) = self.units.get(ui) {

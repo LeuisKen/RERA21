@@ -2136,6 +2136,16 @@ fn two_ais_same_or_different_faction_and_spawn_own_side() {
     );
 }
 
+fn recover(
+    ai: &mut Opponent,
+    b: &mut Battle,
+    rules: &Rules,
+    meta: &mut HashMap<u32, UnitMeta>,
+) -> bool {
+    let economy = ai.economy(rules, ore_fleet(b, rules, meta, ai.side));
+    ai.recover_economy_sales(economy, b, rules, meta)
+}
+
 #[test]
 fn miner_recovery_accounts_for_refunds_only_after_selling() {
     let rules = allied_rules();
@@ -2148,14 +2158,18 @@ fn miner_recovery_accounts_for_refunds_only_after_selling() {
     // Reproduce a progressive production charge with the last miner lost.
     ai.job.as_mut().unwrap().paid = 130;
     ai.credits = 1_270;
-    assert!(!ai.economy_viable(&b, &rules, &meta));
-    ai.recover_economy_sales(&mut b, &rules, &mut meta);
+    assert!(!ai.economy_viable(
+        &b,
+        &rules,
+        ai.economy(&rules, ore_fleet(&b, &rules, &meta, ai.side))
+    ));
+    recover(&mut ai, &mut b, &rules, &mut meta);
     assert!(meta.contains_key(&2), "the construction yard was sold");
     assert_eq!(ai.job.as_ref().unwrap().type_id, "CMIN");
     assert_eq!(ai.credits + ai.job.as_ref().unwrap().paid, 1_900);
     assert_eq!(ai.plan_ids, [3, 4, 6]);
     ai.job.as_mut().unwrap().remaining = 12;
-    ai.recover_economy_sales(&mut b, &rules, &mut meta);
+    recover(&mut ai, &mut b, &rules, &mut meta);
     assert_eq!(ai.job.as_ref().unwrap().remaining, 12);
     assert_eq!(ai.plan_ids, [3, 4, 6]);
 }
@@ -2174,7 +2188,7 @@ fn miner_recovery_preserves_an_unplanned_yard_and_the_only_factory() {
         let mut ai = Opponent::for_side(initial, SIDE_ENEMY, 2);
         ai.refresh(&b, &rules, &meta);
         ai.plan_ids = vec![3, 4, 6, 5];
-        assert_eq!(ai.recover_economy_sales(&mut b, &rules, &mut meta), hunt);
+        assert_eq!(recover(&mut ai, &mut b, &rules, &mut meta), hunt);
         assert!(meta.contains_key(&2) && meta.contains_key(&4) && meta.contains_key(&6));
         assert_eq!(ai.plan_ids, plan);
         assert_eq!(
@@ -2198,7 +2212,7 @@ fn recovery_preserves_a_miner_when_the_remaining_balance_is_funded() {
     job.paid = 900;
     job.remaining = 45;
     ai.credits = 500;
-    ai.recover_economy_sales(&mut b, &rules, &mut meta);
+    recover(&mut ai, &mut b, &rules, &mut meta);
     assert_eq!(ai.credits, 500);
     assert_eq!(ai.plan_ids, [3, 4, 5, 6]);
     let job = ai.job.unwrap();
@@ -2214,7 +2228,7 @@ fn recovery_waits_for_a_free_miner_and_preserves_liquidation() {
     ai.refresh(&b, &rules, &meta);
     ai.plan_ids = (3..next).collect();
     ai.pending_free.push(4);
-    ai.recover_economy_sales(&mut b, &rules, &mut meta);
+    recover(&mut ai, &mut b, &rules, &mut meta);
     assert_eq!(ai.credits, 1_000);
     assert!(ai.job.is_none());
     assert_eq!(ai.plan_ids, [3, 4, 5, 6]);
@@ -2235,7 +2249,7 @@ fn recovery_keeps_the_last_prerequisite() {
     let mut ai = Opponent::for_side(1_000, SIDE_ENEMY, 2);
     ai.refresh(&b, &rules, &meta);
     ai.plan_ids = vec![5];
-    ai.recover_economy_sales(&mut b, &rules, &mut meta);
+    recover(&mut ai, &mut b, &rules, &mut meta);
     assert!(meta.contains_key(&5));
     assert_eq!(ai.credits, 1_000);
     assert!(ai.job.is_none());
@@ -2258,7 +2272,7 @@ fn emergency_recovery_does_not_use_normal_harvester_quotas() {
         ai.bind_rules(&rules);
         ai.refresh(&b, &rules, &meta);
         ai.plan_ids = (3..next).collect();
-        ai.recover_economy_sales(&mut b, &rules, &mut meta);
+        recover(&mut ai, &mut b, &rules, &mut meta);
         assert_eq!(ai.plan_ids, [3, 4, 6]);
         assert_eq!(ai.job.as_ref().unwrap().type_id, "CMIN");
     }
@@ -2281,7 +2295,7 @@ fn recovery_can_sell_a_redundant_producer_but_not_the_last_one() {
     ai.refresh(&b, &rules, &meta);
     ai.plan_ids = (3..next).collect();
     assert_eq!(ai.factory_count(&rules, P_WAR), 2);
-    ai.recover_economy_sales(&mut b, &rules, &mut meta);
+    recover(&mut ai, &mut b, &rules, &mut meta);
     assert_eq!(ai.factory_count(&rules, P_WAR), 1);
     assert_eq!(ai.plan_ids, [3, 4, 5, 6]);
     assert_eq!(ai.credits, 600);
@@ -2314,7 +2328,7 @@ fn recovery_refunds_all_factories_after_the_sale() {
     assert!(ai.try_start(&rules, "E1"));
     assert!(ai.try_start(&rules, "MTNK"));
     assert_eq!(ai.credits, 700);
-    ai.recover_economy_sales(&mut b, &rules, &mut meta);
+    recover(&mut ai, &mut b, &rules, &mut meta);
     assert_eq!(ai.credits, 2_300);
     assert_eq!(ai.plan_ids, [4, 6]);
     assert!(ai.job.is_none());
@@ -2322,7 +2336,7 @@ fn recovery_refunds_all_factories_after_the_sale() {
     let replacement = ai.mobiles[usize::from(KIND_VEHICLE)].as_mut().unwrap();
     assert_eq!(replacement.type_id, "CMIN");
     replacement.remaining = 12;
-    ai.recover_economy_sales(&mut b, &rules, &mut meta);
+    recover(&mut ai, &mut b, &rules, &mut meta);
     assert_eq!(
         ai.mobiles[usize::from(KIND_VEHICLE)]
             .as_ref()
@@ -2351,7 +2365,7 @@ fn ra2_scalar_quota_replaces_and_tops_up_while_other_miners_work() {
         let mut ai = Opponent::for_side(5_000, SIDE_ENEMY, level);
         ai.bind_rules(&rules);
         ai.refresh(b, &rules, meta);
-        ai.try_queue_economy_harvester(b, &rules, meta)
+        ai.try_queue_economy_harvester(&rules, ore_fleet(b, &rules, meta, ai.side))
     };
     assert!(can_queue(&b, &meta, 2), "replace a destroyed miner");
     let first = spawn_named_near(
@@ -2401,14 +2415,14 @@ fn configured_skirmish_queues_harvesters_to_difficulty_quota() {
     assert!(rules.standard_miner_for(ai.faction).is_some());
     assert!(rules.buildable_refinery_for(ai.faction).is_some());
     assert!(ai.can_afford(&rules, "CMIN"));
-    assert!(ai.try_queue_economy_harvester(&b, &rules, &meta));
+    assert!(ai.try_queue_economy_harvester(&rules, ore_fleet(&b, &rules, &meta, ai.side)));
     assert_eq!(ai.job.as_ref().map(|j| j.type_id.as_str()), Some("CMIN"));
 
     // One search in vain ends the replacements for good.
     let mut ai = Opponent::for_side(5_000, SIDE_ENEMY, 3);
     ai.refresh(&b, &rules, &meta);
     ai.note_ore_shortage(&b, &rules, &meta);
-    assert!(!ai.try_queue_economy_harvester(&b, &rules, &meta));
+    assert!(!ai.try_queue_economy_harvester(&rules, ore_fleet(&b, &rules, &meta, ai.side)));
 }
 
 #[test]
@@ -2420,7 +2434,7 @@ fn gatherer_order_waits_for_a_war_factory_and_survives_the_free_harvester() {
     // The quota of an easy opponent is one harvester for one refinery.
     let mut ai = Opponent::for_side(5_000, SIDE_ENEMY, 1);
     ai.refresh(&b, &rules, &meta);
-    assert!(!ai.try_queue_economy_harvester(&b, &rules, &meta));
+    assert!(!ai.try_queue_economy_harvester(&rules, ore_fleet(&b, &rules, &meta, ai.side)));
     spawn_named_near(
         &mut b,
         &rules,
@@ -2434,9 +2448,9 @@ fn gatherer_order_waits_for_a_war_factory_and_survives_the_free_harvester() {
     seed_enemy_building(&mut b, &rules, &mut meta, &mut next, "GAPILE", (10, 2));
     seed_enemy_building(&mut b, &rules, &mut meta, &mut next, "GAWEAP", (10, 5));
     ai.refresh(&b, &rules, &meta);
-    assert!(ai.try_queue_economy_harvester(&b, &rules, &meta));
+    assert!(ai.try_queue_economy_harvester(&rules, ore_fleet(&b, &rules, &meta, ai.side)));
     assert_eq!(ai.job.take().unwrap().type_id, "CMIN");
-    assert!(!ai.try_queue_economy_harvester(&b, &rules, &meta));
+    assert!(!ai.try_queue_economy_harvester(&rules, ore_fleet(&b, &rules, &meta, ai.side)));
 }
 
 #[test]
@@ -2828,6 +2842,205 @@ fn production_mode_flips_after_building_exit() {
     let (mut b, _, _) = skirmish_with_yards("GACNST", 1000);
     ai.note_production_exit(&mut b, &rules, true);
     assert!(ai.strategy.production.prioritize_units());
+}
+
+#[test]
+fn reusable_ownership_names_keep_sort_and_case_semantics() {
+    let mut names = Vec::new();
+    for ids in [
+        &["GAWEAP", "GACNST", "GACNST", "GAPOWR", "gapowr", "GAPOWR"][..],
+        &["GACNST", "GACNST", "gacnst", "GAPILE"],
+        &["GAPILE"],
+        &[],
+    ] {
+        let mut expected = ids.to_vec();
+        expected.sort();
+        expected.dedup_by(|a, b| eq_id(a, b));
+        for _ in 0..2 {
+            let mut used = 0;
+            for id in ids {
+                record_name(&mut names, &mut used, id);
+            }
+            names.truncate(used);
+            names.dedup_by(|a, b| eq_id(a, b));
+            assert_eq!(names, expected);
+        }
+    }
+}
+
+#[test]
+fn planning_balances_large_rosters_without_delaying_the_opening_or_changing_small_games() {
+    use rera21_profiles::seats::{
+        CLASSIC_MAX_SEATS, ONLINE_INITIAL_SEATS, SOLO_MAX_SEATS, side_for_row,
+    };
+
+    for seats in [
+        CLASSIC_MAX_SEATS,
+        CLASSIC_MAX_SEATS + 1,
+        ONLINE_INITIAL_SEATS,
+        SOLO_MAX_SEATS,
+    ] {
+        let mut ais: Vec<_> = (1..seats)
+            .rev()
+            .map(|row| Opponent::for_side(10_000, side_for_row(row).unwrap(), 2))
+            .collect();
+        Opponent::set_plan_order(&mut ais, seats);
+        assert!(ais.windows(2).all(|w| w[0].side < w[1].side));
+        for ai in &ais {
+            for tick in 1..2 * SKIRMISH_PLAN_MOD {
+                assert_eq!(ai.planning_due(tick), tick == SKIRMISH_PLAN_MOD);
+            }
+        }
+        let period = rera21_sim::battle::TICKS_PER_SECOND;
+        let revisits: Vec<_> = (0..period)
+            .map(|t| ais.iter().filter(|ai| ai.mission_refresh_due(t)).count())
+            .collect();
+        assert_eq!(revisits.iter().sum::<usize>(), seats - 1);
+        if seats <= CLASSIC_MAX_SEATS {
+            assert_eq!(revisits[0], seats - 1);
+        } else {
+            assert!(revisits.iter().max().unwrap() - revisits.iter().min().unwrap() <= 1);
+        }
+        for ai in &ais {
+            let slots: Vec<_> = (0..3 * period)
+                .filter(|&t| ai.mission_refresh_due(t))
+                .collect();
+            assert_eq!(slots.len(), 3);
+            assert_eq!(slots[1] - slots[0], period);
+            assert_eq!(slots[2] - slots[1], period);
+        }
+        let window = 2 * SKIRMISH_PLAN_MOD..3 * SKIRMISH_PLAN_MOD;
+        for ai in &ais {
+            assert_eq!(window.clone().filter(|&t| ai.planning_due(t)).count(), 1);
+            for t in window.clone() {
+                assert_eq!(ai.planning_due(t), ai.planning_due(t + SKIRMISH_PLAN_MOD));
+            }
+        }
+        let loads: Vec<_> = window
+            .map(|t| ais.iter().filter(|ai| ai.planning_due(t)).count())
+            .collect();
+        assert_eq!(loads.iter().sum::<usize>(), seats - 1);
+        if seats <= CLASSIC_MAX_SEATS {
+            assert_eq!(loads[0], seats - 1);
+        } else {
+            assert!(loads.iter().max().unwrap() - loads.iter().min().unwrap() <= 1);
+        }
+    }
+}
+
+#[test]
+fn indexed_many_house_plans_and_random_stream_match_direct_scans() {
+    use rera21_profiles::seats::{ONLINE_INITIAL_SEATS, SOLO_MAX_SEATS, side_for_row};
+
+    // Keep the strategy sample fixed during each tick. Compare live queries from
+    // two simulations through the opening and two complete distributed windows.
+    let run = |count: usize, humans: usize, indexed: bool| {
+        let rules = allied_rules();
+        let mut units = Vec::new();
+        let mut meta = HashMap::new();
+        let mut seats = Vec::new();
+        let mut controllers = Vec::new();
+        let mut next_id = 1;
+        for row in 0..count {
+            let side = side_for_row(row).unwrap();
+            let computer = row >= humans;
+            seats.push((side, (row / 4 + 1) as u8, computer));
+            if computer {
+                let mut ai = Opponent::for_side(10_000, side, (row % 3 + 1) as u8);
+                let rival = side_for_row((row + 4) % count).unwrap();
+                ai.note_damage(rival, 200, 1000, 3000);
+                controllers.push(ai);
+            }
+            for (kind, name, offset, hp) in [
+                (KIND_BUILDING, "GACNST", 0, 1000),
+                (KIND_VEHICLE, "CMIN", 4, 600),
+            ] {
+                units.push(Unit {
+                    id: next_id,
+                    side,
+                    x: 2 + (row % 16) as i32 * 10 + offset,
+                    y: 2 + (row / 16) as i32 * 10,
+                    kind,
+                    hp,
+                });
+                meta.insert(
+                    next_id,
+                    UnitMeta {
+                        type_id: Some(name.into()),
+                        max_hp: Some(hp),
+                        sight: Some(4),
+                    },
+                );
+                next_id += 1;
+            }
+        }
+        let mut b = Battle::new(160, 100, units, vec![false; 16000]);
+        b.seed_scenario(741);
+        b.set_economy(10_000);
+        if !indexed {
+            seats.reverse();
+            controllers.reverse();
+        }
+        assert!(b.set_skirmish_seats(seats));
+        Opponent::set_plan_order(&mut controllers, count);
+        let mut share = StrategyShare::default();
+        let mut support = crate::battle::support::Support::default();
+        let factory = crate::battle::factory::Factory::default();
+        let mut trace = Vec::new();
+        for tick in 0..4 * SKIRMISH_PLAN_MOD {
+            Opponent::prepare_team_strategy(
+                &mut share,
+                &controllers,
+                &b,
+                &[tick; 256],
+                &factory,
+                &support,
+            );
+            if controllers.iter().any(|ai| ai.planning_due(tick)) {
+                for ai in &controllers {
+                    assert_eq!(
+                        share.houses[usize::from(ai.side)].credits,
+                        ai.credits + tick
+                    );
+                }
+            }
+            for ai in &mut controllers {
+                let mut live = LiveBattle::new(&mut b, &rules, &mut meta, &mut next_id);
+                if indexed {
+                    ai.tick_with_share(&mut live, tick, &share, &mut support);
+                } else {
+                    ai.settle_base(live.battle, &rules, live.meta);
+                    ai.act(&mut live, tick, &share, &mut support);
+                    ai.settle_base(live.battle, &rules, live.meta);
+                }
+            }
+            b.tick();
+            let plans: Vec<_> = controllers
+                .iter()
+                .map(|ai| {
+                    (
+                        ai.side(),
+                        ai.credits(),
+                        ai.threat.enemy(),
+                        ai.threat.next_strategy_tick(),
+                        ai.job
+                            .as_ref()
+                            .map(|job| (job.type_id.clone(), job.paid, job.remaining)),
+                        ai.owned.clone(),
+                    )
+                })
+                .collect();
+            trace.push((b.save_stamp(), plans));
+        }
+        assert_eq!(controllers.len(), count - humans);
+        assert!(controllers.iter().all(|ai| ai.owns("GACNST")));
+        assert!(controllers.iter().any(|ai| ai.threat.enemy().is_some()));
+        (trace, b.next_ai_choice(0..=65535))
+    };
+
+    for (count, humans) in [(ONLINE_INITIAL_SEATS, 2), (SOLO_MAX_SEATS, 1)] {
+        assert_eq!(run(count, humans, true), run(count, humans, false));
+    }
 }
 
 #[test]
@@ -3499,13 +3712,13 @@ fn configured_custom_types_count_resource_marks_and_follow_list_order() {
     let mut ai = Opponent::for_side(5_000, SIDE_ENEMY, 3);
     ai.refresh(&b, &rules, &meta);
     // Hard row, both candidates present: want 2; already 1 gatherer → still queues.
-    assert!(ai.try_queue_economy_harvester(&b, &rules, &meta));
+    assert!(ai.try_queue_economy_harvester(&rules, ore_fleet(&b, &rules, &meta, ai.side)));
     assert_eq!(
         ai.job.as_ref().map(|j| j.type_id.as_str()),
         Some("CUSTMINE")
     );
     // Open vehicle job blocks a second economy order.
-    assert!(!ai.try_queue_economy_harvester(&b, &rules, &meta));
+    assert!(!ai.try_queue_economy_harvester(&rules, ore_fleet(&b, &rules, &meta, ai.side)));
 }
 
 #[test]
@@ -3530,7 +3743,7 @@ fn configured_slave_miner_uses_undeploys_into_and_slave_quota() {
     let mut ai = Opponent::for_side(5_000, SIDE_ENEMY, 3);
     ai.refresh(&b, &rules, &meta);
     assert_eq!(ai.faction, 2);
-    assert!(ai.try_queue_economy_harvester(&b, &rules, &meta));
+    assert!(ai.try_queue_economy_harvester(&rules, ore_fleet(&b, &rules, &meta, ai.side)));
     assert_eq!(ai.job.as_ref().map(|j| j.type_id.as_str()), Some("SMIN"));
 }
 
@@ -3551,4 +3764,37 @@ fn unconfigured_skirmish_keeps_legacy_single_miner_path() {
     Opponent::prepare_strategy_share(&mut share, &b);
     ai.plan(&mut b, &rules, &mut meta, &share);
     assert_eq!(ai.job.as_ref().map(|j| j.type_id.as_str()), Some("CMIN"));
+}
+
+#[test]
+fn planning_resources_follow_same_tick_ownership_and_both_resource_flags() {
+    let rules = custom_economy_rules();
+    let (mut b, mut meta, mut next) = skirmish_with_yards("GACNST", 1000);
+    seed_enemy_building(&mut b, &rules, &mut meta, &mut next, "CUSTPAD", (6, 5));
+    let miner = spawn_named_near(
+        &mut b,
+        &rules,
+        &mut meta,
+        &mut next,
+        "CUSTMINE",
+        (14, 8),
+        SIDE_ENEMY,
+    )
+    .unwrap();
+    let mut ai = Opponent::for_side(5000, SIDE_ENEMY, 2);
+    b.set_campaign(true);
+    let tick = b.tick_count();
+    for (owner, count) in [(SIDE_ENEMY, 2), (SIDE_PLAYER, 1), (SIDE_ENEMY, 2)] {
+        if b.units().iter().find(|u| u.id == miner).unwrap().side != owner {
+            assert!(b.scenario_transfer(&[miner], owner).contains(&miner));
+        }
+        b.prepare_side_rows();
+        let actual = ai.refresh_for_plan(&mut b, &rules, &meta);
+        assert_eq!(
+            actual,
+            OreFleet::of(&b, &rules, &meta, |unit| unit.side == SIDE_ENEMY)
+        );
+        assert_eq!((actual.refineries, actual.gatherers), (1, count));
+        assert_eq!(b.tick_count(), tick);
+    }
 }

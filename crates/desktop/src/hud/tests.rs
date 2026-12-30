@@ -1857,14 +1857,14 @@ fn field_names_wait_for_the_same_object_and_stay_inside_the_view() {
     let t = Instant::now();
     let pos = (BATTLE_W - 2, crate::game::BAR_Y0 - 2);
     hud.set_capture_time(t);
-    hud.draw_field_tip(&mut c, pos, 7, "A");
+    hud.draw_field_tip(&mut c, pos, 7, "A", None);
     assert!(hud.tip_bounds.is_none());
     hud.set_capture_time(t + TIP_SHOW_DELAY);
     hud.tip = "Sample".into();
-    hud.draw_field_tip(&mut c, pos, 7, "A");
+    hud.draw_field_tip(&mut c, pos, 7, "A", None);
     let (x, y, w, h) = hud.tip_bounds.unwrap();
     assert!(x >= 0 && y >= 0 && x + w <= BATTLE_W && y + h <= pos.1);
-    hud.draw_field_tip(&mut c, pos, 8, "B");
+    hud.draw_field_tip(&mut c, pos, 8, "B", None);
     assert!(hud.tip.is_empty() && hud.tip_bounds.is_none());
     hud.set_capture_time(t + TIP_SHOW_DELAY * 2);
     assert!(hud.tip_ready(pos, None));
@@ -1941,7 +1941,7 @@ fn dual_column_tips_follow_card_corners_and_fit_the_screen() {
 #[test]
 fn radar_unit_rgba_neutral_seat_and_campaign() {
     use radar::radar_unit_rgba;
-    let mut seats = [None; 10];
+    let mut seats = [None; rera21_profiles::seats::SIDE_SLOTS];
     seats[0] = Some(0);
     seats[1] = Some(1);
     seats[4] = Some(5);
@@ -1972,20 +1972,26 @@ fn radar_unit_rgba_neutral_seat_and_campaign() {
         ]
     );
 
-    let campaign = [None; 10];
+    let campaign = [None; rera21_profiles::seats::SIDE_SLOTS];
     assert_eq!(radar_unit_rgba(0, &campaign), [57, 252, 57, 255]);
     assert_eq!(radar_unit_rgba(1, &campaign), [252, 57, 57, 255]);
     assert_eq!(radar_unit_rgba(3, &campaign), [200, 200, 200, 255]);
 }
 
 #[test]
-fn set_seat_colors_normalizes_palette_indices() {
+fn set_seat_colors_keeps_independent_extended_palette_indices() {
     let mut hud = Hud::default();
-    let mut colors = [None; 10];
-    colors[0] = Some(9); // wraps to index 1
+    let mut colors = [None; rera21_profiles::seats::SIDE_SLOTS];
+    colors[0] = Some(9);
+    colors[161] = Some(159);
     colors[4] = Some(2);
     hud.set_seat_colors(colors);
-    assert_eq!(hud.seat_colors[0], Some(1));
+    assert_eq!(hud.seat_colors[0], Some(9));
+    assert_eq!(hud.seat_ink(161), Some(crate::seat_color::rgba(159)));
+    assert_eq!(
+        radar::radar_unit_rgba(161, &hud.seat_colors),
+        crate::seat_color::rgba(159)
+    );
     assert_eq!(hud.seat_colors[4], Some(2));
     assert_eq!(hud.seat_colors[1], None);
 }

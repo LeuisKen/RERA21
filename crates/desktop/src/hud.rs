@@ -214,7 +214,7 @@ pub struct Hud {
     side: u8,
     /// Skirmish seat color index `0..7` by raw unit `side`; empty seats stay `None`.
     /// Absent / all-`None` keeps campaign radar greens and reds.
-    seat_colors: [Option<u8>; 10],
+    seat_colors: Box<[Option<u8>]>,
     seat_palette: crate::art::SeatPalette,
     /// Small-map colour of civilian objects without a campaign house.
     civilian_dot: [u8; 4],
@@ -276,6 +276,14 @@ struct HitRegion {
     catch_all: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SeatHint {
+    number: u8,
+    team: u8,
+    country: u8,
+    friendly: bool,
+}
+
 /// Tip hover identity without per-frame `format!` / normalize allocations.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum TipHoverId {
@@ -285,7 +293,7 @@ enum TipHoverId {
     Support(usize),
     Other(i32, i32),
     Bar(&'static str),
-    Field(u32),
+    Field(u32, Option<SeatHint>),
 }
 
 /// A press follows the control that was actually shown, not whichever
@@ -446,18 +454,14 @@ impl Hud {
 
     pub(crate) fn seat_ink(&self, side: u8) -> Option<[u8; 4]> {
         let index = self.seat_colors.get(usize::from(side)).copied().flatten()?;
-        self.seat_palette.0.get(usize::from(index)).copied()
+        Some(self.seat_palette.color(index))
     }
 
     /// Bind minimap ownership colors by raw side for skirmish.
-    /// Index is the unit `side` (`0..9`); value is palette index `0..7`; empty seats are `None`.
-    pub fn set_seat_colors(&mut self, colors: [Option<u8>; 10]) {
+    /// Index by raw owner side. Reserved and closed slots remain empty.
+    pub fn set_seat_colors(&mut self, colors: [Option<u8>; rera21_profiles::seats::SIDE_SLOTS]) {
         self.campaign_ink = None;
-        let mut out = [None; 10];
-        for (i, slot) in colors.into_iter().enumerate() {
-            out[i] = slot.map(|c| c % (crate::art::PLAYER_COLORS.len() as u8));
-        }
-        self.seat_colors = out;
+        self.seat_colors = Box::new(colors);
     }
 
     #[cfg(test)]
@@ -850,7 +854,23 @@ impl Hud {
             && units[i].hp > 0
             && let Some(key) = units[i].type_id.as_deref()
         {
-            self.draw_field_tip(c, input.hover, id, key);
+            let side = units[i].side;
+            let hint = owners.and_then(|(session, _)| {
+                let (number, team, country) = self.panel.seat_identity(side)?;
+                // The sprite may intentionally conceal ownership. Never add
+                // the real owner's identity to a disguised contact.
+                if session.infantry_uniform(id, side).is_some() || session.camouflage(id).is_some()
+                {
+                    return None;
+                }
+                Some(SeatHint {
+                    number,
+                    team,
+                    country,
+                    friendly: session.skirmish_allied(side),
+                })
+            });
+            self.draw_field_tip(c, input.hover, id, key, hint);
         } else {
             self.clear_hover_tip_state();
         }
@@ -1364,8 +1384,15 @@ impl Hud {
 
     /// Only a target from the current visible battlefield can arm a name.
     /// A moving target can change under a stationary pointer.
-    fn draw_field_tip(&mut self, c: &mut Canvas, hover: (i32, i32), id: u32, key: &str) {
-        let next = TipHoverId::Field(id);
+    fn draw_field_tip(
+        &mut self,
+        c: &mut Canvas,
+        hover: (i32, i32),
+        id: u32,
+        key: &str,
+        hint: Option<SeatHint>,
+    ) {
+        let next = TipHoverId::Field(id, hint);
         let changed = (self.tip_hover_id != next).then_some(next);
         if !self.tip_ready(hover, changed) {
             return;
@@ -1378,6 +1405,24 @@ impl Hud {
             if self.tip.is_empty() {
                 self.tip_suppress = true;
                 return;
+            }
+            if let Some(seat) = hint {
+                use std::fmt::Write;
+                let relation = if seat.number == 1 {
+                    "我方"
+                } else if seat.friendly {
+                    "盟友"
+                } else {
+                    "敵方"
+                };
+                let country = crate::menu::COUNTRY_NAMES
+                    .get(usize::from(seat.country))
+                    .copied()
+                    .unwrap_or("???");
+                write!(self.tip, "\n{}  #{:03}  {}", relation, seat.number, country).unwrap();
+                if seat.team != 0 {
+                    write!(self.tip, "  第 {} 隊", seat.team).unwrap();
+                }
             }
         }
         let face = self.assets.as_ref().and_then(|a| a.game_font.as_ref());
@@ -1404,7 +1449,7 @@ impl Hud {
             .is_some_and(|shown| now.saturating_duration_since(shown) < TIP_HIDE_AFTER);
         self.tip_last_pos = Some(hover);
         if new_id.is_some() || (moved && !on_card) {
-            let transfer = on_card && moved && !matches!(new_id, Some(TipHoverId::Field(_)));
+            let transfer = on_card && moved && !matches!(new_id, Some(TipHoverId::Field(..)));
             if let Some(id) = new_id {
                 self.tip_hover_id = id;
             }
@@ -1604,10 +1649,20 @@ impl Hud {
 
     pub(crate) fn announce_defeats(&mut self, sides: &[u8]) {
         self.defeat_notices.clear();
+        use rera21_profiles::seats::{COMPACT_ROWS, row_for_side};
+        let large = self
+            .seat_colors
+            .iter()
+            .skip(COMPACT_ROWS + 2)
+            .any(Option::is_some);
         for &side in sides {
             let name = self.skirmish_player_name(side);
             let template = self.panel_text("txt_player_defeated", "%s has been defeated!");
-            let message = template.replacen("%s", name, 1);
+            let message = if large && let Some(row) = row_for_side(side) {
+                template.replacen("%s", &format!("#{:03} {name}", row + 1), 1)
+            } else {
+                template.replacen("%s", name, 1)
+            };
             self.defeat_notices.push((side, message));
         }
     }

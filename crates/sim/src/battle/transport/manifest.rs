@@ -98,6 +98,7 @@ impl Battle {
             let assembled = self.assemble_spawned(unit.id, unit.side, unit.kind);
             debug_assert!(assembled);
             bind(self, i);
+            self.side_rows.invalidate();
             let unit = self.units.pop().expect("passenger row");
             debug_assert_eq!(unit.id, members[i].0.id);
             let mut agent = self.agents.pop().expect("passenger agent");

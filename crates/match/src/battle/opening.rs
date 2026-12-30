@@ -146,7 +146,11 @@ impl OpeningRequest {
             seats,
             country_count: country_count.max(1),
             start_count,
-            color_count: 8,
+            color_count: if usize::from(start_count) > rera21_profiles::seats::CLASSIC_MAX_SEATS {
+                rera21_profiles::seats::COLOR_COUNT as u8
+            } else {
+                rera21_profiles::seats::CLASSIC_COLORS as u8
+            },
             stock_economy,
             allow_pause,
         }
@@ -307,11 +311,17 @@ pub fn resolve_seats(
     let mut claimed = vec![false; usize::from(start_count)];
     let mut order = Vec::with_capacity(usize::from(start_count));
     for draft in drafts {
-        if let Some(used) = used_color.get_mut(usize::from(draft.color)) {
-            *used = true;
+        if let Some(used) = used_color.get_mut(usize::from(draft.color))
+            && std::mem::replace(used, true)
+        {
+            return Err("invalid_color");
         }
-        if draft.start != RANDOM_START && draft.start <= start_count {
-            claimed[usize::from(draft.start - 1)] = true;
+        if draft.start != RANDOM_START {
+            if draft.start > start_count
+                || std::mem::replace(&mut claimed[usize::from(draft.start - 1)], true)
+            {
+                return Err("invalid_seats");
+            }
             order.push(draft.start);
         }
     }

@@ -1881,3 +1881,129 @@ fn armory_binds_overrides_and_consumed_charges_survive_refresh() {
         assert_eq!(b.quarters(1).unwrap().courses_used, u32::from(expected > 0));
     }
 }
+
+#[test]
+fn split_admission_matches_direct_binding_and_cloning_order() {
+    fn bind_direct(facilities: &Facilities, battle: &mut Battle, meta: &HashMap<u32, UnitMeta>) {
+        for i in 0..battle.units().len() {
+            let unit = battle.units()[i];
+            if unit.hp <= 0 {
+                continue;
+            }
+            let Some(marks) = meta
+                .get(&unit.id)
+                .and_then(|m| m.type_id.as_deref())
+                .and_then(|name| facilities.lookup_facility(name))
+            else {
+                continue;
+            };
+            let old = battle.quarters(unit.id);
+            let mut q = old.unwrap_or_default();
+            apply_marks_to_quarters(&mut q, marks);
+            if old != Some(q) {
+                assert!(battle.configure_quarters(unit.id, q));
+            }
+        }
+    }
+
+    fn sites(battle: &Battle) -> Vec<u32> {
+        let mut cursor = 0;
+        std::iter::from_fn(|| {
+            battle
+                .next_cloning_site(SIDE_PLAYER, &mut cursor)
+                .map(|u| u.id)
+        })
+        .collect()
+    }
+
+    let mut fac = Facilities {
+        any_facility: true,
+        facilities: HashMap::from([
+            (
+                "lab".into(),
+                FacilityMarks {
+                    cloning: true,
+                    spyable: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "clinic".into(),
+                FacilityMarks {
+                    hospital: true,
+                    repairable: Some(false),
+                    ..Default::default()
+                },
+            ),
+            (
+                "crew".into(),
+                FacilityMarks {
+                    infiltrate: true,
+                    refund: 70,
+                    ..Default::default()
+                },
+            ),
+        ]),
+        ..Default::default()
+    };
+    for count in [1usize, 4097] {
+        let id = |i: usize| (i * 3 + 7) as u32;
+        let mut meta = HashMap::new();
+        let units: Vec<_> = (0..count)
+            .map(|i| {
+                let name = match i % 4 {
+                    0 => "Lab",
+                    1 => "Crew",
+                    2 => "Clinic",
+                    _ => "Other",
+                };
+                if i % 7 != 5 {
+                    insert_meta(&mut meta, id(i), name);
+                }
+                Unit {
+                    id: id(i),
+                    side: SIDE_PLAYER,
+                    x: (i % 64) as i32,
+                    y: (i / 64) as i32,
+                    hp: if i % 31 == 7 { 0 } else { 100 },
+                    kind: if name == "Crew" {
+                        KIND_INFANTRY
+                    } else {
+                        KIND_BASE
+                    },
+                }
+            })
+            .collect();
+        let mut direct = Battle::new(64, 65, units.clone(), Vec::new());
+        let mut split = Battle::new(64, 65, units, Vec::new());
+        assert!(split.quarters_at(count).is_none());
+        for turn in 0..3 {
+            if turn == 1 {
+                insert_meta(&mut meta, id(0), "CLINIC");
+                if count > 1 {
+                    insert_meta(&mut meta, id(count / 2 + 2), "Lab");
+                }
+                let q = Quarters {
+                    capacity: 5,
+                    repairable: true,
+                    refund: 41,
+                    ..Quarters::default()
+                };
+                assert!(direct.configure_quarters(id(count / 2), q));
+                assert!(split.configure_quarters(id(count / 2), q));
+            }
+            bind_direct(&fac, &mut direct, &meta);
+            fac.sync_quarters(&mut split, &meta);
+            assert_eq!(sites(&direct), sites(&split));
+            assert_eq!(direct.save_stamp(), split.save_stamp());
+            for i in 0..count {
+                assert_eq!(
+                    direct.quarters(id(i)).as_ref(),
+                    split.quarters_at(i),
+                    "turn {turn}, row {i}"
+                );
+            }
+            assert!(fac.admission_changes.iter().all(Vec::is_empty));
+        }
+    }
+}

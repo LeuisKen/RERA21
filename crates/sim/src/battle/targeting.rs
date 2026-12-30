@@ -58,7 +58,9 @@ pub(super) struct TargetingState {
     /// Roster positions outside the grid still participate at their real coordinates.
     outside: Vec<usize>,
     contacts: Vec<Contact>,
-    /// True only after a successful rebuild in the current auto-target phase.
+    /// Team orders run after movement, outside the normal automatic pass.
+    /// The index is built only on the first actual acquisition in that phase.
+    team_phase: bool,
     ready: bool,
     /// Maximum reservation change since the current point table was built.
     walk_margin: u16,
@@ -77,6 +79,7 @@ impl TargetingState {
             outside: Vec::new(),
             contacts: Vec::new(),
             ready: false,
+            team_phase: false,
             walk_margin: 0,
             structure_span: 0,
         })
@@ -88,10 +91,35 @@ impl TargetingState {
 }
 
 impl Battle {
+    /// Share the broad phase across computer houses in the economy pass.
+    /// Orders and teams still observe live diplomacy, weapons, wounds and
+    /// other decisions in seat order. Never carry points into movement.
+    pub fn with_team_searches(&mut self, orders: impl FnOnce(&mut Self)) {
+        if let Some(state) = &mut self.targeting {
+            state.ready = false;
+            state.team_phase = true;
+        }
+        orders(self);
+        if let Some(state) = &mut self.targeting {
+            state.team_phase = false;
+            state.ready = false;
+        }
+    }
+
+    pub(super) fn prepare_team_search(&mut self) {
+        if self
+            .targeting
+            .as_ref()
+            .is_some_and(|s| s.team_phase && !s.ready)
+        {
+            self.prepare_targeting_index();
+        }
+    }
+
     /// Rebuild living-unit points once before enemy aggro / player retaliation.
     /// Cloak / disguise gates use [`Battle::auto_target_visible`] from `detection`.
     pub(super) fn prepare_targeting_index(&mut self) {
-        let Some(state) = self.targeting.as_mut() else {
+        let Some(mut state) = self.targeting.take() else {
             return;
         };
         state.ready = false;
@@ -110,7 +138,20 @@ impl Battle {
             if u.hp <= 0 || u.in_parasite_limbo() {
                 continue;
             }
-            if u.x < 0 || u.y < 0 || u.x >= width || u.y >= height {
+            // Team orders used to enumerate the entire air roster. It has
+            // no ground ring limit, even for an unlimited-range secondary.
+            // A moving reservation may also be far from its physical cell.
+            let exceptional = state.team_phase && {
+                let a = &self.agents[i];
+                a.mobility == super::MOBILITY_FLY
+                    || a.motion.descent.is_some()
+                    || a.naval.rocket_key != 0
+                    || (a.move_cooldown != 0 && {
+                        let (x, y) = self.guard_cell(i);
+                        chebyshev(u.x, u.y, x, y) > 1
+                    })
+            };
+            if exceptional || u.x < 0 || u.y < 0 || u.x >= width || u.y >= height {
                 state.outside.push(i);
                 continue;
             }
@@ -120,9 +161,8 @@ impl Battle {
                 y: u.y as u16,
             });
         }
-        if state.grid.rebuild(&state.points).is_ok() {
-            state.ready = true;
-        }
+        state.ready = state.grid.rebuild(&state.points).is_ok();
+        self.targeting = Some(state);
     }
 
     pub(super) fn invalidate_targeting_index(&mut self) {
@@ -166,14 +206,20 @@ impl Battle {
     }
 
     /// Auto-acquire candidate gate including berserk / AttackFriendlies.
-    fn targeting_candidate_ok(&self, attacker: usize, candidate: usize, side_filter: u8) -> bool {
+    fn targeting_candidate_ok(
+        &self,
+        attacker: usize,
+        candidate: usize,
+        side_filter: u8,
+        berserk: bool,
+    ) -> bool {
         if attacker == candidate || candidate >= self.units.len() {
             return false;
         }
         if self.units[candidate].hp <= 0 {
             return false;
         }
-        if self.is_berserk(self.units[attacker].id) {
+        if berserk {
             return candidate < self.abilities.rows.len()
                 && !self.abilities.rows[candidate].berserk_friendly;
         }
@@ -265,12 +311,13 @@ impl Battle {
             self.agents[i].motion.descent == Some(super::motion::Descent::Cell)
                 || !self.air_target(i)
         };
+        let berserk = self.is_berserk(origin.id);
         let mut collect = |i: usize| {
             let u = self.units[i];
             let sought = if mends {
                 self.repair_weapon(attacker, i).is_some()
             } else {
-                self.targeting_candidate_ok(attacker, i, side)
+                self.targeting_candidate_ok(attacker, i, side, berserk)
             };
             if u.in_parasite_limbo() || !sought {
                 return;
@@ -357,6 +404,11 @@ impl Battle {
             }
         } else if matches!(source, ContactSource::Spatial) {
             let state = self.targeting.as_ref().filter(|s| s.ready)?;
+            // Area sentries can consult an earlier vehicle pose. Team buckets
+            // cover current poses only, so let the roster handle that query.
+            if state.team_phase && area.is_some() {
+                return None;
+            }
             if origin.x < 0 || origin.y < 0 || origin.x >= self.width || origin.y >= self.height {
                 return None;
             }

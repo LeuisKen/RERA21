@@ -110,6 +110,44 @@ fn local_save_directory_unicode_overwrite_order_profile_and_delete() {
 }
 
 #[test]
+fn generated_save_preserves_all_rows_and_requires_matching_lobby_choices() {
+    use crate::scenario::generated;
+    use rera21_profiles::seats::{CLASSIC_MAX_SEATS, COLOR_COUNT, MAX_TEAMS, SOLO_MAX_SEATS};
+    for profile in ["ra2", "yuri"] {
+        let dir = Directory::new();
+        let store = dir.store(profile);
+        let (mut header, mut body) = fixture();
+        header.profile = profile.into();
+        header.map = generated::name(SOLO_MAX_SEATS, u32::MAX);
+        header.setup.populate_generated(SOLO_MAX_SEATS);
+        let last = header.setup.rows.last_mut().unwrap();
+        last.start = SOLO_MAX_SEATS as u8;
+        last.color = (COLOR_COUNT - 1) as u8;
+        last.team = MAX_TEAMS as u8;
+        let picks: Vec<_> = header.setup.rows.iter().map(|s| s.country).collect();
+        body.view.lobby_countries = Some(picks.clone());
+        let id = store.write(&header, &body, None).unwrap();
+        let (loaded, data) = store.read(&id).unwrap().decode().unwrap();
+        assert_eq!(loaded.map, header.map);
+        assert_eq!(loaded.setup, header.setup);
+        assert_eq!(data.view.lobby_countries, Some(picks));
+
+        // A valid checksum does not imply a valid seat-to-country mapping.
+        body.view
+            .lobby_countries
+            .as_mut()
+            .unwrap()
+            .truncate(CLASSIC_MAX_SEATS);
+        let bad = store.write(&header, &body, None).unwrap();
+        assert!(store.read(&bad).unwrap().decode().is_err());
+        header.map = generated::name(SOLO_MAX_SEATS - 1, u32::MAX);
+        assert!(store.write(&header, &body, None).is_err());
+        header.map = default_map_for_profile(profile).into();
+        assert!(store.write(&header, &body, None).is_err());
+    }
+}
+
+#[test]
 fn checksummed_files_still_require_valid_scenario_and_view_parameters() {
     let dir = Directory::new();
     let store = dir.store("yuri");

@@ -348,6 +348,7 @@ pub(crate) struct TeamRecipe {
     pub tech: i32,
     pub defending: bool,
     pub aggressive: bool,
+    pub restrict_to_rival: bool,
     pub reinforce: bool,
 }
 
@@ -413,6 +414,8 @@ impl Programs {
                 tech: key("TechLevel").and_then(parse_i32_floor).unwrap_or(0),
                 reinforce: key("Reinforce").is_some_and(|v| parse_bool(v, false)),
                 aggressive: key("Aggressive").is_some_and(|v| parse_bool(v, false)),
+                restrict_to_rival: key("OnlyTargetHouseEnemy")
+                    .is_some_and(|v| parse_bool(v, false)),
                 defending: key("IsBaseDefense").is_some_and(|v| parse_bool(v, false)),
             });
         }

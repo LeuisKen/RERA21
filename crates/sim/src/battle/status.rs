@@ -44,7 +44,7 @@ enum Release {
 impl Unit {
     /// A launched or attached actor keeps its ID for the effect that owns it,
     /// but has no position for a new shot, repair or pursuit.
-    pub(in crate::battle) fn has_combat_position(&self) -> bool {
+    pub fn has_combat_position(&self) -> bool {
         self.hp > 0 && !self.in_parasite_limbo()
     }
 

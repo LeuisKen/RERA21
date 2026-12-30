@@ -84,6 +84,13 @@ impl Header {
         {
             return Err("存档与当前游戏版本不符。".into());
         }
+        // Campaigns retain the pre-mission lobby, independent of the mission map.
+        let capacity = if self.campaign {
+            self.setup.rows.len()
+        } else {
+            crate::scenario::generated::parse(&self.map)
+                .map_or(rera21_profiles::seats::CLASSIC_MAX_SEATS, |(n, _)| n)
+        };
         if self.map.trim().is_empty()
             || self.map.len() > 2048
             || self
@@ -94,13 +101,7 @@ impl Header {
             || self.speed > crate::config::MAX_SPEED
             // Even a map entirely occupied by infantry has finite subcells.
             || self.setup.unit_count > 5 * (MAX_MAP_AXIS as u32).pow(2)
-            || self.setup.rows.iter().any(|seat| {
-                seat.cpu > 3
-                    || seat.start > 8
-                    || seat.color > 8
-                    || seat.team > 4
-                    || !seat_country_valid(profile, seat.country)
-            })
+            || !crate::config::valid_rows(&self.setup.rows, profile, capacity)
         {
             return Err("存档中的场景设置无效。".into());
         }
@@ -139,19 +140,22 @@ struct View {
     sidebar: crate::hud::SavedSidebar,
     #[serde(default)]
     attachments: crate::art::SavedAttachments,
-    lobby_countries: Option<[u8; 8]>,
+    lobby_countries: Option<Vec<u8>>,
     lobby_faction: Option<u8>,
     lobby_seed: Option<u32>,
 }
 
 impl View {
-    fn valid(&self, profile: &str) -> bool {
+    fn valid(&self, header: &Header) -> bool {
+        let profile = &header.profile;
         self.lobby_faction
             .is_none_or(|id| id <= max_faction_for_profile(profile))
-            && self.lobby_countries.is_none_or(|countries| {
-                countries
-                    .into_iter()
-                    .all(|id| seat_country_valid(profile, id))
+            && self.lobby_countries.as_ref().is_none_or(|countries| {
+                countries.len() == header.setup.rows.len()
+                    && countries
+                        .iter()
+                        .copied()
+                        .all(|id| seat_country_valid(profile, id))
             })
             && self.elapsed / 60 <= u64::from(u32::MAX)
             && self.sidebar.valid()
@@ -174,7 +178,7 @@ fn asset_crc(lib: &Library, cfg: &Config) -> Result<u32, String> {
         .chain(lib.rules_ini_names().iter().copied())
         .chain(lib.art_ini_names().iter().copied())
     {
-        let data = if lib.has(name) {
+        let data = if crate::scenario::generated::parse(name).is_none() && lib.has(name) {
             lib.read(name)?
         } else {
             Vec::new()
@@ -387,7 +391,7 @@ impl Game {
                 .as_ref()
                 .map(|art| art.attachments.saved())
                 .unwrap_or_default(),
-            lobby_countries: self.lobby_countries,
+            lobby_countries: self.lobby_countries.clone(),
             lobby_faction: self.lobby_faction,
             lobby_seed: self.lobby_seed.flatten(),
         };

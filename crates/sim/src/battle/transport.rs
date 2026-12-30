@@ -1667,6 +1667,7 @@ impl Battle {
         }) else {
             return;
         };
+        self.invalidate_targeting_index();
         self.infantry_release_at(u.id, u.x, u.y);
         self.units[ui].x = x;
         self.units[ui].y = y;
@@ -1765,11 +1766,20 @@ impl Battle {
         // Clear then remap later indices before remove so occ marks stay coherent.
         self.occ_clear_unit_cells(ui);
         let n = self.units.len();
-        for i in (ui + 1)..n {
-            self.occ_remap_unit_index(i, i - 1);
+        if ui + 1 < n {
+            for mark in self.occ_covered.values_mut() {
+                if (*mark as usize) > ui + 1 && (*mark as usize) <= n {
+                    *mark -= 1;
+                }
+            }
+            for i in (ui + 1)..n {
+                self.occ_remap_surface(i, i as u32 + 1, i as u32);
+            }
         }
         // Pad ability rows before ordered remove so take_row hits the same index as units.
         self.abilities.ensure_len(self.units.len());
+        self.invalidate_targeting_index();
+        self.side_rows.invalidate();
         let mut unit = self.units.remove(ui);
         let mut agent = self.agents.remove(ui);
         let ability = self.abilities.take_row(ui);

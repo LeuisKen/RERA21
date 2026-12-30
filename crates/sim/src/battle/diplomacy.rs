@@ -13,8 +13,7 @@ pub enum TeamDestination {
     Building(u32),
 }
 
-/// Highest owner side (computer seat 160 → side 162).
-const SKIRMISH_SIDE_MAX: u8 = 162;
+use rera21_profiles::seats::SIDE_MAX as SKIRMISH_SIDE_MAX;
 pub(super) const SKIRMISH_SIDE_SLOTS: usize = (SKIRMISH_SIDE_MAX as usize) + 1;
 
 use alloc::{collections::BTreeSet, vec::Vec};
@@ -638,6 +637,18 @@ impl Battle {
     /// seat, and every existing non-neutral unit side covered. Failures leave
     /// prior tables untouched; success rebuilds winner. Campaign overlays reset.
     pub fn set_skirmish_teams(&mut self, seats: &[(u8, u8)]) -> bool {
+        // This compact API has no map metadata. A high sparse slot, or a
+        // larger roster, indicates that extended team identifiers are valid.
+        use rera21_profiles::seats::{CLASSIC_TEAMS, COMPACT_ROWS, row_for_side};
+        if seats
+            .iter()
+            .all(|(side, _)| row_for_side(*side).is_some_and(|i| i < COMPACT_ROWS))
+            && seats
+                .iter()
+                .any(|(_, team)| usize::from(*team) > CLASSIC_TEAMS)
+        {
+            return false;
+        }
         // Legacy solo callers supply the local seat and its computer opponents.
         self.set_skirmish_seats(
             seats
@@ -659,10 +670,10 @@ impl Battle {
         let mut player_seats = 0u8;
         for (side, team, computer) in seats {
             // Reserved campaign / neutral owner ids stay out of skirmish seats.
-            if side == SIDE_ALLY || side == SIDE_NEUTRAL || side > SKIRMISH_SIDE_MAX {
+            if rera21_profiles::seats::row_for_side(side).is_none() {
                 return false;
             }
-            if team > 4 {
+            if usize::from(team) > rera21_profiles::seats::MAX_TEAMS {
                 return false;
             }
             let i = side as usize;
@@ -750,7 +761,7 @@ impl Battle {
         };
         let u = self.units[ti];
         self.ai_team_active(side)
-            && u.hp > 0
+            && u.has_combat_position()
             && self.is_combatant(u.side)
             && !self.allied(side, u.side)
             && (!self.is_cloaked(target) || self.cloak_detected_by(side, ti))

@@ -67,7 +67,22 @@ impl Default for SeatPalette {
     }
 }
 
+pub(super) fn seat_rgb(id: u8) -> [u8; 3] {
+    PLAYER_COLORS
+        .get(usize::from(id))
+        .copied()
+        .unwrap_or_else(|| {
+            let [r, g, b, _] = crate::seat_color::rgba(id);
+            [r, g, b]
+        })
+}
 impl SeatPalette {
+    pub(crate) fn color(&self, id: u8) -> [u8; 4] {
+        self.0
+            .get(usize::from(id))
+            .copied()
+            .unwrap_or_else(|| crate::seat_color::rgba(id))
+    }
     pub(crate) fn message_ink(rules: &Ini, side: u8) -> [u8; 3] {
         let slot = match side {
             0 => 0,
@@ -96,6 +111,22 @@ const NEUTRAL: usize = HOUSE_COLORS.len();
 const OTHER: usize = NEUTRAL + 1;
 
 impl Art {
+    // Preserve the two fixed neutral/other ramps following the classic colors.
+    pub(super) fn ensure_seat_palette(&mut self, id: u8) {
+        let Some(base) = self.palette.as_ref() else {
+            return;
+        };
+        if id as usize >= rera21_profiles::seats::COLOR_COUNT || (id as usize) < HOUSE_COLORS.len()
+        {
+            return;
+        }
+        while self.house_palettes.len() <= id as usize + 2 {
+            let mut pal = base.clone();
+            let rgb = seat_rgb((self.house_palettes.len() - 2) as u8);
+            pal.colors[16..32].copy_from_slice(&fallback_ramp(base, rgb));
+            self.house_palettes.push(pal);
+        }
+    }
     pub(crate) fn bind_campaign_colors(
         &mut self,
         map: &Ini,
@@ -214,7 +245,7 @@ impl Art {
                 .get(seat)
                 .and_then(|key| self.rules.get("Colors", key))
                 .and_then(message_rgb)
-                .unwrap_or_else(|| PLAYER_COLORS[seat % PLAYER_COLORS.len()]),
+                .unwrap_or_else(|| seat_rgb(seat as u8)),
         )
     }
 
@@ -252,7 +283,8 @@ impl Art {
             return house.paint;
         }
         Paint(match seat {
-            Some(color) => usize::from(color) % HOUSE_COLORS.len(),
+            Some(color) if usize::from(color) >= HOUSE_COLORS.len() => usize::from(color) + 2,
+            Some(color) => usize::from(color),
             None => match side {
                 0 => usize::from(self.player_color) % HOUSE_COLORS.len(),
                 1 => 1,
@@ -312,6 +344,13 @@ pub(crate) fn civilian_dot(rules: &Ini) -> Option<[u8; 4]> {
     Some([r, g, b, 255])
 }
 
+fn fallback_ramp(base: &Palette, rgb: [u8; 3]) -> [[u8; 3]; 16] {
+    std::array::from_fn(|i| {
+        let [r, g, b, _] = base.rgba(16 + i as u8, Some(rgb));
+        [r, g, b]
+    })
+}
+
 /// Index the result of a VPL lookup just like a native SHP texel. Neither
 /// the base palette nor the owner ramp needs to change while drawing.
 pub(super) fn palettes(base: Option<&Palette>, rules: &Ini, neutral: [u8; 3]) -> Vec<Palette> {
@@ -321,12 +360,7 @@ pub(super) fn palettes(base: Option<&Palette>, rules: &Ini, neutral: [u8; 3]) ->
         let shades = key
             .and_then(|k| rules.get("Colors", k))
             .and_then(ramp)
-            .unwrap_or_else(|| {
-                std::array::from_fn(|i| {
-                    let [r, g, b, _] = base.rgba(16 + i as u8, Some(fallback));
-                    [r, g, b]
-                })
-            });
+            .unwrap_or_else(|| fallback_ramp(base, fallback));
         palette.colors[16..32].copy_from_slice(&shades);
         palette
     };
@@ -450,7 +484,7 @@ mod tests {
         let rules = Ini::parse(b"[Colors]\nDarkGreen=104,241,195\nLightGrey=0,0,180\n").unwrap();
         let table = palettes(Some(&base), &rules, [240; 3]);
         let mut art = Art::bare_beams_host();
-        let mut seats = [None; 10];
+        let mut seats = [None; rera21_profiles::seats::SIDE_SLOTS];
         seats[4] = Some(2);
         art.set_seat_colors(seats);
         let owner = &table[art.paint(4).0];

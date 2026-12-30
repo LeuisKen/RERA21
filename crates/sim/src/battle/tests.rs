@@ -3045,3 +3045,34 @@ fn infantry_claim_refuses_to_overwrite_stayer_slot() {
     // Newcomer gets a different free sub-cell.
     assert_eq!(b.infantry_claim_at(2, 0, 0, Some(2)), Some(4));
 }
+
+#[test]
+fn multiple_holes_remap_stacked_predecessors_like_repainting() {
+    let mut b = Battle::new(
+        10,
+        3,
+        vec![
+            u(1, SIDE_ENEMY, KIND_TANK, 1, 0),
+            u(2, SIDE_PLAYER, KIND_INFANTRY, 2, 0),
+            u(3, SIDE_PLAYER, KIND_INFANTRY, 2, 0),
+            u(4, SIDE_ENEMY, KIND_TANK, 3, 0),
+            u(5, SIDE_PLAYER, KIND_INFANTRY, 4, 0),
+            u(6, SIDE_PLAYER, KIND_INFANTRY, 4, 0),
+            u(7, SIDE_ENEMY, KIND_TANK, 5, 0),
+        ],
+        open_map(10, 3),
+    );
+    b.rebuild_occupancy();
+    assert_eq!(b.occ_covered.len(), 2);
+    for removed in [[1, 4], [3, 6]] {
+        for id in removed {
+            let i = b.index_of(id).unwrap();
+            b.units[i].hp = 0;
+        }
+        b.cull_dead();
+        let (marks, covered) = (b.occ.clone(), b.occ_covered.clone());
+        b.rebuild_occupancy();
+        assert_eq!(marks, b.occ);
+        assert_eq!(covered, b.occ_covered);
+    }
+}

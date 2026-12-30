@@ -1106,14 +1106,23 @@ impl Battle {
     }
 
     fn assign_mission_at(&mut self, ui: usize, mission: i32, foe: Option<u8>) {
+        // An engineer can have an idle navigation order while finishing
+        // the last stride. A recurring script line must not restart entry.
+        let engineer = self.agents[ui].special.engineer && self.computer_controlled(ui);
+        if engineer && self.entering_structure(ui) {
+            return;
+        }
         match mission {
+            MISSION_HUNT if engineer => self.begin_hunt(ui),
             MISSION_SLEEP | MISSION_WAIT | MISSION_STOP => {
                 self.agents[ui].order = Order::Idle;
                 self.agents[ui].retaliate = false;
                 self.agents[ui].maneuver = Maneuver::None;
             }
             MISSION_AREA_GUARD | MISSION_STICKY | MISSION_GUARD
-                if self.foot_deployment(ui).is_some() || self.abilities.rows[ui].guard_area =>
+                if self.foot_deployment(ui).is_some()
+                    || self.abilities.rows[ui].guard_area
+                    || (engineer && mission != MISSION_STICKY) =>
             {
                 let id = self.units[ui].id;
                 match mission {
@@ -1179,6 +1188,7 @@ impl Battle {
             return None;
         }
         let foe = foe?;
+        self.prepare_team_search();
         let target = self.nearest_living_in_weapon_range(ui, foe)?;
         let ti = self.index_of(target)?;
         if !self.can_engage_target(ui, ti) {
@@ -1195,6 +1205,7 @@ impl Battle {
         let foe = foe?;
         let ux = self.units[ui].x;
         let uy = self.units[ui].y;
+        self.prepare_team_search();
         // Prefer an in-range quarry via the spatial index before a full nearest scan.
         if let Some(target) = self.nearest_living_in_weapon_range(ui, foe)
             && let Some(ti) = self.index_of(target)

@@ -642,3 +642,232 @@ fn lobby_power_switch_governs_construction_existing_hosts_and_secondary_mounts()
     assert!(campaign.available_to_country(campaign.get("HOST").unwrap(), Some("Americans")));
     assert!(campaign.power_access.granted("storm"));
 }
+
+fn network_roster(n: usize, humans: usize) -> serde_json::Value {
+    let mut body = dual_cpu_start(json!([]), 4000);
+    body["online"] = json!(true);
+    body["units"] = json!([]);
+    body["types"] = json!({});
+    for i in 0..n {
+        let side = rera21_profiles::seats::side_for_row(i).unwrap();
+        let id = i + 1;
+        body["skirmishSeats"].as_array_mut().unwrap().push(json!({
+            "side": side, "team": i % 3 + 1, "cpu": if i < humans {0} else {2}
+        }));
+        body["units"].as_array_mut().unwrap().push(json!({
+            "id":id,"kind":2,"side":side,"x":i%4*7+2,"y":i/4*7+2,"hp":800
+        }));
+        body["types"][id.to_string()] = json!("GACNST");
+    }
+    body
+}
+
+#[test]
+fn online_limit_counts_ai_and_preserves_remote_control_and_sync() {
+    use rera21_profiles::seats::ONLINE_INITIAL_SEATS as MAX;
+    for humans in [1, 2, MAX] {
+        let mut peer = BattleSession::new();
+        let mut host = BattleSession::new();
+        let good = network_roster(MAX, humans);
+        for client in [&mut host, &mut peer] {
+            assert!(matches!(
+                handle(client, &good),
+                BattleResponse::State { .. }
+            ));
+            assert_eq!(client.opponents.len(), MAX - humans);
+        }
+        for _ in 0..32 {
+            assert_eq!(step(&mut host, 1), step(&mut peer, 1));
+            assert!(host.sync_stamp().is_some());
+            assert_eq!(host.sync_stamp(), peer.sync_stamp());
+        }
+        let before = host.sync_stamp();
+        let extra = network_roster(MAX + 1, humans);
+        assert_eq!(
+            handle(&mut host, &extra),
+            BattleResponse::error("invalid_request")
+        );
+        assert_eq!(host.sync_stamp(), before);
+    }
+}
+
+// Test-only transport. Each process owns a full session and steps it locally.
+// Only scheduled player input goes to the peer. No world state is copied.
+#[cfg(not(target_arch = "wasm32"))]
+mod loopback {
+    use super::{BattleResponse, BattleSession, handle, network_roster, step};
+    use rera21_profiles::seats::ONLINE_INITIAL_SEATS;
+    use serde_json::{Value, json};
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::process::{Child, Command};
+    use std::time::{Duration, Instant};
+
+    const PORT: &str = "RERA21_TEST_PEER_PORT";
+    const TIMEOUT: Duration = Duration::from_secs(15);
+    const STEPS: u32 = 256;
+    const CHANGE: u32 = 129;
+
+    // Reap the test peer even if the host times out or an assertion fails.
+    struct Peer(Child);
+    impl Drop for Peer {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn start() -> BattleSession {
+        let mut body = network_roster(ONLINE_INITIAL_SEATS, 2);
+        body["simulationSeed"] = json!(741);
+        for (id, x) in [(101, 6), (102, 7)] {
+            body["units"].as_array_mut().unwrap().push(json!({
+                "id":id,"kind":0,"side":0,"x":x,"y":28,"hp":125
+            }));
+            body["types"][id.to_string()] = json!("GI");
+        }
+        let mut s = BattleSession::new();
+        assert!(matches!(
+            handle(&mut s, &body),
+            BattleResponse::State { tick: 0, .. }
+        ));
+        assert_eq!(s.opponents.len(), ONLINE_INITIAL_SEATS - 2);
+        s
+    }
+
+    fn scripted_input_at(tick: u32) -> Option<Value> {
+        // Canonicalize this fixture's unordered selection before transmission.
+        let mut ids = vec![102, 101, 102];
+        ids.sort_unstable();
+        ids.dedup();
+        match tick {
+            1 | 73 => Some(json!({"op":"move","ids":ids,"x":if tick==1 {16} else {6},"y":28})),
+            65 | CHANGE => Some(json!({"op":"stop","ids":ids})),
+            _ => None,
+        }
+    }
+
+    fn advance(s: &mut BattleSession, tick: u32, command: Option<Value>) -> u64 {
+        if let Some(input) = command {
+            let reply = handle(s, &input);
+            assert!(
+                matches!(reply, BattleResponse::State { .. }),
+                "{tick}: {input} => {reply:?}"
+            );
+        }
+        assert!(matches!(step(s, 1), BattleResponse::State {tick: now, ..} if now == tick));
+        // The normal stamp includes the scenario RNG and player production.
+        // Compare the AI ledgers too, before a purchase changes the live roster.
+        let mut stamp = rera21_sim::battle::SyncStamp::new(s.sync_stamp().unwrap());
+        for ai in &s.opponents {
+            stamp.word(u32::from(ai.side()));
+            stamp.word(ai.credits());
+            stamp.word(u32::from(ai.grid_online()));
+        }
+        stamp.finish()
+    }
+
+    fn run(mut socket: TcpStream, host: bool) {
+        socket.set_nonblocking(false).unwrap();
+        socket.set_nodelay(true).unwrap();
+        socket.set_read_timeout(Some(TIMEOUT)).unwrap();
+        socket.set_write_timeout(Some(TIMEOUT)).unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        for change in [None, Some(CHANGE)] {
+            let mut s = start();
+            let mut first = None;
+            let initial = s
+                .opponents
+                .iter()
+                .map(|ai| ai.credits())
+                .collect::<Vec<_>>();
+            for tick in 1..=STEPS {
+                assert!(Instant::now() < deadline, "peer timeout at tick {tick}");
+                if host {
+                    let input = scripted_input_at(tick);
+                    let wire = if change == Some(tick) {
+                        Some(json!({"op":"build","typeId":"GAPOWR"}))
+                    } else {
+                        input.clone()
+                    };
+                    let bytes = serde_json::to_vec(&(tick, wire)).unwrap();
+                    let len = u16::try_from(bytes.len()).unwrap();
+                    socket.write_all(&len.to_be_bytes()).unwrap();
+                    socket.write_all(&bytes).unwrap();
+                    let local = advance(&mut s, tick, input);
+                    let mut reply = [0; 8];
+                    socket.read_exact(&mut reply).unwrap();
+                    if local != u64::from_be_bytes(reply) {
+                        first.get_or_insert(tick);
+                    }
+                } else {
+                    let mut len = [0; 2];
+                    socket.read_exact(&mut len).unwrap();
+                    let mut bytes = vec![0; usize::from(u16::from_be_bytes(len))];
+                    socket.read_exact(&mut bytes).unwrap();
+                    let (frame, input): (u32, Option<Value>) =
+                        serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(frame, tick);
+                    let stamp = advance(&mut s, tick, input);
+                    socket.write_all(&stamp.to_be_bytes()).unwrap();
+                }
+            }
+            assert!(s.opponents.iter().map(|ai| ai.credits()).ne(initial));
+            if host {
+                assert_eq!(first, change);
+                eprintln!(
+                    "seats={ONLINE_INITIAL_SEATS} steps={STEPS} changed={change:?} first_mismatch={first:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual two-process TCP check on loopback"]
+    fn two_process_lockstep() {
+        if let Ok(port) = std::env::var(PORT) {
+            let addr = (Ipv4Addr::LOCALHOST, port.parse::<u16>().unwrap());
+            run(
+                TcpStream::connect_timeout(&addr.into(), TIMEOUT).unwrap(),
+                false,
+            );
+            return;
+        }
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut peer = Peer(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "battle::skirmish_tests::loopback::two_process_lockstep",
+                ])
+                .env(PORT, listener.local_addr().unwrap().port().to_string())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + TIMEOUT;
+        let socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "peer did not connect");
+                    assert!(peer.0.try_wait().unwrap().is_none(), "peer exited early");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("accept failed: {e}"),
+            }
+        };
+        drop(listener);
+        run(socket, true);
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Some(status) = peer.0.try_wait().unwrap() {
+                assert!(status.success());
+                return;
+            }
+            assert!(Instant::now() < deadline, "peer did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}

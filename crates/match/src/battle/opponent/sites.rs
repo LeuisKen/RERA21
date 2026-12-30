@@ -25,6 +25,7 @@ const PLACE_MISS_GAP: u32 = 8;
 pub(super) struct SiteMiss {
     retry_at: u32,
     key: u64,
+    anchors: Vec<(i32, i32, i32, i32)>,
 }
 
 impl SiteMiss {
@@ -46,20 +47,23 @@ pub(super) fn find_site(
     clock: u32,
     miss: &mut SiteMiss,
 ) -> Option<(i32, i32)> {
-    let (anchors, layout_key) = collect_anchors(b, meta, w, h, side);
-    if anchors.is_empty() {
+    collect_anchors(b, meta, side, &mut miss.anchors);
+    if miss.anchors.is_empty() {
         miss.clear();
         return None;
     }
-    let layout_key = layout_key ^ b.construction_revision().rotate_left(17);
-    if clock < miss.retry_at && layout_key == miss.key {
+    // A successful first placement requires only this house's anchors.
+    // Compute the global layout stamp only to arm or validate a miss.
+    let stamp = || layout_key(b, w, h, side, &miss.anchors);
+    let previous = (clock < miss.retry_at).then(stamp);
+    if previous == Some(miss.key) {
         return None;
     }
-    let found = search_site(b, &anchors, w, h, side);
+    let found = search_site(b, &miss.anchors, w, h, side);
     if found.is_some() {
         miss.clear();
     } else {
-        miss.key = layout_key;
+        miss.key = previous.unwrap_or_else(stamp);
         miss.retry_at = clock.saturating_add(PLACE_MISS_GAP);
     }
     found
@@ -68,11 +72,22 @@ pub(super) fn find_site(
 fn collect_anchors(
     b: &Battle,
     meta: &HashMap<u32, UnitMeta>,
-    w: i32,
-    h: i32,
     side: u8,
-) -> (Vec<(i32, i32, i32, i32)>, u64) {
-    let mut anchors = Vec::new();
+    anchors: &mut Vec<(i32, i32, i32, i32)>,
+) {
+    anchors.clear();
+    for (_, unit) in b.units_on_side(side) {
+        if unit.hp <= 0 || unit.kind != KIND_BUILDING {
+            continue;
+        }
+        let tid = meta.get(&unit.id).and_then(|m| m.type_id.as_deref());
+        let (ow, oh) = live_foundation(b, unit.id, tid);
+        anchors.push((unit.x, unit.y, ow, oh));
+    }
+    anchors.sort_by_key(|&(x, y, _, _)| (y, x));
+}
+
+fn layout_key(b: &Battle, w: i32, h: i32, side: u8, anchors: &[(i32, i32, i32, i32)]) -> u64 {
     // Layout stamp folds every living unit so movers open the miss gate without
     // waiting out the cooldown (build speed when a cell frees stays immediate).
     let mut key = (w as u64) | ((h as u64) << 16) | ((side as u64) << 32);
@@ -84,18 +99,8 @@ fn collect_anchors(
             .wrapping_add((unit.y as u64).wrapping_mul(0x100_0003))
             .wrapping_add((unit.hp.max(0) as u64) << 8)
             .wrapping_add(u64::from(unit.kind));
-        if unit.side != side || unit.hp <= 0 || unit.kind != KIND_BUILDING {
-            continue;
-        }
-        let tid = meta.get(&unit.id).and_then(|m| m.type_id.as_deref());
-        let (ow, oh) = live_foundation(b, unit.id, tid);
-        anchors.push((unit.x, unit.y, ow, oh));
     }
-    if anchors.is_empty() {
-        return (anchors, key);
-    }
-    anchors.sort_by_key(|&(x, y, _, _)| (y, x));
-    for &(x, y, ow, oh) in &anchors {
+    for &(x, y, ow, oh) in anchors {
         key = key
             .wrapping_mul(0x9e37_79b9)
             .wrapping_add((x as u64) & 0xffff)
@@ -103,7 +108,7 @@ fn collect_anchors(
             .wrapping_add(((ow as u64) & 0xff) << 32)
             .wrapping_add(((oh as u64) & 0xff) << 40);
     }
-    (anchors, key)
+    key ^ b.construction_revision().rotate_left(17)
 }
 
 fn search_site(

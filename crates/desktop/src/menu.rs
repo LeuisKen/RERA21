@@ -16,7 +16,7 @@ mod movie;
 pub(crate) mod results;
 mod setup;
 pub(crate) use maps::{battlefield_label, load_csf};
-pub(crate) use setup::{FLAG_FILES, load_pcx};
+pub(crate) use setup::{COUNTRY_NAMES, FLAG_FILES, load_pcx};
 mod skin;
 pub(crate) mod title;
 
@@ -739,6 +739,9 @@ impl Menu {
     }
 
     pub(crate) fn map_wheel(&mut self, lines: f32) -> bool {
+        if self.page == "setup" && !self.transitioning() && !self.nav.load_ready {
+            return self.panel.wheel(lines, self.maps.players(false));
+        }
         if self.page != "maps" {
             return false;
         }
@@ -794,6 +797,9 @@ impl Menu {
                     name.key(key);
                 }
             }
+            return false;
+        }
+        if self.page == "setup" && self.panel.roster_key(key, self.maps.players(false)) {
             return false;
         }
         if self.page == "campaign" && matches!(key, "ArrowLeft" | "ArrowRight") {
@@ -954,6 +960,11 @@ impl Menu {
                     self.confirm_map(cfg);
                     false
                 }
+                1 => {
+                    self.maps
+                        .roll_candidate(rera21_match::battle::fresh_skirmish_seed());
+                    false
+                }
                 8 => {
                     self.set_page("setup");
                     false
@@ -1059,7 +1070,7 @@ impl Menu {
         cfg.setup.skirmish_map = Some(map.clone());
         self.pending_skirmish = Some(Skirmish {
             map,
-            rows: cfg.setup.rows,
+            rows: cfg.setup.rows.clone(),
             credits: cfg.setup.credits,
             unit_count: cfg.setup.unit_count,
             flags: cfg.setup.flags,
@@ -1464,7 +1475,7 @@ fn rail_rows<'a>(
         ],
         "maps" => vec![
             (0, "使用地圖", true),
-            (1, "隨機地圖", false),
+            (1, "隨機地圖", true),
             (8, "取消", true),
         ],
         "campaign" => vec![

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const MAGIC: &[u8; 8] = b"R21SAVE\0";
 // Journal replay depends on both the simulation rules and the saved view.
 // Earlier journals may choose a different walking route on open ground.
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 const PREFIX: u64 = 32;
 const MAX_HEADER: u32 = 32 * 1024;
 // Cap deserialization of corrupt files independently of the map / actor count.
@@ -203,7 +203,7 @@ impl Source {
             return Err(BAD.into());
         }
         let body: Body = serde_json::from_slice(&bytes).map_err(|_| BAD)?;
-        if !body.view.valid(&self.header.profile)
+        if !body.view.valid(&self.header)
             || !body.view.script_camera.valid(self.header.tick)
             || body
                 .view

@@ -12,6 +12,7 @@ fn empty_catalog() -> Catalog {
             &HashMap::new(),
         ),
         list: MapList::new(&Library::empty(crate::library::ProfileId::Yuri)),
+        random: None,
         selected: 0,
         skirmish: Vec::new(),
         dialogs: MapDialogs::new(),
@@ -365,6 +366,36 @@ fn confirm_map_normalizes_setup_cancel_does_not() {
 }
 
 #[test]
+fn shrinking_large_setup_keeps_hidden_classic_slots_restorable() {
+    use rera21_profiles::seats::{CLASSIC_MAX_SEATS, SOLO_MAX_SEATS};
+    for profile in ["ra2", "yuri"] {
+        let mut cfg = test_cfg();
+        cfg.profile = profile.into();
+        normalize_setup(&mut cfg, SOLO_MAX_SEATS);
+        for (row, seat) in cfg.setup.rows.iter_mut().enumerate() {
+            seat.cpu = if row == 0 { 0 } else { 2 };
+            seat.start = (SOLO_MAX_SEATS - row) as u8;
+            seat.team = (row % 20 + 1) as u8;
+            seat.color = (SOLO_MAX_SEATS - row - 1) as u8;
+        }
+        assert!(crate::config::valid_rows(
+            &cfg.setup.rows,
+            profile,
+            SOLO_MAX_SEATS
+        ));
+        normalize_setup(&mut cfg, 2);
+        assert_eq!(cfg.setup.rows.len(), CLASSIC_MAX_SEATS);
+        assert!(crate::config::valid_rows(&cfg.setup.rows, profile, 2));
+        assert_eq!(cfg.setup.rows[1].cpu, 2);
+        assert_eq!(cfg.setup.rows[1].team, 2);
+        for seat in &cfg.setup.rows[2..] {
+            assert_eq!((seat.cpu, seat.start, seat.team), (0, 0, 0));
+            assert_eq!(seat.color, crate::seat_color::RANDOM_COLOR);
+        }
+    }
+}
+
+#[test]
 fn normalize_setup_keeps_first_unique_start_resets_duplicate() {
     let mut cfg = test_cfg();
     cfg.setup.rows[1].cpu = 1;
@@ -410,4 +441,73 @@ fn spawn_digits_keep_effective_gold_pixels_after_outline() {
     // Digit 1 is sparse; still needs a clear gold footprint on red.
     assert!(digit_body_pixel_count(1) >= 24);
     assert!(digit_body_pixel_count(2) >= 36);
+}
+
+#[test]
+fn generated_picker_keeps_capacity_on_reroll_and_restores_the_same_map() {
+    for profile in [
+        crate::library::ProfileId::Ra2,
+        crate::library::ProfileId::Yuri,
+    ] {
+        let lib = Library::empty(profile);
+        let mut cfg = test_cfg();
+        cfg.profile = profile.name().to_string();
+        let mut cat = Catalog::new(&lib, &cfg);
+        cat.open(&cfg, false);
+        let original = cat.name(false).to_owned();
+        cat.roll_candidate(13);
+        assert_eq!(cat.players(true), SOLO_MAX_SEATS);
+        assert_eq!(cat.name(false), original);
+        assert_eq!(
+            count_color(&cat.preview(true).unwrap().pixels, MARKER_GOLD),
+            SOLO_MAX_SEATS
+        );
+        let (x, y, _, h) = cat.list.layout.mode;
+        let (rx, _, rw, _) = cat.list.layout.maps;
+        let mid = (x + rx + rw) / 2;
+        let top = y + (h - 264) / 2;
+        cat.press((mid - 103, top + 50), 0);
+        assert_eq!(cat.players(true), SOLO_MAX_SEATS - 1);
+        cat.press((mid + 142, top + 106), 1);
+        let n = rera21_profiles::seats::ONLINE_INITIAL_SEATS;
+        assert_eq!(cat.players(true), n);
+        cat.roll_candidate(21);
+        assert_eq!(cat.name(true), generated::name(n, 21));
+        assert_eq!(cat.name(false), original);
+        assert!(cat.commit(&mut cfg));
+        assert_eq!(cfg.map, generated::name(n, 21));
+        assert_eq!(cfg.setup.rows.len(), n);
+        cfg.setup.skirmish_map = Some(cat.skirmish_map());
+        let mut restored = Catalog::new(&lib, &cfg);
+        assert_eq!(restored.players(false), n);
+        let image = cat.preview(false).unwrap();
+        let saved = load_preview(&lib, &cfg.map, None);
+        assert_eq!(saved.seats, n);
+        assert_eq!(saved.image.unwrap().pixels, image.pixels);
+        assert_eq!(restored.preview(false).unwrap().pixels, image.pixels);
+        assert_eq!(
+            restored.display_label(false),
+            battlefield_label(&lib, &cfg, &HashMap::new(), None)
+        );
+        restored.open(&cfg, false);
+        restored.roll_candidate(22);
+        restored.press((mid + 90, top + 230), 2);
+        assert!(restored.random.is_none());
+        assert_eq!(restored.name(false), cfg.map);
+        restored.open(&cfg, true);
+        let campaign_pick = restored.name(true).to_owned();
+        restored.roll_candidate(14);
+        assert_eq!(restored.name(true), campaign_pick);
+        assert!(restored.random.is_none());
+    }
+}
+
+#[test]
+fn authored_map_scripting_waypoints_are_not_extra_seats() {
+    let mut starts = (0..50)
+        .map(|id| (id, (id as i32, 5)))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(consecutive_starts(&starts), CLASSIC_MAX_SEATS);
+    starts.remove(&3);
+    assert_eq!(consecutive_starts(&starts), 3);
 }

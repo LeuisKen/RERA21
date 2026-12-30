@@ -29,21 +29,33 @@ fn mark_capturable(b: &mut Battle, id: u32) {
 }
 
 fn guarded_engineer(x: i32) -> Battle {
+    let mut b = engineer_encounter(x, None);
+    b.scenario_ground_guard(1, 26);
+    b
+}
+
+fn engineer_encounter(x: i32, seat: Option<(u8, bool)>) -> Battle {
     use crate::battle::{LocomotorKind, UnitSpec, WeaponSpec};
+    let owner = seat.map_or(SIDE_ENEMY, |(side, _)| side);
     let mut b = Battle::new(
         18,
         18,
         vec![
-            u(1, SIDE_ENEMY, KIND_INFANTRY, x, 8),
+            u(1, owner, KIND_INFANTRY, x, 8),
             u(2, SIDE_PLAYER, KIND_BASE, 6, 6),
-            u(3, SIDE_ENEMY, KIND_BASE, 15, 15),
+            u(3, owner, KIND_BASE, 15, 15),
         ],
         open_map(18, 18),
     );
-    b.set_campaign(true);
-    b.configure_mission_houses(Some(10), []);
-    b.assign_mission_house(1, 20);
-    b.assign_mission_house(2, 10);
+    if let Some((side, computer)) = seat {
+        assert!(b.set_skirmish_seats([(SIDE_PLAYER, 0, false), (side, 0, computer)]));
+        b.set_infantry_guard_ticks(26, 26, 26, 27);
+    } else {
+        b.set_campaign(true);
+        b.configure_mission_houses(Some(10), []);
+        b.assign_mission_house(1, 20);
+        b.assign_mission_house(2, 10);
+    }
     b.set_passive_search(27, None);
     b.set_ingress_ticks(14, 14);
     b.set_ground_move_ticks(14);
@@ -89,8 +101,101 @@ fn guarded_engineer(x: i32) -> Battle {
     assert!(b.configure_locomotor(1, LocomotorKind::Foot));
     assert!(b.configure_motion(1, 100));
     b.seed_infantry_spots(&[(1, 2)]);
-    b.scenario_ground_guard(1, 26);
     b
+}
+
+#[test]
+fn skirmish_engineer_hunts_only_on_a_computer_mission_not_a_team_attack() {
+    use rera21_profiles::seats::{ONLINE_INITIAL_SEATS, SOLO_MAX_SEATS, side_for_row};
+    for seats in [ONLINE_INITIAL_SEATS, SOLO_MAX_SEATS] {
+        let owner = side_for_row(seats - 1).unwrap();
+        let mut b = engineer_encounter(14, Some((owner, true)));
+        assert!(b.ai_team_target(owner, 2));
+        assert_eq!(b.ai_team_attack(owner, &[1], 2), 0);
+        b.tick();
+        assert_eq!(b.agents[0].engineer_target, None);
+        b.ai_team_assign(owner, &[1], 15, Some(SIDE_PLAYER));
+        assert!(b.agents[0].hunting);
+        b.tick();
+        assert_eq!(b.agents[0].engineer_target, Some(2));
+        for _ in 0..250 {
+            if b.index_of(1).is_none() {
+                break;
+            }
+            b.ai_team_assign(owner, &[1], 15, Some(SIDE_PLAYER));
+            b.tick();
+        }
+        assert_eq!(b.units[b.index_of(2).unwrap()].side, owner);
+        assert!(b.index_of(1).is_none());
+    }
+}
+
+#[test]
+fn skirmish_engineer_without_an_attack_resumes_local_guard_only_for_the_computer() {
+    use rera21_profiles::seats::{ONLINE_INITIAL_SEATS, side_for_row};
+    let owner = side_for_row(ONLINE_INITIAL_SEATS - 1).unwrap();
+    for computer in [false, true] {
+        let mut b = engineer_encounter(7, Some((owner, computer)));
+        assert_eq!(b.ai_team_attack(owner, &[1], 2), 0);
+        for _ in 0..120 {
+            b.tick();
+            if b.agents[0].engineer_target.is_some() {
+                break;
+            }
+        }
+        assert_eq!(b.agents[0].ground_guard.is_some(), computer);
+        assert_eq!(b.agents[0].engineer_target, computer.then_some(2));
+        assert_eq!(b.agents[0].ingress_visit, 0);
+        if computer {
+            assert_eq!(b.agents[0].scan.errand, Errand::Guard);
+        }
+        assert_eq!(b.units[1].side, SIDE_PLAYER);
+    }
+}
+
+#[test]
+fn skirmish_engineer_guard_damage_and_remote_human_authority() {
+    use rera21_profiles::seats::{ONLINE_INITIAL_SEATS, side_for_row};
+    let owner = side_for_row(ONLINE_INITIAL_SEATS - 1).unwrap();
+    for computer in [false, true] {
+        for mission in [5, 11] {
+            let mut b = engineer_encounter(14, Some((owner, computer)));
+            b.ai_team_assign(owner, &[1], mission, Some(SIDE_PLAYER));
+            assert_eq!(b.agents[0].ground_guard.is_some(), computer);
+            assert!(!b.agents[0].hunting);
+            b.scatter_on_wound(0, 2, SIDE_PLAYER);
+            assert_eq!(b.agents[0].hunting, computer);
+            b.tick();
+            assert_eq!(b.agents[0].engineer_target, computer.then_some(2));
+        }
+    }
+}
+
+#[test]
+fn skirmish_engineer_redirects_only_on_an_accepted_replacement() {
+    use rera21_profiles::seats::{SOLO_MAX_SEATS, side_for_row};
+    let owner = side_for_row(SOLO_MAX_SEATS - 1).unwrap();
+    for stop in [true, false] {
+        let mut b = engineer_encounter(14, Some((owner, true)));
+        b.ai_team_assign(owner, &[1], 15, Some(SIDE_PLAYER));
+        b.tick();
+        assert_eq!(b.agents[0].engineer_target, Some(2));
+        b.ai_team_stop(SIDE_PLAYER, &[1]);
+        b.ai_move_for(owner, &[1], -1, -1);
+        assert_eq!(b.agents[0].engineer_target, Some(2));
+        if stop {
+            b.ai_team_stop(owner, &[1]);
+        } else {
+            b.ai_move_for(owner, &[1], 14, 12);
+        }
+        assert_eq!(b.agents[0].engineer_target, None);
+        assert_eq!(b.agents[0].ingress_visit, 0);
+        for _ in 0..250 {
+            b.tick();
+        }
+        assert_eq!(b.units[b.index_of(2).unwrap()].side, SIDE_PLAYER);
+        assert!(b.index_of(1).is_some());
+    }
 }
 
 #[test]

@@ -42,6 +42,16 @@ fn drive_rounds_the_land_rate_before_multiplying_the_rated_speed() {
         b.set_mineral_present(1, 1, false);
         assert_eq!(b.ground_track_pace(0, speed), clear);
     }
+    let generation = b.terrain_grid().unwrap().generation();
+    for (overlay, expected) in [(Some(LandKind::Tiberium), 13), (None, 20)] {
+        b.terrain_grid_mut()
+            .unwrap()
+            .get_mut(1, 1)
+            .unwrap()
+            .travel_land = overlay;
+        assert_eq!(b.terrain_grid().unwrap().generation(), generation);
+        assert_eq!(b.ground_track_pace(0, 8), expected);
+    }
     // Rates above and below their decimal values, plus an exact power of two.
     for (rate, expected) in [(300, 6), (500, 10), (900, 17), (1500, 20)] {
         let (n, d) = drive_rate(rate);

@@ -5,15 +5,18 @@
 //! never retains raw map bytes or decodes the full battlefield.
 
 mod list;
+mod random;
 
 use crate::canvas::{Canvas, Image};
 use crate::config::{Config, default_map_for_profile};
 use crate::library::Library;
+use crate::scenario::generated;
 use crate::settings::SkirmishMap;
 use list::MapList;
 use rera21_assets::ini::Ini;
 use rera21_assets::map;
 use rera21_assets::pal::parse_csf;
+use rera21_profiles::seats::{CLASSIC_MAX_SEATS, SOLO_MAX_SEATS};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 type MapDialogs = HashMap<String, Vec<(String, String)>>;
@@ -120,6 +123,7 @@ pub struct Catalog {
     pub mode: usize,
     modes: Vec<MapMode>,
     pub(super) list: MapList,
+    random: Option<random::Panel>,
     pub selected: usize,
     pub skirmish: Vec<Entry>,
     dialogs: MapDialogs,
@@ -195,6 +199,7 @@ impl Catalog {
             mode: 0,
             modes: map_modes(lib, &csf),
             list: MapList::new(lib),
+            random: None,
             selected: 0,
             skirmish,
             dialogs,
@@ -307,6 +312,10 @@ impl Catalog {
         if !self.opened {
             return;
         }
+        if let Some(panel) = &self.random {
+            panel.draw(c, hover);
+            return;
+        }
         self.list.tick(now);
         let layout = self.list.layout;
         let (mx, top, w, _) = layout.maps;
@@ -358,7 +367,18 @@ impl Catalog {
     }
 
     pub fn press(&mut self, xy: (i32, i32), now: u128) {
-        if !self.opened || self.list.press(xy, now) {
+        if !self.opened {
+            return;
+        }
+        if let Some(panel) = &self.random {
+            match panel.pick(xy) {
+                Some(random::Action::Set(players)) => self.choose_random(players, panel.seed),
+                Some(random::Action::Browse) => self.select_index(self.selected),
+                None => {}
+            }
+            return;
+        }
+        if self.list.press(xy, now) {
             return;
         }
         let layout = self.list.layout;
@@ -379,6 +399,35 @@ impl Catalog {
         }
     }
 
+    /// The first roll opens the capacity picker. Re-rolls preserve the chosen
+    /// size. Only "Use map" can change the active map or the lobby roster.
+    pub(super) fn roll_candidate(&mut self, seed: u32) {
+        if !self.opened || self.campaign {
+            return;
+        }
+        let players = self
+            .random
+            .as_ref()
+            .map_or(SOLO_MAX_SEATS, |_| self.candidate_players);
+        self.choose_random(players, seed);
+    }
+
+    fn choose_random(&mut self, players: usize, seed: u32) {
+        self.list.cancel();
+        self.random = Some(random::Panel::new(self.list.layout, players, seed));
+        self.candidate_name = generated::name(players, seed);
+        self.candidate_label = random::inland_label(players);
+        self.candidate_players = players;
+        self.candidate_preview = random::image(&self.candidate_name);
+    }
+
+    fn commit_pick(&mut self) {
+        self.committed_name.clone_from(&self.candidate_name);
+        self.committed_label.clone_from(&self.candidate_label);
+        self.committed_players = self.candidate_players;
+        self.committed_preview.clone_from(&self.candidate_preview);
+    }
+
     /// Apply the browsing candidate to `cfg`. Returns false when nothing to commit.
     ///
     /// Skirmish commits update the skirmish `committed_*` slots and normalize
@@ -393,11 +442,11 @@ impl Catalog {
         if self.campaign {
             return true;
         }
-        self.committed_name = self.candidate_name.clone();
-        self.committed_label = self.candidate_label.clone();
-        self.committed_players = self.candidate_players;
-        self.committed_preview = self.candidate_preview.clone();
+        self.commit_pick();
         self.committed_mode = self.mode.min(self.modes.len().saturating_sub(1));
+        if generated::parse(&cfg.map).is_some() {
+            cfg.setup.populate_generated(self.committed_players);
+        }
         normalize_setup(cfg, self.committed_players);
         true
     }
@@ -478,6 +527,7 @@ impl Catalog {
             self.clear_candidate();
             return;
         }
+        self.random = None;
         self.selected = filtered_idx;
         self.list.reveal(self.selected);
         let Some((name, label, players, preview)) = self.entry_at(filtered_idx).map(|entry| {
@@ -498,6 +548,16 @@ impl Catalog {
     }
 
     pub(super) fn apply_name(&mut self, name: &str, commit: bool) -> bool {
+        if !self.campaign
+            && let Some((players, seed)) = generated::parse(name)
+        {
+            self.choose_random(players, seed);
+            if commit {
+                self.commit_pick();
+            }
+            return true;
+        }
+        self.random = None;
         let key = basename_key(name);
         if key.is_empty() && self.filtered.is_empty() {
             self.clear_candidate();
@@ -524,10 +584,7 @@ impl Catalog {
             {
                 self.select_index(fi);
                 if commit {
-                    self.committed_name = self.candidate_name.clone();
-                    self.committed_label = self.candidate_label.clone();
-                    self.committed_players = self.candidate_players;
-                    self.committed_preview = self.candidate_preview.clone();
+                    self.commit_pick();
                 }
                 return true;
             }
@@ -540,20 +597,14 @@ impl Catalog {
             self.candidate_players = 0;
             self.candidate_preview = None;
             if commit {
-                self.committed_name = self.candidate_name.clone();
-                self.committed_label = self.candidate_label.clone();
-                self.committed_players = self.candidate_players;
-                self.committed_preview = None;
+                self.commit_pick();
             }
             return false;
         }
         if !self.filtered.is_empty() {
             self.select_index(0);
             if commit {
-                self.committed_name = self.candidate_name.clone();
-                self.committed_label = self.candidate_label.clone();
-                self.committed_players = self.candidate_players;
-                self.committed_preview = self.candidate_preview.clone();
+                self.commit_pick();
             }
             return !self.candidate_name.is_empty();
         }
@@ -562,6 +613,7 @@ impl Catalog {
     }
 
     fn clear_candidate(&mut self) {
+        self.random = None;
         self.selected = 0;
         self.candidate_name.clear();
         self.candidate_label.clear();
@@ -630,7 +682,7 @@ fn collect_skirmish(
                 .get(stem, "MaxPlayers")
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .unwrap_or(0)
-                .min(8);
+                .min(CLASSIC_MAX_SEATS);
             seen.insert(key.clone());
             order.push(path.clone());
             meta.insert(path, (label, modes, players));
@@ -764,6 +816,14 @@ pub(super) fn load_preview(
     name: &str,
     dialogs: Option<&mut MapDialogs>,
 ) -> MapPreview {
+    if let Some((seats, _)) = generated::parse(name) {
+        return MapPreview {
+            image: random::image(name),
+            seats,
+            title: Some(random::inland_label(seats)),
+            game_mode: None,
+        };
+    }
     let Ok(bytes) = lib.read(name) else {
         return MapPreview::default();
     };
@@ -777,14 +837,14 @@ pub(super) fn load_preview(
     };
     let seats = consecutive_starts(&p.waypoints);
     MapPreview {
-        image: preview_to_image(&p),
+        image: preview_to_image(&p, seats),
         seats,
         title,
         game_mode: p.game_mode,
     }
 }
 
-fn preview_to_image(p: &map::Preview) -> Option<Image> {
+fn preview_to_image(p: &map::Preview, seats: usize) -> Option<Image> {
     if p.width == 0 || p.height == 0 || p.rgb.len() < p.width * p.height * 3 {
         return None;
     }
@@ -802,18 +862,7 @@ fn preview_to_image(p: &map::Preview) -> Option<Image> {
             pixels[di + 3] = 255;
         }
     }
-    let starts = consecutive_start_map(&p.waypoints);
-    blit_spawn_markers(
-        &mut pixels,
-        dst_w,
-        dst_h,
-        p.width,
-        p.height,
-        p.map_width,
-        p.map_height,
-        p.local,
-        &starts,
-    );
+    blit_spawn_markers(&mut pixels, dst_w, dst_h, p, seats);
     Some(Image::new(dst_w, dst_h, pixels))
 }
 
@@ -831,47 +880,44 @@ fn fit_preview_size(src_w: usize, src_h: usize) -> (usize, usize) {
 }
 
 fn consecutive_starts(wp: &BTreeMap<u32, (i32, i32)>) -> usize {
-    consecutive_start_map(wp).len()
+    // Later waypoints on authored maps may describe mission actions.
+    (0..CLASSIC_MAX_SEATS as u32)
+        .take_while(|id| wp.contains_key(id))
+        .count()
 }
 
-fn consecutive_start_map(wp: &BTreeMap<u32, (i32, i32)>) -> BTreeMap<u32, (i32, i32)> {
-    let mut out = BTreeMap::new();
-    for i in 0..8u32 {
-        match wp.get(&i) {
-            Some(&pt) => {
-                out.insert(i, pt);
-            }
-            None => break,
-        }
-    }
-    out
-}
-
-#[allow(clippy::too_many_arguments)]
 fn blit_spawn_markers(
     pixels: &mut [u8],
     dst_w: usize,
     dst_h: usize,
-    preview_w: usize,
-    preview_h: usize,
-    map_w: usize,
-    map_h: usize,
-    local: [i32; 4],
-    starts: &BTreeMap<u32, (i32, i32)>,
+    p: &map::Preview,
+    seats: usize,
 ) {
-    if preview_w == 0 || preview_h == 0 || map_w == 0 {
-        return;
-    }
-    for (&idx, &(cx, cy)) in starts {
-        let Some((preview_x, preview_y)) =
-            waypoint_to_preview_xy(cx, cy, preview_w, preview_h, map_w, map_h, local)
-        else {
+    for (&idx, &(cx, cy)) in p.waypoints.iter().take(seats) {
+        let Some((preview_x, preview_y)) = waypoint_to_preview_xy(
+            cx,
+            cy,
+            p.width,
+            p.height,
+            p.map_width,
+            p.map_height,
+            p.local,
+        ) else {
             continue;
         };
-        let dx = preview_x * dst_w as i32 / preview_w as i32;
-        let dy = preview_y * dst_h as i32 / preview_h as i32;
-        let digit = ((idx + 1) % 10) as u8;
-        draw_spawn_badge(pixels, dst_w, dst_h, dx, dy, digit);
+        let dx = preview_x * dst_w as i32 / p.width as i32;
+        let dy = preview_y * dst_h as i32 / p.height as i32;
+        if seats <= CLASSIC_MAX_SEATS {
+            draw_spawn_badge(pixels, dst_w, dst_h, dx, dy, (idx + 1) as u8);
+        } else {
+            // A numbered badge would cover several bases at this scale.
+            for y in -1..=1 {
+                for x in -1..=1 {
+                    put_px(pixels, dst_w, dst_h, dx + x, dy + y, MARKER_OUTLINE);
+                }
+            }
+            put_px(pixels, dst_w, dst_h, dx, dy, MARKER_GOLD);
+        }
     }
 }
 
@@ -999,15 +1045,28 @@ fn digit_body_pixel_count(digit: u8) -> usize {
 
 /// Shrink / repair skirmish seats when confirming a map with fewer player slots.
 ///
-/// - Seats beyond `players` are closed (`cpu = 0`).
+/// - Hidden seats retain country and color only, clearing map-specific assignments.
 /// - Starts outside `1..=players` or duplicated among active seats become random.
 /// - Team numbers depend on the map capacity. Player colors do not.
 pub(super) fn normalize_setup(cfg: &mut Config, players: usize) {
-    let n = players.clamp(2, 8);
-    for seat in &mut cfg.setup.rows[n..8] {
-        seat.cpu = 0;
+    use rera21_profiles::seats::{CLASSIC_COLORS, CLASSIC_MAX_SEATS, SessionKind, team_limit};
+    let n = SessionKind::Solo.capacity(players, players).max(2);
+    cfg.setup
+        .rows
+        .resize(n.max(CLASSIC_MAX_SEATS), crate::config::Seat::default());
+    if n <= CLASSIC_MAX_SEATS {
+        for seat in &mut cfg.setup.rows {
+            if seat.color as usize >= CLASSIC_COLORS {
+                seat.color = crate::seat_color::RANDOM_COLOR;
+            }
+        }
     }
-    let max_team = n.min(4) as u8;
+    for seat in &mut cfg.setup.rows[n..] {
+        seat.cpu = 0;
+        seat.start = 0;
+        seat.team = 0;
+    }
+    let max_team = team_limit(n) as u8;
     for seat in &mut cfg.setup.rows[..n] {
         if seat.start > n as u8 {
             seat.start = 0;
@@ -1016,7 +1075,7 @@ pub(super) fn normalize_setup(cfg: &mut Config, players: usize) {
             seat.team = 0;
         }
     }
-    let mut used = [false; 9];
+    let mut used = vec![false; n + 1];
     for (i, seat) in cfg.setup.rows[..n].iter_mut().enumerate() {
         let active = i == 0 || seat.cpu > 0;
         if !active {
@@ -1069,6 +1128,11 @@ pub(crate) fn battlefield_label(
     csf: &HashMap<String, String>,
     embedded: Option<&str>,
 ) -> String {
+    if !cfg.campaign
+        && let Some((players, _)) = generated::parse(&cfg.map)
+    {
+        return random::inland_label(players);
+    }
     let pkt = read_missions(lib, &cfg.profile);
     let stem = stem_of(&cfg.map);
     if cfg.campaign {

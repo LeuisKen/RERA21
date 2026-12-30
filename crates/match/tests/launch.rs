@@ -216,3 +216,75 @@ fn profile_selection_is_explicit_and_strictly_versioned() {
         );
     }
 }
+
+#[test]
+fn online_host_validates_combined_capacity_before_handoff() {
+    use rera21_profiles::seats::{ONLINE_INITIAL_SEATS, side_for_row};
+    for count in [ONLINE_INITIAL_SEATS, ONLINE_INITIAL_SEATS + 1] {
+        let mut input = example();
+        input["mode"] = json!("online");
+        input["gameOpts"]["mapId"] = json!("rmg-v1-160-13.rmg");
+        input["gameOpts"]["seats"] = json!(
+            (0..count)
+                .map(|i| [
+                    side_for_row(i).unwrap(),
+                    0,
+                    if i < 2 { 0 } else { 2 },
+                    0,
+                    i as u8,
+                    (i + 1) as u8
+                ])
+                .collect::<Vec<_>>()
+        );
+        let report = rera21_match::launch(&serde_json::to_vec(&input).unwrap(), true);
+        if count == ONLINE_INITIAL_SEATS {
+            assert_eq!(report.events[0]["event"], "validated");
+        } else {
+            assert_eq!(report.events[0]["code"], "invalid_seats");
+        }
+    }
+}
+
+#[test]
+fn online_distinguishes_start_slots_from_occupied_rows() {
+    let mut input = example();
+    input["mode"] = json!("online");
+    input["gameOpts"]["mapId"] = json!("rmg-v1-160-13.rmg");
+    input["gameOpts"]["seats"] = json!([[0, 1, 0, 0, 159, 160], [13, 2, 2, 1, 8, 67]]);
+    let check = |v: &Value| {
+        rera21_match::launch(&serde_json::to_vec(v).unwrap(), true)
+            .events
+            .remove(0)
+    };
+    assert_eq!(check(&input)["event"], "validated");
+    for (index, value) in [(0, 14), (0, 2), (0, 3), (0, 0), (5, 160), (5, 161)] {
+        let mut conflict = input.clone();
+        conflict["gameOpts"]["seats"][1][index] = json!(value);
+        assert_eq!(check(&conflict)["code"], "invalid_seats");
+    }
+    input["gameOpts"]["mapId"] = json!("rmg-v1-4-13.rmg");
+    assert_eq!(check(&input)["code"], "invalid_seats");
+}
+
+#[test]
+fn online_only_random_paints_can_repeat() {
+    for (id, paint, valid) in [
+        ("alpha", 8, true),
+        ("alpha", 255, true),
+        ("alpha", 7, false),
+        ("rmg-v1-160-13.rmg", 8, false),
+        ("rmg-v1-160-13.rmg", 30, false),
+        ("rmg-v1-160-13.rmg", 255, true),
+    ] {
+        let mut input = example();
+        input["mode"] = json!("online");
+        input["gameOpts"]["mapId"] = json!(id);
+        input["gameOpts"]["seats"] = json!([[0, 0, 0, 0, paint, 1], [1, 0, 2, 0, paint, 2]]);
+        let r = rera21_match::launch(&serde_json::to_vec(&input).unwrap(), true);
+        if valid {
+            assert_eq!(r.events[0]["event"], "validated");
+        } else {
+            assert_eq!(r.events[0]["code"], "invalid_color");
+        }
+    }
+}

@@ -1,168 +1,40 @@
 //! Skirmish house threat memory: anger nodes, strategy clock, selected rival.
 //!
-//! dense side slots (0..=162 → 160 computer seats), count-sort hit
-//! buckets, and a reusable unit roster so >16 factions / >64 wounds are not
-//! dropped and production/strategy frames share one index per tick.
+//! Reusable dense side tables and stable hit buckets serve every house.
 
-use super::Battle;
 use super::strategy::{AiRuleKit, DEFAULT_HATE_DELAYS};
+use super::{Battle, KIND_BUILDING, Unit};
 
-/// Highest skirmish owner side (computer seat 160 → side 162).
-pub(super) const SIDE_MAX: u8 = 162;
-/// Dense side table length (`0..=SIDE_MAX`).
-pub(super) const SIDE_SLOTS: usize = (SIDE_MAX as usize) + 1;
+pub(super) const SIDE_SLOTS: usize = rera21_profiles::seats::SIDE_SLOTS;
+pub(super) const SIDE_MAX: u8 = (SIDE_SLOTS - 1) as u8;
 
 #[inline]
 fn side_ok(side: u8) -> bool {
     (side as usize) < SIDE_SLOTS
 }
 
-/// One side's cached base cell (NativeSkirmishThreat baseProjections stand-in).
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct BaseSlot {
-    side: u8,
-    /// Primary cell when a living techno exists for this side.
-    cell: Option<(i32, i32)>,
+/// Prefer living buildings to mobiles, breaking ties by lowest object id.
+fn base_key(unit: &Unit) -> (bool, u32) {
+    (unit.kind != KIND_BUILDING, unit.id)
 }
 
-impl BaseSlot {
-    pub(super) fn cell(&self) -> Option<(i32, i32)> {
-        self.cell
-    }
-}
-
-/// Dense base index: one slot per side, rebuilt in a single unit pass.
+/// One cell per side, sampled together with the frozen roster.
 #[derive(Clone, Debug)]
 pub(super) struct BaseIndex {
-    slots: [BaseSlot; SIDE_SLOTS],
-    /// Battle tick of the last full rebuild.
-    tick: Option<u32>,
+    slots: [Option<(i32, i32)>; SIDE_SLOTS],
 }
 
 impl Default for BaseIndex {
     fn default() -> Self {
         Self {
-            slots: [BaseSlot::default(); SIDE_SLOTS],
-            tick: None,
+            slots: [None; SIDE_SLOTS],
         }
     }
 }
 
 impl BaseIndex {
-    pub(super) fn tick(&self) -> Option<u32> {
-        self.tick
-    }
-
     pub(super) fn cell(&self, side: u8) -> Option<(i32, i32)> {
-        self.slot(side).and_then(|s| s.cell)
-    }
-
-    pub(super) fn slot(&self, side: u8) -> Option<&BaseSlot> {
-        if !side_ok(side) {
-            return None;
-        }
-        // Dense table: every valid side has a slot; empty seats keep a default cell.
-        Some(&self.slots[side as usize])
-    }
-
-    /// One pass over living units: yard → lowest building → lowest any.
-    pub(super) fn rebuild(&mut self, b: &Battle, tick: u32) {
-        self.slots = [BaseSlot::default(); SIDE_SLOTS];
-        self.tick = Some(tick);
-        let mut yard = [None::<(u32, i32, i32)>; SIDE_SLOTS];
-        let mut building = [None::<(u32, i32, i32)>; SIDE_SLOTS];
-        let mut any = [None::<(u32, i32, i32)>; SIDE_SLOTS];
-        let mut seen = [false; SIDE_SLOTS];
-        for u in b.units() {
-            if u.hp <= 0 || !side_ok(u.side) {
-                continue;
-            }
-            let si = u.side as usize;
-            seen[si] = true;
-            let key = (u.id, u.x, u.y);
-            if u.kind == 2 {
-                let better_b = match building[si] {
-                    None => true,
-                    Some((id, _, _)) => u.id < id,
-                };
-                if better_b {
-                    building[si] = Some(key);
-                }
-                let better_y = match yard[si] {
-                    None => true,
-                    Some((id, _, _)) => u.id < id,
-                };
-                if better_y {
-                    yard[si] = Some(key);
-                }
-            }
-            let better_a = match any[si] {
-                None => true,
-                Some((id, _, _)) => u.id < id,
-            };
-            if better_a {
-                any[si] = Some(key);
-            }
-        }
-        for si in 0..SIDE_SLOTS {
-            if !seen[si] {
-                continue;
-            }
-            let picked = yard[si].or(building[si]).or(any[si]);
-            self.slots[si] = BaseSlot {
-                side: si as u8,
-                cell: picked.map(|(_, x, y)| (x, y)),
-            };
-        }
-    }
-
-    /// Refresh one side only (ownership / spawn path).
-    pub(super) fn rebuild_side(&mut self, b: &Battle, side: u8, tick: u32) {
-        if !side_ok(side) {
-            debug_assert!(false, "base rebuild_side side out of range: {side}");
-            return;
-        }
-        let mut yard = None::<(u32, i32, i32)>;
-        let mut building = None::<(u32, i32, i32)>;
-        let mut any = None::<(u32, i32, i32)>;
-        for u in b.units() {
-            if u.side != side || u.hp <= 0 {
-                continue;
-            }
-            let key = (u.id, u.x, u.y);
-            if u.kind == 2 {
-                let better_b = match building {
-                    None => true,
-                    Some((id, _, _)) => u.id < id,
-                };
-                if better_b {
-                    building = Some(key);
-                }
-                let better_y = match yard {
-                    None => true,
-                    Some((id, _, _)) => u.id < id,
-                };
-                if better_y {
-                    yard = Some(key);
-                }
-            }
-            let better_a = match any {
-                None => true,
-                Some((id, _, _)) => u.id < id,
-            };
-            if better_a {
-                any = Some(key);
-            }
-        }
-        let picked = yard.or(building).or(any);
-        let si = side as usize;
-        self.slots[si] = BaseSlot {
-            side,
-            cell: picked.map(|(_, x, y)| (x, y)),
-        };
-        // Always stamp the side so dense lookups stay keyed even when empty.
-        debug_assert_eq!(self.slots[si].side, side);
-        self.tick = Some(tick);
+        self.slots.get(usize::from(side)).copied().flatten()
     }
 }
 
@@ -273,7 +145,7 @@ impl FactionHits {
     }
 }
 
-/// Living unit roster bucketed by side — one unit pass, shared across seats.
+/// Living unit roster bucketed by side, shared across seats.
 #[derive(Clone, Debug)]
 pub(super) struct SideRoster {
     /// Contiguous snaps in side-major order (count-sort).
@@ -318,8 +190,11 @@ impl SideRoster {
         &self.entries[start..end]
     }
 
-    /// One living-unit pass: count-sort into reusable `entries` buffer.
-    pub(super) fn rebuild(&mut self, b: &Battle, tick: u32) {
+    /// Pick each base while counting the living units. Both snapshots must
+    /// see the same roster, before any house acts on this tick.
+    fn rebuild(&mut self, b: &Battle, tick: u32, bases: &mut BaseIndex) {
+        bases.slots.fill(None);
+        let mut best = [None; SIDE_SLOTS];
         self.entries.clear();
         self.offsets = [0; SIDE_SLOTS + 1];
         self.tick = Some(tick);
@@ -329,7 +204,14 @@ impl SideRoster {
             if u.hp <= 0 || !side_ok(u.side) {
                 continue;
             }
-            counts[u.side as usize] = counts[u.side as usize].saturating_add(1);
+            let side = usize::from(u.side);
+            let key = base_key(u);
+            // Keep launched actors in the roster, but never use them as a base cell.
+            if best[side].is_none_or(|previous| key < previous) && !u.in_parasite_limbo() {
+                best[side] = Some(key);
+                bases.slots[side] = Some((u.x, u.y));
+            }
+            counts[side] = counts[side].saturating_add(1);
             total = total.saturating_add(1);
         }
         if total == 0 {
@@ -361,7 +243,7 @@ impl SideRoster {
     }
 }
 
-/// Shared frame scratch: one unit pass for bases + roster, one wound pass for hits.
+/// Shared frame scratch for base cells, roster entries and wounds.
 /// Session owns one instance per match; call [`StrategyShare::ensure`] (via
 /// [`super::Opponent::prepare_strategy_share`]) at most once per logic tick,
 /// then [`super::Opponent::tick_with_share`] per seat. Seat-local `tick` still
@@ -378,11 +260,8 @@ pub(in crate::battle) struct StrategyShare {
 impl StrategyShare {
     /// Rebuild when `tick` differs from the cached stamp.
     pub(super) fn ensure(&mut self, b: &Battle, tick: u32) {
-        if self.bases.tick() != Some(tick) {
-            self.bases.rebuild(b, tick);
-        }
         if self.roster.tick() != Some(tick) {
-            self.roster.rebuild(b, tick);
+            self.roster.rebuild(b, tick, &mut self.bases);
         }
         if self.hits.tick() != Some(tick) {
             self.hits.rebuild(b.settled_wounds(), tick);
@@ -390,9 +269,7 @@ impl StrategyShare {
     }
 
     pub(super) fn ready_for(&self, tick: u32) -> bool {
-        self.bases.tick() == Some(tick)
-            && self.hits.tick() == Some(tick)
-            && self.roster.tick() == Some(tick)
+        self.hits.tick() == Some(tick) && self.roster.tick() == Some(tick)
     }
 }
 
@@ -412,7 +289,7 @@ pub(super) struct ThreatState {
     /// Buildings this house lost to capture / transfer (id, current owner, x, y).
     lost: Vec<(u32, u8, i32, i32)>,
     /// Seat-local base cell cache (filled from [`StrategyShare`] or a side rebuild).
-    base: BaseSlot,
+    base: Option<(i32, i32)>,
 }
 
 impl Default for ThreatState {
@@ -425,7 +302,7 @@ impl Default for ThreatState {
             prefers_nearest: false,
             hate_delays: DEFAULT_HATE_DELAYS,
             lost: Vec::new(),
-            base: BaseSlot::default(),
+            base: None,
         }
     }
 }
@@ -440,7 +317,6 @@ impl ThreatState {
         self.enemy
     }
 
-    #[cfg(test)]
     pub(super) fn next_strategy_tick(&self) -> u32 {
         self.next_strategy_tick
     }
@@ -468,31 +344,21 @@ impl ThreatState {
     }
 
     pub(super) fn base_cell(&self) -> Option<(i32, i32)> {
-        self.base.cell()
+        self.base
     }
 
     pub(super) fn has_base(&self) -> bool {
-        self.base.cell().is_some()
+        self.base.is_some()
     }
 
     /// Pull this seat's base cell from a shared index (no unit walk).
     pub(super) fn sync_base_from(&mut self, index: &BaseIndex, side: u8) {
-        if let Some(slot) = index.slot(side) {
-            self.base = *slot;
-            self.base.side = side;
-        } else {
-            self.base = BaseSlot {
-                side,
-                ..BaseSlot::default()
-            };
-        }
+        self.base = index.cell(side);
     }
 
     /// Rebuild only this seat's base cell into the local cache.
     pub(super) fn rebuild_base(&mut self, b: &Battle, side: u8) {
-        let mut index = BaseIndex::default();
-        index.rebuild_side(b, side, b.tick_count());
-        self.sync_base_from(&index, side);
+        self.base = base_center(b, side);
     }
 
     /// Damage packet → anger: trunc((damage / strength) * cost).
@@ -637,7 +503,7 @@ impl ThreatState {
                 continue;
             }
             let candidate_distance = if self.prefers_nearest {
-                base_distance_sq_indexed(b, owner, side, bases, self.base.cell())
+                base_distance_sq_indexed(b, owner, side, bases, self.base)
             } else {
                 0
             };
@@ -676,40 +542,43 @@ impl ThreatState {
         owner: u8,
         bases: Option<&BaseIndex>,
     ) -> Option<u8> {
-        let mut first = None;
+        let mut peers = [0; SIDE_SLOTS];
+        let mut eligible = 0;
+        let mut seats = 0;
+        let mut rank = 0;
         let mut nearest = None;
         let mut best_d = i32::MAX;
         for side in 0..=SIDE_MAX {
-            if side == owner || !b.is_combatant(side) {
+            if !b.is_combatant(side) {
                 continue;
             }
-            if b.skirmish_eliminated(side) {
+            // Rank is fixed by registration, not by who survived this tick.
+            if side == owner {
+                rank = seats;
+            }
+            seats += 1;
+            if side == owner || b.skirmish_eliminated(side) || !b.hostile(owner, side) {
                 continue;
             }
-            // Neutral / observer seats are not combatants; passive allies skipped by hostile.
-            if !b.hostile(owner, side) && b.allied(owner, side) {
-                continue;
-            }
-            // Retail walk still nominates the first registered peer (even ally);
-            // rescan then excludes allies. Prefer hostile peers for the seed.
-            if !b.hostile(owner, side) {
-                continue;
-            }
-            if first.is_none() {
-                first = Some(side);
-            }
+            peers[eligible] = side;
+            eligible += 1;
             if self.prefers_nearest {
-                let d = base_distance_sq_indexed(b, owner, side, bases, self.base.cell());
+                let d = base_distance_sq_indexed(b, owner, side, bases, self.base);
                 if d < best_d {
                     best_d = d;
                     nearest = Some(side);
                 }
             }
         }
-        if self.prefers_nearest {
-            nearest.or(first)
+        if eligible == 0 {
+            return None;
+        }
+        // In a large free-for-all each house starts with a different rival.
+        // Explicit nearest-enemy rules and existing anger still take priority.
+        if !self.prefers_nearest && seats > rera21_profiles::seats::CLASSIC_MAX_SEATS {
+            Some(peers[rank % eligible])
         } else {
-            first
+            Some(nearest.unwrap_or(peers[0]))
         }
     }
 
@@ -718,12 +587,15 @@ impl ThreatState {
     }
 }
 
-/// Living construction yard, else lowest-id building, else lowest-id unit.
-/// Prefer [`BaseIndex::rebuild`] / seat cache on the hot path.
+/// A live query for callers that cannot use the frozen strategy sample.
 pub(super) fn base_center(b: &Battle, side: u8) -> Option<(i32, i32)> {
-    let mut index = BaseIndex::default();
-    index.rebuild_side(b, side, b.tick_count());
-    index.cell(side)
+    if !side_ok(side) {
+        return None;
+    }
+    b.units_on_side(side)
+        .filter(|(_, unit)| unit.has_combat_position())
+        .min_by_key(|(_, unit)| base_key(unit))
+        .map(|(_, unit)| (unit.x, unit.y))
 }
 
 fn base_distance_sq_indexed(
@@ -752,7 +624,7 @@ fn base_distance_sq_indexed(
 }
 
 fn side_still_present(b: &Battle, side: u8) -> bool {
-    b.units().iter().any(|u| u.side == side && u.hp > 0)
+    b.units_on_side(side).any(|(_, u)| u.hp > 0)
 }
 
 #[cfg(test)]

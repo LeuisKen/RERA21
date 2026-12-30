@@ -17,8 +17,7 @@ use rera21_sim::battle::{Battle, KIND_BASE, SIDE_PLAYER};
 
 use super::{Rules, SkirmishSeat, Techno, UnitMeta};
 
-/// Highest skirmish owner side (computer seat 160 → side 162).
-const SKIRMISH_SIDE_MAX: u8 = 162;
+use rera21_profiles::seats::SIDE_MAX as SKIRMISH_SIDE_MAX;
 const SIDE_SLOTS: usize = (SKIRMISH_SIDE_MAX as usize) + 1;
 /// One game-second in logic ticks; settlement cadence matches this.
 const SETTLE_INTERVAL: u32 = 15;
@@ -334,25 +333,17 @@ impl Settlement {
         }
     }
 
-    /// True when an undefeated hostile pair still includes at least one human.
+    /// A human losing their last unit does not decide another human's game.
+    /// In a solo game this becomes false as soon as the local player loses.
     fn human_hostility_remains(&self, b: &Battle) -> bool {
-        for seat in &self.seats {
-            if self.defeated(seat.side) {
-                continue;
-            }
-            for other in &self.seats {
-                if other.side == seat.side || self.defeated(other.side) {
-                    continue;
-                }
-                if !b.hostile(seat.side, other.side) {
-                    continue;
-                }
-                if seat.cpu == 0 || other.cpu == 0 {
-                    return true;
-                }
-            }
-        }
-        false
+        self.seats.iter().any(|seat| {
+            seat.cpu == 0
+                && !self.defeated(seat.side)
+                && self
+                    .seats
+                    .iter()
+                    .any(|other| !self.defeated(other.side) && b.hostile(seat.side, other.side))
+        })
     }
 
     /// Wipe remaining assets after an optional redistribute plan.
@@ -405,26 +396,8 @@ impl Settlement {
         }
     }
 
-    /// Local solo: player defeat ends immediately; also end when no living human
-    /// still participates in a hostile pair among undefeated seats.
     fn should_end(&self, b: &Battle) -> bool {
-        if self.defeated(SIDE_PLAYER) {
-            return true;
-        }
-        for seat in &self.seats {
-            if seat.cpu != 0 || self.defeated(seat.side) {
-                continue;
-            }
-            for other in &self.seats {
-                if self.defeated(other.side) {
-                    continue;
-                }
-                if b.hostile(seat.side, other.side) {
-                    return false;
-                }
-            }
-        }
-        true
+        !self.human_hostility_remains(b)
     }
 
     /// Dialog result: 0 if the local player is not defeated or still has an undefeated ally.

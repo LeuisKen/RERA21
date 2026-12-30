@@ -171,7 +171,7 @@ pub struct Game {
     /// Campaign cues 48 / 112; cleared on leave / reopen.
     script_cam: CampaignCamera,
     /// Lobby country picks (incl. random sentinel) restored after skirmish.
-    lobby_countries: Option<[u8; 8]>,
+    lobby_countries: Option<Vec<u8>>,
     lobby_faction: Option<u8>,
     /// Lobby `setup.seed` (CLI / unset) restored after skirmish so rematch re-arms.
     lobby_seed: Option<Option<u32>>,
@@ -704,6 +704,10 @@ impl Game {
     }
 
     fn wheel(&mut self, lines: f32) {
+        if let Some(results) = &mut self.results {
+            results.wheel(lines);
+            return;
+        }
         let up = lines > 0.;
         if self.is_loading() {
             return;
@@ -1439,10 +1443,13 @@ impl Game {
         if self.lobby_countries.is_some() {
             return;
         }
-        let mut saved = [0u8; 8];
-        for (i, seat) in self.cfg.setup.rows.iter().enumerate() {
-            saved[i] = seat.country;
-        }
+        let saved = self
+            .cfg
+            .setup
+            .rows
+            .iter()
+            .map(|seat| seat.country)
+            .collect();
         self.lobby_countries = Some(saved);
         self.lobby_faction = Some(self.cfg.faction);
         self.lobby_seed = Some(self.cfg.setup.seed);

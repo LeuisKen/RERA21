@@ -48,10 +48,17 @@ impl Battle {
         {
             return;
         }
+        // A team can leave an unarmed engineer idle after a failed attack.
+        // Resume its local search without ordering entry into a building.
+        let idle_engineer = a.special.engineer
+            && self.skirmish_configured()
+            && !self.campaign
+            && a.engineer_target.is_none()
+            && a.garrison_target.is_none()
+            && self.computer_controlled(i);
         if self.abilities.rows[i].guard_area {
             self.begin_area_watch(i, self.tick);
-        } else if self.campaign
-            && self.commanded_by_person(i)
+        } else if (idle_engineer || (self.campaign && self.commanded_by_person(i)))
             && let Some(rate) = self.infantry_guard_ticks
             && (a.mobility != MOBILITY_FLY || self.has_weapon(i))
         {

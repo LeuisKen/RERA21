@@ -10,6 +10,7 @@ use rera21_sim::battle::{
 
 /// What the scripts of one computer house read and change.
 pub(in crate::battle::opponent) struct ScriptContext<'a> {
+    pub(in crate::battle::opponent) refresh_missions: bool,
     pub(in crate::battle::opponent) b: &'a mut Battle,
     pub(in crate::battle::opponent) rules: &'a Rules,
     pub(in crate::battle::opponent) programs: &'a Programs,
@@ -62,9 +63,21 @@ impl ScriptContext<'_> {
         }
     }
 
-    fn objective(&self, anchor: (i32, i32), kind: u32, param: i32) -> Option<(u32, i32, i32)> {
+    pub(super) fn objective(
+        &self,
+        team: usize,
+        anchor: (i32, i32),
+        kind: u32,
+        param: i32,
+    ) -> Option<(u32, i32, i32)> {
         let own = kind == 58;
-        let owner = if own { self.side } else { self.enemy? };
+        let owner = if own {
+            Some(self.side)
+        } else if self.programs.teams.get(team)?.restrict_to_rival {
+            Some(self.enemy?)
+        } else {
+            None
+        };
         let (spec, policy) = if kind == 0 {
             (None, 2)
         } else {
@@ -80,27 +93,48 @@ impl ScriptContext<'_> {
                 arg / 65536,
             )
         };
-        self.b
-            .units()
-            .iter()
-            .filter(|u| u.hp > 0 && u.side == owner)
-            .filter(|u| match spec {
+        if policy > 3 {
+            return None;
+        }
+        // Resolve against the live roster once per objective, including
+        // ownership, alliance and detection changes since the last plan.
+        let mut best = None;
+        let mut consider = |u: &rera21_sim::battle::Unit| {
+            if !u.has_combat_position() {
+                return;
+            }
+            let key = match policy {
+                0 => i64::from(self.b.script_threat(u.id)),
+                1 => -i64::from(self.b.script_threat(u.id)),
+                3 => -distance(anchor, (u.x, u.y)),
+                _ => distance(anchor, (u.x, u.y)),
+            };
+            let rank = (key, u.id);
+            if best.is_some_and(|(prior, _)| prior <= rank) {
+                return;
+            }
+            let accepts = match spec {
                 Some(index) => {
                     u.kind == KIND_BASE && self.techno(u.id).is_some_and(|t| t.index == index)
                 }
                 None => self.matches(u.id, u.kind, param),
-            })
-            .filter(|u| own || self.b.ai_team_target(self.side, u.id))
-            .min_by_key(|u| {
-                let key = match policy {
-                    0 => i64::from(self.b.script_threat(u.id)),
-                    1 => -i64::from(self.b.script_threat(u.id)),
-                    3 => -distance(anchor, (u.x, u.y)),
-                    _ => distance(anchor, (u.x, u.y)),
-                };
-                (key, u.id)
-            })
-            .map(|u| (u.id, u.x, u.y))
+            };
+            if accepts && (own || self.b.ai_team_target(self.side, u.id)) {
+                best = Some((rank, (u.id, u.x, u.y)));
+            }
+        };
+        if let Some(owner) = owner {
+            for (_, u) in self.b.units_on_side(owner) {
+                consider(u);
+            }
+        } else if spec.is_some() || matches!(param, 2 | 6 | 7 | 9..=11) {
+            for (_, u) in self.b.building_rows() {
+                consider(u);
+            }
+        } else {
+            self.b.units().iter().for_each(consider);
+        }
+        best.map(|(_, target)| target)
     }
 
     fn team_center(&self, ids: &[u32]) -> Option<(i32, i32)> {
@@ -117,7 +151,7 @@ impl ScriptContext<'_> {
         (count != 0).then(|| ((sx / (256 * count)) as i32, (sy / (256 * count)) as i32))
     }
 
-    fn request_power(&mut self, ids: &[u32], kind: u32, param: i32) -> TeamSuperStep {
+    fn request_power(&mut self, team: usize, ids: &[u32], kind: u32, param: i32) -> TeamSuperStep {
         let Some((x, y)) = self.team_center(ids) else {
             return TeamSuperStep::Skipped;
         };
@@ -134,7 +168,7 @@ impl ScriptContext<'_> {
             };
         }
         let query = if kind == 56 { 46 } else { 0 };
-        let Some((target, _, _)) = self.objective((x, y), query, param) else {
+        let Some((target, _, _)) = self.objective(team, (x, y), query, param) else {
             return TeamSuperStep::Skipped;
         };
         let Some((dx, dy)) = self.b.script_chrono_destination(target) else {
@@ -252,7 +286,7 @@ impl Route {
             }
             Phase::Guard(until) if now < until => return true,
             Phase::Mission(mission) => {
-                if now.is_multiple_of(TICKS_PER_SECOND) {
+                if c.refresh_missions {
                     c.b.ai_team_assign(c.side, ids, mission, c.enemy);
                 }
                 return true;
@@ -272,7 +306,11 @@ impl Route {
         let arg = action.param;
         match action.kind {
             0 | 46 | 47 | 53 | 54 | 58 => {
-                let Some(leader) = ids.iter().find_map(|&id| live_unit(c.b, id)) else {
+                let Some(leader) = ids
+                    .iter()
+                    .filter_map(|&id| live_unit(c.b, id))
+                    .find(|u| u.has_combat_position())
+                else {
                     return false;
                 };
                 let anchor = (leader.x, leader.y);
@@ -283,7 +321,7 @@ impl Route {
                             self.phase = Phase::Moving(goal);
                         }
                     }
-                } else if let Some((target, _, _)) = c.objective(anchor, action.kind, arg) {
+                } else if let Some((target, _, _)) = c.objective(*team, anchor, action.kind, arg) {
                     if matches!(action.kind, 47 | 58) {
                         let goal = TeamDestination::Building(target);
                         if c.coordinate(*team, ids, goal, true) {
@@ -374,7 +412,7 @@ impl Route {
             }
             49 => self.success = true,
             55..=57 => {
-                if c.request_power(ids, action.kind, arg) == TeamSuperStep::Waiting {
+                if c.request_power(*team, ids, action.kind, arg) == TeamSuperStep::Waiting {
                     self.pc -= 1;
                 }
             }

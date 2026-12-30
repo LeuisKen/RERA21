@@ -56,7 +56,7 @@ const IDLE_ACTION_FREQ_MILLI_DEFAULT: u32 = 150;
 /// Source DirectionalLight position in world (X, Y-up, Z).
 const LIGHT_WORLD: [f32; 3] = [-87.012, 204.338, 195.409];
 /// Missing-rule defaults. The persisted seat order starts with blue.
-pub(crate) const PLAYER_COLORS: [[u8; 3]; 8] = [
+pub(crate) const PLAYER_COLORS: [[u8; 3]; rera21_profiles::seats::CLASSIC_COLORS] = [
     [40, 100, 255],
     [220, 40, 40],
     [40, 200, 60],
@@ -66,7 +66,7 @@ pub(crate) const PLAYER_COLORS: [[u8; 3]; 8] = [
     [40, 220, 220],
     [255, 110, 180],
 ];
-pub(crate) const HOUSE_COLORS: [&str; 8] = [
+pub(crate) const HOUSE_COLORS: [&str; rera21_profiles::seats::CLASSIC_COLORS] = [
     "DarkBlue",
     "DarkRed",
     "DarkGreen",
@@ -409,7 +409,7 @@ pub struct Art {
     player_color: u8,
     /// Skirmish ownership colors by raw side `0..9`; `None` = empty / unset.
     /// Campaign never sets this — falls back to `team_rgb` defaults.
-    seat_colors: [Option<u8>; 10],
+    seat_colors: [Option<u8>; rera21_profiles::seats::SIDE_SLOTS],
     /// Health/selection pip chrome; drawn by scene via `building_shape`.
     pub(crate) pips: crate::pips::Pips,
     /// Side-3 neutral tint from rules `[Colors] LightGrey` (HSV→RGB).
@@ -455,7 +455,7 @@ impl Art {
             art_ini: Ini::default(),
             palette: None,
             player_color: 0,
-            seat_colors: [None; 10],
+            seat_colors: [None; rera21_profiles::seats::SIDE_SLOTS],
             pips: crate::pips::Pips::default(),
             neutral_rgb: [240, 240, 240],
             types: HashMap::new(),
@@ -516,7 +516,7 @@ impl Art {
             art_ini,
             palette,
             player_color: 0,
-            seat_colors: [None; 10],
+            seat_colors: [None; rera21_profiles::seats::SIDE_SLOTS],
 
             neutral_rgb,
             types: HashMap::new(),
@@ -578,12 +578,14 @@ impl Art {
     }
 
     /// Bind SHP/VXL ownership tints by raw side for skirmish.
-    /// Index is the unit `side` (`0..9`); value is palette index `0..7`; empty seats are `None`.
+    /// Index by raw owner side. Reserved and closed slots remain empty.
     /// Sprite cache already keys by side — cleared only when the color table changes.
-    pub fn set_seat_colors(&mut self, colors: [Option<u8>; 10]) {
-        let colors = normalize_seat_colors(colors);
+    pub fn set_seat_colors(&mut self, colors: [Option<u8>; rera21_profiles::seats::SIDE_SLOTS]) {
         if self.seat_colors == colors {
             return;
+        }
+        if let Some(&id) = colors.iter().flatten().max() {
+            self.ensure_seat_palette(id);
         }
         self.seat_colors = colors;
         self.clear_sprite_cache();
@@ -2825,11 +2827,11 @@ fn sequence_frame(
 fn team_rgb(
     side: u8,
     player_color: u8,
-    seat_colors: &[Option<u8>; 10],
+    seat_colors: &[Option<u8>; rera21_profiles::seats::SIDE_SLOTS],
     neutral: [u8; 3],
 ) -> [u8; 3] {
     if let Some(idx) = seat_colors.get(side as usize).copied().flatten() {
-        return PLAYER_COLORS[(idx as usize) % PLAYER_COLORS.len()];
+        return house_ramp::seat_rgb(idx);
     }
     match side {
         0 => PLAYER_COLORS[(player_color as usize) % PLAYER_COLORS.len()],
@@ -2837,14 +2839,6 @@ fn team_rgb(
         3 => neutral,
         _ => [164, 68, 212],
     }
-}
-
-fn normalize_seat_colors(colors: [Option<u8>; 10]) -> [Option<u8>; 10] {
-    let mut out = [None; 10];
-    for (i, slot) in colors.into_iter().enumerate() {
-        out[i] = slot.map(|c| c % (PLAYER_COLORS.len() as u8));
-    }
-    out
 }
 
 fn theater_info(theater: &str) -> TheaterInfo {

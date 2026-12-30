@@ -102,6 +102,10 @@ Add `--direct` to start a skirmish without the lobby. You can also set `RERA21_A
 
 The skirmish lobby remembers the confirmed map, mode, player and computer slots, speed, credits, unit count and game options across launches. Each game profile and mod has its own settings. Cancelling map selection keeps the previous map. Random choices stay random.
 
+**160-seat skirmish test.** In either game profile, open Single Player → Skirmish → Select Map → Random Map, choose 160 seats and confirm. The generated inland map starts with 20 teams of eight. Existing maps keep their own capacity. Scroll through the roster or enter a seat number and press Enter. Select or lock seats before applying a batch edit, or undo the last batch. The first 30 colors are named. Other swatches show `#RRGGBB`.
+
+Append `--map rmg-v1-160-13.rmg --seed 71 --direct` to the desktop command to reproduce an opening with map seed 13 and match seed 71. Online session validation currently accepts up to 12 seats including AI. Public matchmaking is still in development.
+
 Loading a saved game leaves your usual lobby settings intact. Launching with `--map` or `--campaign` keeps lobby edits for that session only. An explicit `--speed` takes precedence over the saved speed, even after importing game files.
 
 During a battle, move the pointer to an edge or corner to scroll. On macOS the game captures the pointer inside the game area. Hold Command to release it temporarily, or press Command+G to toggle capture. Opening the pause menu or switching apps also releases it.
@@ -143,7 +147,7 @@ These **design targets** still need validation, both separately and together.
 
 | Workload | Target | How we’ll test it |
 | --- | --- | --- |
-| Skirmish AI | Up to **160 AI-controlled players** in one match | Measure simulation time and command latency while many AI players make decisions at once. |
+| Skirmish AI | Up to **160 seats** in solo play, including one player and 159 AI opponents or allies | Measure simulation time and command latency while many AI players make decisions at once. |
 | Large maps | Up to **1,000 × 1,000 cells** (one million cells) | Track memory use, pathfinding time, and frame-time spikes while moving groups and scrolling across the map. |
 | Online multiplayer | Stable matches with **around 30 human players** | Run full matches on separate clients, introduce delay and packet loss, and check for stalls, desyncs, and inconsistent results. |
 

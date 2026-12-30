@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod classic;
+pub mod seats;
 
 /// The host can implement this on its own enum of unrelated game modules.
 /// Module-specific settings stay typed until the session is created.
