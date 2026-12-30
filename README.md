@@ -155,6 +155,12 @@ Tell us the name or handle you want us to use in the PR or issue. If your contri
 
 ## Developer tools and platform integration
 
+### Which build am I running?
+
+Development builds show the first eight characters of the Git commit in the main menu and in `rera21-desktop --version`. This includes local `cargo build --release` and manual Actions runs. Without Git metadata the menu leaves the label blank.
+
+The Desktop packages workflow sets `RERA21_RELEASE_VERSION` only for a pushed tag matching the workspace version (`vX.Y.Z`). Both games, the CLI and the archive names use that tag. To test a release locally, set the variable for both the Cargo build and the packaging command. Changing it at launch has no effect.
+
 ### How do I check Rust changes quickly?
 
 The first command scans Rust source without building. It returns a nonzero status on patterns that need review, including long numeric literals. The second command runs Clippy and may compile dependencies. The full suite in `./tools/check.sh` also requires Node.js 22 or newer. On Linux, building the desktop client requires `libasound2-dev` and `pkg-config`, and one of its tests needs a Chinese font. Install `fonts-wqy-microhei` or `fonts-noto-cjk`, or set `RERA21_FONT` to the path of a Chinese font file. The client does not search for other installed fonts. To run part of the suite, pass stage names, for example `./tools/check.sh test compare-match`.

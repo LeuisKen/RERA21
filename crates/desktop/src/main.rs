@@ -61,7 +61,7 @@ mod settings;
 mod terrain;
 
 #[cfg(not(target_arch = "wasm32"))]
-const BUILD_LABEL: &str = concat!("RERA21 v", env!("CARGO_PKG_VERSION"));
+const BUILD_LABEL: &str = env!("RERA21_BUILD_LABEL");
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
@@ -69,7 +69,14 @@ fn main() {
         .nth(1)
         .is_some_and(|arg| arg == "--version" || arg == "-V")
     {
-        println!("{BUILD_LABEL}");
+        println!(
+            "{}",
+            if BUILD_LABEL.is_empty() {
+                "RERA21"
+            } else {
+                BUILD_LABEL
+            }
+        );
         return;
     }
     if let Err(err) = config::Config::parse().and_then(platform::run) {

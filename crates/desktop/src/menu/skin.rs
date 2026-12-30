@@ -403,8 +403,8 @@ impl Skin {
         }
     }
 
-    /// Center the running engine version over the existing bottom cap.
-    pub(super) fn version(c: &mut Canvas) {
+    /// Center the build identifier over the existing bottom cap.
+    pub(super) fn build_label(c: &mut Canvas) {
         let size = 14;
         let width = super::font::line_width(crate::BUILD_LABEL, size).min(RAIL_W);
         super::font::label(
