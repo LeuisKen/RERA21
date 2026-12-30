@@ -279,33 +279,22 @@ impl DockBook {
             .map(|i| self.owners[i].1)
     }
 
-    /// Check the actual cell at the end of the mission. An old reservation
-    /// is not evidence that the refinery still exists under this worker.
-    pub(super) fn unloading_at(
-        &self,
-        rules: &Rules,
-        meta: &HashMap<u32, UnitMeta>,
-        cell: (i32, i32),
-        side: u8,
-        worker: u32,
-    ) -> Option<u32> {
-        let allowed = miner_dock_allow(rules, meta, worker);
-        let owner = self.owner(worker);
-        self.ready
-            .iter()
-            .find(|p| {
-                p.exact
-                    && p.side == side
-                    && p.house == owner
-                    && allowed.is_none_or(|types| types.contains(&p.techno_index))
-                    && docking_tile(Foundation {
-                        x: p.x,
-                        y: p.y,
-                        w: p.w,
-                        h: p.h,
-                    }) == cell
-            })
-            .map(|p| p.id)
+    /// Clearing a refinery after a fruitless search is a footprint check,
+    /// not a new docking request. The worker may stand anywhere on the bib.
+    pub(super) fn refinery_under(&self, rules: &Rules, (x, y): (i32, i32)) -> Option<u32> {
+        self.ready.iter().find_map(|pad| {
+            if !pad.exact
+                || x != pad.x + pad.w - 1
+                || !(pad.y..pad.y + pad.h).contains(&y)
+                || (y != pad.y + pad.h / 2 && !rules.refinery_apron(pad.techno_index))
+            {
+                return None;
+            }
+            rules
+                .get_by_index(pad.techno_index)
+                .filter(|t| t.kind == KIND_BASE && t.refinery)
+                .map(|_| pad.id)
+        })
     }
 
     pub(super) fn next_to_refinery(&self, b: &Battle, id: u32) -> bool {

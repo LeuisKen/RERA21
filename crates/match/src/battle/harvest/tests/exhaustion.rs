@@ -9,7 +9,10 @@ struct Scene {
 
 impl Scene {
     fn new(name: &str, side: u8, x: i32, y: i32) -> Self {
-        let rules = profile_rules("12");
+        Self::with_rules(name, side, x, y, profile_rules("12"))
+    }
+
+    fn with_rules(name: &str, side: u8, x: i32, y: i32, rules: Rules) -> Self {
         let meta = HashMap::from([meta_entry(1, name), meta_entry(2, "GAREFN")]);
         let mut b = open_battle(vec![
             Unit {
@@ -66,6 +69,35 @@ fn unsuccessful_search_leaves_on_the_next_harvest_visit_even_without_a_peer() {
 }
 
 #[test]
+fn empty_search_releases_the_whole_bib_but_not_the_queue_or_the_surrounding_cells() {
+    let sections: Sections = serde_json::from_value(serde_json::json!({
+        "VehicleTypes": [["0", "CMIN"]],
+        "BuildingTypes": [["0", "GAREFN"]],
+        "CMIN": [["Strength", "1000"], ["Harvester", "yes"], ["Teleporter", "yes"], ["Storage", "3"]],
+        "GAREFN": [["Strength", "1000"], ["Refinery", "yes"], ["Bib", "yes"]]
+    }))
+    .unwrap();
+    for (x, y, leaves) in [
+        (5, 2, true),
+        (5, 4, true),
+        (5, 1, false),
+        (5, 5, false),
+        (6, 3, false),
+    ] {
+        let mut s = Scene::with_rules("CMIN", SIDE_PLAYER, x, y, Rules::new(&sections));
+        s.advance(105, false);
+        assert_eq!(s.h.miners[&1].clock, WorkClock::Exhausted(106));
+        s.advance(106, false);
+        assert_eq!(s.b.worker_order_active(1), leaves, "cell ({x}, {y})");
+        if leaves {
+            s.advance(450, false);
+            assert_ne!((s.b.units()[0].x, s.b.units()[0].y), (x, y));
+        }
+        assert_eq!(s.b.credits(), 1000);
+    }
+}
+
+#[test]
 fn explicit_stop_and_dock_loss_invalidate_the_pending_departure() {
     for stop in [true, false] {
         let mut s = Scene::new("HARV", SIDE_PLAYER, 5, 3);
@@ -78,6 +110,34 @@ fn explicit_stop_and_dock_loss_invalidate_the_pending_departure() {
         s.advance(220, false);
         assert_eq!((s.b.units()[0].x, s.b.units()[0].y), (5, 3));
         assert!(!s.b.worker_order_active(1));
+    }
+}
+
+#[test]
+fn ownership_change_checks_remaining_docks_before_clearing_the_current_refinery() {
+    for spare in [false, true] {
+        let mut s = Scene::new("HARV", SIDE_PLAYER, 5, 3);
+        s.b.configure_mission_houses(Some(0), []);
+        s.b.assign_mission_house(1, 0);
+        s.b.assign_mission_house(2, 0);
+        if spare {
+            let second = Unit {
+                id: 3,
+                y: 7,
+                ..s.b.units()[1]
+            };
+            assert!(s.b.reinforce(second));
+            assert!(s.b.reserve_starting_site_with_bib(3, 4, 3, true));
+            assert!(s.b.set_refinery_access(3, true));
+            s.b.assign_mission_house(3, 0);
+            insert_meta(&mut s.meta, 3, "GAREFN");
+        }
+        s.advance(105, false);
+        assert_eq!(s.h.miners[&1].clock, WorkClock::Exhausted(106));
+        s.b.assign_mission_house(2, 1);
+        s.advance(106, false);
+        assert_eq!(s.b.worker_order_active(1), spare);
+        assert_eq!(s.b.credits(), 1000);
     }
 }
 

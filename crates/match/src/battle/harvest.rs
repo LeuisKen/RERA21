@@ -1523,9 +1523,12 @@ impl Harvest {
                     if step.tick < due {
                         return false;
                     }
-                    if let Some(pad) = self
+                    // Harvest still requires a compatible dock, even if the
+                    // refinery under the worker changed hands during the wait.
+                    if self
                         .docks
-                        .unloading_at(rules, meta, step.pos, step.side, step.id)
+                        .owns_mining_dock(b, rules, meta, step.id, step.side)
+                        && let Some(pad) = self.docks.refinery_under(rules, step.pos)
                         && b.yield_refinery_cell(
                             step.id,
                             rera21_sim::battle::BerthRelease::Exhausted(pad),
