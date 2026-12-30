@@ -86,6 +86,7 @@ pub(crate) enum AnimationKey {
 enum Origin {
     Animation(AnimationKey),
     Ui,
+    CampaignEmblem,
     Actor(u32),
     Cell(i32, i32),
     Ambient(u32),
@@ -118,9 +119,27 @@ enum TrackMode {
     Screen(usize),
     List(usize),
 }
+/// Held from submission through the final mixer block. A replacement can
+/// already be in the queue when the previous emblem finishes playing.
+struct EmblemTicket(Arc<AtomicUsize>);
+
+impl EmblemTicket {
+    fn acquire(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self(count.clone())
+    }
+}
+
+impl Drop for EmblemTicket {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 enum Command {
     ServiceEffects,
     Play(Play),
+    CampaignEmblem(Id, EmblemTicket),
     Position(Play),
     StopAt(Origin),
     Music(TrackMode),
@@ -155,6 +174,7 @@ pub(crate) struct Audio {
     catalog: Arc<Catalog>,
     current: Arc<AtomicUsize>,
     speaking: Arc<AtomicBool>,
+    emblem: Option<Arc<AtomicUsize>>,
     out: output::Output,
     cues: events::Cues,
 }
@@ -196,7 +216,8 @@ impl Audio {
         let current = Arc::new(AtomicUsize::new(usize::MAX));
         let mixer = mix::Mixer::new(rate, catalog.clone(), bank, settings, current.clone());
         // Nobody waits for a mixer that nobody hears.
-        let speaking = if device.is_some() || capture.is_some() {
+        let audible = device.is_some() || capture.is_some();
+        let speaking = if audible {
             mixer.speaking.clone()
         } else {
             Default::default()
@@ -214,6 +235,7 @@ impl Audio {
             catalog,
             current,
             speaking,
+            emblem: audible.then(Arc::default),
             out,
             cues,
         }
@@ -251,6 +273,23 @@ impl Audio {
     pub fn speaking(&self) -> bool {
         self.speaking.load(Ordering::Acquire)
     }
+    pub fn campaign_emblem(&self, key: &'static str) {
+        let Some(count) = &self.emblem else {
+            return;
+        };
+        if let Some(id) = self.catalog.sound(key) {
+            self.send(Command::CampaignEmblem(id, EmblemTicket::acquire(count)));
+        } else {
+            self.send(Command::StopAt(Origin::CampaignEmblem));
+        }
+    }
+
+    pub fn emblem_playing(&self) -> bool {
+        self.emblem
+            .as_ref()
+            .is_some_and(|count| count.load(Ordering::Acquire) != 0)
+    }
+
     /// Silence the battle before a film.
     pub fn hush(&mut self) {
         self.clear_battle_audio();
@@ -319,6 +358,7 @@ mod tests {
             settings,
             current,
             speaking: Default::default(),
+            emblem: None,
             cues: events::Cues::new(&catalog, &lib),
             catalog,
             path: None,
@@ -382,6 +422,7 @@ mod tests {
             settings,
             current,
             speaking: Default::default(),
+            emblem: None,
             cues: events::Cues::new(&catalog, &lib),
             catalog,
             path: None,

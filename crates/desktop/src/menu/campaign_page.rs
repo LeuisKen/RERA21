@@ -24,26 +24,46 @@ struct Emblem {
 struct Hover {
     slot: Option<usize>,
     due: u128,
+    voice_after: Option<u128>,
     next: usize,
     frame: usize,
 }
 impl Hover {
-    fn advance(&mut self, slot: Option<usize>, now: u128, count: usize, looping: bool) -> usize {
-        const PERIOD: u128 = 100;
-        if slot != self.slot {
+    const PERIOD: u128 = 100;
+    const VOICE_DELAY_MS: u128 = 500;
+
+    fn enter(&mut self, slot: Option<usize>, now: u128) {
+        if self.slot != slot {
             *self = Self {
                 slot,
-                due: now + PERIOD,
+                due: now + Self::PERIOD,
+                voice_after: slot.map(|_| now + Self::VOICE_DELAY_MS),
                 ..Self::default()
             };
         }
+    }
+
+    // A quick selection consumes the same pending cue as a sustained hover.
+    fn take_voice(&mut self) -> Option<&'static str> {
+        self.voice_after.take()?;
+        Some(
+            [
+                "alliedcampaignselect",
+                "bootcampselect",
+                "sovietcampaignselect",
+            ][self.slot?],
+        )
+    }
+
+    fn advance(&mut self, slot: Option<usize>, now: u128, count: usize, looping: bool) -> usize {
+        self.enter(slot, now);
         if self.next < count && now >= self.due {
             self.frame = self.next;
             self.next += 1;
             if looping && self.next == count {
                 self.next = 0;
             }
-            self.due = now + PERIOD - (now - self.due) % PERIOD;
+            self.due = now + Self::PERIOD - (now - self.due) % Self::PERIOD;
         }
         self.frame
     }
@@ -51,7 +71,7 @@ impl Hover {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Pick {
-    Unavailable(usize),
+    Emblem(usize),
     Map(usize),
     Slider,
     Previous,
@@ -137,6 +157,26 @@ impl Page {
         self.press = None;
     }
 
+    pub fn cancel_hover(&mut self) {
+        self.hover = Hover::default();
+    }
+
+    pub fn take_hover_sound(&mut self, now: u128) -> Option<&'static str> {
+        if now > self.hover.voice_after? {
+            self.hover.take_voice()
+        } else {
+            None
+        }
+    }
+
+    pub fn take_selection_sound(&mut self) -> Option<&'static str> {
+        self.hover.take_voice()
+    }
+
+    pub fn emblem_click_sound(&self) -> bool {
+        self.yr && matches!(self.press, Some(Pick::Emblem(_)))
+    }
+
     pub fn adjust(&mut self, difficulty: &mut Difficulty, up: bool) {
         use Difficulty::*;
         *difficulty = match (*difficulty, up) {
@@ -148,7 +188,7 @@ impl Page {
 
     pub fn switch(&mut self, levels: bool) {
         self.press = None;
-        self.hover = Hover::default();
+        self.cancel_hover();
         self.levels = levels;
         self.offset = 0;
     }
@@ -188,20 +228,21 @@ impl Page {
                 .find(|&i| contains(p, self.cell(i)))
                 .map(|i| Pick::Map(i + self.offset));
         }
-        let slot = self.emblem_at(p)?;
-        Some(
-            self.emblems[slot]
-                .entry
-                .map_or(Pick::Unavailable(slot), Pick::Map),
-        )
+        self.emblem_at(p).map(Pick::Emblem)
     }
     pub fn pointer(
         &mut self,
         action: &str,
         p: (i32, i32),
         difficulty: &mut Difficulty,
+        now: u128,
     ) -> Option<usize> {
         let pick = self.hit(p);
+        let slot = match pick {
+            Some(Pick::Emblem(i)) => Some(i),
+            _ => None,
+        };
+        self.hover.enter(slot, now);
         if action == "down" {
             self.press = pick
         }
@@ -219,7 +260,12 @@ impl Page {
         if action == "up" && self.press.take() == pick {
             match pick? {
                 Pick::Map(i) => return Some(i),
-                Pick::Unavailable(_) => self.switch(true),
+                Pick::Emblem(slot) => {
+                    if let Some(entry) = self.emblems[slot].entry {
+                        return Some(entry);
+                    }
+                    self.switch(true);
+                }
                 Pick::Previous => self.offset = self.offset.saturating_sub(PAGE),
                 Pick::Next => self.offset += PAGE,
                 Pick::Slider => {}
@@ -414,16 +460,20 @@ fn classic_hover_loops_the_asset_and_restarts_when_crossing_emblems() {
     assert_eq!(h.advance(None, 700, 0, true), 0);
 }
 
-#[test]
-fn missing_opening_keeps_emblem_hover_but_never_starts_another_campaign() {
-    let mut page = Page {
+#[cfg(test)]
+fn page(yr: bool) -> Page {
+    Page {
         backdrop: None,
         emblems: std::array::from_fn(|slot| Emblem {
             frames: Vec::new(),
-            bounds: (10, 10 + slot as i32 * 30, 50, 20),
+            bounds: if yr && slot == 1 {
+                (0, 0, 0, 0)
+            } else {
+                (10, 10 + slot as i32 * 30, 50, 20)
+            },
             entry: (slot == 2).then_some(0),
         }),
-        yr: false,
+        yr,
         missing_hint: String::new(),
         show_folder_hint: true,
         hover: Hover::default(),
@@ -431,16 +481,69 @@ fn missing_opening_keeps_emblem_hover_but_never_starts_another_campaign() {
         levels: false,
         offset: 0,
         count: 1,
-    };
+    }
+}
+
+#[test]
+fn missing_opening_keeps_emblem_hover_but_never_starts_another_campaign() {
+    let mut page = page(false);
     let mut difficulty = Difficulty::Normal;
     assert_eq!(page.emblem_at((11, 11)), Some(0));
-    page.pointer("down", (11, 11), &mut difficulty);
-    assert_eq!(page.pointer("up", (11, 71), &mut difficulty), None);
+    page.pointer("down", (11, 11), &mut difficulty, 0);
+    assert_eq!(page.pointer("up", (11, 71), &mut difficulty, 0), None);
     assert!(!page.levels);
-    page.pointer("down", (11, 11), &mut difficulty);
-    assert_eq!(page.pointer("up", (11, 11), &mut difficulty), None);
+    page.pointer("down", (11, 11), &mut difficulty, 0);
+    assert_eq!(page.pointer("up", (11, 11), &mut difficulty, 0), None);
     assert!(page.levels);
     page.switch(false);
-    page.pointer("down", (11, 71), &mut difficulty);
-    assert_eq!(page.pointer("up", (11, 71), &mut difficulty), Some(0));
+    page.pointer("down", (11, 71), &mut difficulty, 0);
+    assert_eq!(page.pointer("up", (11, 71), &mut difficulty, 0), Some(0));
+}
+
+#[test]
+fn emblem_voice_waits_for_an_unbroken_hover_and_does_not_loop_with_the_art() {
+    for yr in [false, true] {
+        let mut p = page(yr);
+        let mut difficulty = Difficulty::Normal;
+        p.pointer("move", (11, 11), &mut difficulty, 1);
+        p.pointer("move", (35, 11), &mut difficulty, 451);
+        assert_eq!(p.take_hover_sound(501), None);
+        assert_eq!(p.take_hover_sound(502), Some("alliedcampaignselect"));
+        p.hover.advance(Some(0), 503, 1, !yr);
+        assert_eq!(p.take_hover_sound(2000), None);
+        p.pointer("move", (0, 0), &mut difficulty, 2000);
+        p.pointer("move", (11, 11), &mut difficulty, 2000);
+        p.pointer("move", (11, 71), &mut difficulty, 2320);
+        assert_eq!(p.take_hover_sound(2501), None);
+        assert_eq!(p.take_hover_sound(2821), Some("sovietcampaignselect"));
+        p.pointer("move", (11, 41), &mut difficulty, 3000);
+        assert_eq!(p.take_hover_sound(3501), (!yr).then_some("bootcampselect"));
+        p.pointer("move", (11, 11), &mut difficulty, 3600);
+        p.switch(true);
+        assert_eq!(p.take_hover_sound(5000), None);
+    }
+}
+
+#[test]
+fn matching_emblem_release_uses_only_an_unplayed_voice() {
+    for yr in [false, true] {
+        let mut p = page(yr);
+        let mut difficulty = Difficulty::Easy;
+        p.pointer("down", (11, 71), &mut difficulty, 0);
+        assert_eq!(p.emblem_click_sound(), yr);
+        assert_eq!(p.pointer("up", (11, 71), &mut difficulty, 10), Some(0));
+        assert_eq!(p.take_selection_sound(), Some("sovietcampaignselect"));
+        assert_eq!(p.take_hover_sound(800), None);
+        p.cancel_hover();
+        p.pointer("move", (11, 71), &mut difficulty, 900);
+        assert_eq!(p.take_hover_sound(1500), Some("sovietcampaignselect"));
+        p.pointer("down", (11, 71), &mut difficulty, 1600);
+        assert_eq!(p.pointer("up", (11, 71), &mut difficulty, 1610), Some(0));
+        assert_eq!(p.take_selection_sound(), None);
+        p.switch(true);
+        p.pointer("down", (25, 51), &mut difficulty, 2000);
+        assert!(!p.emblem_click_sound());
+        assert_eq!(p.pointer("up", (25, 51), &mut difficulty, 2010), Some(0));
+        assert_eq!(p.take_selection_sound(), None);
+    }
 }

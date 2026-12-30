@@ -63,6 +63,15 @@ const YELLOW: [u8; 4] = dialogs::INK;
 const UI_FPS: u128 = 30;
 /// Slide sheet plays indices 0..=5 (six frames) after the per-row delay.
 const SLIDE_FRAMES: u32 = 6;
+/// The stagger covers nine rail slots and three auxiliary controls.
+const NAV_TICKS: u32 = BTN_ROWS as u32 + 3 + SLIDE_FRAMES;
+
+#[derive(Default)]
+struct ShellCues {
+    button: bool,
+    motion: Option<&'static str>,
+    emblem: Option<&'static str>,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum NavPhase {
@@ -83,12 +92,7 @@ struct NavAnim {
     /// `ui_now_ms` at the start of the current phase.
     phase_origin_ms: u128,
     show_labels: bool,
-    out_occupied: [bool; BTN_ROWS],
-    in_occupied: [bool; BTN_ROWS],
-    out_mp: bool,
-    in_mp: bool,
     out_preview: bool,
-    in_preview: bool,
     /// Preview chrome is animating (hide map thumb + title while running).
     preview_busy: bool,
     /// One-shot: ExitOut finished; [`Menu::take_load_ready`] consumes before load.
@@ -102,12 +106,7 @@ impl NavAnim {
             pending: None,
             phase_origin_ms: 0,
             show_labels: true,
-            out_occupied: [false; BTN_ROWS],
-            in_occupied: [false; BTN_ROWS],
-            out_mp: false,
-            in_mp: false,
             out_preview: false,
-            in_preview: false,
             preview_busy: false,
             load_ready: false,
         }
@@ -161,6 +160,7 @@ pub struct Menu {
     /// Explicit bias added by [`Self::advance_ui_clock`] (tests); does not touch `Instant`.
     ui_bias_ms: u128,
     nav: NavAnim,
+    cues: ShellCues,
 }
 
 impl Menu {
@@ -201,6 +201,7 @@ impl Menu {
             capture_time: None,
             ui_bias_ms: 0,
             nav: NavAnim::idle(),
+            cues: ShellCues::default(),
         }
     }
 
@@ -283,15 +284,36 @@ impl Menu {
         self.briefing.is_some()
     }
 
-    /// Consume the one-shot setup-exit signal so the shell can queue loading once.
-    pub fn take_load_ready(&mut self) -> bool {
-        self.tick_nav();
-        if self.nav.load_ready {
-            self.nav.load_ready = false;
-            true
-        } else {
-            false
+    // Drain after both input and paint. A transition can start in either path.
+    pub(crate) fn finish_event(&mut self, audio: &crate::audio::Audio) -> bool {
+        let cues = std::mem::take(&mut self.cues);
+        if cues.button {
+            audio.general("guimainbuttonsound");
         }
+        if let Some(key) = cues.emblem {
+            audio.campaign_emblem(key);
+        }
+        if let Some(key) = cues.motion {
+            audio.general(key);
+        }
+        self.take_load_ready(audio.emblem_playing())
+    }
+
+    fn take_load_ready(&mut self, emblem_playing: bool) -> bool {
+        if !self.nav.load_ready {
+            return false;
+        }
+        // Keep the rail folded until the selection voice finishes. A stalled
+        // audio device must never prevent the briefing from starting.
+        if self.briefing_pending
+            && emblem_playing
+            && self.ui_now_ms().saturating_sub(self.nav.phase_origin_ms) < 3000
+        {
+            return false;
+        }
+        self.nav.load_ready = false;
+        self.nav.show_labels = true;
+        true
     }
 
     /// Advance the independent UI animation clock without touching wall `Instant`.
@@ -335,39 +357,57 @@ impl Menu {
             return;
         }
 
-        let logic_hover = to_logic(hover.0, hover.1);
+        let logic_hover = if self.transitioning() || self.nav.load_ready {
+            (-1, -1)
+        } else {
+            to_logic(hover.0, hover.1)
+        };
         self.hover = logic_hover;
         let pressed = self.press_row.is_some() && !self.transitioning();
         std::mem::swap(&mut self.logic.labels, &mut c.labels);
         self.logic.labels.clear();
         clear_logic(&mut self.logic);
-        self.skin.base(&mut self.logic, self.page);
+        // The destination body is revealed with the controls. During the
+        // retract the existing page remains visible behind the empty slots.
+        let entering = self.nav.phase == NavPhase::In;
+        let show_body = !entering;
+        self.skin
+            .base(&mut self.logic, if entering { "main" } else { self.page });
 
-        match self.page {
-            // Gallery reuses the main-menu backdrop movie; clip/credits stop it first.
-            "main" | "single" | "gallery" => {
-                let capture = cfg.offscreen && self.capture_time.is_some();
-                self.movie.draw(&mut self.logic, now, capture);
+        if show_body {
+            match self.page {
+                // Gallery reuses the main-menu backdrop movie; clip/credits stop it first.
+                "main" | "single" | "gallery" => {
+                    let capture = cfg.offscreen && self.capture_time.is_some();
+                    if self.nav.show_labels {
+                        self.movie.draw(&mut self.logic, now, capture);
+                    } else {
+                        self.movie.draw_current(&mut self.logic);
+                    }
+                }
+                "setup" => {
+                    let players = self.maps.players(false).max(2);
+                    self.panel.draw(&mut self.logic, cfg, players, logic_hover);
+                }
+                "campaign" => {
+                    let now = self.ui_now_ms();
+                    self.campaigns.draw(
+                        &mut self.logic,
+                        &self.maps,
+                        logic_hover,
+                        now,
+                        cfg.difficulty,
+                        self.control_art.grip.as_ref(),
+                    );
+                    if let Some(key) = self.campaigns.take_hover_sound(now) {
+                        self.cues.emblem = Some(key);
+                    }
+                }
+                "maps" => {
+                    self.maps.draw(&mut self.logic, logic_hover);
+                }
+                _ => {}
             }
-            "setup" => {
-                let players = self.maps.players(false).max(2);
-                self.panel.draw(&mut self.logic, cfg, players, logic_hover);
-            }
-            "campaign" => {
-                let now = self.ui_now_ms();
-                self.campaigns.draw(
-                    &mut self.logic,
-                    &self.maps,
-                    logic_hover,
-                    now,
-                    cfg.difficulty,
-                    self.control_art.grip.as_ref(),
-                );
-            }
-            "maps" => {
-                self.maps.draw(&mut self.logic, logic_hover);
-            }
-            _ => {}
         }
 
         let mut rows = rail_rows(
@@ -392,7 +432,7 @@ impl Menu {
             String::new()
         };
 
-        let rail_nav = self.rail_nav(cfg);
+        let rail_nav = self.rail_nav();
         self.skin.rail(
             &mut self.logic,
             self.page,
@@ -411,9 +451,8 @@ impl Menu {
             rail_nav,
         );
 
-        let show_preview = (self.page == "setup" || self.page == "maps")
-            && !self.nav.preview_busy
-            && rail_nav.preview_anim_frame.is_none();
+        let show_preview =
+            page_has_preview(self.page) && (entering || rail_nav.preview_anim_frame.is_none());
         if show_preview {
             let browsing = self.page == "maps";
             if let Some(img) = self.maps.preview(browsing) {
@@ -430,7 +469,7 @@ impl Menu {
             );
         }
 
-        if self.page == "options" && self.nav.show_labels {
+        if self.page == "options" && show_body {
             draw_options_body(
                 &mut self.logic,
                 cfg,
@@ -441,11 +480,11 @@ impl Menu {
                 logic_hover,
             );
         }
-        if self.page == "display" && self.nav.show_labels {
+        if self.page == "display" && show_body {
             self.display_page
                 .draw(&mut self.logic, display, logic_hover);
         }
-        if self.page == "load" && self.nav.show_labels {
+        if self.page == "load" && show_body {
             self.saves.draw(
                 &mut self.logic,
                 SHELL_LIST,
@@ -453,13 +492,13 @@ impl Menu {
             );
         }
 
-        if self.page == "notice" && self.nav.show_labels {
+        if self.page == "notice" && show_body {
             draw_notice_body(&mut self.logic, self.notice);
         }
 
         // Gallery list: main backdrop + rail only (no left status / filename table).
 
-        if self.page == "main" && self.nav.show_labels {
+        if self.page == "main" && rail_nav.show_title {
             Skin::version(&mut self.logic);
         }
         present_logic(&self.logic, c);
@@ -520,15 +559,24 @@ impl Menu {
             return false;
         }
 
-        if self.page == "campaign"
-            && let Some(index) = self
+        if self.page == "campaign" {
+            let now = self.ui_now_ms();
+            let pick = self
                 .campaigns
-                .pointer(action, (lx, ly), &mut cfg.difficulty)
-        {
-            self.maps.select_index(index);
-            self.press_rail = false;
-            self.press_row = None;
-            return self.maps.commit(cfg) && self.try_start(cfg, true);
+                .pointer(action, (lx, ly), &mut cfg.difficulty, now);
+            if action == "down" && self.campaigns.emblem_click_sound() {
+                self.cues.button = true;
+            }
+            if let Some(index) = pick {
+                self.maps.select_index(index);
+                self.press_rail = false;
+                self.press_row = None;
+                if !self.maps.commit(cfg) {
+                    return false;
+                }
+                self.cues.emblem = self.campaigns.take_selection_sound();
+                return self.try_start(cfg, true);
+            }
         }
         if self.page == "display" {
             self.display_page.pointer(action, (lx, ly), display);
@@ -618,6 +666,7 @@ impl Menu {
                 if in_rail(lx, ly) {
                     self.press_rail = true;
                     self.press_row = rail_row_at(lx, ly);
+                    self.cues.button = self.press_row.is_some_and(|row| self.row_enabled(row, cfg));
                     self.panel.close();
                 } else {
                     self.press_rail = false;
@@ -761,6 +810,18 @@ impl Menu {
         self.set_page("options");
     }
 
+    fn row_enabled(&self, row: usize, cfg: &Config) -> bool {
+        rail_rows(
+            self.page,
+            cfg,
+            &self.gallery,
+            self.saves.can_run(),
+            &self.maps,
+        )
+        .into_iter()
+        .any(|(r, _, enabled)| r == row && enabled)
+    }
+
     fn activate_row(
         &mut self,
         row: usize,
@@ -768,17 +829,7 @@ impl Menu {
         lib: &Library,
         display: &mut DisplayState,
     ) -> bool {
-        let rows = rail_rows(
-            self.page,
-            cfg,
-            &self.gallery,
-            self.saves.can_run(),
-            &self.maps,
-        );
-        let Some((_, _, enabled)) = rows.iter().find(|(r, _, _)| *r == row).copied() else {
-            return false;
-        };
-        if !enabled {
+        if !self.row_enabled(row, cfg) {
             return false;
         }
         match self.page {
@@ -939,6 +990,7 @@ impl Menu {
     pub(crate) fn resume_skirmish(&mut self, cfg: &mut Config) {
         self.maps.leave_campaign_browse();
         self.panel.prepare(cfg, self.maps.committed_dialog());
+        self.nav = NavAnim::idle();
         self.apply_page("setup");
     }
 
@@ -1027,35 +1079,48 @@ impl Menu {
             self.apply_page(page);
             return;
         }
-        self.begin_nav_out(page);
+        self.begin_nav_out(Some(page));
     }
 
-    fn begin_nav_out(&mut self, pending: &'static str) {
-        let out_occupied = occupancy(self.page);
-        let in_occupied = occupancy(pending);
-        let out_mp = self.page == "setup" && self.skin.can_mp_anim();
-        let in_mp = pending == "setup" && self.skin.can_mp_anim();
+    fn begin_nav_out(&mut self, pending: Option<&'static str>) {
+        self.campaigns.cancel_hover();
+        self.cues.motion = Some("guimoveoutsound");
         let out_preview = page_has_preview(self.page);
-        let in_preview = page_has_preview(pending);
-        // Close runs on the way out; open waits for the expand phase.
-        let preview_busy = out_preview && !in_preview && self.skin.can_preview_anim();
+        let close_preview = out_preview && !pending.is_some_and(page_has_preview);
         self.nav = NavAnim {
-            phase: NavPhase::Out,
-            pending: Some(pending),
+            phase: if pending.is_some() {
+                NavPhase::Out
+            } else {
+                NavPhase::ExitOut
+            },
+            pending,
             phase_origin_ms: self.ui_now_ms(),
             show_labels: false,
-            out_occupied,
-            in_occupied,
-            out_mp,
-            in_mp,
             out_preview,
-            in_preview,
-            preview_busy,
-            load_ready: false,
+            preview_busy: close_preview && self.skin.can_preview_anim(),
+            ..NavAnim::idle()
         };
         self.press_row = None;
         self.press_rail = false;
         self.panel.close();
+    }
+
+    /// Start on the first presented frame, after loading the shell or changing its page.
+    pub(crate) fn begin_nav_in(&mut self) {
+        if !self.skin.can_nav_anim() {
+            return;
+        }
+        let out_preview = self.nav.phase == NavPhase::Out && self.nav.out_preview;
+        let in_preview = page_has_preview(self.page);
+        self.nav = NavAnim {
+            phase: NavPhase::In,
+            phase_origin_ms: self.ui_now_ms(),
+            show_labels: false,
+            out_preview,
+            preview_busy: !out_preview && in_preview && self.skin.can_preview_anim(),
+            ..NavAnim::idle()
+        };
+        self.cues.motion = Some("guimoveinsound");
     }
 
     fn apply_page(&mut self, page: &'static str) {
@@ -1103,39 +1168,15 @@ impl Menu {
         if !self.skin.can_nav_anim() {
             return true;
         }
-        self.begin_start_exit();
+        self.begin_nav_out(None);
         false
-    }
-
-    /// Retract-only leave from setup: keep setup background, never run In.
-    fn begin_start_exit(&mut self) {
-        let out_occupied = occupancy(self.page);
-        let out_mp = self.page == "setup" && self.skin.can_mp_anim();
-        let out_preview = page_has_preview(self.page);
-        let preview_busy = out_preview && self.skin.can_preview_anim();
-        self.nav = NavAnim {
-            phase: NavPhase::ExitOut,
-            pending: None,
-            phase_origin_ms: self.ui_now_ms(),
-            show_labels: false,
-            out_occupied,
-            in_occupied: [false; BTN_ROWS],
-            out_mp,
-            in_mp: false,
-            out_preview,
-            in_preview: false,
-            preview_busy,
-            load_ready: false,
-        };
-        self.press_row = None;
-        self.press_rail = false;
-        self.panel.close();
     }
 
     pub(crate) fn cancel_press(&mut self) {
         self.display_page.cancel_press();
         self.assist_press = None;
         self.campaigns.cancel_press();
+        self.campaigns.cancel_hover();
         self.save_press = None;
         self.sound_press = None;
         self.press_row = None;
@@ -1169,35 +1210,19 @@ impl Menu {
             return;
         }
         let ticks = ui_ticks(self.ui_now_ms().saturating_sub(self.nav.phase_origin_ms));
-        let done = phase_complete(
-            ticks,
-            self.nav.phase,
-            match self.nav.phase {
-                NavPhase::Out | NavPhase::ExitOut => self.nav.out_mp,
-                NavPhase::In => self.nav.in_mp,
-                NavPhase::Idle => false,
-            },
-            self.nav.preview_busy,
-        );
-        if !done {
+        if ticks < NAV_TICKS {
             return;
         }
         match self.nav.phase {
             NavPhase::Out => {
                 let pending = self.nav.pending.take().unwrap_or(self.page);
                 self.apply_page(pending);
-                self.nav.phase = NavPhase::In;
-                self.nav.phase_origin_ms = self.ui_now_ms();
-                // Open preview chrome only while expanding into a preview page.
-                self.nav.preview_busy =
-                    !self.nav.out_preview && self.nav.in_preview && self.skin.can_preview_anim();
+                self.begin_nav_in();
             }
             NavPhase::ExitOut => {
-                // Stay on setup; shell consumes load_ready once then queues loading.
                 self.nav.phase = NavPhase::Idle;
-                self.nav.show_labels = true;
+                self.nav.phase_origin_ms = self.ui_now_ms();
                 self.nav.preview_busy = false;
-                self.nav.pending = None;
                 self.nav.load_ready = true;
             }
             NavPhase::In => {
@@ -1210,10 +1235,10 @@ impl Menu {
         }
     }
 
-    fn rail_nav(&self, _cfg: &Config) -> RailNav {
+    fn rail_nav(&self) -> RailNav {
         let preview_open = page_has_preview(self.page);
         let elapsed_ms = self.ui_now_ms();
-        if self.nav.phase == NavPhase::Idle {
+        if self.nav.phase == NavPhase::Idle && !self.nav.load_ready {
             return RailNav {
                 elapsed_ms,
                 show_labels: self.nav.show_labels,
@@ -1222,48 +1247,31 @@ impl Menu {
                 ..RailNav::default()
             };
         }
+        let ticks = if self.nav.load_ready {
+            NAV_TICKS
+        } else {
+            ui_ticks(elapsed_ms.saturating_sub(self.nav.phase_origin_ms))
+        };
+        let leaving = self.nav.phase != NavPhase::In;
         let mut nav = RailNav {
             elapsed_ms,
-            slot_frames: None,
+            slide: Some(Slide { ticks, leaving }),
             show_labels: false,
-            show_title: false,
-            mp_frame: None,
-            preview_anim_frame: None,
+            show_title: leaving && !self.nav.preview_busy,
             sdtp_open: preview_open,
+            ..RailNav::default()
         };
-
-        let ticks = ui_ticks(elapsed_ms.saturating_sub(self.nav.phase_origin_ms));
-        let leaving = self.nav.phase == NavPhase::Out || self.nav.phase == NavPhase::ExitOut;
-        let occupied = if leaving {
-            &self.nav.out_occupied
-        } else {
-            &self.nav.in_occupied
-        };
-        let mut frames = [0usize; BTN_ROWS];
-        for row in 0..BTN_ROWS {
-            frames[row] = slot_frame(ticks, row as u32, leaving, occupied[row]);
-        }
-        nav.slot_frames = Some(frames);
-        nav.show_labels = false;
-        // Title returns with labels after expand completes.
-        nav.show_title = false;
-
-        let mp_active = if leaving {
-            self.nav.out_mp
-        } else {
-            self.nav.in_mp
-        };
-        if mp_active {
+        if self.page == "setup" && self.skin.can_mp_anim() {
             nav.mp_frame = Some(mp_frame(ticks, leaving));
         }
 
         if self.nav.preview_busy {
             let closing = leaving && self.nav.out_preview;
-            nav.preview_anim_frame = Some(preview_frame(ticks, closing));
+            // The shutter follows the row stagger, after the nameplate.
+            let shutter = ticks.saturating_sub(BTN_ROWS as u32 + 1);
+            nav.preview_anim_frame = Some(preview_frame(shutter, closing));
             // Hold prior sdtp frame until the sdwrntmp sheet finishes.
             nav.sdtp_open = self.nav.out_preview;
-        } else {
-            nav.sdtp_open = preview_open;
         }
         nav
     }
@@ -1273,74 +1281,33 @@ fn page_has_preview(page: &str) -> bool {
     page == "setup" || page == "maps"
 }
 
-fn occupancy(page: &str) -> [bool; BTN_ROWS] {
-    let mut occ = [false; BTN_ROWS];
-    // Enabled flags unused for slide sheet selection; any listed row is occupied.
-    let rows: &[(usize, &str, bool)] = match page {
-        "main" => &[
-            (0, "", true),
-            (1, "", true),
-            (2, "", true),
-            (3, "", true),
-            (4, "", true),
-            (5, "", true),
-            (6, "", true),
-            (8, "", true),
-        ],
-        "single" => &[(0, "", true), (1, "", false), (2, "", true), (8, "", true)],
-        "setup" => &[(1, "", true), (2, "", true), (8, "", true)],
-        "maps" => &[(0, "", true), (1, "", false), (8, "", true)],
-        "campaign" | "load" => &[(0, "", true), (8, "", true)],
-        "options" => &[(0, "", true), (1, "", true), (2, "", true), (8, "", true)],
-        "display" => &[(0, "", true), (1, "", true), (8, "", true)],
-        "gallery" => &[(0, "", true), (1, "", true), (2, "", true), (8, "", true)],
-        "notice" => &[(8, "", true)],
-        _ => &[],
-    };
-    for &(row, _, _) in rows {
-        if row < BTN_ROWS {
-            occ[row] = true;
-        }
-    }
-    occ
-}
-
 fn ui_ticks(elapsed_ms: u128) -> u32 {
     (elapsed_ms.saturating_mul(UI_FPS) / 1000) as u32
 }
 
-fn phase_complete(ticks: u32, _phase: NavPhase, mp: bool, preview_busy: bool) -> bool {
-    // Longest button delay is row 8; each slide is SLIDE_FRAMES long.
-    let mut need = 8u32 + SLIDE_FRAMES;
-    if mp {
-        need = need.max(SLIDE_FRAMES);
-    }
-    if preview_busy {
-        need = need.max(SLIDE_FRAMES);
-    }
-    ticks >= need
+#[derive(Clone, Copy, Debug)]
+struct Slide {
+    ticks: u32,
+    leaving: bool,
+}
+
+impl Slide {
+    const CLOSED: Self = Self {
+        ticks: NAV_TICKS,
+        leaving: true,
+    };
 }
 
 /// Occupied retract 5→10 / expand 10→5; empty retract 11→16 / expand 16→11.
 fn slot_frame(ticks: u32, delay: u32, leaving: bool, occupied: bool) -> usize {
+    let open = usize::from(occupied);
+    let closed = if occupied { 10 } else { 16 };
     if ticks < delay {
-        return if leaving {
-            if occupied { 2 } else { 0 }
-        } else if occupied {
-            10
-        } else {
-            16
-        };
+        return if leaving { open } else { closed };
     }
     let step = ticks - delay;
     if step >= SLIDE_FRAMES {
-        return if leaving {
-            if occupied { 10 } else { 16 }
-        } else if occupied {
-            2
-        } else {
-            0
-        };
+        return if leaving { closed } else { open };
     }
     if leaving {
         if occupied {
@@ -1613,7 +1580,7 @@ pub(crate) fn confirmation_background(lib: &Library) -> crate::canvas::Image {
         false,
         "",
         RailNav {
-            slot_frames: Some([16; BTN_ROWS]),
+            slide: Some(Slide::CLOSED),
             ..RailNav::default()
         },
     );

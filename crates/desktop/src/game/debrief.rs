@@ -4,8 +4,9 @@ use super::{BattleResponse, BattleSession, Canvas, Game, LoadingScreen, Startup}
 use crate::menu::{
     MovieClip,
     campaign_catalog::{self, Closing},
-    debrief::{Replay, Score, Stage, Tally},
+    debrief::{Replay, Score, Tally},
     gallery::{Gallery, Slot},
+    results::Stage,
 };
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -71,6 +72,22 @@ fn victory(
 }
 
 impl Game {
+    pub(super) fn resume_score_after_hide(&mut self, hidden_at: Instant, now: Instant) {
+        if let Some(results) = &mut self.results {
+            results.rail.resume_after_hide(hidden_at, now);
+        }
+        if let Some(Page::Score(score)) = self.debrief.as_mut().and_then(|d| d.page.as_mut()) {
+            score.rail.resume_after_hide(hidden_at, now);
+        }
+    }
+
+    pub(super) fn score_transitioning(&self) -> bool {
+        self.results
+            .as_ref()
+            .is_some_and(|results| results.rail.transitioning())
+            || matches!(self.debrief.as_ref().and_then(|d| d.page.as_ref()), Some(Page::Score(score)) if score.rail.transitioning())
+    }
+
     /// A result is known and the controls no longer answer, though the battle
     /// may still be playing out its last moments.
     pub(super) fn closing(&self) -> bool {
@@ -135,14 +152,14 @@ impl Game {
             };
             let ms = now.saturating_duration_since(debrief.origin).as_millis();
             let showing = match page {
-                Page::Score(score) => match score.draw(c, hover, now) {
-                    Stage::Opened => {
-                        self.audio.general("guimoveinsound");
+                Page::Score(score) => {
+                    let stage = score.draw(c, hover, now);
+                    Self::score_cue(&self.audio, stage);
+                    if stage == Stage::Opened {
                         self.audio.general("scoreanimsound");
-                        true
                     }
-                    stage => stage != Stage::Gone,
-                },
+                    stage != Stage::Gone
+                }
                 Page::Replay(replay) => {
                     replay.draw(c, hover, now);
                     true
@@ -309,9 +326,7 @@ impl Game {
             Some(Page::Film(_)) if enter || escape || key == 32 => self.end_page(),
             Some(Page::Credits(_)) if enter || escape => self.end_page(),
             Some(Page::Score(score)) if enter || escape => {
-                if score.proceed() {
-                    self.audio.general("guimoveoutsound");
-                }
+                score.rail.proceed();
             }
             Some(Page::Replay(_)) if enter || key == usize::from(b'Y') => self.answer_replay(true),
             Some(Page::Replay(_)) if escape || key == usize::from(b'N') => {
@@ -334,9 +349,8 @@ impl Game {
                 self.end_page()
             }
             Some(Page::Score(score)) => {
-                if score.pointer(action, x, y) {
+                if score.rail.pointer(action, x, y) {
                     self.audio.general("guimainbuttonsound");
-                    self.audio.general("guimoveoutsound");
                 }
             }
             Some(Page::Replay(replay)) => {
@@ -352,7 +366,7 @@ impl Game {
 
     pub(super) fn cancel_debrief_press(&mut self) {
         match self.debrief.as_mut().and_then(|d| d.page.as_mut()) {
-            Some(Page::Score(score)) => score.cancel_press(),
+            Some(Page::Score(score)) => score.rail.cancel_press(),
             Some(Page::Replay(replay)) => replay.cancel_press(),
             _ => {}
         }

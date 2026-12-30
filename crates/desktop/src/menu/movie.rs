@@ -155,7 +155,10 @@ impl Movie {
         self.ensure_decoder();
         self.pump_errors();
         self.pump_frames(now_ms, capture);
+        self.draw_current(c);
+    }
 
+    pub(super) fn draw_current(&self, c: &mut Canvas) {
         if let Some(img) = &self.current {
             c.blit(img, 0, 0);
         } else if let Some(img) = &self.fallback {

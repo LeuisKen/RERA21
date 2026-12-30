@@ -1,7 +1,7 @@
 //! End-of-skirmish transitions. Leaving from the in-game menu and
 //! acknowledging the final standings both return to the previous setup.
 use super::{BattleResponse, BattleSession, Canvas, Game};
-use crate::menu::results::Results;
+use crate::menu::results::{Results, Stage};
 
 impl Game {
     fn return_from_skirmish(&mut self) {
@@ -65,6 +65,14 @@ impl Game {
         }
     }
 
+    pub(super) fn score_cue(audio: &crate::audio::Audio, stage: Stage) {
+        match stage {
+            Stage::Entering => audio.general("guimoveinsound"),
+            Stage::Exiting => audio.general("guimoveoutsound"),
+            _ => {}
+        }
+    }
+
     pub(super) fn draw_results(&mut self, c: &mut Canvas) -> bool {
         if !self.settled_skirmish() {
             return false;
@@ -89,7 +97,11 @@ impl Game {
             ));
         }
         if let Some(results) = &mut self.results {
-            results.draw(c, self.hover.unwrap_or((-1, -1)));
+            let stage = results.draw(c, self.hover.unwrap_or((-1, -1)), self.hud.ui_now());
+            Self::score_cue(&self.audio, stage);
+            if stage == Stage::Gone {
+                self.return_from_skirmish();
+            }
         }
         true
     }
@@ -98,8 +110,10 @@ impl Game {
         if self.debrief_key(key.index()) {
             return true;
         }
-        if self.results.is_some() && matches!(key.index(), 13 | 27) {
-            self.return_from_skirmish();
+        if let Some(results) = &mut self.results {
+            if matches!(key.index(), 13 | 27) {
+                results.rail.proceed();
+            }
             return true;
         }
         self.closing()
@@ -111,8 +125,8 @@ impl Game {
         }
         if let Some(results) = &mut self.results {
             self.hover = Some((x, y));
-            if results.pointer(action, x, y) {
-                self.return_from_skirmish();
+            if results.rail.pointer(action, x, y) {
+                self.audio.general("guimainbuttonsound");
             }
             return true;
         }

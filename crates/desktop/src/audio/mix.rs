@@ -1,7 +1,7 @@
 mod speech;
 use super::catalog::{Bank, Bus, Catalog, Spec};
 use super::source::{Music, Pcm};
-use super::{Command, Origin, Play, Settings, TrackMode};
+use super::{Command, EmblemTicket, Origin, Play, Settings, TrackMode};
 use speech::Speech;
 use std::{
     collections::VecDeque,
@@ -141,6 +141,7 @@ pub(super) struct Mixer {
     active: Vec<Playing>,
     pending: Vec<Play>,
     speech: Speech,
+    emblem: Option<EmblemTicket>,
     random: Random,
     music: Option<Music>,
     mode: TrackMode,
@@ -165,6 +166,7 @@ impl Mixer {
         Self {
             rate,
             speech: Speech::new(catalog.specs.len()),
+            emblem: None,
             catalog,
             bank,
             settings,
@@ -372,6 +374,12 @@ impl Mixer {
         )
     }
     fn stop_origin(&mut self, origin: Origin) {
+        if origin == Origin::CampaignEmblem {
+            // Replacing the current emblem must not queue its release sample.
+            self.active.retain(|voice| voice.play.origin != origin);
+            self.emblem = None;
+            return;
+        }
         let mut i = self.active.len();
         while i > 0 {
             i -= 1;
@@ -453,6 +461,20 @@ impl Mixer {
                     self.start(p);
                 }
             }
+            Command::CampaignEmblem(id, ticket) => {
+                self.stop_origin(Origin::CampaignEmblem);
+                self.start(Play {
+                    origin: Origin::CampaignEmblem,
+                    ..Play::ui(id)
+                });
+                if self
+                    .active
+                    .last()
+                    .is_some_and(|v| v.play.origin == Origin::CampaignEmblem && v.gain != [0., 0.])
+                {
+                    self.emblem = Some(ticket);
+                }
+            }
             Command::ServiceEffects => {
                 for i in 0..self.pending.len() {
                     self.start(self.pending[i]);
@@ -466,6 +488,7 @@ impl Mixer {
             Command::Clear => {
                 self.pending.clear();
                 self.active.clear();
+                self.emblem = None;
                 self.speech.clear();
                 self.movie = None;
                 self.song(TrackMode::Stop);
@@ -564,6 +587,14 @@ impl Mixer {
                     break;
                 }
             }
+        }
+        if self.emblem.is_some()
+            && !self
+                .active
+                .iter()
+                .any(|v| v.play.origin == Origin::CampaignEmblem && v.gain != [0., 0.])
+        {
+            self.emblem = None;
         }
         self.clock += out.len() as u64;
         let speaking = self.speech.queued()
