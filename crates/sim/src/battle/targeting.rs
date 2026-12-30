@@ -1,7 +1,7 @@
 //! Spatial candidate search for auto-aggro and retaliation. Bound vehicles
 //! measure weapon reach from their physical positions after the grid query.
 //! Builds one reusable [`SpatialIndex`] before the auto-target phase; falls back
-//! to a full scan on overflow, out-of-bounds, or dirty index data.
+//! to a full scan on overflow, an off-map observer or dirty index data.
 //!
 //! Both scan and spatial paths gate candidates with
 //! [`Battle::auto_target_visible`] (cloak / disguise) so auto-acquire matches
@@ -55,6 +55,8 @@ enum ContactSource<'a> {
 pub(super) struct TargetingState {
     grid: SpatialIndex,
     points: Vec<Point>,
+    /// Roster positions outside the grid still participate at their real coordinates.
+    outside: Vec<usize>,
     contacts: Vec<Contact>,
     /// True only after a successful rebuild in the current auto-target phase.
     ready: bool,
@@ -72,6 +74,7 @@ impl TargetingState {
         Some(Self {
             grid,
             points: Vec::new(),
+            outside: Vec::new(),
             contacts: Vec::new(),
             ready: false,
             walk_margin: 0,
@@ -94,6 +97,7 @@ impl Battle {
         state.ready = false;
         state.walk_margin = 0;
         state.points.clear();
+        state.outside.clear();
         state.structure_span = self
             .structures
             .iter()
@@ -107,8 +111,8 @@ impl Battle {
                 continue;
             }
             if u.x < 0 || u.y < 0 || u.x >= width || u.y >= height {
-                // Real positions outside the grid can still be in range.
-                return;
+                state.outside.push(i);
+                continue;
             }
             state.points.push(Point {
                 id: i as u32,
@@ -257,6 +261,10 @@ impl Battle {
         } else {
             guard / 256
         };
+        let is_ground = |i: usize| {
+            self.agents[i].motion.descent == Some(super::motion::Descent::Cell)
+                || !self.air_target(i)
+        };
         let mut collect = |i: usize| {
             let u = self.units[i];
             let sought = if mends {
@@ -269,8 +277,7 @@ impl Battle {
             }
             // Acquisition order follows cell or aircraft membership, whereas
             // weapon selection below always tests the live height.
-            let ground = self.agents[i].motion.descent == Some(super::motion::Descent::Cell)
-                || !self.air_target(i);
+            let ground = is_ground(i);
             // A foundation is present in every occupied cell. Its near
             // edge can enter the search before the anchor cell does.
             let (x, y) = if ground
@@ -355,24 +362,46 @@ impl Battle {
             }
             // Occupancy indexes the anchor, while any weapon may reach
             // a foundation through its near edge or a moving body's old cell.
+            // An explicit guard can search beyond the nominal weapon radius.
+            // Downhill reach is evaluated only after candidate enumeration.
+            let outer_ring = u16::try_from((rings - 1).max(0)).ok()?;
             let bound = radius?
+                .max(outer_ring)
                 .saturating_add(state.walk_margin)
                 .saturating_add(1)
                 .saturating_add(state.structure_span);
-            let (gx, gy) = (ax, ay);
-            if !self.in_bounds(gx, gy) {
+            if !self.in_bounds(ax, ay) {
                 return None;
             }
-            for p in state.grid.candidates(gx as u16, gy as u16, bound) {
-                let i = p.id as usize;
-                let u = self.units.get(i)?;
-                if (u.x != i32::from(p.x) || u.y != i32::from(p.y))
-                    && (!self.agents[i].walk_visited
-                        || state.walk_margin == 0
-                        || chebyshev(u.x, u.y, i32::from(p.x), i32::from(p.y)) > 1)
-                {
-                    return None;
+            // An en-route sentry searches ground rings around its post.
+            // Aircraft have no ring cutoff and their distance is measured
+            // from the sentry itself. Partition by layer even if buckets
+            // overlap, so each contact participates in scoring exactly once.
+            let split = area.is_some() && (ax, ay) != (origin.x, origin.y);
+            let mut visit = |gx: i32, gy: i32, ground: bool| {
+                for p in state.grid.candidates(gx as u16, gy as u16, bound) {
+                    let i = p.id as usize;
+                    let u = self.units.get(i)?;
+                    if (u.x != i32::from(p.x) || u.y != i32::from(p.y))
+                        && (!self.agents[i].walk_visited
+                            || state.walk_margin == 0
+                            || chebyshev(u.x, u.y, i32::from(p.x), i32::from(p.y)) > 1)
+                    {
+                        return None;
+                    }
+                    if !split || is_ground(i) == ground {
+                        collect(i);
+                    }
                 }
+                Some(())
+            };
+            visit(ax, ay, true)?;
+            if split {
+                visit(origin.x, origin.y, false)?;
+            }
+            // Each live unit belongs to exactly one source at rebuild. The
+            // common contact sort below decides ties across the two sources.
+            for &i in &state.outside {
                 collect(i);
             }
         } else {
@@ -658,6 +687,7 @@ impl Battle {
             }
         };
         if let Some(state) = self.targeting.as_ref().filter(|s| s.ready)
+            && self.in_bounds(origin.x, origin.y)
             && let Ok(r) = u16::try_from(radius)
         {
             let r = r
@@ -666,6 +696,9 @@ impl Battle {
                 .saturating_add(state.walk_margin);
             for p in state.grid.candidates(origin.x as u16, origin.y as u16, r) {
                 visit(p.id as usize);
+            }
+            for &i in &state.outside {
+                visit(i);
             }
         } else {
             for i in 0..self.units.len() {
@@ -708,7 +741,13 @@ impl Battle {
             if range <= 0 {
                 return None;
             }
-            let state = self.targeting.as_ref().filter(|s| s.ready)?;
+            // Local engineer guard requires a complete on-map index. A
+            // partial view never granted a new capture. Hunt above has its
+            // own source and is independent of the targeting phase.
+            let state = self
+                .targeting
+                .as_ref()
+                .filter(|s| s.ready && s.outside.is_empty())?;
             let radius = u16::try_from(range / 256)
                 .unwrap_or(u16::MAX)
                 .saturating_add(state.structure_span)

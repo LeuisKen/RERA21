@@ -653,6 +653,18 @@ fn off_map_flight_can_still_be_in_weapon_range() {
     for (x, expected) in [(65, None), (64, Some(1)), (63, Some(1))] {
         b.test_set_unit_xy(1, x, 3);
         b.prepare_targeting_index();
+        assert_eq!(
+            b.try_nearest_living_in_weapon_range_spatial(1, SIDE_PLAYER),
+            Some(expected)
+        );
+        assert_eq!(
+            b.nearest_living_in_weapon_range_scan(1, SIDE_PLAYER),
+            expected
+        );
+        assert_eq!(
+            b.targeting.as_ref().unwrap().outside.len(),
+            usize::from(x >= 64)
+        );
         assert_eq!(nearest_living_in_weapon_range(&b, 1, SIDE_PLAYER), expected);
     }
 }
@@ -1642,6 +1654,163 @@ fn quarry_search_respects_jumpjet_layer_without_disarming_local_defense() {
             b.agents[1].motion.jet = 0;
             b.agents[1].motion.air_height = AIR_TARGET_HEIGHT;
             assert_eq!(find(&mut b), Some(2));
+        }
+    }
+}
+
+#[test]
+fn mixed_air_contacts_use_real_coordinates_and_stable_ties() {
+    let mut b = Battle::new(
+        32,
+        16,
+        vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 2, 8),
+            u(2, SIDE_PLAYER, KIND_TANK, 5, 8),
+            u(3, SIDE_ENEMY, KIND_TANK, 1, 8),
+        ],
+        open_map(32, 16),
+    );
+    for id in [1, 2] {
+        assert!(b.set_mobility(id, MOBILITY_FLY));
+    }
+    assert!(b.configure(3, ground_primary_air_secondary(2, 4)));
+    b.test_set_unit_xy(1, -3, 8);
+    b.prepare_targeting_index();
+    let pick = |b: &Battle| {
+        b.nearest_hostile_from_cell(2, 4, |i| {
+            let p = b.units[i];
+            (chebyshev(1, 8, p.x, p.y) <= 4).then_some(p.id)
+        })
+    };
+    assert_eq!(pick(&b), Some((0, 1)));
+    let indexed = b.try_nearest_living_in_weapon_range_spatial(2, SIDE_PLAYER);
+    assert_eq!(
+        indexed,
+        Some(b.nearest_living_in_weapon_range_scan(2, SIDE_PLAYER))
+    );
+    b.invalidate_targeting_index();
+    assert_eq!(pick(&b), Some((0, 1)));
+    b.test_set_unit_xy(1, -4, 8);
+    b.prepare_targeting_index();
+    assert_eq!(pick(&b), Some((1, 2)));
+    b.test_set_unit_hp(1, 0);
+    b.prepare_targeting_index();
+    assert!(b.targeting.as_ref().unwrap().outside.is_empty());
+}
+
+#[test]
+fn off_grid_reinforcements_match_guard_events_and_random_draws() {
+    let scene = || {
+        let mut b = Battle::new(
+            48,
+            12,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 2, 2),
+                u(2, SIDE_ENEMY, KIND_TANK, 1, 3),
+                u(3, SIDE_PLAYER, KIND_TANK, 5, 4),
+                u(4, SIDE_ENEMY, KIND_TANK, 7, 4),
+            ],
+            open_map(48, 12),
+        );
+        b.set_base_ai(true);
+        b.set_passive_search(5, None);
+        assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (SIDE_ENEMY, 0)]));
+        for id in 1..=4 {
+            assert!(b.configure(id, ground_primary_air_secondary(4, 5)));
+        }
+        assert!(b.set_mobility(1, MOBILITY_FLY));
+        b.test_set_unit_xy(1, -1, 2);
+        b
+    };
+    let (mut fast, mut full) = (scene(), scene());
+    full.targeting = None;
+    let initial = fast.scenario_rng.clone();
+    for _ in 0..64 {
+        fast.tick();
+        full.tick();
+        assert_eq!(fast.units(), full.units());
+        assert_eq!(fast.scenario_rng, full.scenario_rng);
+        for (a, b) in fast.agents.iter().zip(&full.agents) {
+            assert_eq!(a.order, b.order);
+            assert_eq!(a.scan, b.scan);
+        }
+    }
+    assert_ne!(fast.scenario_rng, initial);
+}
+
+#[test]
+fn explicit_guard_includes_downhill_contacts_across_bucket_boundaries() {
+    use crate::map::terrain::Grid;
+    let mut b = Battle::new(
+        64,
+        8,
+        vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 25, 3),
+            u(2, SIDE_ENEMY, KIND_TANK, 32, 3),
+        ],
+        open_map(64, 8),
+    );
+    let mut grid = Grid::default();
+    grid.resize(64, 8);
+    grid.get_mut(25, 3).unwrap().z = 4;
+    assert!(b.bind_terrain(grid));
+    assert!(b.configure(1, range_spec(5)));
+    b.set_elevation_model(&ElevationModel::from_increments(4, |steps| {
+        (steps * 2).min(2)
+    }));
+    for (guard, enabled, expected) in [(10, true, Some(2)), (10, false, None), (7, true, None)] {
+        let mut gun = min_ballistics(0);
+        gun.subject_to_elevation = enabled;
+        assert!(b.configure_ballistics(1, gun, Ballistics::default()));
+        assert!(b.configure_guard(1, guard, false));
+        b.prepare_targeting_index();
+        assert_eq!(
+            b.nearest_living_in_weapon_range_scan(0, SIDE_ENEMY),
+            expected
+        );
+        assert_eq!(
+            b.try_nearest_living_in_weapon_range_spatial(0, SIDE_ENEMY),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn moving_sentry_checks_aircraft_near_its_body_and_ground_near_its_post() {
+    let mut b = Battle::new(
+        64,
+        16,
+        vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 4, 6),
+            u(2, SIDE_ENEMY, KIND_TANK, 6, 6),
+        ],
+        open_map(64, 16),
+    );
+    assert!(b.configure(1, ground_primary_air_secondary(3, 4)));
+    for (mobility, post, target_x, expected) in [
+        (crate::battle::MOBILITY_LAND, (48, 6), 6, None),
+        (crate::battle::MOBILITY_LAND, (5, 6), 6, Some(2)),
+        (MOBILITY_FLY, (48, 6), 6, Some(2)),
+        (MOBILITY_FLY, (5, 6), 6, Some(2)),
+        (MOBILITY_FLY, (48, 6), 48, None),
+    ] {
+        assert!(b.set_mobility(2, mobility));
+        b.test_set_unit_xy(2, target_x, 6);
+        b.prepare_targeting_index();
+        let search = area::Search {
+            post,
+            radius: 8 * 256,
+            explored: None,
+            island: None,
+        };
+        for (name, source) in [
+            ("oracle", ContactSource::Roster),
+            ("index", ContactSource::Spatial),
+        ] {
+            let mut contacts = Vec::new();
+            let result = b.scan_guard_contacts(0, SIDE_ENEMY, &mut contacts, source, Some(search));
+            assert_eq!(result, Some(expected), "{name} post {post:?}, x={target_x}");
+            assert!(contacts.len() <= 1);
         }
     }
 }
