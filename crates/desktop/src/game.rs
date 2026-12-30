@@ -2481,7 +2481,10 @@ impl Game {
                 ) {
                     self.match_time.sample(self.hud.ui_now(), false);
                 }
-                self.state = Some(resp);
+                // Audio, motion and effects above compare both generations.
+                if let Some(previous) = self.state.replace(resp) {
+                    session.recycle_response(previous);
+                }
                 self.message = None;
                 if let Some(ids) = clear_trail_ids {
                     self.target_lines.clear_confirmed(&ids);

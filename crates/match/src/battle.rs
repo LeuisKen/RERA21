@@ -1010,8 +1010,24 @@ pub struct ControlArc<'a> {
     pub turret: Option<u16>,
 }
 
+/// Owned by the client until the previous frame's comparisons are finished.
+/// This storage is never part of the simulation or save format.
+#[derive(Default)]
+#[expect(
+    clippy::box_collection,
+    reason = "Recycle the boxes owned by BattleResponse::State as well as their backing stores"
+)]
+struct SnapshotBuffers {
+    units: Box<Vec<UnitDto>>,
+    queue: Box<Vec<u8>>,
+    catalog: Box<Vec<Card>>,
+    current: Option<Box<Current>>,
+    queues: Option<Box<[QueueView]>>,
+}
+
 /// One live battle per match instance. Failed `start` keeps the previous fight.
 pub struct BattleSession {
+    retired: Option<SnapshotBuffers>,
     battle: Option<Battle>,
     home_center: Option<[i32; 3]>,
     sidebar_balance: sidebar_balance::Balance,
@@ -1105,6 +1121,7 @@ pub struct BattleSession {
 impl Default for BattleSession {
     fn default() -> Self {
         Self {
+            retired: None,
             battle: None,
             home_center: None,
             sidebar_balance: Default::default(),
@@ -2138,7 +2155,7 @@ impl BattleSession {
                     && !unit_visible_at(unit, index, Some(vision), battle)
                     && battle.body_visible_at(SIDE_PLAYER, index)
                     && battle.buildup(unit.id).is_none())
-                .then(|| unit_dto(unit, Some(meta), false, 0, 0, 0, 0))
+                .then(|| unit_dto(unit, meta.clone(), false, 0, 0, 0, 0))
             })
             .collect()
     }
@@ -3961,6 +3978,7 @@ impl BattleSession {
 
         // A new counter rolls up from zero. The treasury is already spendable.
         self.sidebar_balance = sidebar_balance::Balance::default();
+        self.retired = None;
         self.battle = Some(prepared);
         self.packing.clear();
         self.sales = sales;
@@ -4131,7 +4149,10 @@ impl BattleSession {
 
     /// State at a save boundary, independent of frame-local notification queues.
     pub fn saved_state(&self) -> BattleResponse {
-        let mut state = self.state();
+        if self.battle.is_none() {
+            return BattleResponse::error("no_session");
+        }
+        let mut state = self.project_snapshot(Vec::new(), Vec::new(), SnapshotBuffers::default());
         if let BattleResponse::State {
             mission: Some(mission),
             ..
@@ -6168,7 +6189,7 @@ impl BattleSession {
         self.snapshot_shots(Vec::new(), Vec::new())
     }
 
-    fn state(&self) -> BattleResponse {
+    fn state(&mut self) -> BattleResponse {
         if self.battle.is_none() {
             return BattleResponse::error("no_session");
         }
@@ -6769,11 +6790,8 @@ impl BattleSession {
         for (x, y, type_key) in pending.places {
             let type_id = self
                 .factory
-                .view()
-                .0
-                .into_iter()
-                .nth(type_key as usize)
-                .map(|c| c.type_id);
+                .catalog_type(type_key as usize)
+                .map(str::to_owned);
             if let Some(tid) = type_id {
                 let _ = self.place_structure(x, y, Some(tid.as_str()));
             }
@@ -7620,85 +7638,136 @@ impl BattleSession {
         }
     }
 
-    fn snapshot_shots(&self, shots: Vec<ShotDto>, impacts: Vec<ShotDto>) -> BattleResponse {
+    fn snapshot_shots(&mut self, shots: Vec<ShotDto>, impacts: Vec<ShotDto>) -> BattleResponse {
         let battle = self.battle.as_ref().expect("session present");
         let vision = self.vision.as_ref();
         let (shots, impacts) = shroud_projectiles(shots, impacts, battle, vision);
         self.snapshot_visible(shots, impacts)
     }
 
+    /// Return a response only after its last presentation consumer has finished.
+    /// Errors have no buffers and leave any pending allocation intact.
+    pub fn recycle_response(&mut self, response: BattleResponse) {
+        if let BattleResponse::State {
+            units,
+            queue,
+            catalog,
+            current,
+            queues,
+            ..
+        } = response
+        {
+            self.retired = Some(SnapshotBuffers {
+                units,
+                queue,
+                catalog,
+                current,
+                queues,
+            });
+        }
+    }
+
+    fn snapshot_visible(&mut self, shots: Vec<ShotDto>, impacts: Vec<ShotDto>) -> BattleResponse {
+        let buffers = self.retired.take().unwrap_or_default();
+        self.project_snapshot(shots, impacts, buffers)
+    }
+
     /// Build a state response from FX that were already shroud-filtered (or empty).
-    fn snapshot_visible(&self, shots: Vec<ShotDto>, impacts: Vec<ShotDto>) -> BattleResponse {
+    fn project_snapshot(
+        &self,
+        shots: Vec<ShotDto>,
+        impacts: Vec<ShotDto>,
+        buffers: SnapshotBuffers,
+    ) -> BattleResponse {
         let battle = self.battle.as_ref().expect("session present");
-        let (catalog, current, power) = self.factory.view();
-        let queues = self.factory.queues();
-        let queues = if queues.is_empty() {
-            None
-        } else {
-            Some(queues.into_boxed_slice())
-        };
+        let SnapshotBuffers {
+            mut units,
+            mut queue,
+            mut catalog,
+            mut current,
+            mut queues,
+        } = buffers;
+        let power = self
+            .factory
+            .project_into(&mut catalog, &mut current, &mut queues);
+        queue.clear();
+        queue.extend_from_slice(battle.queue());
         let vision = self.vision.as_ref();
         let mut deployed = Vec::new();
-        let units = battle
-            .units()
-            .iter()
-            .enumerate()
-            .filter(|&(index, unit)| {
-                // Released passengers already have an identity and a projected hit target.
-                !battle.rocket_aircraft_at(index) && unit_visible_at(unit, index, vision, battle)
-            })
-            .map(|(index, unit)| {
-                if unit.hp > 0 && battle.is_deployed(unit.id) {
-                    deployed.push(unit.id);
+        let mut written = 0;
+        for (index, unit) in battle.units().iter().enumerate().filter(|&(index, unit)| {
+            // Released passengers already have an identity and a projected hit target.
+            !battle.rocket_aircraft_at(index) && unit_visible_at(unit, index, vision, battle)
+        }) {
+            if unit.hp > 0 && battle.is_deployed(unit.id) {
+                deployed.push(unit.id);
+            }
+            // Fog-filtered roster only: never expose flashUntil for shrouded units.
+            // Expire by scene tick so clients never see a stale overlay.
+            let flash_until = self
+                .mission
+                .as_ref()
+                .map(|mission| mission.flash_until(unit.id))
+                .filter(|&until| until > battle.tick_count())
+                .unwrap_or(0);
+            let uniform = if unit.kind == rera21_sim::battle::KIND_INFANTRY {
+                battle
+                    .disclosed_infantry_type(SIDE_PLAYER, index)
+                    .and_then(|key| self.rules.as_ref()?.get_by_index(key.checked_sub(1)?))
+            } else {
+                None
+            };
+            // Slots follow visible order, not identity. Reuse only storage.
+            let mut type_id = units.get_mut(written).and_then(|slot| slot.type_id.take());
+            let meta = self.unit_meta.get(&unit.id);
+            let shown = if let Some(apparent) = uniform {
+                type_id
+                    .get_or_insert_with(String::new)
+                    .clone_from(&apparent.id);
+                UnitMeta {
+                    type_id,
+                    max_hp: Some(apparent.strength),
+                    sight: Some(apparent.sight),
                 }
-                // Fog-filtered roster only: never expose flashUntil for shrouded units.
-                // Expire by scene tick so clients never see a stale overlay.
-                let flash_until = self
-                    .mission
-                    .as_ref()
-                    .map(|mission| mission.flash_until(unit.id))
-                    .filter(|&until| until > battle.tick_count())
-                    .unwrap_or(0);
-                let uniform = if unit.kind == rera21_sim::battle::KIND_INFANTRY {
-                    battle
-                        .disclosed_infantry_type(SIDE_PLAYER, index)
-                        .and_then(|key| self.rules.as_ref()?.get_by_index(key.checked_sub(1)?))
-                } else {
-                    None
-                };
-                let mut dto = unit_dto(
-                    unit,
-                    if uniform.is_none() {
-                        self.unit_meta.get(&unit.id)
-                    } else {
-                        None
-                    },
-                    battle.sortie_home(unit.id).is_some(),
-                    battle.stride_ticks(unit.id),
-                    battle.stride_age(unit.id),
-                    battle.air_height(unit.id),
-                    flash_until,
-                );
-                dto.shared_control = self.mission.is_some()
-                    && unit.side != SIDE_PLAYER
-                    && battle.player_controls_at(index);
-                if let Some(apparent) = uniform {
-                    let hp = self
-                        .unit_meta
-                        .get(&unit.id)
-                        .and_then(|meta| meta.max_hp)
-                        .unwrap_or(apparent.strength)
-                        .max(1);
-                    dto.hp = ((i64::from(unit.hp) * i64::from(apparent.strength)) / i64::from(hp))
-                        .clamp(i64::from(unit.hp > 0), i64::from(apparent.strength.max(1)))
-                        as i32;
-                    dto.max_hp = Some(apparent.strength);
-                    dto.type_id = Some(apparent.id.clone());
-                    dto.sight = Some(apparent.sight);
+            } else if let Some(meta) = meta {
+                type_id.clone_from(&meta.type_id);
+                UnitMeta {
+                    type_id,
+                    max_hp: meta.max_hp,
+                    sight: meta.sight,
                 }
-                dto
-            })
-            .collect();
+            } else {
+                UnitMeta::default()
+            };
+            let mut dto = unit_dto(
+                unit,
+                shown,
+                battle.sortie_home(unit.id).is_some(),
+                battle.stride_ticks(unit.id),
+                battle.stride_age(unit.id),
+                battle.air_height(unit.id),
+                flash_until,
+            );
+            dto.shared_control = self.mission.is_some()
+                && unit.side != SIDE_PLAYER
+                && battle.player_controls_at(index);
+            if let Some(apparent) = uniform {
+                let hp = meta
+                    .and_then(|meta| meta.max_hp)
+                    .unwrap_or(apparent.strength)
+                    .max(1);
+                dto.hp = ((i64::from(unit.hp) * i64::from(apparent.strength)) / i64::from(hp))
+                    .clamp(i64::from(unit.hp > 0), i64::from(apparent.strength.max(1)))
+                    as i32;
+            }
+            if let Some(slot) = units.get_mut(written) {
+                *slot = dto;
+            } else {
+                units.push(dto);
+            }
+            written += 1;
+        }
+        units.truncate(written);
         let impacts = if impacts.is_empty() {
             None
         } else {
@@ -7718,15 +7787,15 @@ impl BattleSession {
         BattleResponse::State {
             tick: battle.tick_count(),
             winner: battle.winner(),
-            units: Box::new(units),
+            units,
             credits: battle.credits(),
-            queue: Box::new(battle.queue().to_vec()),
+            queue,
             remaining: battle.remaining(),
             stock: self.stock,
             shots: Box::new(shots),
             impacts,
-            catalog: Box::new(catalog),
-            current: current.map(Box::new),
+            catalog,
+            current,
             queues,
             power,
             depleted: Box::new(self.harvest.depleted()),
@@ -8331,14 +8400,13 @@ fn anim_name(anim: &[u8; 16]) -> String {
 
 fn unit_dto(
     unit: &Unit,
-    meta: Option<&UnitMeta>,
+    meta: UnitMeta,
     sortie: bool,
     stride: u16,
     stride_age: u16,
     air_height: u32,
     flash_until: u32,
 ) -> UnitDto {
-    let meta = meta.cloned().unwrap_or_default();
     UnitDto {
         id: unit.id,
         side: unit.side,

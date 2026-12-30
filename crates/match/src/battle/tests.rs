@@ -1,3 +1,5 @@
+mod recycle;
+
 use super::*;
 use rera21_sim::battle::NavalProfile;
 use serde_json::json;
