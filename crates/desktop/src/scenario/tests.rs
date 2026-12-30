@@ -242,6 +242,72 @@ fn mineral_group_follows_the_ordered_rule_list_and_image() {
 }
 
 #[test]
+fn classic_ore_uses_all_eight_neighbors_and_shares_its_stage_with_the_map() {
+    let prices = resolve_ore_unit_prices(None);
+    let offsets = [
+        (-1, -1),
+        (0, -1),
+        (1, -1),
+        (-1, 0),
+        (1, 0),
+        (-1, 1),
+        (0, 1),
+        (1, 1),
+    ];
+    for (count, stage) in [0, 1, 3, 4, 6, 7, 8, 10, 11].into_iter().enumerate() {
+        let mut map = empty_map();
+        map.overlays.push(Overlay {
+            rx: 1,
+            ry: 1,
+            id: 102,
+            data: 5,
+        });
+        for (i, (dx, dy)) in offsets.iter().copied().enumerate() {
+            map.overlays.push(Overlay {
+                rx: 1 + dx,
+                ry: 1 + dy,
+                id: if i < count { 114 + i as u8 } else { 127 },
+                data: 0,
+            });
+        }
+        let (authored, _, _) = collect_ore_list(&mut map, 8, 8, &prices, "yuri");
+        assert_eq!(authored[4], [1, 1, 5, 25]);
+        assert_eq!(authored.iter().map(|o| o[2]).sum::<i32>(), 5);
+        let (ore, _, _) = collect_ore_list(&mut map, 8, 8, &prices, "ra2");
+        assert_eq!(ore[4], [1, 1, i32::from(stage), 25]);
+        assert_eq!(map.overlays[0].data, stage);
+        assert_eq!(collect_overlay_seed(&map, 8, 8)[0], (1, 1, 102, stage));
+        if count == 8 {
+            assert_eq!(ore.iter().map(|o| o[2]).sum::<i32>(), 55);
+        }
+    }
+}
+
+#[test]
+fn classic_ore_respects_active_image_groups_and_preserves_unrelated_overlays() {
+    let rules = ini_to_sections(&Ini::parse(b"[Riparius]\nImage=3\nValue=12\n").unwrap());
+    let prices = resolve_ore_unit_prices(Some(&rules));
+    let mut map = empty_map();
+    for (rx, ry, id) in [
+        (0, 0, 127),
+        (1, 1, 146),
+        (1, 0, 102),
+        (0, 1, 12),
+        (-1, 0, 127),
+    ] {
+        map.overlays.push(Overlay {
+            rx,
+            ry,
+            id,
+            data: 9,
+        });
+    }
+    let (ore, _, _) = collect_ore_list(&mut map, 8, 8, &prices, "ra2");
+    assert_eq!(ore, [[0, 0, 1, 12], [1, 1, 1, 12]]);
+    assert!(map.overlays[2..].iter().all(|o| o.data == 9));
+}
+
+#[test]
 fn collect_ore_keeps_raw_data_and_unit_price() {
     let mut map = empty_map();
     map.overlays.push(Overlay {
@@ -259,7 +325,13 @@ fn collect_ore_keeps_raw_data_and_unit_price() {
     let mut rules = Sections::new();
     rules.insert("Riparius".into(), vec![("Value".into(), "10".into())]);
     rules.insert("Cruentus".into(), vec![("Value".into(), "20".into())]);
-    let (ore, gems, _) = collect_ore_list(&map, 8, 8, &resolve_ore_unit_prices(Some(&rules)));
+    let (ore, gems, _) = collect_ore_list(
+        &mut map,
+        8,
+        8,
+        &resolve_ore_unit_prices(Some(&rules)),
+        "yuri",
+    );
     assert_eq!(gems, vec![[1, 2]]);
     assert_eq!(ore, vec![[1, 2, 3, 20], [2, 2, 1, 10]]);
 }
@@ -319,7 +391,13 @@ fn collect_ore_includes_data_zero_skips_oob_dedups_and_orders() {
     // Explicit Vinifera/Aboreus Values must win over the Riparius fallback.
     rules.insert("Vinifera".into(), vec![("Value".into(), "7".into())]);
     rules.insert("Aboreus".into(), vec![("Value".into(), "11".into())]);
-    let (ore, gems, _) = collect_ore_list(&map, 8, 8, &resolve_ore_unit_prices(Some(&rules)));
+    let (ore, gems, _) = collect_ore_list(
+        &mut map,
+        8,
+        8,
+        &resolve_ore_unit_prices(Some(&rules)),
+        "yuri",
+    );
     assert!(
         gems.is_empty(),
         "a duplicate overlay cannot change the mineral"
@@ -348,7 +426,13 @@ fn collect_ore_vinifera_aboreus_fallback_to_riparius_price() {
     let mut rules = Sections::new();
     rules.insert("Riparius".into(), vec![("Value".into(), "15".into())]);
     // No Vinifera/Aboreus Value → temporary ordinary-ore price.
-    let (ore, gems, _) = collect_ore_list(&map, 8, 8, &resolve_ore_unit_prices(Some(&rules)));
+    let (ore, gems, _) = collect_ore_list(
+        &mut map,
+        8,
+        8,
+        &resolve_ore_unit_prices(Some(&rules)),
+        "yuri",
+    );
     assert!(gems.is_empty());
     assert_eq!(ore, vec![[1, 1, 2, 15], [2, 1, 3, 15]]);
 }
@@ -396,6 +480,36 @@ fn map_warhead_reload_resets_only_omitted_armor_multipliers() {
     assert_eq!(field("Blast", "Verses"), Some("10%"));
     assert_eq!(field("Field", "Verses"), Some("50%"));
     assert_eq!(field("Other", "Verses"), Some("20%"));
+}
+
+#[test]
+fn map_scan_distances_can_inherit_or_replace_the_active_rules() {
+    let sections = |raw: &[u8]| ini_to_sections(&Ini::parse(raw).unwrap());
+    let base = sections(
+        b"[AI]\nTiberiumNearScan=6\nTiberiumFarScan=48\n\
+          [General]\nTiberiumShortScan=6\nTiberiumLongScan=48\n",
+    );
+    let overlay = sections(
+        b"[ai]\ntiberiumnearscan=0\nTIBERIUMFARSCAN=-1\n\
+          [General]\nTiberiumShortScan=-1.0\nTiberiumLongScan=60\n",
+    );
+    let merged = apply_map_rules_overlay(base, &overlay);
+    let field = |section, key| section_field(Some(&merged), section, key);
+    assert_eq!(field("AI", "TiberiumNearScan"), Some("0"));
+    assert_eq!(field("AI", "TiberiumFarScan"), Some("48"));
+    assert_eq!(field("General", "TiberiumShortScan"), Some("6"));
+    assert_eq!(field("General", "TiberiumLongScan"), Some("60"));
+
+    let overlay = sections(b"[AI]\nTiberiumNearScan=abc\nTiberiumFarScan=\n");
+    let merged = apply_map_rules_overlay(merged, &overlay);
+    assert_eq!(
+        section_field(Some(&merged), "AI", "TiberiumNearScan"),
+        Some("abc")
+    );
+    assert_eq!(
+        section_field(Some(&merged), "AI", "TiberiumFarScan"),
+        Some("48")
+    );
 }
 
 #[test]

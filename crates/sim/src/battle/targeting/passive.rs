@@ -552,13 +552,13 @@ impl Battle {
         }
     }
 
-    /// A placed ore truck is a sentry until its own Guard visit can hand
-    /// control to Harvest. Check the dock roster only on a due computer visit.
+    /// A guarding ore truck is a sentry until its own Guard visit can hand
+    /// control to Harvest. Check the owner's dock conditions only when due.
     /// No random choice belongs to the economic preparation pass.
     pub fn prepare_placed_miner_guard(
         &mut self,
         id: u32,
-        owns_dock: impl FnOnce(&Self) -> bool,
+        resume: impl FnOnce(&Self, bool) -> bool,
     ) -> bool {
         let Some(i) = self.index_of(id) else {
             return false;
@@ -575,7 +575,7 @@ impl Battle {
         {
             return false;
         }
-        if self.computer_controlled(i) && owns_dock(self) {
+        if resume(self, self.computer_controlled(i)) {
             return true;
         }
         if let Some(guard) = self.agents[i].ground_guard.as_mut() {

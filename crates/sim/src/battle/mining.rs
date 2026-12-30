@@ -3,6 +3,15 @@
 
 use super::{Battle, KIND_BASE, Order};
 
+/// Who initiates the ground move determines the center of its vacancy search.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BerthRelease {
+    /// Refinery supporting an empty harvester at the end of its mission.
+    Exhausted(u32),
+    /// Conventional harvester entering an occupied berth.
+    Requested(u32),
+}
+
 impl Battle {
     /// Campaign allies can have their own economy even though they do not
     /// occupy a skirmish combat seat. Passive scenery never runs a mine.
@@ -46,6 +55,59 @@ impl Battle {
         });
         let limit = u64::from(cells) * 256;
         super::range_square(square) < (limit + 1).saturating_pow(2)
+    }
+
+    /// A blocked recall can become a ground approach. Only the next
+    /// cell of that drive can ask a stationary guard to scatter. Working
+    /// harvesters have their own mission and do not participate in traffic.
+    pub fn clear_berth_approach(&mut self, driver: u32, blocker: u32) -> bool {
+        let (Some(i), Some(j)) = (self.index_of(driver), self.index_of(blocker)) else {
+            return false;
+        };
+        let from = self.units[i];
+        let to = self.units[j];
+        !self.agents[j].worker
+            && self.agents[j].ground_guard.is_some()
+            && super::chebyshev(from.x, from.y, to.x, to.y) == 1
+            && !self.worker_in_transit(driver)
+            && self.declared_ally(j, i)
+            && self.friendly_roadblock(i, j)
+            && self.displace_guard_vehicle(j)
+    }
+
+    /// A returning vehicle requests room at the occupied cell. An exhausted
+    /// worker leaving on its own searches around the refinery instead.
+    pub fn yield_refinery_cell(&mut self, id: u32, cause: BerthRelease) -> Option<(i32, i32)> {
+        let i = self.index_of(id)?;
+        let u = self.units[i];
+        if u.hp <= 0 || !self.idle_vehicle_can_move(i) || self.in_chrono_transition(id) {
+            return None;
+        }
+        let target = match cause {
+            BerthRelease::Exhausted(pad) => {
+                let k = self.index_of(pad)?;
+                let [x, y, _] = self.object_center_256(k);
+                (x / 256, y / 256)
+            }
+            BerthRelease::Requested(requester) => {
+                if !self
+                    .index_of(requester)
+                    .is_some_and(|j| self.declared_ally(i, j))
+                {
+                    return None;
+                }
+                (u.x, u.y)
+            }
+        };
+        let (x, y) = self.vacant_ground_for_vehicle(i, target)?;
+        self.guard_move_to(i, x, y).then_some((x, y))
+    }
+
+    /// A completed departure enters idle under the current owner's authority.
+    /// A remote human seat has the same control over its miners as a local one.
+    pub fn worker_auto_harvest_on_arrival(&self, id: u32) -> bool {
+        self.index_of(id)
+            .is_some_and(|i| self.computer_controlled(i))
     }
 
     /// Drop only the navigation order. An already committed crossing still

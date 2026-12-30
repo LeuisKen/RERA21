@@ -54,6 +54,7 @@ mod ivan;
 mod lift;
 mod maneuvers;
 mod mining;
+pub use mining::BerthRelease;
 mod motion;
 #[cfg(test)]
 mod movement;
@@ -2191,10 +2192,14 @@ impl Battle {
     /// structures also block germination underneath them. Aircraft on the
     /// air layer do not participate.
     pub fn mineral_occupant(&self, x: i32, y: i32) -> Option<u8> {
+        self.mineral_ground_unit(x, y).map(|unit| unit.kind)
+    }
+
+    /// Ground-layer claim, including the destination of a committed stride.
+    pub fn mineral_ground_unit(&self, x: i32, y: i32) -> Option<&Unit> {
         let cell = self.cell_index(x, y)?;
         let index = self.layer_mark(cell, MOBILITY_LAND).checked_sub(1)? as usize;
-        let unit = self.units.get(index)?;
-        (unit.hp > 0).then_some(unit.kind)
+        self.units.get(index).filter(|unit| unit.hp > 0)
     }
 
     /// Logical tick counter after construction / steps.

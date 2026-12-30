@@ -389,7 +389,7 @@ impl Default for AudioVisualGlobals {
     }
 }
 
-/// Mineral / ore growth gates and pulse interval from `[General]` + Tiberiums.
+/// Conventional miner search limits, resource growth gates and pulse interval.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MineralGlobals {
     /// Exclusive cell radii for continuing a cut and starting a new search.
@@ -1706,8 +1706,8 @@ fn parse_prism(lookup: &SectionIndex<'_>) -> PrismGlobals {
     }
 }
 
-/// Read the scalar in single precision before scaling minutes to ticks.
-fn minute_steps(raw: &str) -> Option<f64> {
+/// Read the scalar in single precision before applying unit conversions.
+fn single_precision_value(raw: &str) -> Option<f64> {
     let raw = raw.trim();
     if raw.len() > super::MAX_VALUE {
         return None;
@@ -1715,12 +1715,14 @@ fn minute_steps(raw: &str) -> Option<f64> {
     let (number, scale) = raw
         .strip_suffix('%')
         .map_or((raw, 1.0), |n| (n.trim(), 0.01));
-    let minutes = number
-        .parse::<f32>()
-        .ok()
-        .filter(|n| n.is_finite() && *n >= 0.0)?;
+    let number = number.parse::<f32>().ok().filter(|n| n.is_finite())?;
+    Some(f64::from(number) * scale)
+}
+
+fn minute_steps(raw: &str) -> Option<f64> {
+    let minutes = single_precision_value(raw).filter(|n| *n >= 0.0)?;
     let per_minute = f64::from(rera21_sim::time::BASE_TICKS_PER_SECOND * 60);
-    Some(f64::from(minutes) * scale * per_minute)
+    Some(minutes * per_minute)
 }
 
 /// The integral part sets the wrap point, but the full duration sets the phase.
@@ -1974,16 +1976,41 @@ fn parse_audio_visual(lookup: &SectionIndex<'_>) -> AudioVisualGlobals {
     av
 }
 
+impl MineralGlobals {
+    const CLASSIC_SCAN: (&str, [&str; 2]) = ("AI", ["TiberiumNearScan", "TiberiumFarScan"]);
+    const EXPANSION_SCAN: (&str, [&str; 2]) =
+        ("General", ["TiberiumShortScan", "TiberiumLongScan"]);
+
+    /// A map reload can leave a previously loaded distance unchanged.
+    pub fn inherits_scan(key: &str, raw: &str) -> bool {
+        [Self::CLASSIC_SCAN, Self::EXPANSION_SCAN]
+            .iter()
+            .any(|(_, keys)| keys.iter().any(|k| k.eq_ignore_ascii_case(key)))
+            && scan_cells(raw).is_none()
+    }
+}
+
+fn scan_cells(raw: &str) -> Option<u16> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    // A supplied but nonnumeric distance disables the outer rings.
+    let cells = single_precision_value(raw).unwrap_or(0.0);
+    // Only whole cells reach the ring search. Conversion through 1/256
+    // cell units and back truncates to the same integer. -1 inherits.
+    (cells != -1.0).then_some(cells as u16)
+}
+
 fn parse_mineral(lookup: &SectionIndex<'_>) -> MineralGlobals {
     let mut m = MineralGlobals::default();
-    m.short_scan = lookup
-        .value("General", "TiberiumShortScan")
-        .and_then(parse_u16_clamped)
-        .unwrap_or(m.short_scan);
-    m.long_scan = lookup
-        .value("General", "TiberiumLongScan")
-        .and_then(parse_u16_clamped)
-        .unwrap_or(m.long_scan);
+    let (section, [near, far]) = if lookup.base_game {
+        MineralGlobals::CLASSIC_SCAN
+    } else {
+        MineralGlobals::EXPANSION_SCAN
+    };
+    let scan = |key| lookup.value(section, key).and_then(scan_cells);
+    m.short_scan = scan(near).unwrap_or(m.short_scan);
+    m.long_scan = scan(far).unwrap_or(m.long_scan);
     m.tiberium_grows = parse_bool(
         lookup.value("General", "TiberiumGrows").unwrap_or("yes"),
         true,

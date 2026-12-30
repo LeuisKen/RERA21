@@ -374,6 +374,71 @@ fn mineral_search_radii_are_independent_of_slave_miner_rules() {
 }
 
 #[test]
+fn mineral_search_uses_the_selected_games_section_and_keys_in_both_modes() {
+    let ini = sections(&[
+        (
+            "ai",
+            &[
+                ("TiberiumNearScan", "6"),
+                ("TiberiumFarScan", "48"),
+                ("tiberiumnearscan", "11"),
+                ("TIBERIUMFARSCAN", "60"),
+                ("TiberiumLongScan", "9"),
+            ],
+        ),
+        (
+            "General",
+            &[
+                ("TiberiumShortScan", "3"),
+                ("TiberiumLongScan", "20"),
+                ("TiberiumNearScan", "4"),
+                ("TiberiumFarScan", "5"),
+            ],
+        ),
+    ]);
+    for campaign in [false, true] {
+        for (classic, expected) in [(true, (11, 60)), (false, (3, 20))] {
+            let m = Rules::for_session(&ini, campaign, classic).general.mineral;
+            assert_eq!((m.short_scan, m.long_scan), expected);
+        }
+    }
+}
+
+#[test]
+fn mineral_search_does_not_fall_back_to_the_other_games_keys() {
+    for (classic, section, near, far) in [
+        (true, "AI", "TiberiumNearScan", "TiberiumFarScan"),
+        (false, "General", "TiberiumShortScan", "TiberiumLongScan"),
+    ] {
+        let ini = sections(&[(section, &[(near, "2"), (far, "48")])]);
+        for (profile, expected) in [(classic, (2, 48)), (!classic, (6, 32))] {
+            let m = Rules::for_session(&ini, false, profile).general.mineral;
+            assert_eq!((m.short_scan, m.long_scan), expected);
+        }
+    }
+}
+
+#[test]
+fn mineral_search_keeps_the_exclusive_limit_in_whole_cells() {
+    for (near, far, expected) in [
+        ("-1", "-1.0", (6, 32)),
+        (" ", "", (6, 32)),
+        ("abc", "bad", (0, 0)),
+        ("0", "1", (0, 1)),
+        ("-2", "47.9", (0, 47)),
+        ("1100%", "47.999999", (11, 48)),
+        ("6.75", "65536", (6, u16::MAX)),
+    ] {
+        let ini = sections(&[(
+            "AI",
+            &[("TiberiumNearScan", near), ("TiberiumFarScan", far)],
+        )]);
+        let m = Rules::for_session(&ini, true, true).general.mineral;
+        assert_eq!((m.short_scan, m.long_scan), expected);
+    }
+}
+
+#[test]
 fn harvester_stage_clocks_are_independent_of_mission_rates() {
     let read = |g: &General| {
         [

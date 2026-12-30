@@ -12340,6 +12340,51 @@ fn scripted_sale_keeps_the_site_then_releases_crew_and_credits_to_the_original_h
 }
 
 #[test]
+fn occupied_refinery_bib_preserves_the_native_site_and_the_vehicle() {
+    for profile in ["ra2", "yuri"] {
+        // The authored foundation straddles one blocked tile. Only its bib
+        // may share ground traffic, and it remains reserved for construction.
+        let request: StartRequest = serde_json::from_value(json!({
+            "profileId":profile, "width":8, "height":6, "campaign":true, "blocked":[10],
+            "rules":{
+                "BuildingTypes":[["0","MILL"]],
+                "VehicleTypes":[["0","CAR"]],
+                "MILL":[["Strength","800"],["Foundation","4x3"],["Bib","yes"],["Refinery","yes"]],
+                "CAR":[["Strength","240"],["Speed","6"]]
+            },
+            "types":{"1":"MILL","2":"CAR"}, "foundations":{"1":[4,3]},
+            "units":[
+                {"id":1,"side":0,"kind":2,"x":1,"y":1,"hp":800},
+                {"id":2,"side":0,"kind":1,"x":4,"y":2,"hp":240}
+            ]
+        }))
+        .unwrap();
+        let mut session = BattleSession::new();
+        let result = session.start_native(
+            request,
+            NativeOpening {
+                playable: vec![true; 48],
+                ground_levels: vec![0; 48],
+                facings: &HashMap::new(),
+                terrain: Vec::new(),
+                overlays: Vec::new(),
+                smudges: Vec::new(),
+                ramps: Vec::new(),
+                terrain_objects: Vec::new(),
+                bridges: Vec::new(),
+            },
+        );
+        assert!(matches!(result, BattleResponse::State { .. }), "{result:?}");
+        let b = session.battle.as_ref().unwrap();
+        let vehicle = unit_by_sorted_id(b.units(), 2).unwrap();
+        assert_eq!((vehicle.x, vehicle.y), (4, 2));
+        assert_eq!(b.structure_size(1), Some((4, 3)));
+        assert!(b.has_refinery_dock(1));
+        assert!(!b.can_place(4, 1, 1, 1));
+    }
+}
+
+#[test]
 fn an_authored_shipyard_on_a_shore_launches_only_into_open_water() {
     for profile in ["ra2", "yuri"] {
         // A 2 x 2 yard with one land tile and one open berth on its east.
