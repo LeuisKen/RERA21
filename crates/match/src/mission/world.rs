@@ -686,6 +686,16 @@ impl WorldEvents {
                     let bucket = self.losses.consumed.entry(tag.clone()).or_default();
                     push_unique(bucket, id);
                 }
+                CampaignEvent::Unfolded { id, house } => {
+                    let slot = house
+                        .map(|h| h as usize)
+                        .or_else(|| owner_by_unit.get(&id).copied());
+                    if let Some(slot) = slot
+                        && let Some(&ordinal) = self.building_ordinals.get(&id)
+                    {
+                        self.production_for(slot).building = Some(ordinal);
+                    }
+                }
                 CampaignEvent::Deleted { .. } => {}
             }
         }
@@ -1295,6 +1305,13 @@ impl WorldEvents {
         }
     }
 
+    fn production_for(&mut self, slot: usize) -> &mut Production {
+        if self.production.len() <= slot {
+            self.production.resize(slot + 1, Production::default());
+        }
+        &mut self.production[slot]
+    }
+
     /// Called after a successful factory handoff or building placement.
     /// Aircraft share a simulation kind with vehicles, but use a separate table.
     pub(super) fn record_product(&mut self, slot: usize, kind: u8, id: &str) {
@@ -1304,18 +1321,16 @@ impl WorldEvents {
             upper = normalize(key);
             key = &upper;
         }
-        if self.production.len() <= slot {
-            self.production.resize(slot + 1, Production::default());
-        }
-        let last = &mut self.production[slot];
         match kind {
-            KIND_BASE => last.building = self.building_index.get(key).copied(),
-            KIND_INFANTRY => last.infantry = self.infantry_index.get(key).copied(),
+            KIND_BASE => self.production_for(slot).building = self.building_index.get(key).copied(),
+            KIND_INFANTRY => {
+                self.production_for(slot).infantry = self.infantry_index.get(key).copied()
+            }
             KIND_TANK => {
                 if let Some(&ordinal) = self.aircraft_index.get(key) {
-                    last.aircraft = Some(ordinal);
+                    self.production_for(slot).aircraft = Some(ordinal);
                 } else {
-                    last.vehicle = self.vehicle_index.get(key).copied();
+                    self.production_for(slot).vehicle = self.vehicle_index.get(key).copied();
                 }
             }
             _ => {}

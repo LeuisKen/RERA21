@@ -42,6 +42,12 @@ impl Placement {
 
     pub(super) fn begin(self, battle: &mut Battle, id: u32, rules: &Rules, building: &Techno) {
         register_access(battle, id, rules, building);
+        if matches!(self, Self::Unfold) {
+            battle.record_campaign_event(rera21_sim::battle::CampaignEvent::Unfolded {
+                id,
+                house: battle.mission_house(id),
+            });
+        }
         if let Some(control) = building.construction {
             let duration = self.first_visit().saturating_add(control.active_ticks());
             battle.begin_buildup_for(id, duration);

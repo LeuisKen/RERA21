@@ -1365,3 +1365,30 @@ fn campaign_multi_c4_batch_destroyed_stable_id_order() {
     );
     assert_eq!(b.demolitions().len(), 3);
 }
+
+#[test]
+fn sabotage_uses_a_diagonal_entrance_only_while_open() {
+    use crate::map::terrain::Grid;
+    let mut b = walking_planter_at(27, 9, 3);
+    let mut grid = Grid::default();
+    grid.resize(12, 7);
+    assert!(b.bind_terrain(grid));
+    // Two staggered fences, with no cardinal crossing between them.
+    for y in 0..7 {
+        for x in [6, 7] {
+            if (x, y) != (7, 3) {
+                assert!(b.set_terrain_wall(x, y, 100));
+            }
+        }
+    }
+    assert_eq!(b.c4_goal(0, 1), None);
+    assert!(b.damage_terrain_wall(6, 2, 100));
+    assert_eq!(b.c4_goal(0, 1), Some((6, 2)));
+    for _ in 0..180 {
+        b.tick();
+        if b.charged(2) {
+            return;
+        }
+    }
+    panic!("the planter did not reach the building");
+}

@@ -3075,3 +3075,38 @@ fn every_event_that_a_tag_can_match_also_reaches_the_tag() {
         assert!(notice(kind).is_some(), "{kind}");
     }
 }
+
+#[test]
+fn build_event_distinguishes_unfolding_from_a_preplaced_or_reinforced_yard() {
+    let secs = sections(&[
+        ("Tags", &[("t", "0,Build,trig")]),
+        ("Triggers", &[("trig", "Greece,<none>,Build,0,1,1,1,0")]),
+        ("Events", &[("trig", "1,19,0,1")]),
+    ]);
+    let mut world = WorldEvents::new(&secs, &by_id(&[("trig", 0)]));
+    let roster = sections(&[
+        ("BuildingTypes", &[("0", "POWER"), ("1", "YARD")]),
+        ("YARD", &[("Strength", "100")]),
+    ]);
+    world.configure(Some(&roster), &BTreeMap::new());
+    let owners = [(1, 3), (2, 3)].into_iter().collect();
+    let mut b = battle(vec![unit(1, SIDE_PLAYER, KIND_BASE, 1, 1)]);
+    b.set_campaign(true);
+    world.observe(&b, |_| Some(("YARD", false)), &owners);
+    assert!(!world.matches(0, 19, 1, Some(3)));
+    let mut b = battle(vec![
+        unit(1, SIDE_PLAYER, KIND_BASE, 1, 1),
+        unit(2, SIDE_PLAYER, KIND_BASE, 4, 4),
+    ]);
+    b.set_campaign(true);
+    world.observe(&b, |_| Some(("YARD", false)), &owners);
+    assert!(!world.matches(0, 19, 1, Some(3)));
+    b.record_campaign_event(CampaignEvent::Unfolded {
+        id: 2,
+        house: Some(3),
+    });
+    world.observe(&b, |_| Some(("YARD", false)), &owners);
+    assert!(world.matches(0, 19, 1, Some(3)));
+    assert!(!world.matches(0, 19, 1, Some(2)));
+    assert!(!world.matches(0, 19, 0, Some(3)));
+}
