@@ -502,6 +502,62 @@ fn foot_sabotage_arms_on_landing_and_uses_a_building_owned_fuse() {
 }
 
 #[test]
+fn a_sale_during_forced_sabotage_sends_the_planter_away_unless_cancelled() {
+    for cancelled in [false, true] {
+        let mut b = walking_planter(27);
+        b.units[1].side = SIDE_PLAYER;
+        assert!(b.configure_quarters(2, Quarters::default()));
+        assert_eq!(b.order_force_attack(&[1], 2, false), 1);
+        while !b.on_shelter_footprint(0, 1) && b.tick_count() < 80 {
+            b.tick();
+        }
+        assert!(b.on_shelter_footprint(0, 1));
+        assert!(!b.charged(2));
+        assert!(b.begin_buildup(2, 180));
+        b.set_garrison_sale_pending(2, true);
+        b.tick();
+        if cancelled {
+            b.set_garrison_sale_pending(2, false);
+            assert!(b.begin_buildup_for(2, 0));
+        }
+        let mut withdrew = false;
+        for _ in 0..140 {
+            b.tick();
+            if cancelled && b.charged(2) {
+                break;
+            }
+            assert!(!b.charged(2));
+            withdrew |= matches!(b.agents[0].maneuver, Maneuver::C4Retreat { .. });
+        }
+        if cancelled {
+            assert!(b.charged(2));
+        } else {
+            assert!(withdrew && !b.on_shelter_footprint(0, 1));
+            assert!(b.charges.is_empty());
+        }
+    }
+}
+
+#[test]
+fn construction_allows_planting_and_a_subsequent_sale_keeps_the_fuse() {
+    let mut b = walking_planter(27);
+    assert!(b.configure_quarters(2, Quarters::default()));
+    assert!(b.begin_buildup(2, 180));
+    while !b.charged(2) && b.tick_count() < 80 {
+        b.tick();
+    }
+    let expiry = b.agents[1].charge_until.expect("armed during construction");
+    b.set_garrison_sale_pending(2, true);
+    while b.tick_count() < expiry {
+        assert_eq!(b.agents[1].charge_until, Some(expiry));
+        assert_eq!(b.agents[1].charge_attacker, Some(1));
+        b.tick();
+    }
+    assert_eq!(b.demolitions()[0].target, 2);
+    assert!(b.index_of(2).is_none());
+}
+
+#[test]
 fn sabotage_cancel_before_and_after_planting_never_restores_an_old_order() {
     for cancel in [40, 54] {
         let mut b = walking_planter(27);
@@ -905,6 +961,83 @@ fn guard_and_forced_attack_without_pair_never_plant_neutral() {
         Order::Idle
     ));
     assert_eq!(b.units().iter().find(|x| x.id == 2).unwrap().hp, hp0);
+}
+
+#[test]
+fn forced_sabotage_applies_only_to_the_designated_building_and_planter() {
+    use crate::battle::{MemberAction, OrderTarget};
+
+    for owner in [SIDE_PLAYER, SIDE_ALLY, SIDE_NEUTRAL, SIDE_ENEMY] {
+        let mut b = Battle::new(
+            8,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, owner, KIND_BASE, 2, 1),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 2, 2),
+                u(4, SIDE_PLAYER, KIND_BASE, 3, 1),
+            ],
+            open_map(8, 4),
+        );
+        b.set_campaign(true);
+        if owner == SIDE_NEUTRAL {
+            b.set_common_ally(2);
+        }
+        assert!(b.configure_c4(1, Some(4), false));
+        assert!(b.configure_c4(2, None, true));
+        assert!(b.configure_c4(4, None, true));
+        assert!(!b.can_demolish(1, 2));
+        assert_eq!(b.can_player_attack(&[1], 2), owner == SIDE_ENEMY);
+        assert_eq!(b.c4_pair(0, 1), owner == SIDE_ENEMY);
+        assert!(b.can_force_attack(&[1], 2));
+        assert_eq!(b.attack_pointer(&[1], 2), Some(MemberAction::Sabotage));
+        assert_eq!(b.attack_pointer(&[3], 2), Some(MemberAction::Fire));
+        assert_eq!(b.order_force_attack(&[1, 3], 2, false), 2);
+        assert_eq!(
+            b.player_order_target(1),
+            Some(OrderTarget::Approach { target: 2 })
+        );
+        assert_eq!(
+            b.player_order_target(3),
+            Some(OrderTarget::Attack { target: 2 })
+        );
+        assert!(!b.c4_pair(0, 3));
+        b.tick();
+        assert!(b.charged(2));
+        assert_eq!(b.agents[1].charge_attacker, Some(1));
+        assert!(!b.charged(4));
+    }
+}
+
+#[test]
+fn forced_sabotage_respects_cancellation_owner_change_and_site_immunity() {
+    use crate::battle::MemberAction;
+    let mut b = Battle::new(
+        6,
+        4,
+        vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+            u(2, SIDE_ALLY, KIND_BASE, 2, 1),
+        ],
+        open_map(6, 4),
+    );
+    b.set_campaign(true);
+    assert!(b.configure_c4(1, Some(4), false));
+    assert!(b.configure_c4(2, None, true));
+    assert_eq!(b.order_force_attack(&[1], 2, false), 1);
+    assert!(b.c4_pair(0, 1));
+    assert_eq!(b.order_stop(&[1]), 1);
+    assert!(!b.c4_pair(0, 1));
+    assert_eq!(b.order_force_attack(&[1], 2, false), 1);
+    b.units[1].side = SIDE_PLAYER;
+    assert!(!b.c4_pair(0, 1));
+    b.tick();
+    assert!(!b.charged(2));
+    assert!(b.configure_c4(2, None, false));
+    assert_eq!(b.attack_pointer(&[1], 2), Some(MemberAction::Fire));
+    assert_eq!(b.order_force_attack(&[1], 2, false), 1);
+    b.tick();
+    assert!(!b.charged(2));
 }
 
 #[test]

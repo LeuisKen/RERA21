@@ -521,37 +521,9 @@ impl Battle {
         {
             return false;
         }
-        let Some(cell) = self.cell_index(x, y) else {
+        let Some((cell, upper)) = self.foot_arrival(x, y, mode, slot, bridge) else {
             return false;
         };
-        if bridge {
-            if !self
-                .terrain_grid()
-                .is_some_and(|g| g.cells()[cell].has_bridge())
-                || !self.deck_allowed(cell, mode)
-            {
-                return false;
-            }
-        } else if !self.terrain_passable_at(cell, mode) {
-            return false;
-        }
-        self.ensure_occupancy();
-        let upper = bridge && self.high_deck_at(cell);
-        let mark = self.deck_mark(cell, upper);
-        if mark != 0 && !self.mark_is_living_infantry(mark) {
-            return false;
-        }
-        if upper {
-            if self
-                .deck_traffic
-                .get(&cell)
-                .is_some_and(|d| d.slots.pick_ground(slot, None).is_none())
-            {
-                return false;
-            }
-        } else if self.occ_covered.contains_key(&cell) || !self.infantry_sub_free_at(x, y) {
-            return false;
-        }
         let pos = self.units.len();
         self.units.push(unit);
         self.agents.push(agent_with_mobility(mode));
@@ -565,6 +537,56 @@ impl Battle {
         self.write_bridge_flag(pos, bridge);
         self.infantry_claim_at(id, x, y, Some(slot));
         self.register_arrival(id, report)
+    }
+
+    fn foot_arrival(
+        &mut self,
+        x: i32,
+        y: i32,
+        mode: u8,
+        slot: u8,
+        bridge: bool,
+    ) -> Option<(usize, bool)> {
+        let cell = self.cell_index(x, y)?;
+        if bridge {
+            if !self
+                .terrain_grid()
+                .is_some_and(|g| g.cells()[cell].has_bridge())
+                || !self.deck_allowed(cell, mode)
+            {
+                return None;
+            }
+        } else if !self.terrain_passable_at(cell, mode) {
+            return None;
+        }
+        self.ensure_occupancy();
+        let upper = bridge && self.high_deck_at(cell);
+        let mark = self.deck_mark(cell, upper);
+        if mark != 0 && !self.mark_is_living_infantry(mark) {
+            return None;
+        }
+        if upper {
+            if self
+                .deck_traffic
+                .get(&cell)
+                .is_some_and(|d| d.slots.pick_ground(slot, None).is_none())
+            {
+                return None;
+            }
+        } else if self.occ_covered.contains_key(&cell) || !self.infantry_sub_free_at(x, y) {
+            return None;
+        }
+        Some((cell, upper))
+    }
+
+    /// Check the door before choosing an infantry spot. A vehicle requires
+    /// the whole cell, while a foot passenger can share it with other infantry.
+    pub fn airlift_outlet_open(&mut self, x: i32, y: i32, mode: u8, kind: u8) -> bool {
+        if kind == KIND_INFANTRY {
+            self.foot_arrival(x, y, mode, 0, false).is_some()
+        } else {
+            self.spawn_cell_open(x, y, mode)
+        }
     }
 
     /// Unload once at the actual door position. A walking passenger keeps

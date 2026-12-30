@@ -3,7 +3,7 @@
 
 mod campaign;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 
 use super::super::live::LiveBattle;
 use super::super::{UnitMeta, advance_next_id, configure_techno};
@@ -13,6 +13,8 @@ use serde::Serialize;
 
 const APPROACH_INTERVAL: u32 = 3;
 const DROP_INTERVAL: u32 = 5;
+/// Successful drops renew the number of passes over a blocked landing zone.
+const DROP_PASSES: u8 = 5;
 const KIND_INFANTRY: u8 = 0;
 
 #[derive(Debug, PartialEq, Eq, Serialize, Clone)]
@@ -166,6 +168,7 @@ struct Flight {
     reports: rera21_sim::time::BoardingReports,
     visit: u32,
     right: bool,
+    passes_left: u8,
 }
 
 /// One transport aircraft with a load for one drop zone.
@@ -238,11 +241,14 @@ impl Flights {
     }
 
     fn entry_cell(&self, b: &mut Battle, e: Edge) -> (i32, i32) {
-        if let Some(map) = self.map {
-            let (x, y) = map.edge_cell(b, e);
-            if x >= 0 && y >= 0 && x < b.map_width() && y < b.map_height() {
-                return (x, y);
-            }
+        if let Some(map) = self.map
+            && let Some((x, y)) = map.exterior_cell(b, e)
+            && x >= 0
+            && y >= 0
+            && x < b.map_width()
+            && y < b.map_height()
+        {
+            return (x, y);
         }
         // Standalone battles without a projected map use the rectangular grid.
         let (w, h) = (b.map_width(), b.map_height());
@@ -293,7 +299,6 @@ impl Flights {
             || !(0..live.battle.map_height()).contains(&target.1)
             || !live.battle.cell_playable(target.0, target.1)
             || host.is_some_and(|h| !host_usable(live.battle, h))
-            || !has_nearby_drop_cell(live.battle, target)
         {
             return false;
         }
@@ -311,6 +316,7 @@ impl Flights {
         let house = owner
             .house
             .or_else(|| host.and_then(|id| live.battle.mission_house(id)));
+        let target = live.battle.paradrop_destination(target);
         let first = self.active.len();
         for cargo in filter_cargo(rules, infantry) {
             let run = DropRun {
@@ -360,6 +366,7 @@ impl Flights {
             cargo: run.cargo,
             visit: live.battle.tick_count().saturating_add(1),
             right: false,
+            passes_left: DROP_PASSES,
         });
         Some(plane)
     }
@@ -442,6 +449,7 @@ impl Flights {
                     let delay = if stage == Some(AirliftStage::Releasing) && near {
                         if let Some(drop) = release(live, f, tick, centre) {
                             f.cargo.count -= 1;
+                            f.passes_left = DROP_PASSES;
                             if let Some(team) = self.teams.get_mut(&id) {
                                 team.released(live.battle, drop.id, &mut f.cargo);
                             } else {
@@ -456,10 +464,17 @@ impl Flights {
                         }
                         DROP_INTERVAL
                     } else if near {
+                        f.passes_left -= 1;
                         live.battle.set_airlift_release(id, true);
                         1
+                    } else if stage == Some(AirliftStage::Releasing) {
+                        if f.passes_left == 0 {
+                            live.battle.finish_airlift_pass(id);
+                        } else {
+                            live.battle.set_airlift_release(id, false);
+                        }
+                        1
                     } else {
-                        live.battle.set_airlift_release(id, false);
                         APPROACH_INTERVAL
                     };
                     f.visit = tick.saturating_add(delay);
@@ -502,7 +517,9 @@ fn release(
     let (x, y) = p;
     let techno = rules.get(&f.cargo.infantry)?;
     if !live.battle.cell_playable(x, y)
-        || !live.battle.spawn_cell_open(x, y, techno.mobility)
+        || !live
+            .battle
+            .airlift_outlet_open(x, y, techno.mobility, techno.kind)
         || !ensure_next_id(live.battle, live.meta, live.next_id)
     {
         return None;
@@ -532,6 +549,7 @@ fn release(
         rules.considered_aircraft(techno.index),
         &mut f.reports,
     )?;
+    let spot = live.battle.unit_sub_cell(id).unwrap_or(spot);
     *live.next_id += 1;
     live.meta.insert(
         id,
@@ -566,32 +584,6 @@ fn release(
         start: tick,
         end,
     })
-}
-
-fn has_nearby_drop_cell(battle: &Battle, target: (i32, i32)) -> bool {
-    find_drop_candidate(battle, target).is_some()
-}
-
-/// Chebyshev rings, then row-major order within each ring. A flying plane
-/// has its own occupancy layer and need not reserve a ground escape path.
-fn find_drop_candidate(battle: &Battle, target: (i32, i32)) -> Option<(i32, i32)> {
-    let (tx, ty) = target;
-    for r in 0..=battle.map_width().max(battle.map_height()) {
-        for dy in -r..=r {
-            for dx in (-r..=r).step_by(if dy.abs() == r {
-                1
-            } else {
-                (2 * r).max(1) as usize
-            }) {
-                let x = tx.saturating_add(dx);
-                let y = ty.saturating_add(dy);
-                if battle.can_place(x, y, 1, 1) {
-                    return Some((x, y));
-                }
-            }
-        }
-    }
-    None
 }
 
 /// Engine requires ids strictly above the live field max; bump stale counters first.
@@ -684,17 +676,14 @@ fn plane_techno(rules: &Rules) -> Option<&str> {
     Some(&techno.id)
 }
 
-fn filter_cargo(rules: &Rules, infantry: &[CargoGroup]) -> VecDeque<CargoGroup> {
-    infantry
-        .iter()
-        .filter_map(|group| {
-            let techno = rules.get(&group.infantry)?;
-            (group.count != 0 && techno.kind == KIND_INFANTRY).then(|| CargoGroup {
-                infantry: techno.id.clone(),
-                count: group.count,
-            })
+fn filter_cargo(rules: &Rules, infantry: &[CargoGroup]) -> impl Iterator<Item = CargoGroup> {
+    infantry.iter().filter_map(|group| {
+        let techno = rules.get(&group.infantry)?;
+        (group.count != 0 && techno.kind == KIND_INFANTRY).then(|| CargoGroup {
+            infantry: techno.id.clone(),
+            count: group.count,
         })
-        .collect()
+    })
 }
 
 pub(super) fn abort_plane(battle: &mut Battle, meta: &mut HashMap<u32, UnitMeta>, plane: u32) {

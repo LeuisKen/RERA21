@@ -766,7 +766,20 @@ fn shroud_targeting_uses_the_power_type() {
     let sections = staggered_para_sections("10");
     let support = Support::new(Some(&sections), 0);
     assert!(support.allows_unexplored("nukedummy"));
-    assert!(!support.allows_unexplored("ParaDrop"));
+    assert!(support.allows_unexplored("ParaDrop"));
+    let mut sections = sections;
+    for (kind, allowed) in [
+        ("AmerParaDrop", true),
+        ("LightningStorm", true),
+        ("PsychicDominator", true),
+        ("IronCurtain", true),
+        ("ForceShield", false),
+        ("ChronoSphere", false),
+    ] {
+        sections.get_mut("ParaDrop").unwrap()[0].1 = kind.into();
+        let support = Support::new(Some(&sections), 0);
+        assert_eq!(support.allows_unexplored("PARADROP"), allowed, "{kind}");
+    }
 }
 
 #[test]

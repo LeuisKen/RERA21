@@ -107,12 +107,12 @@ impl Battle {
         true
     }
 
-    /// Living hostile C4 infantry → C4-vulnerable building (0/2↔1), or player →
-    /// empty SIDE_NEUTRAL structure outside the player's alliances.
+    /// A forced attack names one building and its current side. Ordinary
+    /// targeting and automatic orders keep their normal diplomacy checks.
     pub(super) fn c4_pair(&self, ui: usize, ti: usize) -> bool {
         let forced = ui < self.units.len()
             && ti < self.units.len()
-            && self.is_bridge_hut(ti)
+            && self.agents[ti].can_c4
             && self.forced_designation(ui, ti);
         self.c4_target(ui, ti, forced)
     }
@@ -126,14 +126,18 @@ impl Battle {
         if u.hp <= 0 || t.hp <= 0 {
             return false;
         }
-        if u.kind != KIND_INFANTRY || t.kind != KIND_BASE {
+        if u.kind != KIND_INFANTRY
+            || t.kind != KIND_BASE
+            || !self.agents[ti].can_c4
+            || self.demolition_delay(ui).is_none()
+        {
             return false;
         }
         if self.is_bridge_hut(ti) {
-            return self.demolition_delay(ui).is_some()
-                && self.agents[ti].can_c4
-                && (force || !self.declared_ally(ui, ti))
-                && self.can_sabotage_span(t.x, t.y);
+            return (force || !self.declared_ally(ui, ti)) && self.can_sabotage_span(t.x, t.y);
+        }
+        if force {
+            return true;
         }
         let sides_ok = if self.skirmish_configured() {
             self.hostile(u.side, t.side)
@@ -147,13 +151,7 @@ impl Battle {
         let neutral_ok = u.side == SIDE_PLAYER
             && self.civilian_contact(ui, ti)
             && self.shelter_cargo_count(t.id) == 0;
-        if !sides_ok && !neutral_ok {
-            return false;
-        }
-        if self.demolition_delay(ui).is_none() {
-            return false;
-        }
-        self.agents[ti].can_c4
+        sides_ok || neutral_ok
     }
 
     fn demolish_planter_ok(&self, ui: usize) -> bool {
@@ -241,11 +239,15 @@ impl Battle {
         if walks {
             self.rearm_after_sabotage(ui);
         }
+        // A sale can start during the approach. Leave normally on arrival
+        // without planting a charge or returning to an existing one.
+        let selling = self.garrison_sale_pending(ti);
         let armed = self.agents[ti].charge_until.is_some();
         let Some(delay) = self.demolition_delay(ui) else {
             return;
         };
-        if !armed && delay != 0 {
+        let planted = !selling && !armed && delay != 0;
+        if planted {
             let target = self.units[ti].id;
             // A foot landing counts as the first update of the fuse.
             let remaining = delay.saturating_sub(u32::from(walks));
@@ -257,12 +259,10 @@ impl Battle {
         }
         self.agents[ui].retaliate = false;
         self.clear_maneuver(ui);
-        if walks && armed {
-            self.start_c4_retreat(ui, ti, true);
-        } else if walks && delay != 0 {
+        if walks && planted {
             self.agents[ui].maneuver = Maneuver::C4Planted;
         } else if walks {
-            self.start_c4_retreat(ui, ti, false);
+            self.start_c4_retreat(ui, ti, armed && !selling);
         } else {
             self.agents[ui].order = Order::Idle;
         }

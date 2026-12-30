@@ -819,12 +819,22 @@ impl Support {
         self.powers.drain_sight()
     }
 
+    /// Ground-targeted orders use the playable area even under shroud. Only
+    /// the normal sight pass may reveal units at the destination.
     pub(super) fn allows_unexplored(&self, key: &str) -> bool {
         self.catalog.iter().any(|w| {
-            matches!(
-                w.kind,
-                PowerKind::PsychicReveal | PowerKind::SpyPlane | PowerKind::MultiMissile
-            ) && w.key.eq_ignore_ascii_case(key)
+            w.key.eq_ignore_ascii_case(key)
+                && matches!(
+                    w.kind,
+                    PowerKind::PsychicReveal
+                        | PowerKind::SpyPlane
+                        | PowerKind::MultiMissile
+                        | PowerKind::ParaDrop
+                        | PowerKind::AmerParaDrop
+                        | PowerKind::LightningStorm
+                        | PowerKind::PsychicDominator
+                        | PowerKind::IronCurtain
+                )
         })
     }
 

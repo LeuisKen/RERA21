@@ -171,15 +171,24 @@ fn collect_ground_levels_empty_or_nonpositive_grid() {
 }
 
 #[test]
-fn encode_bits_sets_first_and_last_cells() {
-    let (bits, any) = encode_bits(4, 2, |x, y| (x == 0 && y == 0) || (x == 3 && y == 1));
-    assert!(any);
-    let raw = base64::engine::general_purpose::STANDARD
-        .decode(&bits)
-        .expect("base64");
-    assert_eq!(raw.len(), 1);
-    assert_eq!(raw[0] & 1, 1);
-    assert_eq!(raw[0] & (1 << 7), 1 << 7);
+fn surface_planes_pack_first_and_last_cells_and_distinguish_shore_from_open_water() {
+    let mut req = StartRequest {
+        width: 4,
+        height: 2,
+        ..Default::default()
+    };
+    bind_surface_masks(&mut req, |x, y| match (x, y) {
+        (0, 0) | (3, 1) => (SURFACE_BLOCKED, false),
+        (1, 0) => (SURFACE_WATER, true),
+        (2, 0) => (SURFACE_WATER, false),
+        (1, 1) => (SURFACE_VOID, false),
+        _ => (SURFACE_LAND, false),
+    });
+    let decode = |s: &str| base64::engine::general_purpose::STANDARD.decode(s).unwrap();
+    assert_eq!(decode(&req.blocked_bits), [0x81]);
+    assert_eq!(decode(&req.water_bits), [6]);
+    assert_eq!(decode(&req.open_water_bits), [2]);
+    assert_eq!(decode(&req.void_bits), [32]);
 }
 
 #[test]

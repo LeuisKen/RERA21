@@ -69,6 +69,7 @@ struct Art {
 
 struct Cell {
     bridge_column: bool,
+    open_water: bool,
     morphable: bool,
     allow_tiberium: bool,
     rx: i32,
@@ -252,6 +253,11 @@ impl Terrain {
         let ini_bytes = lib.read(theater.ini)?;
         let ini = Ini::parse(&ini_bytes).map_err(|e| format!("{}: {e}", theater.ini))?;
         let sets = ini.tile_sets();
+        let water_base = ini
+            .get("General", "WaterSet")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .and_then(|i| sets.get(i))
+            .map(|s| s.first);
         let bridge_set = ini
             .get("General", "BridgeSet")
             .and_then(|v| v.trim().parse::<usize>().ok())
@@ -372,6 +378,9 @@ impl Terrain {
                 .saturating_mul(1024)
                 .saturating_add(i32::from(tile.z));
             let cell = Cell {
+                // The open-water family has fourteen tile variants. Shore
+                // subtiles can allow ships without belonging to this family.
+                open_water: water_base.is_some_and(|i| tile.index.wrapping_sub(i) < 14),
                 bridge_column: bridge_set.is_some_and(|b| b.first == set.first)
                     && (7..=16).contains(&tile_number),
                 morphable: set.morphable,
@@ -667,10 +676,15 @@ impl Terrain {
     ///
     /// Full-map surface is retained for campaign scripts; playability is separate.
     pub fn surface(&self, x: i32, y: i32) -> u8 {
+        self.surface_tile(x, y).0
+    }
+
+    pub(crate) fn surface_tile(&self, x: i32, y: i32) -> (u8, bool) {
         let Some(&idx) = self.by_cell.get(&(x, y)) else {
-            return SURFACE_VOID;
+            return (SURFACE_VOID, false);
         };
-        surface_of(self.cells[idx].terrain)
+        let cell = &self.cells[idx];
+        (surface_of(cell.terrain), cell.open_water)
     }
 
     /// Only immutable tile constraints belong here. Current land and overlays
@@ -1328,6 +1342,7 @@ pub(crate) fn test_terrain_with_map(
         let idx = out_cells.len();
         out_cells.push(Cell {
             bridge_column: false,
+            open_water: false,
             morphable: true,
             allow_tiberium: false,
             rx,

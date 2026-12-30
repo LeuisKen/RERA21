@@ -468,7 +468,7 @@ impl Battle {
         }
     }
 
-    fn garrison_sale_pending(&self, i: usize) -> bool {
+    pub(super) fn garrison_sale_pending(&self, i: usize) -> bool {
         self.agents[i]
             .quarters
             .as_deref()

@@ -21,9 +21,9 @@ use crate::canvas::Canvas;
 use crate::config::{Config, Setup, country_count_for_profile, faction_for_country};
 use crate::decor::Decor;
 use crate::fog::Fog;
-use crate::hud::{Hud, SidebarReadout};
+use crate::hud::{Hud, RadarSpot, SidebarReadout};
 use crate::input::{Input, Mode, PaintedPick};
-use crate::library::Library;
+use crate::library::{Library, ProfileId};
 use crate::menu::Menu;
 use crate::menu::loading::LoadingScreen;
 use crate::motion::{Motion, Pose};
@@ -33,6 +33,7 @@ use camera::CampaignCamera;
 use chrono::ChronoScreen;
 use pace::{LocalPace, MatchTime};
 use pointer::{Capture, RightDrag};
+use rera21_match::battle::support::SupportView;
 use rera21_match::battle::{
     BattleResponse, BattleSession, Card, Current, QueueView, Request, UnitDto, fresh_skirmish_seed,
 };
@@ -71,6 +72,20 @@ struct FieldAction {
     tick: u32,
     kind: &'static str,
     target: Option<(i32, i32)>,
+}
+
+/// A support order uses the cell resolved by the radar, never a unit ID.
+struct RadarPower<'a> {
+    key: &'a str,
+    cell: (i32, i32),
+    icon: crate::cursor::Icon,
+}
+
+impl RadarPower<'_> {
+    fn confirm(self, pressed: String) -> Option<Request> {
+        let (x, y) = self.cell;
+        (pressed == self.key).then_some(Request::Support { key: pressed, x, y })
+    }
 }
 
 /// Orchestrates library, menu, battle session, HUD, motion, and the battle clock.
@@ -597,15 +612,7 @@ impl Game {
                             Some(Capture::Field)
                         }
                     }
-                    PressOrigin::Hud if self.radar_order(x, y).is_some() => Some(Capture::Radar),
-                    PressOrigin::Hud if self.center_on_radar(x, y) => None,
-                    PressOrigin::Hud => {
-                        let press = self.hud.begin_control(x, y);
-                        if press.as_ref().is_some_and(|control| control.on_press()) {
-                            self.hud_pointer(x, y);
-                        }
-                        press.map(Capture::Hud)
-                    }
+                    PressOrigin::Hud => self.begin_hud_press(x, y),
                     PressOrigin::Bar => Some(Capture::Bar((x, y))),
                 };
             }
@@ -620,8 +627,20 @@ impl Game {
                     }
                 }
                 Some(Capture::Field) if !block_field => self.field_up(fx, fy, shift, ctrl),
+                Some(Capture::RadarPower(key)) if !block_field => {
+                    if let Some(spot) = self.radar_spot(x, y)
+                        && let Some(power) = self.radar_power(spot)
+                        && let Some(request) = power.confirm(key)
+                    {
+                        self.nav.interrupt();
+                        self.plan.deselect();
+                        self.dispatch(request);
+                    }
+                }
                 Some(Capture::Radar) if !block_field => {
-                    if let Some((input, mut request)) = self.radar_order(x, y) {
+                    if let Some(spot) = self.radar_spot(x, y)
+                        && let Some((input, mut request)) = self.radar_order(spot)
+                    {
                         self.nav.interrupt();
                         self.input = input;
                         self.plan.deselect();
@@ -662,11 +681,14 @@ impl Game {
                         self.input.groups[n as usize].clear();
                         self.nav.group = None;
                     }
-                } else if zone == PressOrigin::Hud && !self.center_on_radar(x, y) {
-                    let request = self.state.as_ref().and_then(|state| {
-                        self.hud.right_click(x, y, state, shift, &mut self.input)
-                    });
-                    if let Some(request) = request {
+                } else if zone == PressOrigin::Hud {
+                    if let Some(spot) = self.radar_spot(x, y) {
+                        self.center_radar_spot(spot);
+                    } else if let Some(request) = self
+                        .state
+                        .as_ref()
+                        .and_then(|state| self.hud.right_click(x, y, state, shift, &mut self.input))
+                    {
                         self.dispatch(request);
                     }
                 } else if !block_field && zone == PressOrigin::Field {
@@ -1901,44 +1923,87 @@ impl Game {
         self.field_icon(target, view.camera)
     }
 
-    /// Order that a click on the small map gives, with the input state after it.
-    fn radar_order(&self, x: i32, y: i32) -> Option<(Input, Request)> {
+    fn begin_hud_press(&mut self, x: i32, y: i32) -> Option<Capture> {
+        if let Some(spot) = self.radar_spot(x, y) {
+            if let Some(power) = self.radar_power(spot) {
+                return Some(Capture::RadarPower(power.key.to_owned()));
+            }
+            if self.radar_order(spot).is_some() {
+                return Some(Capture::Radar);
+            }
+            self.center_radar_spot(spot);
+            return None;
+        }
+        let press = self.hud.begin_control(x, y)?;
+        if press.on_press() {
+            self.hud_pointer(x, y);
+        }
+        Some(Capture::Hud(press))
+    }
+
+    fn radar_spot(&self, x: i32, y: i32) -> Option<RadarSpot> {
+        if matches!(self.state.as_ref(), Some(BattleResponse::State { mission: Some(m), .. }) if m.radar_offline)
+        {
+            return None;
+        }
+        self.hud.radar_spot(self.land.as_ref()?, x, y)
+    }
+
+    /// Hover, press and release use the same live charge and playable area.
+    fn radar_power(&self, spot: RadarSpot) -> Option<RadarPower<'_>> {
+        let Mode::Support(key) = &self.input.mode else {
+            return None;
+        };
         if self.hud.paused {
             return None;
         }
+        let land = self.land.as_ref()?;
+        let cell = spot.cell;
+        if !land.in_playable(cell.0, cell.1) {
+            return None;
+        }
+        let power = ready_support(self.state.as_ref()?, key)?;
+        let icon = radar_power_icon(self.lib.profile(), power.kind)?;
+        // The last painted hit region may outlive a power loss between inputs.
+        if self.session.as_ref()?.local_radar_online() == Some(false) {
+            return None;
+        }
+        Some(RadarPower { key, cell, icon })
+    }
+
+    /// Unit order that a click on the small map gives, with the input state after it.
+    fn radar_order(&self, spot: RadarSpot) -> Option<(Input, Request)> {
+        if self.hud.paused
+            || self.input.selected.is_empty()
+            || !matches!(self.input.mode, Mode::Normal | Mode::AttackMove)
+        {
+            return None;
+        }
         let (land, state) = (self.land.as_ref()?, self.state.as_ref()?);
-        let spot = self.hud.radar_spot(land, x, y)?;
         let cell = Some(spot.cell).filter(|&(x, y)| land.in_playable(x, y));
         let mut input = self.input.clone();
-        let request = input.order_on_map(spot.unit, cell, state, self.session.as_ref()?)?;
+        let request = input.unit_order_on_map(spot.unit, cell, state, self.session.as_ref()?)?;
         Some((input, request))
     }
 
-    fn center_on_radar(&mut self, x: i32, y: i32) -> bool {
-        let Some(land) = self.land.as_ref() else {
-            return false;
-        };
-        let Some(spot) = self.hud.radar_spot(land, x, y) else {
-            return false;
-        };
-        if !self.camera_locked() {
+    fn center_radar_spot(&mut self, spot: RadarSpot) {
+        if !self.camera_locked()
+            && let Some(land) = &self.land
+        {
             self.nav.follow = None;
             self.cam = clamp_cam(self.cam_lim, crate::hud::camera_over(land, spot.cell));
         }
-        true
     }
 
     fn radar_icon(&self, x: i32, y: i32) -> crate::cursor::Icon {
         use crate::cursor::Icon;
-        if self
-            .land
-            .as_ref()
-            .and_then(|land| self.hud.radar_spot(land, x, y))
-            .is_none()
-        {
+        let Some(spot) = self.radar_spot(x, y) else {
             return Icon::Arrow;
+        };
+        if let Some(power) = self.radar_power(spot) {
+            return power.icon;
         }
-        let Some((_, request)) = self.radar_order(x, y) else {
+        let Some((_, request)) = self.radar_order(spot) else {
             return Icon::SmallArrow;
         };
         let icon = match request {
@@ -1952,22 +2017,6 @@ impl Game {
             }
             Request::Move { .. } => Icon::Move,
             Request::Gather { .. } => Icon::Gather,
-            Request::Support { .. } => match &self.state {
-                Some(BattleResponse::State {
-                    support: Some(list),
-                    ..
-                }) => {
-                    let Mode::Support(key) = &self.input.mode else {
-                        return Icon::SmallArrow;
-                    };
-                    let kind = list
-                        .iter()
-                        .find(|power| power.key == *key)
-                        .map(|power| power.kind);
-                    power_icon(kind)
-                }
-                _ => Icon::Support,
-            },
             Request::Garrison { .. }
             | Request::Capture { .. }
             | Request::Infiltrate { .. }
@@ -2111,6 +2160,10 @@ impl Game {
             let surface = if !self.viewport.field.in_raster((px, py)) {
                 None
             } else if !ctrl
+                && !matches!(
+                    self.input.mode,
+                    Mode::Support(_) | Mode::ChronoTarget { .. }
+                )
                 && !self.input.selected.is_empty()
                 && let Some(xy) = self.crate_destination(land, session, cam, (x, y))
                 && let BattleResponse::State { units, .. } = state
@@ -2667,19 +2720,11 @@ impl Game {
             }
             Mode::ChronoTarget { .. } => return Icon::Chrono,
             Mode::Support(key) => {
-                let Some(BattleResponse::State {
-                    support: Some(list),
-                    ..
-                }) = self.state.as_ref()
-                else {
+                let Some(power) = self.state.as_ref().and_then(|s| ready_support(s, key)) else {
                     return Icon::Arrow;
                 };
-                return match list
-                    .iter()
-                    .find(|power| power.key == *key)
-                    .map(|power| power.kind)
-                {
-                    Some("shield") => {
+                return match power.kind {
+                    "shield" => {
                         let (wx, wy) = screen_to_world(cam, x, y);
                         Icon::Shield(self.session.as_ref().is_some_and(|s| {
                             land.pick_surface(wx, wy, s)
@@ -3377,22 +3422,26 @@ fn apply_support_outcome(mode: &mut Mode, success: bool) {
     }
 }
 
+fn ready_support<'a>(state: &'a BattleResponse, key: &str) -> Option<&'a SupportView> {
+    let BattleResponse::State {
+        support: Some(items),
+        ..
+    } = state
+    else {
+        return None;
+    };
+    items
+        .iter()
+        .find(|s| s.key == key && s.ready && !s.paused && s.remaining == 0)
+}
+
 /// Drop stale Support targeting when the armed key is missing, unready, paused, or charging.
 /// Compares in place — no per-frame key clone into a new Mode.
 fn sync_support_mode_after_state(input: &mut Input, resp: &BattleResponse) {
     let (Mode::Support(key) | Mode::ChronoTarget { key, .. }) = &input.mode else {
         return;
     };
-    let BattleResponse::State { support, .. } = resp else {
-        input.mode = Mode::Normal;
-        return;
-    };
-    let armed = support.as_ref().is_some_and(|items| {
-        items
-            .iter()
-            .any(|s| s.key == *key && s.ready && !s.paused && s.remaining == 0)
-    });
-    if !armed {
+    if ready_support(resp, key).is_none() {
         input.mode = Mode::Normal;
     }
 }
@@ -3456,18 +3505,39 @@ fn field_centered_camera((x, y): (i32, i32)) -> (i32, i32) {
     )
 }
 
-fn power_icon(kind: Option<&str>) -> crate::cursor::Icon {
+/// The base radar uses the battlefield power cursors. The expansion
+/// provides alternate artwork and a different set of permitted actions.
+fn radar_power_icon(profile: ProfileId, kind: &str) -> Option<crate::cursor::Icon> {
+    use crate::cursor::Icon;
+    let icon = power_icon(kind);
+    match (profile, icon) {
+        (ProfileId::Ra2, Icon::Support | Icon::Nuke | Icon::Storm | Icon::Curtain) => Some(icon),
+        (
+            ProfileId::Yuri,
+            Icon::Support
+            | Icon::Nuke
+            | Icon::Storm
+            | Icon::Dominator
+            | Icon::SpyPlane
+            | Icon::Reveal,
+        ) => Some(icon.small()),
+        _ => None,
+    }
+}
+
+fn power_icon(kind: &str) -> crate::cursor::Icon {
     use crate::cursor::Icon;
     match kind {
-        Some("chrono") => Icon::Chrono,
-        Some("nuke") => Icon::Nuke,
-        Some("storm") => Icon::Storm,
-        Some("iron") => Icon::Curtain,
-        Some("dominator") => Icon::Dominator,
-        Some("mutate") => Icon::Mutate,
-        Some("reveal") => Icon::Reveal,
-        Some("spyplane") => Icon::SpyPlane,
-        _ => Icon::Support,
+        "paradrop" => Icon::Support,
+        "chrono" => Icon::Chrono,
+        "nuke" => Icon::Nuke,
+        "storm" => Icon::Storm,
+        "iron" => Icon::Curtain,
+        "dominator" => Icon::Dominator,
+        "mutate" => Icon::Mutate,
+        "reveal" => Icon::Reveal,
+        "spyplane" => Icon::SpyPlane,
+        _ => Icon::Arrow,
     }
 }
 

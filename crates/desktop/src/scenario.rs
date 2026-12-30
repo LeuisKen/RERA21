@@ -214,15 +214,7 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
     let prices = resolve_ore_unit_prices(req.rules.as_ref());
     let (ore, gems, variants) = collect_ore_list(&mut land.map, width, height, &prices, profile);
 
-    let (blocked_bits, water_bits, void_bits, has_water, has_void) =
-        encode_surface_masks(width, height, &land);
-    req.blocked_bits = blocked_bits;
-    if has_water {
-        req.water_bits = water_bits;
-    }
-    if has_void {
-        req.void_bits = void_bits;
-    }
+    bind_surface_masks(&mut req, |x, y| land.surface_tile(x, y));
 
     if req.units.is_empty() {
         return Err("no valid units for session".into());
@@ -2093,18 +2085,6 @@ fn cell_key(x: i32, y: i32) -> u64 {
     (u64::from(x as u32) << 32) | u64::from(y as u32)
 }
 
-fn cell_land_blocked(land: &Terrain, x: i32, y: i32) -> bool {
-    land.surface(x, y) == SURFACE_BLOCKED
-}
-
-fn cell_water(land: &Terrain, x: i32, y: i32) -> bool {
-    land.surface(x, y) == SURFACE_WATER
-}
-
-fn cell_void(land: &Terrain, x: i32, y: i32) -> bool {
-    land.surface(x, y) == SURFACE_VOID
-}
-
 fn cell_placement_blocked(land: &Terrain, x: i32, y: i32) -> bool {
     match land.surface(x, y) {
         SURFACE_LAND => false,
@@ -2113,34 +2093,42 @@ fn cell_placement_blocked(land: &Terrain, x: i32, y: i32) -> bool {
     }
 }
 
-fn encode_bits(
-    width: i32,
-    height: i32,
-    mut is_set: impl FnMut(i32, i32) -> bool,
-) -> (String, bool) {
-    let cells = (width as usize).saturating_mul(height as usize);
-    let mut raw = vec![0u8; cells.div_ceil(8)];
-    let mut any = false;
-    for i in 0..cells {
-        let x = (i % width as usize) as i32;
-        let y = (i / width as usize) as i32;
-        if is_set(x, y) {
-            raw[i >> 3] |= 1 << (i & 7);
-            any = true;
+/// Resolve the four map planes with one tile lookup per cell. A missing
+/// open-water plane means the caller has only supplied movement surfaces.
+fn bind_surface_masks(req: &mut StartRequest, tile: impl Fn(i32, i32) -> (u8, bool)) {
+    let width = req.width as usize;
+    let bytes = (width * req.height as usize).div_ceil(8);
+    let mut blocked = vec![0; bytes];
+    let mut water = vec![0; bytes];
+    let mut voids = vec![0; bytes];
+    let mut open = vec![0; bytes];
+    for y in 0..req.height {
+        for x in 0..req.width {
+            let (surface, open_water) = tile(x, y);
+            let i = y as usize * width + x as usize;
+            let bit = 1u8 << (i % 8);
+            match surface {
+                SURFACE_VOID => voids[i / 8] |= bit,
+                SURFACE_WATER => water[i / 8] |= bit,
+                SURFACE_BLOCKED => blocked[i / 8] |= bit,
+                _ => {}
+            }
+            if open_water {
+                open[i / 8] |= bit;
+            }
         }
     }
-    (base64::engine::general_purpose::STANDARD.encode(raw), any)
-}
-
-fn encode_surface_masks(
-    width: i32,
-    height: i32,
-    land: &Terrain,
-) -> (String, String, String, bool, bool) {
-    let (blocked, _) = encode_bits(width, height, |x, y| cell_land_blocked(land, x, y));
-    let (water, has_water) = encode_bits(width, height, |x, y| cell_water(land, x, y));
-    let (void_bits, has_void) = encode_bits(width, height, |x, y| cell_void(land, x, y));
-    (blocked, water, void_bits, has_water, has_void)
+    let codec = base64::engine::general_purpose::STANDARD;
+    req.blocked_bits = codec.encode(blocked);
+    if open != water {
+        req.open_water_bits = codec.encode(open);
+    }
+    if water.iter().any(|&v| v != 0) {
+        req.water_bits = codec.encode(water);
+    }
+    if voids.iter().any(|&v| v != 0) {
+        req.void_bits = codec.encode(voids);
+    }
 }
 
 fn waypoint_at(map: &Map, id: u32) -> Option<(i32, i32)> {

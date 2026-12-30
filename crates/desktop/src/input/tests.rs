@@ -891,14 +891,14 @@ fn click_select_and_move_attack_and_cancel() {
 
 #[test]
 fn the_small_map_gives_orders_but_does_not_select() {
-    let (session, mut state) = session_with_neutral_shelter();
+    let (session, state) = session_with_neutral_shelter();
     let order = |mode: Mode, selected: &[u32], unit, (x, y), state: &BattleResponse| {
         let mut input = Input {
             mode,
             selected: selected.to_vec(),
             ..Default::default()
         };
-        let request = input.order_on_map(unit, Some((x, y)), state, &session);
+        let request = input.unit_order_on_map(unit, Some((x, y)), state, &session);
         request.map(|r| format!("{r:?}"))
     };
     let expect = |r: Request| Some(format!("{r:?}"));
@@ -921,33 +921,16 @@ fn the_small_map_gives_orders_but_does_not_select() {
     let place = Mode::Place("GAPOWR".into());
     assert_eq!(order(place, &[], None, (x, y), &state), None);
 
-    // Powers that need an exact spot are aimed on the battlefield only.
-    for (kind, allowed) in [
-        ("nuke", true),
-        ("storm", true),
-        ("paradrop", true),
-        ("iron", false),
-        ("chrono", false),
-        ("shield", false),
-    ] {
-        let BattleResponse::State { support, .. } = &mut state else {
-            unreachable!()
-        };
-        let key = || "Power".to_string();
-        let power = rera21_match::battle::support::SupportView {
-            key: key(),
-            kind,
-            icon: String::new(),
-            remaining: 0,
-            total: 1,
-            ready: true,
-            paused: false,
-        };
-        *support = Some(vec![power].into());
-        let aimed = order(Mode::Support(key()), &[], None, (x, y), &state);
-        let request = Request::Support { key: key(), x, y };
-        assert_eq!(aimed, expect(request).filter(|_| allowed), "{kind}");
-    }
+    assert_eq!(
+        order(Mode::Support("Drop".into()), &[1], Some(2), (x, y), &state),
+        None
+    );
+    let destination = Mode::ChronoTarget {
+        key: "Shift".into(),
+        source: [x, y],
+        tick: 1,
+    };
+    assert_eq!(order(destination, &[1], Some(2), (x, y), &state), None);
 }
 
 #[test]
@@ -984,7 +967,7 @@ fn the_small_map_does_not_deploy_the_selected_unit() {
         input.target_action(&units[0], &session, None),
         TargetAction::Command(Request::Deploy { id: 1 })
     ));
-    let order = input.order_on_map(Some(1), Some((6, 6)), &state, &session);
+    let order = input.unit_order_on_map(Some(1), Some((6, 6)), &state, &session);
     assert!(order.is_none(), "{order:?}");
 }
 
@@ -2035,7 +2018,9 @@ fn airstrike_pointer_preserves_attack_and_force_fire_requests() {
                 expected
             );
         }
-        let order = input.order_on_map(Some(3), cell, &state, &session).unwrap();
+        let order = input
+            .unit_order_on_map(Some(3), cell, &state, &session)
+            .unwrap();
         let marker = can_c4 == "yes" && roles != ("yes", "yes");
         assert_eq!(session.attack_slot(1, &order), Some(u8::from(marker)));
         if force {

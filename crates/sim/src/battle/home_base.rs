@@ -87,12 +87,20 @@ impl Battle {
 
     /// Resolve an authored house independently of side-wide overrides.
     pub fn open_base_cell(&self, mean: (i32, i32), frame: u32) -> (i32, i32) {
+        self.nearby_foot_cell(mean, frame).unwrap_or(mean)
+    }
+
+    /// Find a vacant foot destination independent of a particular unit or zone.
+    pub(in crate::battle) fn nearby_foot_cell(
+        &self,
+        mean: (i32, i32),
+        frame: u32,
+    ) -> Option<(i32, i32)> {
         let mut walker = self.ground_mover_at(0, MOBILITY_LAND, None);
         walker.speed = SpeedClass::Foot;
         self.nearby_ground_for(mean, &walker, None, 0, frame, |cell, _, _| {
             (self.layer_mark(cell, MOBILITY_LAND) == 0).then_some(false)
         })
-        .unwrap_or(mean)
     }
 
     /// Activation order and centre of a live building in scenario coordinates.

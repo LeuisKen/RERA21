@@ -267,6 +267,28 @@ fn own_units_stay_on_top_and_one_pixel_leads_to_one_unit() {
 }
 
 #[test]
+fn a_radar_contact_resolves_the_building_cell_before_targeting() {
+    let setup = Setup::new(
+        vec![unit(1, 0, 2, 30, 30, "Depot")],
+        "[Depot]\nFoundation=4x4\n",
+    );
+    let mut screen = RadarScreen::default();
+    setup.draw(&mut screen);
+    let radar = setup.land.radar();
+    let (ox, oy) = radar.origin();
+    let w = radar.plate().w;
+    assert!(screen.occupants.iter().enumerate().any(|(i, &unit)| {
+        if unit != 1 {
+            return false;
+        }
+        let (px, py) = ((i % w) as i32, (i / w) as i32);
+        let spot = screen.spot(&setup.land, (px + ox, py + oy)).unwrap();
+        assert_eq!(spot.cell, screen.homes[&unit]);
+        spot.cell != radar.cell_at(px, py)
+    }));
+}
+
+#[test]
 fn hits_make_own_units_blink() {
     let rules = "[General]\nFlashFrameTime=7\nRadarCombatFlashTime=49\n";
     let mut setup = Setup::new(vec![unit(1, 0, 1, 30, 30, "A")], rules);
