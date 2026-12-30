@@ -1,6 +1,7 @@
 //! Skirmish AITriggerTypes selection and team recruitment intents.
 //! Each controller tracks eligibility deadlines and outstanding orders.
 
+mod landing;
 mod routes;
 pub(super) use routes::{ScriptContext, TeamOwner};
 
@@ -192,6 +193,7 @@ pub(super) struct TriggerObs {
 /// Active recruit request remaining counts (per class / type).
 #[derive(Clone, Debug, Default)]
 struct ActiveRecruit {
+    passage: Option<landing::Passage>,
     trigger_slot: usize,
     created_tick: u32,
     base_defense: bool,
@@ -350,6 +352,14 @@ impl TriggerEngine {
             state.word(active.created_tick);
             state.word(active.produced);
             state.word(active.desired);
+            if let Some(passage) = active.passage {
+                passage.append_route_stamp(state);
+            }
+        }
+        for team in &self.deployed {
+            if let Some(route) = &team.route {
+                route.stamp_crossing(state);
+            }
         }
     }
 
@@ -837,6 +847,7 @@ impl TriggerEngine {
         #[cfg(feature = "skirmish-probe")]
         self.first_order.get_or_insert(tick);
         self.active = Some(ActiveRecruit {
+            passage: None,
             trigger_slot: trigger.slot,
             created_tick: tick,
             base_defense: trigger.base_defense,

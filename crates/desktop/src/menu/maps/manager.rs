@@ -287,8 +287,13 @@ impl Manager {
         };
         self.start("正在封裝地形、礦藏與預覽…", move |p| {
             let label = file.trim_end_matches(".map");
-            let bytes =
-                crate::map_export::encode(&scene.map, &scene.preview, &scene.terrain, label)?;
+            let bytes = crate::map_export::encode(
+                &scene.map,
+                &scene.preview,
+                &scene.terrain,
+                &scene.occupants,
+                label,
+            )?;
             if let Some(path) = target {
                 let path = if path.extension().is_none() {
                     path.with_extension("map")

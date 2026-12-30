@@ -1,5 +1,5 @@
 //! Freeze a generated skirmish into a standalone map for another installation.
-use rera21_assets::map::{Map, Preview, encode_skirmish};
+use rera21_assets::map::{Map, NeutralRoster, Preview, encode_populated_map};
 use rera21_profiles::seats::SOLO_MAX_SEATS;
 use std::path::Path;
 
@@ -7,12 +7,13 @@ pub(crate) fn encode(
     map: &Map,
     preview: &Preview,
     terrain: &[((i32, i32), String)],
+    occupants: &NeutralRoster,
     name: &str,
 ) -> Result<Vec<u8>, String> {
     if map.waypoints.len() > SOLO_MAX_SEATS {
         return Err("too many skirmish starts".into());
     }
-    encode_skirmish(map, preview, terrain, name)
+    encode_populated_map(map, preview, terrain, occupants, name)
 }
 
 /// Publish only after the entire map is written, without replacing a file
@@ -91,6 +92,7 @@ mod tests {
                         &generated.map,
                         &generated.preview,
                         &generated.terrain,
+                        &generated.occupants,
                         &title,
                     )
                     .unwrap();

@@ -45,6 +45,7 @@ pub(super) struct BuildPlan {
     standing: Vec<(u16, i32, i32)>,
     remaining: Vec<u32>,
     generated: bool,
+    reviewed_access: bool,
 }
 
 impl BuildPlan {
@@ -304,6 +305,39 @@ impl Opponent {
             || self.build_plan.count(t.index) < limit.unsigned_abs()
     }
 
+    fn separated_front(&self, b: &mut Battle) -> Option<bool> {
+        let home = self.base_focus(b)?;
+        let enemy = threat::base_center(b, self.threat.enemy()?)?;
+        Some(b.needs_sea_crossing(home, enemy))
+    }
+
+    /// An island base needs a port before spending the remaining shore on
+    /// duplicate industry and turrets. Keep the normal prerequisites intact.
+    fn schedule_port(&mut self, b: &mut Battle, rules: &Rules) {
+        if self.build_plan.reviewed_access {
+            return;
+        }
+        let Some(separate) = self.separated_front(b) else {
+            return;
+        };
+        self.build_plan.reviewed_access = true;
+        if !separate {
+            return;
+        }
+        let slots = &mut self.build_plan.slots;
+        let factory = |slot: &Slot| match slot.need {
+            Need::Building(id) => rules.get_by_index(id).and_then(producer_slot),
+            _ => None,
+        };
+        let Some(port) = slots.iter().position(|s| factory(s) == Some(P_SHIP)) else {
+            return;
+        };
+        let Some(war) = slots[..port].iter().position(|s| factory(s) == Some(P_WAR)) else {
+            return;
+        };
+        slots[war + 1..=port].rotate_right(1);
+    }
+
     pub(super) fn plan_building(
         &mut self,
         b: &mut Battle,
@@ -338,6 +372,7 @@ impl Opponent {
                 .collect();
             self.build_plan.generated = true;
         }
+        self.schedule_port(b, rules);
         // A house that unpacks again elsewhere keeps the same first slot.
         if let Some(first) = self.build_plan.slots.first_mut()
             && matches!(first.need, Need::Building(id) if plan.yards.contains(&id))
@@ -483,34 +518,47 @@ impl Opponent {
     /// finds out here. After one failure it stops planning for the sea.
     pub(super) fn claim_dock(
         &mut self,
-        b: &Battle,
+        b: &mut Battle,
         rules: &Rules,
         meta: &HashMap<u32, UnitMeta>,
         t: &Techno,
     ) -> Option<(i32, i32)> {
         self.job.as_mut()?.slot = self.build_plan.open_slot(b, rules, t);
         let (w, h) = techno_foundation(t);
-        let yard = b.units_on_side(self.side).map(|(_, u)| u).find(|u| {
-            u.hp > 0
-                && u.kind == KIND_BUILDING
-                && crate::battle::techno_for(meta, rules, u.id).is_some_and(|t| t.construction_yard)
-        });
+        let yard = b
+            .units_on_side(self.side)
+            .map(|(_, u)| u)
+            .find(|u| {
+                u.hp > 0
+                    && u.kind == KIND_BUILDING
+                    && crate::battle::techno_for(meta, rules, u.id)
+                        .is_some_and(|t| t.construction_yard)
+            })
+            .copied();
         let reach = rules
             .ai_plan
             .as_ref()
             .map_or(i32::MAX, |plan| plan.dock_reach);
-        let site = self
-            .base_focus(b)
-            .and_then(|(x, y)| b.dock_site(x, y, w, h))
-            .filter(|&(x, y)| {
-                yard.is_none_or(|yard| {
-                    // Centre of the yard to the centre of the cell, in half cells.
-                    let (yw, yh) = b.structure_size(yard.id).unwrap_or((1, 1));
-                    let dx = i64::from(2 * (x - yard.x) + 1 - yw);
-                    let dy = i64::from(2 * (y - yard.y) + 1 - yh);
-                    dx * dx + dy * dy <= (2 * i64::from(reach)).pow(2)
+        let yard_center = yard.map(|yard| {
+            let (yw, yh) = b.structure_size(yard.id).unwrap_or((1, 1));
+            (2 * yard.x + yw, 2 * yard.y + yh)
+        });
+        let site = self.base_focus(b).and_then(|home| {
+            if let (Some(yard), Some(enemy), Some(_)) =
+                (yard_center, self.threat.enemy(), &rules.ai_plan)
+                && let Some(rival) = threat::base_center(b, enemy)
+                && b.needs_sea_crossing(home, rival)
+            {
+                return b.overseas_dock(home, rival, (w, h), yard, reach);
+            }
+            b.dock_site(home.0, home.1, w, h).filter(|&(x, y)| {
+                yard_center.is_none_or(|(cx, cy)| {
+                    let dx = i64::from(2 * x + 1 - cx);
+                    let dy = i64::from(2 * y + 1 - cy);
+                    dx * dx + dy * dy <= (2 * i64::from(reach)).saturating_pow(2)
                 })
-            });
+            })
+        });
         if site.is_none() {
             self.inland = true;
             self.give_up_site(false);
@@ -538,6 +586,9 @@ impl Opponent {
         let site = planned
             .filter(|&(x, y)| self.area.touches(x, y, w, h))
             .or_else(|| self.rim_site(b, plan, t, Preference::Center));
+        let site = site.filter(|&(x, y)| {
+            planned.is_some() || b.can_build(x, y, w, h) || self.separated_front(b) == Some(true)
+        });
         let answer = site.map_or(SiteAnswer::Shut, |(x, y)| {
             b.ask_for_site(self.side, x, y, w, h)
         });
@@ -561,7 +612,18 @@ impl Opponent {
                     job.retry = plan.placement_delay;
                 }
             }
-            SiteAnswer::Shut => self.give_up_site(t.wall),
+            SiteAnswer::Shut => {
+                self.give_up_site(t.wall);
+                // Keep the request, but let independent jobs (e.g. a water
+                // foundation) proceed when this footprint has no room.
+                if !t.wall
+                    && site.is_none()
+                    && let Some(i) = slot
+                    && self.separated_front(b) == Some(true)
+                {
+                    self.build_plan.slots[i..].rotate_left(1);
+                }
+            }
         }
         None
     }

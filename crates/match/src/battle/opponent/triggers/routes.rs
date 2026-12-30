@@ -3,6 +3,7 @@
 //! the route ends or the last member is lost.
 mod commands;
 mod replacements;
+mod voyage;
 use super::super::{Battle, Rules, StrategyShare, UnitMeta, live_unit};
 use super::{ForceMember, Formation, TriggerEngine};
 use crate::rules::ai_plan::Programs;
@@ -57,6 +58,7 @@ impl Support {
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
+    Sail(voyage::Voyage),
     Ready,
     Moving(rera21_sim::battle::TeamDestination),
     Deploying,
@@ -305,11 +307,23 @@ impl TriggerEngine {
                 let team = self.triggers[slot].team;
                 let defending = active.base_defense;
                 let mut assigned = core::mem::take(&mut self.assigned);
+                let passage = active.passage;
                 self.active = None;
+                let next = self.deployed.len();
                 self.launch(p, team, Some(slot), defending, &mut assigned);
+                if let Some(passage) = passage
+                    && let Some(formation) = self.deployed.get_mut(next)
+                    && let Some(&carrier) = formation.ids.last()
+                    && let Some(route) = formation.route.as_mut()
+                {
+                    route.phase =
+                        Phase::Sail(voyage::Voyage::begin_crossing(passage, carrier, tick));
+                }
                 self.assigned = assigned;
                 changed = true;
-            } else if active.produced == 0 && expired(active.created_tick) {
+            } else if (active.produced == 0 || active.passage.is_some())
+                && expired(active.created_tick)
+            {
                 self.record_outcome(false);
                 changed = true;
             }
@@ -347,7 +361,10 @@ impl TriggerEngine {
                 live_unit(ctx.b, id).is_some_and(|u| u.side == side) || ctx.b.is_carried(id)
             });
             let lost = group.ids.len() != count;
-            if !group.ids.is_empty() && (lost || route.vacancies.is_some()) {
+            if !group.ids.is_empty()
+                && !matches!(route.phase, Phase::Sail(_))
+                && (lost || route.vacancies.is_some())
+            {
                 changed |= self.replace_members(index, ctx, lost);
             }
             let group = &mut self.deployed[index];

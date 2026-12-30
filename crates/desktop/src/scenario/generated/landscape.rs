@@ -1,8 +1,8 @@
-//! Version 2. A single plan in map coordinates drives the preview, battlefield
+//! Regional and inland terrain. A single plan in map coordinates drives the preview, battlefield
 //! and export. Each phase has a separate stream, never the match RNG.
 use super::{
-    Cell, Generated, Ini, Layout, Library, MapView, Overlay, Preview, Random, RandomMap, Sections,
-    THEATER, mineral_image, mineral_image_range, theater_ini,
+    Cell, Generated, Geography, Ini, Layout, Library, MapView, Overlay, Preview, Random, RandomMap,
+    Sections, THEATER, mineral_image, mineral_image_range, theater_ini,
 };
 use crate::scenario::{find_section_key, section_field};
 use rera21_assets::ini::TileSet;
@@ -49,7 +49,7 @@ impl Budget {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Ground {
+pub(super) enum Ground {
     #[default]
     Clear,
     Rough,
@@ -60,23 +60,39 @@ enum Ground {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Plot {
-    ground: Ground,
-    protected: bool,
-    tree: bool,
-    stages: u8,
+pub(super) struct Plot {
+    pub(super) ground: Ground,
+    pub(super) protected: bool,
+    pub(super) tree: bool,
+    pub(super) stages: u8,
+    pub(super) rise: u8,
+    pub(super) incline: u16,
+    pub(super) paving: super::towns::Street,
 }
 
+const SEAM_CENTER: i32 = 11;
+
 pub(super) struct Plan {
-    recipe: RandomMap,
-    layout: Layout,
-    view: MapView,
-    cells: Vec<Plot>,
+    pub(super) recipe: RandomMap,
+    pub(super) layout: Layout,
+    pub(super) view: MapView,
+    pub(super) cells: Vec<Plot>,
+    pub(super) spans: Vec<Overlay>,
+    pub(super) huts: Vec<(Cell, String)>,
+    pub(super) sources: Vec<Cell>,
+    pub(super) lots: Vec<super::towns::Block>,
 }
 
 impl Plan {
     pub(super) fn new(recipe: RandomMap, budget: Budget) -> Self {
-        let layout = Layout::plots(recipe.players, recipe.seed, false);
+        let mut layout = match recipe.geography {
+            Geography::Islands => Layout::districts(recipe.players, recipe.seed, false, 34),
+            Geography::Continent => Layout::districts(recipe.players, recipe.seed, false, 30),
+            _ => Layout::plots(recipe.players, recipe.seed, false),
+        };
+        if recipe.geography == Geography::River {
+            super::rivers::separate_banks(&mut layout, recipe.players);
+        }
         let view = MapView::new((layout.width as i32, layout.height as i32), layout.local());
         let cells = vec![Plot::default(); (layout.width * 2 - 1) * layout.height];
         let mut plan = Self {
@@ -84,11 +100,22 @@ impl Plan {
             layout,
             view,
             cells,
+            spans: vec![],
+            huts: vec![],
+            lots: vec![],
+            sources: Vec::with_capacity(2 * recipe.players),
         };
         let starts: Vec<_> = plan.layout.starts.values().copied().collect();
         plan.protect(&starts);
         plan.deposits(&starts, budget);
-        plan.lakes();
+        match recipe.geography {
+            Geography::Islands | Geography::Continent => plan.shape_coasts(&starts),
+            Geography::River => plan.weave_river(recipe.water),
+            Geography::Inland => plan.lakes(),
+        }
+        plan.raise_cliffs(recipe.hills);
+        plan.reserve_streets();
+        plan.sculpt(recipe.hills);
         plan.soil();
         plan.forest(budget);
         plan
@@ -98,18 +125,18 @@ impl Plan {
         if self.recipe.snow { "SNOW" } else { THEATER }
     }
 
-    fn area(&self) -> usize {
+    pub(super) fn area(&self) -> usize {
         (self.view.w * self.view.h * 2) as usize
     }
 
-    fn visible(&self, x: i32, y: i32) -> bool {
+    pub(super) fn visible(&self, x: i32, y: i32) -> bool {
         // The open map includes an extra bottom row for elevated terrain.
         // Keep generated features strictly inside the preview crop.
         self.view.contains(x, y, 0, 0)
             && self.view.stagger(x, y).1 < 2 * (self.view.y + self.view.h)
     }
 
-    fn sample(&self, stream: &mut Random) -> Cell {
+    pub(super) fn sample(&self, stream: &mut Random) -> Cell {
         let u = self.view.x + stream.range_i32(0, self.view.w - 1);
         let v = self.view.y + stream.range_i32(0, self.view.h - 1);
         (u + v + 1, self.view.map.0 + v - u)
@@ -117,7 +144,7 @@ impl Plan {
 
     // Dense row-major order matches the map's staggered rows, including
     // the unused border where LAT adjacency can safely look one cell out.
-    fn index(&self, x: i32, y: i32) -> usize {
+    pub(super) fn packed_cell(&self, x: i32, y: i32) -> usize {
         let (dx, dy) = self.view.stagger(x, y);
         debug_assert!(
             (0..self.view.map.0 * 2 - 1).contains(&dx) && (0..self.view.map.1 * 2).contains(&dy)
@@ -125,10 +152,10 @@ impl Plan {
         (dy as usize / 2) * (self.layout.width * 2 - 1) + dx as usize
     }
 
-    fn reserve(&mut self, (x, y): Cell, radius: i32) {
+    pub(super) fn reserve(&mut self, (x, y): Cell, radius: i32) {
         for iy in y - radius..=y + radius {
             for ix in x - radius..=x + radius {
-                let i = self.index(ix, iy);
+                let i = self.packed_cell(ix, iy);
                 self.cells[i].protected = true;
             }
         }
@@ -139,6 +166,9 @@ impl Plan {
     fn protect(&mut self, starts: &[Cell]) {
         for (n, &(x, y)) in starts.iter().enumerate() {
             self.reserve((x, y), 6);
+            if self.recipe.geography == Geography::Islands {
+                continue;
+            }
             let Some(&(a, b)) = starts[..n]
                 .iter()
                 .min_by_key(|&&(a, b)| (a - x).pow(2) + (b - y).pow(2))
@@ -167,7 +197,10 @@ impl Plan {
                 if x.abs() + y.abs() > 17 || x.abs().max(y.abs()) <= 6 {
                     continue;
                 }
-                let distance = (x.abs() - 11).pow(2) + y * y;
+                let distance = (x.abs() - SEAM_CENTER).pow(2) + y * y;
+                if distance == 0 && !self.recipe.legacy_fields {
+                    continue;
+                }
                 shape.push((distance * 3 + rng.range_i32(0, 13), x, y));
             }
         }
@@ -182,10 +215,17 @@ impl Plan {
                     (x + 9 * sign, y)
                 };
                 self.reserve((a, b), 3);
+                if !self.recipe.legacy_fields && shape.iter().any(|&(_, dx, _)| dx.signum() == sign)
+                {
+                    let d = sign * SEAM_CENTER;
+                    let well = if rotate { (x, y + d) } else { (x + d, y) };
+                    self.sources.push(well);
+                    self.reserve(well, 1);
+                }
             }
             for (n, &(_, a, b)) in shape.iter().enumerate() {
                 let (dx, dy) = if rotate { (-b, a) } else { (a, b) };
-                let i = self.index(x + dx, y + dy);
+                let i = self.packed_cell(x + dx, y + dy);
                 debug_assert!(self.visible(x + dx, y + dy) && self.cells[i].stages == 0);
                 self.cells[i].stages = (quota - 12 * n).min(12) as u8;
                 self.reserve((x + dx, y + dy), 1);
@@ -211,8 +251,9 @@ impl Plan {
             let (left, top) = (x - 2 * a - 2, y - 2 * b - 2);
             let (right, bottom) = (x + 2 * a + 1, y + 2 * b + 1);
             if !(top - 1..=bottom + 1).all(|iy| {
-                (left - 1..=right + 1)
-                    .all(|ix| self.visible(ix, iy) && !self.cells[self.index(ix, iy)].protected)
+                (left - 1..=right + 1).all(|ix| {
+                    self.visible(ix, iy) && !self.cells[self.packed_cell(ix, iy)].protected
+                })
             }) {
                 continue;
             }
@@ -241,7 +282,7 @@ impl Plan {
                         if !self.recipe.snow {
                             for iy in y + 2 * v - 1..=y + 2 * v + 2 {
                                 for ix in x + 2 * u - 1..=x + 2 * u + 2 {
-                                    let at = self.index(ix, iy);
+                                    let at = self.packed_cell(ix, iy);
                                     if self.cells[at].ground == Ground::Clear {
                                         self.cells[at].ground = Ground::Fringe;
                                     }
@@ -251,7 +292,7 @@ impl Plan {
                         Ground::Shore(shore(mask, &mut rng), 0)
                     };
                     for sub in 0..4u8 {
-                        let i = self.index(
+                        let i = self.packed_cell(
                             x + 2 * u + i32::from(sub % 2),
                             y + 2 * v + i32::from(sub / 2),
                         );
@@ -288,9 +329,12 @@ impl Plan {
                     {
                         continue;
                     }
-                    let i = self.index(x + dx, y + dy);
+                    let i = self.packed_cell(x + dx, y + dy);
                     let cell = &mut self.cells[i];
                     if cell.stages == 0
+                        && cell.incline == 0
+                        && cell.rise == 0
+                        && cell.paving.unpaved()
                         && matches!(cell.ground, Ground::Clear | Ground::Rough | Ground::Sand)
                     {
                         cell.ground = kind;
@@ -321,7 +365,7 @@ impl Plan {
                 if !self.visible(ix, iy) {
                     continue;
                 }
-                let i = self.index(ix, iy);
+                let i = self.packed_cell(ix, iy);
                 let cell = &mut self.cells[i];
                 if !cell.protected && !cell.tree {
                     cell.tree = true;
@@ -351,7 +395,18 @@ impl Plan {
                 .take(2 * self.view.w as usize)
             {
                 let cell = cells[col];
-                let color = if cell.tree {
+                let color = if let Some(color) = cell.paving.radar_shade() {
+                    color
+                } else if cell.incline >= 256 {
+                    [99, 82, 67]
+                } else if cell.rise > 0 || cell.incline != 0 {
+                    let lift = cell.rise.saturating_mul(9);
+                    if self.recipe.snow {
+                        [170 + lift.min(80), 187 + lift.min(60), 214 + lift.min(40)]
+                    } else {
+                        [122 + lift.min(100), 113 + lift.min(100), 63]
+                    }
+                } else if cell.tree {
                     [31, 67, 36]
                 } else if cell.stages > 0 {
                     [247, 179, 43]
@@ -370,6 +425,13 @@ impl Plan {
                     }
                 };
                 pixel.copy_from_slice(&color);
+            }
+        }
+        for span in &self.spans {
+            let (u, v) = self.view.stagger(span.rx, span.ry);
+            if self.visible(span.rx, span.ry) {
+                let at = (v as usize / 2 * width + u as usize) * 3;
+                rgb[at..at + 3].copy_from_slice(&[214, 186, 140]);
             }
         }
         Preview {
@@ -400,12 +462,13 @@ impl Plan {
         // The same keys select snowy rock in the snow theater.
         let sand = (first("SandTile", 1)?, first("ClearToSandLat", 16)?);
         // The temperate theater names beach sand "Green" in its LAT table.
-        let fringe = if !self.recipe.snow && self.recipe.water != 0 {
+        let wet = self.recipe.water != 0 || self.recipe.geography != Geography::Inland;
+        let fringe = if !self.recipe.snow && wet {
             Some((first("GreenTile", 1)?, first("ClearToGreenLat", 16)?))
         } else {
             None
         };
-        let (water, shore) = if self.recipe.water != 0 {
+        let (water, shore) = if wet {
             (first("WaterSet", 6)?, first("ShorePieces", 40)?)
         } else {
             (0, 0)
@@ -415,12 +478,46 @@ impl Plan {
         let mut minerals = Random::from_seed(self.recipe.seed ^ u32::from_le_bytes(*b"gold"));
         let (ore, _) =
             mineral_image_range(mineral_image(Some(rules), 0).1).ok_or("missing mineral image")?;
-        let mut terrain = Vec::new();
+        let mut terrain = Vec::with_capacity(self.sources.len());
+        if !self.sources.is_empty() {
+            let kinds = ore_generators(rules);
+            if !kinds.is_empty() {
+                let mut pick = Random::from_seed(self.recipe.seed ^ u32::from_le_bytes(*b"well"));
+                for &pos in &self.sources {
+                    let object = kinds[pick.range_inclusive(0, kinds.len() as u32 - 1) as usize];
+                    terrain.push((pos, object.to_owned()));
+                }
+            }
+        }
+        let mut occupants = self.populate_districts(lib, profile, rules)?;
+        let mut huts = self.huts;
+        if !huts.is_empty() {
+            super::rivers::bind_huts(&mut huts, rules)?;
+            occupants.structures.extend(huts);
+        }
+        let mut grades = std::collections::BTreeMap::new();
+        let roads = super::towns::RoadArt::for_districts(&ini, &sets, self.recipe.towns)?;
         let mut map = self.layout.map(self.recipe.seed, rules)?;
+        map.overlays.extend(self.spans);
         map.theater.clone_from(&preview.theater);
         let stride = map.width * 2 - 1;
         for (i, (tile, cell)) in map.tiles.iter_mut().zip(&self.cells).enumerate() {
             let (x, y) = (tile.rx, tile.ry);
+            tile.z = cell.rise;
+            if cell.incline != 0 {
+                let pair = match grades.entry(cell.incline) {
+                    std::collections::btree_map::Entry::Occupied(e) => *e.get(),
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        *e.insert(super::relief::resolve_grade(&ini, &sets, cell.incline)?)
+                    }
+                };
+                (tile.index, tile.sub) = pair;
+                continue;
+            }
+            if let Some(pair) = roads.street_piece(cell.paving) {
+                (tile.index, tile.sub) = pair;
+                continue;
+            }
             (tile.index, tile.sub) = match cell.ground {
                 Ground::Clear => (clear, 0),
                 Ground::Shore(id, sub) => (shore + usize::from(id), usize::from(sub)),
@@ -471,6 +568,7 @@ impl Plan {
         terrain.sort_unstable_by_key(|&((x, y), _)| (y, x));
         Ok(Generated {
             map,
+            occupants,
             terrain,
             preview,
         })
@@ -479,7 +577,7 @@ impl Plan {
 
 // The shore set stores three variations per straight and two per corner.
 // Masks use the wet vertices in sub-tile order (NW, NE, SW, SE).
-fn shore(mask: u8, rng: &mut Random) -> u8 {
+pub(super) fn shore(mask: u8, rng: &mut Random) -> u8 {
     let first = match mask {
         12 => 0,
         10 => 8,
@@ -511,6 +609,25 @@ pub(super) fn tiles(ini: &Ini, sets: &[TileSet], key: &str, count: usize) -> Res
         })
         .map(|set| set.first)
         .ok_or_else(|| format!("theater does not supply {count} tiles for {key}"))
+}
+
+fn ore_generators(rules: &Sections) -> Vec<&str> {
+    use crate::scenario::sites::flag_yes;
+    let Some(types) = find_section_key(rules, "TerrainTypes").and_then(|key| rules.get(key)) else {
+        return vec![];
+    };
+    types
+        .iter()
+        .filter_map(|(_, kind)| {
+            let kind = kind.trim();
+            let enabled = |key| section_field(Some(rules), kind, key).is_some_and(flag_yes);
+            (enabled("SpawnsTiberium")
+                && enabled("IsAnimated")
+                && section_field(Some(rules), kind, "Foundation")
+                    .is_none_or(|f| f.trim().eq_ignore_ascii_case("1x1")))
+            .then_some(kind)
+        })
+        .collect()
 }
 
 fn tree_types(rules: &Sections) -> Vec<&str> {

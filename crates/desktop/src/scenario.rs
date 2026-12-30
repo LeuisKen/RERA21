@@ -95,6 +95,14 @@ pub(crate) fn generate(lib: &Library, id: &str) -> Result<generated::Generated, 
 /// `skirmish_seats` from enabled rows; same-team setups with no hostile opponent
 /// are rejected. Campaign paths leave seats empty.
 pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, String> {
+    load_with_roster(lib, cfg, |_| {})
+}
+
+fn load_with_roster(
+    lib: &mut Library,
+    cfg: &mut Config,
+    configure: impl FnOnce(&mut StartRequest),
+) -> Result<LoadedScenario, String> {
     let profile = normalize_profile(&cfg.profile);
     let map_name = cfg.map.trim();
     if map_name.is_empty() {
@@ -113,7 +121,9 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
             .into_iter()
             .map(|((x, y), kind)| ((y * 1000 + x).to_string(), kind))
             .collect();
-        let ini = Ini::from_sections(&BTreeMap::from([("Terrain".into(), trees)]));
+        let mut sections = scene.occupants.placements(&scene.map)?;
+        sections.insert("Terrain".into(), trees);
+        let ini = Ini::from_sections(&sections);
         (scene.map, Some(format!("Random · {players} · {seed}")), ini)
     } else {
         let bytes = lib.read(map_name)?;
@@ -239,6 +249,7 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
         req.skirmish_ai = req.rules.is_some();
         req.skirmish_assists = setup.assists;
         bind_skirmish_seats(&mut req, setup)?;
+        configure(&mut req);
         req.mcv_redeploys = Some(setup.flags[1]);
         site_facings
     };

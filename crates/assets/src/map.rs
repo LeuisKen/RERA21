@@ -4,7 +4,7 @@ use base64::Engine;
 use std::collections::BTreeMap;
 
 mod export;
-pub use export::{encode_skirmish, exported_seats};
+pub use export::{NeutralRoster, encode_populated_map, encode_skirmish, exported_seats};
 
 const MAX_INPUT: usize = 32 * 1024 * 1024;
 const MAX_DIM: usize = 1000;

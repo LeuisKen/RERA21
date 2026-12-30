@@ -5,7 +5,7 @@ use super::super::font::label;
 use super::list::Layout;
 use super::{Canvas, Image, YELLOW, generated, preview_to_image};
 use rera21_profiles::seats::{
-    CLASSIC_MAX_SEATS, ONLINE_INITIAL_SEATS, ONLINE_MAX_SEATS, RandomMap, SOLO_MAX_SEATS,
+    CLASSIC_MAX_SEATS, Geography, ONLINE_INITIAL_SEATS, ONLINE_MAX_SEATS, RandomMap, SOLO_MAX_SEATS,
 };
 
 const PRESETS: [usize; 12] = [
@@ -27,6 +27,10 @@ const DIM: [u8; 4] = [135, 118, 104, 255];
 
 pub(super) fn nameplate(name: &str, players: usize) -> String {
     let label = match RandomMap::parse(name) {
+        Some(map) if map.geography == Geography::Islands => "隨機群島",
+        Some(map) if map.geography == Geography::Continent => "隨機大陸",
+        Some(map) if map.geography == Geography::River => "隨機河谷",
+        Some(map) if map.hills == 2 => "隨機山地",
         Some(map) if map.snow => "隨機雪地",
         Some(_) => "隨機溫帶",
         None => "隨機平原",
@@ -70,20 +74,30 @@ impl Panel {
     fn frame(layout: Layout) -> Rect {
         let (x, y, _, h) = layout.mode;
         let (rx, _, rw, _) = layout.maps;
-        (x, y + (h - 264) / 2, rx + rw - x, 264)
+        (x, y + (h - 410) / 2 - 26, rx + rw - x, 410)
     }
 
     pub fn new(layout: Layout, map: RandomMap, legacy: bool) -> Self {
         let RandomMap { players, seed, .. } = map;
         let (x, y, w, _) = Self::frame(layout);
         let mid = x + w / 2;
-        let mut controls = Vec::with_capacity(PRESETS.len() + 16);
+        let mut controls = Vec::with_capacity(PRESETS.len() + 32);
         if !legacy {
+            let water: &[&str] = match map.geography {
+                Geography::Inland => &["無", "池塘", "湖泊"],
+                Geography::River => &["窄河", "中河", "寬河"],
+                _ => &["少", "適中", "多"],
+            };
             for (row, (values, selected)) in [
+                (&["內陸", "群島", "大陸", "河谷"][..], map.geography as u8),
                 (&["溫帶", "雪地"][..], u8::from(map.snow)),
-                (&["無", "池塘", "湖泊"][..], map.water),
+                (water, map.water),
+                (&["平地", "丘陵", "山地"][..], map.hills),
                 (&["無", "疏林", "密林"][..], map.woods),
                 (&["少", "適中", "豐富"][..], map.ore),
+                (&["無", "小鎮", "城區"][..], map.towns),
+                (&["無", "少量", "豐富"][..], map.technology),
+                (&["關閉", "開啟"][..], u8::from(map.population)),
             ]
             .into_iter()
             .enumerate()
@@ -93,17 +107,32 @@ impl Panel {
                     let mut next = map;
                     let value = col as u8;
                     match row {
-                        0 => next.snow = value != 0,
-                        1 => next.water = value,
-                        2 => next.woods = value,
-                        _ => next.ore = value,
+                        0 => next.geography = Geography::CHOICES[col],
+                        1 => next.snow = value != 0,
+                        2 => next.water = value,
+                        3 => next.hills = value,
+                        4 => next.woods = value,
+                        5 => next.ore = value,
+                        6 => {
+                            next.towns = value;
+                            if value == 0 {
+                                next.population = false;
+                            }
+                        }
+                        7 => next.technology = value,
+                        _ => {
+                            next.population = value != 0;
+                            if next.population {
+                                next.towns = next.towns.max(1);
+                            }
+                        }
                     }
                     controls.push(Control {
                         rect: (
                             mid - 105 + width * col as i32,
-                            y - 117 + row as i32 * 28,
+                            y + 9 + row as i32 * 27,
                             width - 4,
-                            25,
+                            24,
                         ),
                         text: (*text).into(),
                         action: Action::Change(next),
@@ -119,7 +148,7 @@ impl Panel {
             (133, 10, "+10"),
         ] {
             controls.push(Control {
-                rect: (mid + offset, y + 39, 54, 35),
+                rect: (mid + offset, y + 262, 54, 29),
                 action: Action::Set(
                     players
                         .saturating_add_signed(delta)
@@ -133,10 +162,10 @@ impl Panel {
             if n <= SOLO_MAX_SEATS {
                 controls.push(Control {
                     rect: (
-                        mid - 187 + i as i32 % 4 * 95,
-                        y + 93 + i as i32 / 4 * 37,
-                        89,
-                        31,
+                        mid - 187 + i as i32 % 6 * 63,
+                        y + 299 + i as i32 / 6 * 32,
+                        59,
+                        28,
                     ),
                     action: Action::Set(n),
                     active: n == players,
@@ -145,7 +174,7 @@ impl Panel {
             }
         }
         controls.push(Control {
-            rect: (mid + 58, y + 218, 129, 29),
+            rect: (mid + 58, y + 370, 129, 29),
             action: Action::Browse,
             active: false,
             text: "返回地圖列表".into(),
@@ -164,7 +193,7 @@ impl Panel {
 
     pub fn seed_rect(&self) -> Rect {
         let (x, y, w, _) = Self::frame(self.layout);
-        (x + w / 2 - 108, y + 218, 145, 29)
+        (x + w / 2 - 108, y + 370, 145, 29)
     }
 
     pub fn edit(&mut self, xy: (i32, i32)) -> bool {
@@ -191,32 +220,42 @@ impl Panel {
         let frame = Self::frame(self.layout);
         let (x, y, w, h) = frame;
         let mid = x + w / 2;
-        let shift = if self.legacy { 0 } else { 128 };
-        label(c, "隨機地圖", x, y - shift - 30, w, 21, true, YELLOW);
-        let outer = (x, y - shift, w, h + shift);
-        c.rect(x, y - shift, w, h + shift, [16, 3, 3, 255]);
+        let top = if self.legacy { y + 250 } else { y };
+        label(c, "隨機地圖", x, top - 31, w, 21, true, YELLOW);
+        let outer = (x, top, w, y + h - top);
+        c.rect(x, top, w, y + h - top, [16, 3, 3, 255]);
         self.layout.frame(c, outer);
         if !self.legacy {
-            for (row, text) in ["氣候", "水域", "植被", "礦藏"].into_iter().enumerate() {
+            for (row, text) in [
+                "地形",
+                "氣候",
+                "水域",
+                "起伏",
+                "植被",
+                "礦藏",
+                "城鎮",
+                "科技建築",
+                "平民車輛",
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 label(
                     c,
                     text,
                     mid - 187,
-                    y - 112 + 28 * row as i32,
+                    y + 14 + 27 * row as i32,
                     76,
                     15,
                     true,
                     GOLD,
                 );
             }
-            c.rect(mid - 187, y, 374, 1, [141, 48, 24, 255]);
+            c.rect(mid - 187, y + 255, 374, 1, [141, 48, 24, 255]);
         }
-        label(c, "地圖容量", x, y + 11, w, 15, true, GOLD);
-        label(c, &self.count, mid - 68, y + 42, 136, 24, true, YELLOW);
-        for offset in [82, 207] {
-            c.rect(mid - 187, y + offset, 374, 1, [141, 48, 24, 255]);
-        }
-        label(c, "地圖種子", mid - 187, y + 225, 76, 15, false, GOLD);
+        label(c, &self.count, mid - 68, y + 265, 136, 22, true, YELLOW);
+        c.rect(mid - 187, y + 364, 374, 1, [141, 48, 24, 255]);
+        label(c, "地圖種子", mid - 187, y + 377, 76, 15, false, GOLD);
         let rect = self.seed_rect();
         if !self.legacy {
             self.layout.frame(c, rect);
@@ -229,7 +268,7 @@ impl Panel {
             c,
             if seed.is_empty() { "_" } else { seed },
             rect.0 + 4,
-            y + 225,
+            y + 377,
             rect.2 - 8,
             15,
             true,

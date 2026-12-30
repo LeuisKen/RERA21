@@ -40,6 +40,7 @@ pub use edit::{CellEdit, TerrainEdit};
 mod floor;
 mod idle;
 mod reach;
+mod sea;
 use reach::Contact;
 pub(super) use reach::{GoalSearch, Way};
 mod regions;

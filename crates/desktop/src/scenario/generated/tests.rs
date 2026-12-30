@@ -116,6 +116,9 @@ fn mounted_inland_full_roster_is_repeatable() {
     use std::time::Instant;
 
     let root = std::env::var_os("RERA21_GAME_DIR").expect("RERA21_GAME_DIR");
+    let recipe = std::env::var("RERA21_SOAK_MAP").unwrap_or_else(|_| name(SOLO_MAX_SEATS, 13));
+    assert_eq!(parse(&recipe).map(|(n, _)| n), Some(SOLO_MAX_SEATS));
+    eprintln!("Opening {recipe}");
     let limit = std::env::var("RERA21_SOAK_STEPS").map_or(90, |v| {
         v.parse::<u32>()
             .ok()
@@ -134,7 +137,7 @@ fn mounted_inland_full_roster_is_repeatable() {
             let args = [
                 "--direct".to_owned(),
                 format!("--profile={profile}"),
-                format!("--map={}", name(SOLO_MAX_SEATS, 13)),
+                format!("--map={recipe}"),
                 "--seed=71".to_owned(),
             ];
             let mut cfg = parse_from(args, Some(root.clone())).unwrap();

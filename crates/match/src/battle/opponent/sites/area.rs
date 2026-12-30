@@ -342,6 +342,7 @@ impl BaseArea {
             .collect();
         order.sort_unstable();
         let mut fallback = None;
+        let mut busy = None;
         for (cost, i) in order {
             // Exit assistance only chooses between equally good defense sites.
             if let (Some((best, site)), Preference::Defense(..)) = (fallback, preference)
@@ -355,10 +356,19 @@ impl BaseArea {
             for ((x, y), border) in self.candidates(self.rim[i], outward, foundation) {
                 let Footprint { w, h, .. } = foundation;
                 if !self.border_open(b, grown((x, y, w, h), border))
-                    || !b.can_build(x, y, w, h)
                     || ground.abs_diff(level(x, y)) >= LEVEL_STEP
                     || !self.touches(x, y, w, h)
                 {
+                    continue;
+                }
+                if !b.can_build(x, y, w, h) {
+                    if busy.is_none()
+                        && matches!(preference, Preference::Center)
+                        && b.site_can_be_cleared(side, x, y, w, h)
+                        && !b.ai_site_blocks_exit(side, x, y, h)
+                    {
+                        busy = Some((x, y));
+                    }
                     continue;
                 }
                 if !b.ai_site_blocks_exit(side, x, y, h) {
@@ -367,7 +377,7 @@ impl BaseArea {
                 fallback.get_or_insert((cost, (x, y)));
             }
         }
-        fallback.map(|(_, site)| site)
+        fallback.map(|(_, site)| site).or(busy)
     }
 
     /// Six foundations facing one rim cell: three along the full border, then

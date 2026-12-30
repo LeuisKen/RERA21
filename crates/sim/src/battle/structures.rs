@@ -162,21 +162,25 @@ impl Battle {
         self.can_place_rect((x, y, w, h), ignore, false, SiteUse::Construction)
     }
 
+    /// Probe the same foundation and ownership gate as the relocation order.
+    pub fn site_can_be_cleared(&self, side: u8, x: i32, y: i32, w: i32, h: i32) -> bool {
+        self.rect_extent_ok(x, y, w, h)
+            && (y..y + h).all(|cy| {
+                (x..x + w).all(|cx| {
+                    self.placement_cell_clear(cx, cy, false, |u| {
+                        u.kind == KIND_BASE || !self.allied(side, u.side)
+                    })
+                })
+            })
+    }
+
     /// Look at a foundation again right before a building goes up on it. Allied
     /// mobile units are told to leave, and the house can ask again later.
     pub fn ask_for_site(&mut self, side: u8, x: i32, y: i32, w: i32, h: i32) -> SiteAnswer {
         if self.can_build(x, y, w, h) {
             return SiteAnswer::Open;
         }
-        if !self.rect_extent_ok(x, y, w, h) {
-            return SiteAnswer::Shut;
-        }
-        let stays = |u: &Unit| u.kind == KIND_BASE || !self.allied(side, u.side);
-        let free = |(cx, cy)| {
-            self.foundation_cell(cx, cy, false, SiteUse::Construction)
-                && !self.cell_held_where(cx, cy, stays)
-        };
-        if !(y..y + h).all(|cy| (x..x + w).all(|cx| free((cx, cy)))) {
+        if !self.site_can_be_cleared(side, x, y, w, h) {
             return SiteAnswer::Shut;
         }
         let parked: Vec<(u32, u8)> = self
@@ -269,11 +273,20 @@ impl Battle {
     /// foundation on two sides. The search goes ring by ring from `(x, y)`, and
     /// the frame selects among the first cells of the nearest ring.
     pub fn dock_site(&self, x: i32, y: i32, w: i32, h: i32) -> Option<(i32, i32)> {
+        self.dock_site_where((x, y), (w, h), |_, _| true)
+    }
+
+    pub(super) fn dock_site_where(
+        &self,
+        (x, y): (i32, i32),
+        (w, h): (i32, i32),
+        eligible: impl Fn(i32, i32) -> bool,
+    ) -> Option<(i32, i32)> {
         const RINGS: i32 = 32;
         const CHOICES: usize = 24;
         (0..RINGS).find_map(|radius| {
             let mut open = launch_ring(x, y, radius)
-                .filter(|&(tx, ty)| self.can_place_water(tx, ty, w + 2, h + 2))
+                .filter(|&(tx, ty)| self.can_place_water(tx, ty, w + 2, h + 2) && eligible(tx, ty))
                 .take(CHOICES);
             let count = open.clone().count();
             (count != 0).then(|| open.nth(self.tick.saturating_sub(1) as usize % count))?

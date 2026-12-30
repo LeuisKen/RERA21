@@ -307,7 +307,8 @@ impl Battle {
             return;
         }
         let unit = self.units[ui];
-        if !matches!(unit.kind, KIND_TANK | KIND_BASE)
+        if !unit.has_combat_position()
+            || !matches!(unit.kind, KIND_TANK | KIND_BASE)
             || self.damage_smoke.attached.contains(&unit.id)
         {
             return;
@@ -355,7 +356,7 @@ impl Battle {
             let vent = &self.damage_smoke.vents[&kind];
             let owner = self.index_of(id).filter(|&ui| {
                 let unit = self.units[ui];
-                unit.hp > 0
+                unit.has_combat_position()
                     && matches!(unit.kind, KIND_TANK | KIND_BASE)
                     && i64::from(unit.hp) * 1000
                         <= i64::from(vent.yellow) * i64::from(self.unit_max_hp(ui))

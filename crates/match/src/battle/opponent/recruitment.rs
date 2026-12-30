@@ -102,7 +102,11 @@ impl Opponent {
             );
         }
         self.detect_building_losses(b, meta);
-        if self.triggers.update_rosters(b, self.side) {
+        let losses = self.triggers.update_rosters(b, self.side);
+        if self.triggers.stranded() && self.factory_count(rules, P_SHIP) == 0 {
+            self.triggers.record_outcome(false);
+            self.refresh_recruit_needs();
+        } else if losses {
             self.refresh_recruit_needs();
         }
         let enemy = self.threat.enemy();
@@ -135,6 +139,7 @@ impl Opponent {
         let land = self.factory_count(rules, P_WAR) != 0;
         let water = self.factory_count(rules, P_SHIP) != 0;
         let air = self.factory_count(rules, P_AIR) != 0;
+        let crossing = self.crossing(b, rules, water, enemy);
         self.air_slots.clear();
         if air {
             self.air_slots
@@ -213,7 +218,11 @@ impl Opponent {
                         techno_armed(t) || t.wing.is_some()
                     };
                 }
-                if !can_dispatch {
+                if !can_dispatch
+                    || crossing
+                        .as_ref()
+                        .is_some_and(|front| front.assess(rules, team).is_none())
+                {
                     return false;
                 }
                 if let Some(object) = team.object.as_deref() {
@@ -263,6 +272,9 @@ impl Opponent {
             },
         );
         if let Some(slot) = choose {
+            if let Some(front) = &crossing {
+                self.triggers.reserve_lift(front, b, rules, self.side, meta);
+            }
             let mut reserved = 0;
             self.triggers.emit_needs(&mut |need| {
                 if let Some(t) = need.type_id().and_then(|name| rules.get(name)) {
@@ -280,7 +292,9 @@ impl Opponent {
                     max_tech: self.kit.max_tech,
                 },
                 |t, count| {
-                    rules.meets_stolen_tech(t, self.stolen_mask)
+                    // A separate escort has no seats on the assault's ferry.
+                    (crossing.is_none() || t.mobility != rera21_sim::battle::MOBILITY_LAND)
+                        && rules.meets_stolen_tech(t, self.stolen_mask)
                         && rules.ai_plan.as_ref().is_some_and(|plan| {
                             plan.prerequisites(t.index, false, |i| self.build_plan.count(i) != 0)
                         })

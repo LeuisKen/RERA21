@@ -409,10 +409,21 @@ impl Catalog {
             }
             let current = panel.map;
             match panel.pick(xy) {
-                Some(random::Action::Set(players)) => {
-                    self.choose_random(RandomMap { players, ..current }, None)
-                }
-                Some(random::Action::Change(map)) => self.choose_random(map, None),
+                Some(random::Action::Set(players)) => self.choose_random(
+                    RandomMap {
+                        players,
+                        legacy_fields: false,
+                        ..current
+                    },
+                    None,
+                ),
+                Some(random::Action::Change(map)) => self.choose_random(
+                    RandomMap {
+                        legacy_fields: false,
+                        ..map
+                    },
+                    None,
+                ),
                 Some(random::Action::Browse) => self.select_index(self.selected),
                 None => {}
             }
@@ -447,7 +458,11 @@ impl Catalog {
         }
         let map = self.random.as_ref().map_or_else(
             || RandomMap::new(SOLO_MAX_SEATS, seed),
-            |panel| RandomMap { seed, ..panel.map },
+            |panel| RandomMap {
+                seed,
+                legacy_fields: false,
+                ..panel.map
+            },
         );
         self.choose_random(map, None);
     }
@@ -507,7 +522,14 @@ impl Catalog {
                 self.manager.notice.clear();
             }
             "Enter" | "NumpadEnter" => match draft.parse::<u32>() {
-                Ok(seed) => self.choose_random(RandomMap { seed, ..previous }, None),
+                Ok(seed) => self.choose_random(
+                    RandomMap {
+                        seed,
+                        legacy_fields: false,
+                        ..previous
+                    },
+                    None,
+                ),
                 Err(_) => self.manager.notice = "請輸入有效的種子".into(),
             },
             _ => {}

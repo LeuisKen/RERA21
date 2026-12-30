@@ -167,6 +167,62 @@ pub fn encode_skirmish(
     terrain: &[(Cell, String)],
     name: &str,
 ) -> Result<Vec<u8>, String> {
+    encode_populated_map(map, preview, terrain, &NeutralRoster::default(), name)
+}
+
+/// Map-authored objects use the same placement order in the editor,
+/// in a live skirmish and after a file round trip.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct NeutralRoster {
+    pub structures: Vec<(Cell, String)>,
+    pub vehicles: Vec<(Cell, String)>,
+    pub infantry: Vec<(Cell, String)>,
+}
+
+impl NeutralRoster {
+    pub fn placements(&self, map: &Map) -> Result<MapSections, String> {
+        let mut sections = BTreeMap::new();
+        let mut used = BTreeSet::new();
+        for (name, items, suffix) in [
+            (
+                "Structures",
+                &self.structures,
+                "0,None,0,0,1,0,0,None,None,None,0,0",
+            ),
+            ("Units", &self.vehicles, "0,Guard,None,0,-1,0,-1,1,0"),
+            ("Infantry", &self.infantry, "1,Guard,0,None,0,-1,0,1,0"),
+        ] {
+            if items.is_empty() {
+                continue;
+            }
+            let mut rows = Vec::with_capacity(items.len());
+            for (cell @ (x, y), kind) in items {
+                if !inside(map.width, map.height, *cell)
+                    || !used.insert(*cell)
+                    || !kind.is_ascii()
+                    || !valid_text(kind)
+                    || kind.contains([',', '='])
+                {
+                    return Err("invalid neutral placement".into());
+                }
+                rows.push((
+                    rows.len().to_string(),
+                    format!("Neutral,{kind},256,{x},{y},{suffix}"),
+                ));
+            }
+            sections.insert(name.to_owned(), rows);
+        }
+        Ok(sections)
+    }
+}
+
+pub fn encode_populated_map(
+    map: &Map,
+    preview: &Preview,
+    terrain: &[(Cell, String)],
+    occupants: &NeutralRoster,
+    name: &str,
+) -> Result<Vec<u8>, String> {
     validate(map, preview, name)?;
     let (width, height) = (map.width, map.height);
     let mut ids = vec![u8::MAX; OVERLAY_PLANE];
@@ -217,6 +273,12 @@ pub fn encode_skirmish(
             return Err("invalid or duplicate terrain".into());
         }
         write!(text, "{}={kind}\r\n", y * 1000 + x).unwrap();
+    }
+    for (section, entries) in occupants.placements(map)? {
+        write!(text, "\r\n[{section}]\r\n").unwrap();
+        for (index, value) in entries {
+            write!(text, "{index}={value}\r\n").unwrap();
+        }
     }
     if !extra.is_empty() {
         write!(text, "\r\n[{EXTRA}]\r\n").unwrap();

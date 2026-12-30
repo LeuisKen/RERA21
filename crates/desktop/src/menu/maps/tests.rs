@@ -464,13 +464,10 @@ fn generated_picker_keeps_capacity_on_reroll_and_restores_the_same_map() {
             count_color(&cat.preview(true).unwrap().pixels, MARKER_GOLD),
             SOLO_MAX_SEATS
         );
-        let (x, y, _, h) = cat.list.layout.mode;
-        let (rx, _, rw, _) = cat.list.layout.maps;
-        let mid = (x + rx + rw) / 2;
-        let top = y + (h - 264) / 2;
-        cat.press((mid - 103, top + 50), 0);
+        let (x, y, _, _) = cat.random.as_ref().unwrap().seed_rect();
+        cat.press((x + 8, y - 94), 0);
         assert_eq!(cat.players(true), SOLO_MAX_SEATS - 1);
-        cat.press((mid + 142, top + 106), 1);
+        cat.press((x + 139, y - 57), 1);
         let n = rera21_profiles::seats::ONLINE_INITIAL_SEATS;
         assert_eq!(cat.players(true), n);
         cat.roll_candidate(21);
@@ -493,7 +490,7 @@ fn generated_picker_keeps_capacity_on_reroll_and_restores_the_same_map() {
         );
         restored.open(&cfg, false);
         restored.roll_candidate(22);
-        restored.press((mid + 90, top + 230), 2);
+        restored.press((x + 198, y + 14), 2);
         assert!(restored.random.is_none());
         assert_eq!(restored.name(false), cfg.map);
         restored.open(&cfg, true);

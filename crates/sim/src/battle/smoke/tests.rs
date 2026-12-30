@@ -350,3 +350,27 @@ fn stopping_a_world_source_and_a_mobile_source_does_not_orphan_an_owner() {
     assert!(b.damage_smoke.active.is_empty());
     assert_eq!(b.damage_smoke().count(), 0);
 }
+
+#[test]
+fn entering_a_host_stops_damage_smoke_at_the_last_surface_position() {
+    let mut b = vehicle();
+    let half = b.unit_max_hp(0) / 2;
+    b.power_damage(1, half, 0, SIDE_ENEMY, true);
+    b.tick = 1;
+    b.visit_projectiles(0);
+    assert_eq!(b.damage_smoke().count(), 1);
+    let bite = crate::battle::WarheadEffects {
+        parasite: true,
+        ..Default::default()
+    };
+    assert!(b.warhead_hit(0, 1, 1, 0, Some(bite)).applied_special);
+    assert!(b.units[0].in_parasite_limbo());
+    b.tick = 2;
+    b.visit_projectiles(0);
+    assert!(b.damage_smoke.attached.is_empty());
+    assert_eq!(b.damage_smoke().count(), 1);
+    let previous = b.scenario_rng.clone();
+    b.observe_damage_smoke(0, half, half / 2);
+    assert_eq!(previous, b.scenario_rng);
+    assert!(b.damage_smoke.attached.is_empty());
+}

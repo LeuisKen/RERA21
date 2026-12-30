@@ -7,13 +7,13 @@ fn connected(plan: &Plan) {
     let start = plan.layout.starts[&0];
     let mut reached = vec![false; plan.cells.len()];
     let mut frontier = vec![start];
-    reached[plan.index(start.0, start.1)] = true;
+    reached[plan.packed_cell(start.0, start.1)] = true;
     while let Some((x, y)) = frontier.pop() {
         for (u, v) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
             if !plan.view.contains(u, v, 0, 0) {
                 continue;
             }
-            let i = plan.index(u, v);
+            let i = plan.packed_cell(u, v);
             let cell = plan.cells[i];
             if reached[i]
                 || cell.tree
@@ -28,7 +28,7 @@ fn connected(plan: &Plan) {
     for &(x, y) in plan.layout.starts.values() {
         for dx in -6..=6 {
             for dy in -6..=6 {
-                let i = plan.index(x + dx, y + dy);
+                let i = plan.packed_cell(x + dx, y + dy);
                 assert!(reached[i] && plan.cells[i].stages == 0);
             }
         }
@@ -174,6 +174,7 @@ fn mounted_random_landscape_matches_preview_and_native_surfaces() {
                 map,
                 terrain,
                 preview,
+                ..
             } = materialize(&id, &lib, profile, &rules).unwrap();
             assert_eq!(map.waypoints, preview.waypoints);
             assert_eq!(preview, plan.preview());
@@ -199,17 +200,36 @@ fn mounted_random_landscape_matches_preview_and_native_surfaces() {
                 }
             }
             assert!(wet > 0);
-            assert_eq!(terrain.len(), plan.cells.iter().filter(|p| p.tree).count());
-            assert!(
-                terrain
-                    .iter()
-                    .all(|&((x, y), _)| plan.cells[plan.index(x, y)].tree)
+            let wells = ore_generators(&rules);
+            assert!(!wells.is_empty());
+            let mut sources = plan
+                .sources
+                .iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(sources.len(), 2 * players);
+            assert_eq!(
+                terrain.len(),
+                plan.cells.iter().filter(|p| p.tree).count() + sources.len()
             );
+            for &((x, y), ref kind) in &terrain {
+                let cell = plan.cells[plan.packed_cell(x, y)];
+                if wells.contains(&kind.as_str()) {
+                    assert!(sources.remove(&(x, y)));
+                    assert_eq!(cell.stages, 0);
+                    for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                        assert!(plan.cells[plan.packed_cell(x + dx, y + dy)].stages > 0);
+                    }
+                } else {
+                    assert!(cell.tree)
+                }
+            }
+            assert!(sources.is_empty());
             assert!(
                 land.map
                     .overlays
                     .iter()
-                    .all(|o| plan.cells[plan.index(o.rx, o.ry)].stages == o.data + 1)
+                    .all(|o| plan.cells[plan.packed_cell(o.rx, o.ry)].stages == o.data + 1)
             );
             connected(&plan);
             eprintln!(
@@ -220,4 +240,16 @@ fn mounted_random_landscape_matches_preview_and_native_surfaces() {
             );
         }
     }
+}
+
+#[test]
+fn old_inland_fields_and_empty_fields_have_no_ore_generator() {
+    let old = RandomMap::parse("rmg-v2-12-71-0111.rmg").unwrap();
+    assert!(Plan::new(old, Budget::STOCK).sources.is_empty());
+    let empty = Budget {
+        min_ore: 0,
+        max_ore: 0,
+        trees: 0,
+    };
+    assert!(Plan::new(RandomMap::new(12, 71), empty).sources.is_empty());
 }

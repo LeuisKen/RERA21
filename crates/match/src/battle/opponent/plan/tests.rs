@@ -917,3 +917,59 @@ fn legacy_defenses_follow_primary_weapon_and_reach_placement() {
     let rules = Rules::new(&config);
     assert!(rules.ai_plan.as_ref().unwrap().defenses[0].is_empty());
 }
+
+#[test]
+fn archipelago_keeps_the_land_queue_and_defers_only_stranded_foundations() {
+    use rera21_sim::map::terrain::{Grid, LandKind};
+    let mut table = sections();
+    table
+        .get_mut("Dock")
+        .unwrap()
+        .push(("Naval".into(), "yes".into()));
+    let rules = Rules::new(&table);
+    let need = |name| Need::Building(rules.get(name).unwrap().index);
+    for split in [false, true] {
+        let (mut ai, mut b, _) = house(&rules, 1);
+        let mut grid = Grid::default();
+        grid.resize(32, 32);
+        let mut water = vec![false; 1024];
+        for y in 0..32 {
+            if split || y > 0 {
+                for x in 13..18 {
+                    water[y * 32 + x] = true;
+                    grid.cells_mut()[y * 32 + x].land = LandKind::Water;
+                }
+            }
+        }
+        b.set_surfaces(water, vec![false; 1024]);
+        assert!(b.bind_terrain(grid));
+        ai.threat.add_anger(0, 5);
+        ai.threat.rescan_indexed(&b, 1, None);
+        ai.build_plan.slots = ["Yard", "Plant", "Scanner", "Dock"]
+            .map(|key| Slot::new(need(key), None))
+            .into();
+        ai.schedule_port(&mut b, &rules);
+        assert!(ai.build_plan.slots[2].need == need(if split { "Dock" } else { "Scanner" }));
+        ai.build_plan.slots = ["Yard", "Gen", "Dock"]
+            .map(|key| Slot::new(need(key), None))
+            .into();
+        for y in 0..32 {
+            for x in 0..13 {
+                b.set_mineral_present(x, y, true);
+            }
+        }
+        assert!(ai.try_start(&rules, "Gen"));
+        assert_eq!(
+            ai.claim_site(
+                &mut b,
+                &rules,
+                rules.ai_plan.as_ref().unwrap(),
+                rules.get("Gen").unwrap()
+            ),
+            None
+        );
+        assert!(ai.job.is_none());
+        assert!(ai.build_plan.slots[1].need == need(if split { "Dock" } else { "Gen" }));
+        assert_eq!(ai.build_plan.slots.len(), 3);
+    }
+}

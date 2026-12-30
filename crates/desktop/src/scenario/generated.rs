@@ -1,12 +1,26 @@
-//! Versioned inland skirmish layouts. Keep the recipe independent of lobby
+//! Versioned regional skirmish layouts. Keep the recipe independent of lobby
 //! ordering and the simulation's random stream. Projection, ore and starts
 //! are shared by the preview and the native battlefield.
 use super::{Ini, Library, Map, Overlay, SURFACE_LAND, Sections, Terrain, mineral_image};
 use rera21_profiles::seats::RandomMap;
+mod civic;
+mod coasts;
 mod landscape;
+#[cfg(test)]
+mod peer_tests;
+#[cfg(test)]
+mod ports_test;
+#[cfg(test)]
+mod regions_test;
+mod relief;
+mod rivers;
+#[cfg(test)]
+mod sea_ai;
+mod towns;
 pub(crate) use landscape::Budget;
 use rera21_assets::map::{MapTile, Preview};
 use rera21_match::battle::{MapView, Random, mineral_image_range};
+use rera21_profiles::seats::Geography;
 use rera21_profiles::seats::SOLO_MAX_SEATS;
 use std::collections::BTreeMap;
 
@@ -42,11 +56,15 @@ impl Layout {
 
     fn plots(players: usize, seed: u32, classic: bool) -> Self {
         debug_assert!((2..=SOLO_MAX_SEATS).contains(&players));
+        Self::districts(players, seed, classic, PLOT)
+    }
+
+    fn districts(players: usize, seed: u32, classic: bool, pitch: i32) -> Self {
         let cols = (players - 1).isqrt() + 1;
         let rows = players.div_ceil(cols);
         let (min_w, min_h) = if classic { (0, 0) } else { (72, 60) };
-        let width = (cols as i32 * PLOT).max(min_w) + 2 * BORDER;
-        let height = (rows as i32 * PLOT).max(min_h) + 2 * BORDER;
+        let width = (cols as i32 * pitch).max(min_w) + 2 * BORDER;
+        let height = (rows as i32 * pitch).max(min_h) + 2 * BORDER;
         let mut layout = Self {
             width: width as usize,
             height: height as usize,
@@ -206,6 +224,7 @@ pub(crate) struct Generated {
     pub map: Map,
     pub preview: Preview,
     pub terrain: Vec<(Cell, String)>,
+    pub occupants: rera21_assets::map::NeutralRoster,
 }
 
 /// The same resolved map is used for a match and for writing a standalone map.
@@ -230,6 +249,7 @@ pub(crate) fn materialize(
         map,
         preview: Layout::new(players, seed).preview(),
         terrain: Vec::new(),
+        occupants: Default::default(),
     })
 }
 
@@ -265,7 +285,9 @@ pub(super) fn validate_land(land: &Terrain) -> Result<(), String> {
             }
         }
     }
-    if land.map.overlays.iter().any(|ore| !open(ore.rx, ore.ry)) {
+    if land.map.overlays.iter().any(|ore| {
+        rera21_match::battle::mineral_base_for_id(ore.id).is_some() && !open(ore.rx, ore.ry)
+    }) {
         return Err("generated mineral patch is outside the playable area".into());
     }
     Ok(())
@@ -273,3 +295,6 @@ pub(super) fn validate_land(land: &Terrain) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod wells_test;
