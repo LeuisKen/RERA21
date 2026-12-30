@@ -9,6 +9,7 @@ mod list;
 use crate::canvas::{Canvas, Image};
 use crate::config::{Config, default_map_for_profile};
 use crate::library::Library;
+use crate::settings::SkirmishMap;
 use list::MapList;
 use rera21_assets::ini::Ini;
 use rera21_assets::map;
@@ -210,17 +211,45 @@ impl Catalog {
             committed_preview: None,
             committed_mode: 0,
         };
-        cat.rebuild_filter();
-        if cfg.campaign {
-            // Mission maps stay on cfg; skirmish lobby seeds the profile default.
-            cat.apply_name(default_map_for_profile(profile), true);
-        } else if !cfg.map.is_empty() {
-            cat.apply_name(&cfg.map, true);
+        if let Some(saved) = &cfg.setup.skirmish_map {
+            cat.restore_map(saved, profile);
         } else {
-            cat.apply_name(default_map_for_profile(profile), true);
+            cat.rebuild_filter();
+            let name = if cfg.campaign || cfg.map.is_empty() {
+                default_map_for_profile(profile)
+            } else {
+                &cfg.map
+            };
+            cat.apply_name(name, true);
         }
         cat.opened = false;
         cat
+    }
+
+    fn restore_map(&mut self, saved: &SkirmishMap, profile: &str) {
+        // Only accept a saved pick from the current skirmish catalog. An
+        // imported map may be gone or the profile may now use another pack.
+        self.mode = saved.mode;
+        if self.mode < self.modes.len() {
+            self.rebuild_filter();
+            if self.apply_name(&saved.name, true) {
+                self.committed_mode = self.mode;
+                return;
+            }
+        }
+        self.mode = 0;
+        self.committed_mode = 0;
+        self.rebuild_filter();
+        if !self.apply_name(default_map_for_profile(profile), true) {
+            self.apply_name("", true);
+        }
+    }
+
+    pub(super) fn skirmish_map(&self) -> SkirmishMap {
+        SkirmishMap {
+            name: self.committed_name.clone(),
+            mode: self.committed_mode,
+        }
     }
 
     pub(super) fn caption<'a>(&'a self, key: &str, fallback: &'a str) -> &'a str {
@@ -973,7 +1002,7 @@ fn digit_body_pixel_count(digit: u8) -> usize {
 /// - Seats beyond `players` are closed (`cpu = 0`).
 /// - Starts outside `1..=players` or duplicated among active seats become random.
 /// - Team numbers depend on the map capacity. Player colors do not.
-fn normalize_setup(cfg: &mut Config, players: usize) {
+pub(super) fn normalize_setup(cfg: &mut Config, players: usize) {
     let n = players.clamp(2, 8);
     for seat in &mut cfg.setup.rows[n..8] {
         seat.cpu = 0;

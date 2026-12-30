@@ -19,7 +19,12 @@ fn args(items: &[&str]) -> Vec<String> {
 fn bundle_profile_is_a_default_and_cli_has_priority() {
     let root = temp_dir("profile");
     let parse = |flags: &[&str], profile| {
-        parse_with_profile(args(flags), Some(root.clone().into_os_string()), profile)
+        parse_with_profile(
+            args(flags),
+            Some(root.clone().into_os_string()),
+            profile,
+            None,
+        )
     };
     let classic = parse(&[], Some("ra2")).unwrap();
     assert_eq!(classic.profile, "ra2");
@@ -34,6 +39,63 @@ fn bundle_profile_is_a_default_and_cli_has_priority() {
         "ra2"
     );
     assert!(parse(&[], Some("invalid")).is_err());
+}
+
+#[test]
+fn only_interactive_lobbies_inherit_valid_profile_preferences() {
+    use crate::settings::{Skirmish, SkirmishMap};
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let parse = |flags: &[&str]| {
+        parse_with_profile(args(flags), Some(dir.into()), Some("ra2"), Some(dir)).unwrap()
+    };
+    let vanilla = parse(&["--vanilla"]);
+    let mut saved = Skirmish {
+        map: SkirmishMap {
+            name: "custom.mpr".into(),
+            mode: 0,
+        },
+        rows: Setup::default().rows,
+        credits: 14_000,
+        unit_count: 3,
+        flags: [true; 5],
+        speed: 9,
+    };
+    saved.rows[0].country = 5;
+    saved.rows[1].cpu = 3;
+    saved.save(dir, &vanilla).unwrap();
+    let cfg = parse(&[]);
+    assert_eq!(cfg.setup.rows, saved.rows);
+    assert_eq!((cfg.faction, cfg.speed), (1, 9));
+    assert_eq!(cfg.campaign_speed, DEFAULT_CAMPAIGN_SPEED);
+    let pinned = parse(&["--speed=4", "--faction=0", "--seed=77"]);
+    assert_eq!((pinned.speed, pinned.setup.rows[0].country), (4, 0));
+    assert_eq!(pinned.setup.seed, Some(77));
+    assert_eq!(pinned.setup.rows[1].cpu, 3);
+    for flag in [
+        "--direct",
+        "--campaign",
+        "--map=MP29U2.map",
+        "--frames=1",
+        "--script=clicks.txt",
+        "--profile=yuri",
+    ] {
+        let cfg = parse(&[flag]);
+        assert_eq!(cfg.setup, Setup::default(), "{flag}");
+        assert_eq!(cfg.speed, DEFAULT_SPEED, "{flag}");
+    }
+    let id = "ab".repeat(32);
+    let mod_cfg = parse(&["--mod", &id]);
+    assert_eq!(mod_cfg.setup, Setup::default());
+    saved.rows[1].cpu = 1;
+    saved.save(dir, &mod_cfg).unwrap();
+    assert_eq!(parse(&["--mod", &id]).setup.rows[1].cpu, 1);
+    assert_eq!(parse(&["--vanilla"]).setup.rows[1].cpu, 3);
+    saved.rows[1].country = 9; // unavailable in RA2
+    saved.save(dir, &vanilla).unwrap();
+    assert_eq!(parse(&[]).setup, Setup::default());
+    fs::write(dir.join("ra2.skirmish.json"), b"{").unwrap();
+    assert_eq!(parse(&[]).setup, Setup::default());
 }
 
 #[test]
@@ -545,6 +607,7 @@ fn explicit_mod_launch_is_unambiguous_and_cannot_name_a_path() {
         parse_with_profile(
             args(flags),
             Some(root.path().to_owned().into_os_string()),
+            None,
             None,
         )
     };

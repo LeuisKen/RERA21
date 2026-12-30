@@ -100,6 +100,8 @@ The client remembers the verified local source for offline play. It never saves 
 
 Add `--direct` to start a skirmish without the lobby. You can also set `RERA21_ASSETS` instead of passing `--assets`. Keep the rest of your game installation available for maps, art and audio. See the [game profiles](crates/profiles/src/classic.rs) and [asset loader](crates/desktop/src/library.rs).
 
+The skirmish lobby remembers the confirmed map, mode, player and computer slots, speed, credits, unit count and game options across launches. Each game profile and mod has its own settings. Cancelling map selection keeps the previous map. Random choices stay random.
+
 During a battle, move the pointer to an edge or corner to scroll. On macOS the game captures the pointer inside the game area. Hold Command to release it temporarily, or press Command+G to toggle capture. Opening the pause menu or switching apps also releases it.
 
 ### Optional download catalog

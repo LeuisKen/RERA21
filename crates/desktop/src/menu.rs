@@ -21,9 +21,10 @@ mod skin;
 pub(crate) mod title;
 
 use crate::canvas::{Canvas, as_pixels_mut};
-use crate::config::Config;
+use crate::config::{Config, Setup};
 use crate::display::DisplayState;
 use crate::library::Library;
+use crate::settings::Skirmish;
 use gallery::Gallery;
 use maps::Catalog;
 pub(crate) use movie::Clip as MovieClip;
@@ -143,9 +144,12 @@ pub struct Menu {
     sound: Settings,
     sound_press: Option<Channel>,
     assist_press: Option<Assist>,
+    setup_press: Option<(Setup, u32)>,
     display_page: display_page::Page,
     control_art: ShellAssets,
     pending_action: Option<MenuAction>,
+    // Editing the lobby may also commit a player name on focus loss.
+    pending_skirmish: Option<Skirmish>,
     error: Option<String>,
     gallery: Gallery,
     logic: Canvas,
@@ -183,9 +187,11 @@ impl Menu {
             sound: Settings::default(),
             sound_press: None,
             assist_press: None,
+            setup_press: None,
             display_page: display_page::Page::default(),
             control_art: ShellAssets::load(lib),
             pending_action: None,
+            pending_skirmish: None,
             error: None,
             gallery: Gallery::new(lib, &cfg.profile),
             logic: Canvas {
@@ -238,6 +244,9 @@ impl Menu {
 
     pub(crate) fn take_action(&mut self) -> Option<MenuAction> {
         self.pending_action.take()
+    }
+    pub(crate) fn take_skirmish(&mut self) -> Option<Skirmish> {
+        self.pending_skirmish.take()
     }
     pub(crate) fn load_slots(&mut self, rows: Result<Vec<SaveInfo>, String>) {
         self.error = None;
@@ -676,6 +685,7 @@ impl Menu {
                     self.press_row = None;
                     if self.page == "setup" {
                         let players = self.maps.players(false).max(2);
+                        self.setup_press = Some((cfg.setup.clone(), cfg.speed));
                         let _ = self.panel.pointer("down", lx, ly, cfg, players);
                     } else if self.page == "maps" {
                         self.maps.press((lx, ly), self.ui_now_ms());
@@ -694,6 +704,12 @@ impl Menu {
                 } else if self.page == "setup" {
                     let players = self.maps.players(false).max(2);
                     let _ = self.panel.pointer("up", lx, ly, cfg, players);
+                    // Save a completed edit once, even after a long slider drag.
+                    if let Some((setup, speed)) = self.setup_press.take()
+                        && (setup != cfg.setup || speed != cfg.speed)
+                    {
+                        self.remember_skirmish(cfg);
+                    }
                 } else if self.page == "maps" {
                     self.maps.list.release((lx, ly));
                 }
@@ -703,6 +719,7 @@ impl Menu {
             }
             "right" => {
                 self.maps.list.cancel();
+                self.setup_press = None;
                 self.press_row = None;
                 self.press_rail = false;
                 self.panel.name = None;
@@ -934,8 +951,7 @@ impl Menu {
             },
             "maps" => match row {
                 0 => {
-                    let _ = self.maps.commit(cfg);
-                    self.enter_setup(cfg);
+                    self.confirm_map(cfg);
                     false
                 }
                 8 => {
@@ -1002,16 +1018,48 @@ impl Menu {
     }
 
     pub(crate) fn resume_skirmish(&mut self, cfg: &mut Config) {
-        self.maps.leave_campaign_browse();
-        self.panel.prepare(cfg, self.maps.committed_dialog());
+        self.prepare_setup(cfg);
         self.nav = NavAnim::idle();
         self.apply_page("setup");
     }
 
     fn enter_setup(&mut self, cfg: &mut Config) {
-        self.maps.leave_campaign_browse();
-        self.panel.prepare(cfg, self.maps.committed_dialog());
+        self.prepare_setup(cfg);
         self.set_page("setup");
+    }
+
+    fn prepare_setup(&mut self, cfg: &mut Config) {
+        self.maps.leave_campaign_browse();
+        if cfg.setup.skirmish_map.is_some() {
+            maps::normalize_setup(cfg, self.maps.players(false));
+            cfg.map = self.maps.name(false).to_owned();
+            cfg.campaign = false;
+        }
+        self.panel.prepare(cfg, self.maps.committed_dialog());
+    }
+
+    fn confirm_map(&mut self, cfg: &mut Config) {
+        let committed = self.maps.commit(cfg);
+        self.enter_setup(cfg);
+        if committed {
+            self.remember_skirmish(cfg);
+        }
+    }
+
+    fn remember_skirmish(&mut self, cfg: &mut Config) {
+        if !cfg.interactive() || cfg.direct || self.maps.name(false).is_empty() {
+            return;
+        }
+        let map = self.maps.skirmish_map();
+        cfg.setup.skirmish_map = Some(map.clone());
+        self.pending_skirmish = Some(Skirmish {
+            map,
+            rows: cfg.setup.rows,
+            credits: cfg.setup.credits,
+            unit_count: cfg.setup.unit_count,
+            flags: cfg.setup.flags,
+            speed: cfg.speed,
+        });
     }
 
     fn confirm_page(&mut self, cfg: &mut Config) -> bool {
@@ -1022,8 +1070,7 @@ impl Menu {
             }
             "setup" => self.try_start(cfg, false),
             "maps" => {
-                let _ = self.maps.commit(cfg);
-                self.enter_setup(cfg);
+                self.confirm_map(cfg);
                 false
             }
             "campaign" => {
@@ -1178,6 +1225,9 @@ impl Menu {
         cfg.campaign = campaign;
         self.briefing_pending = campaign;
         sync_faction_from_setup(cfg);
+        if !campaign {
+            self.remember_skirmish(cfg);
+        }
         self.movie.stop();
         // Missing slide sheets → safe direct entry (same fallback as page changes).
         if !self.skin.can_nav_anim() {
@@ -1188,6 +1238,7 @@ impl Menu {
     }
 
     pub(crate) fn cancel_press(&mut self) {
+        self.setup_press = None;
         self.display_page.cancel_press();
         self.maps.list.cancel();
         self.assist_press = None;

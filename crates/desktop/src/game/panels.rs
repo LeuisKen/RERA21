@@ -128,6 +128,12 @@ impl Game {
     }
 
     pub(super) fn apply_menu_action(&mut self) {
+        if let Some(saved) = self.menu.as_mut().and_then(|menu| menu.take_skirmish())
+            && let Some(folder) = crate::settings::directory()
+            && let Err(error) = saved.save(&folder, &self.cfg)
+        {
+            self.show_load_error(error.to_string());
+        }
         let Some(action) = self.menu.as_mut().and_then(|m| m.take_action()) else {
             return;
         };

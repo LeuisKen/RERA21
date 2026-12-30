@@ -388,6 +388,135 @@ fn click_logic(menu: &mut Menu, cfg: &mut Config, lib: &Library, lx: i32, ly: i3
 }
 
 #[test]
+fn skirmish_reopens_confirmed_map_and_seats_before_or_after_start() {
+    let assets = tempfile::tempdir().unwrap();
+    let settings = tempfile::tempdir().unwrap();
+    let root = assets.path();
+    write_bytes(&root.join("xmp29u2.map"), map_skirmish("XMP").as_bytes());
+    let custom = format!(
+        "{}[Waypoints]\n0=10\n1=20\n2=30\n3=40\n",
+        map_skirmish("ISLANDS")
+    );
+    write_bytes(&root.join("islands.mpr"), custom.as_bytes());
+    let lib = open_yuri_lib(root);
+    let launch = || {
+        let mut cfg = crate::config::parse_with_profile(
+            [],
+            Some(root.into()),
+            Some("yuri"),
+            Some(settings.path()),
+        )
+        .unwrap();
+        let mut menu = Menu::new(&lib, &cfg);
+        menu.key("Enter", &mut cfg);
+        menu.key("Enter", &mut cfg);
+        assert_eq!(menu.page(), "setup");
+        (menu, cfg)
+    };
+    let (mut menu, mut cfg) = launch();
+    cfg.setup.seed = Some(77);
+    cfg.setup.assists.miner_lane = true;
+    click_rail(&mut menu, &mut cfg, &lib, 2);
+    click_logic(&mut menu, &mut cfg, &lib, 200, 153); // second mode
+    click_logic(&mut menu, &mut cfg, &lib, 400, 153); // second map
+    assert!(menu.take_skirmish().is_none());
+    menu.key("Enter", &mut cfg);
+    let map = menu.take_skirmish().unwrap().map;
+    assert_eq!(map.mode, 1);
+    assert!(map.name.eq_ignore_ascii_case("islands.mpr"));
+    assert_eq!(menu.maps.players(false), 4);
+
+    // Third row: hard CPU, fixed country, color, start and team.
+    for (x, y) in [(90, 198), (305, 116), (440, 211), (500, 216), (560, 180)] {
+        click_logic(&mut menu, &mut cfg, &lib, x, 118);
+        assert!(menu.take_skirmish().is_none());
+        click_logic(&mut menu, &mut cfg, &lib, x, y);
+        let edit = menu.take_skirmish().unwrap();
+        assert_eq!(edit.map, map);
+        edit.save(settings.path(), &cfg).unwrap();
+    }
+    assert_eq!(
+        cfg.setup.rows[2],
+        crate::config::Seat {
+            cpu: 3,
+            country: 4,
+            color: 2,
+            start: 4,
+            team: 2,
+        }
+    );
+    let (_, reopened) = launch();
+    assert_eq!(reopened.setup.rows, cfg.setup.rows);
+    assert_eq!(reopened.map, map.name);
+
+    click_logic(&mut menu, &mut cfg, &lib, 75, 378); // superweapons
+    click_logic(&mut menu, &mut cfg, &lib, 481, 298); // fastest
+    click_logic(&mut menu, &mut cfg, &lib, 401, 325); // min credits
+    click_logic(&mut menu, &mut cfg, &lib, 401, 352); // min units
+    assert!(menu.take_skirmish().is_some());
+    click_rail(&mut menu, &mut cfg, &lib, 2);
+    click_logic(&mut menu, &mut cfg, &lib, 400, 134);
+    menu.key("Escape", &mut cfg);
+    assert!(menu.take_skirmish().is_none());
+    assert!(menu.key("Enter", &mut cfg));
+    let saved = menu.take_skirmish().unwrap();
+    assert_eq!(saved.map, map);
+    saved.save(settings.path(), &cfg).unwrap();
+    let (menu, reopened) = launch();
+    assert_eq!(menu.maps.skirmish_map(), map);
+    assert_eq!(reopened.setup.rows, cfg.setup.rows);
+    assert_eq!(
+        reopened.setup.rows[1].country,
+        crate::config::RANDOM_COUNTRY
+    );
+    assert_eq!(reopened.setup.seed, None);
+    assert!(reopened.setup.assists.disabled());
+    assert_ne!(reopened.setup.credits, Setup::default().credits);
+    assert_eq!(reopened.setup.credits, cfg.setup.credits);
+    assert_ne!(reopened.setup.unit_count, Setup::default().unit_count);
+    assert_eq!(reopened.setup.unit_count, cfg.setup.unit_count);
+    assert!(reopened.setup.flags[3]);
+    assert_eq!(reopened.speed, MAX_SPEED);
+}
+
+#[test]
+fn missing_saved_map_falls_back_and_repairs_seats_without_overwriting_preferences() {
+    let assets = tempfile::tempdir().unwrap();
+    let root = assets.path();
+    let small = format!(
+        "{}[Waypoints]\n0=10\n1=20\n[MultiplayerDialogSettings]\nMaxMoney=7000\n",
+        map_skirmish("SMALL")
+    );
+    write_bytes(
+        &root.join("rulesmd.ini"),
+        b"[MultiplayerDialogSettings]\nMaxMoney=10000\n",
+    );
+    write_bytes(&root.join("xmp29u2.map"), small.as_bytes());
+    let lib = open_yuri_lib(root);
+    let mut cfg = base_cfg(root);
+    cfg.setup.skirmish_map = Some(crate::settings::SkirmishMap {
+        name: "removed.map".into(),
+        mode: 2,
+    });
+    cfg.setup.credits = 18_000;
+    cfg.setup.rows[1].start = 4;
+    cfg.setup.rows[2].cpu = 3;
+    let mut menu = Menu::new(&lib, &cfg);
+    menu.enter_setup(&mut cfg);
+    assert!(cfg.map.eq_ignore_ascii_case("xmp29u2.map"));
+    assert_eq!(menu.maps.skirmish_map().mode, 0);
+    assert_eq!(cfg.setup.credits, 7_000);
+    assert_eq!(cfg.setup.rows[1].start, 0);
+    assert_eq!(cfg.setup.rows[2].cpu, 0);
+    assert!(menu.take_skirmish().is_none());
+
+    cfg.frames = Some(1);
+    click_logic(&mut menu, &mut cfg, &lib, 75, 378);
+    assert!(menu.key("Enter", &mut cfg));
+    assert!(menu.take_skirmish().is_none());
+}
+
+#[test]
 fn player_edits_preserve_the_suffix_and_keep_save_title_limits_separate() {
     let mut name = dialogs::Name::new(setup::NAME_RECT, 16, None);
     let tail = "中".repeat(160);
@@ -435,8 +564,9 @@ fn player_name_edits_are_local_until_accepted_and_enter_never_starts_a_match() {
 
     edit(&mut menu, &mut cfg);
     menu.input_player_name(&"中".repeat(60));
-    click_logic(&mut menu, &mut cfg, &lib, 100, 296);
+    click_logic(&mut menu, &mut cfg, &lib, 75, 296);
     assert_eq!(menu.panel.local_name, "中".repeat(60));
+    assert!(!menu.take_skirmish().unwrap().flags[0]);
     assert!(matches!(
         menu.take_action(),
         Some(MenuAction::SavePlayerName(_))

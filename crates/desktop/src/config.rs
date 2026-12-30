@@ -59,6 +59,10 @@ pub struct Setup {
     pub unit_count: u32,
     /// Keep player choices when the shell is recreated after a match.
     pub(crate) skirmish_sliders_initialized: bool,
+    /// A campaign can replace Config::map. Keep the lobby selection across
+    /// menu rebuilds, outside the reproducible battle save format.
+    #[serde(skip)]
+    pub(crate) skirmish_map: Option<crate::settings::SkirmishMap>,
     /// Setup checkboxes: [0] short/quick game (wired), [1] MCV redeploy,
     /// [2] crates, [3] superweapons, [4] ally-build.
     pub flags: [bool; 5],
@@ -72,9 +76,7 @@ pub struct Setup {
 impl Default for Setup {
     fn default() -> Self {
         let mut rows = [Seat::default(); 8];
-        // TODO(compat): unsaved player defaults fix country=America and color=blue.
-        // Full replacement needs persisted last-used country/color (and whether a
-        // missing prefs file should still force America/blue vs profile defaults).
+        // First launch defaults to America and blue.
         rows[0] = Seat {
             cpu: 0,
             country: 0,
@@ -94,6 +96,7 @@ impl Default for Setup {
             credits: 10_000,
             unit_count: 10,
             skirmish_sliders_initialized: false,
+            skirmish_map: None,
             // Superweapons are opt-in for a new skirmish.
             flags: [true, true, true, false, true],
             assists: Default::default(),
@@ -383,11 +386,35 @@ impl Config {
                     .as_deref()
                     .and_then(launcher_profile)
             }),
+            crate::settings::directory().as_deref(),
         )
         .map(|mut cfg| {
             cfg.setup.assists = crate::settings::load_assists();
             cfg
         })
+    }
+
+    pub(crate) fn restore_skirmish(&mut self, folder: Option<&Path>) {
+        if self.direct || !self.interactive() || self.campaign {
+            return;
+        }
+        let Some(saved) = folder.and_then(|dir| crate::settings::Skirmish::load(dir, self)) else {
+            return;
+        };
+        let setup = &mut self.setup;
+        let player_country = setup.rows[0].country;
+        setup.rows = saved.rows;
+        if self.faction_pinned {
+            setup.rows[0].country = player_country;
+        } else {
+            self.faction = faction_for_country(setup.rows[0].country);
+        }
+        setup.credits = saved.credits;
+        setup.unit_count = saved.unit_count;
+        setup.flags = saved.flags;
+        setup.skirmish_sliders_initialized = true;
+        setup.skirmish_map = Some(saved.map);
+        self.speed = saved.speed;
     }
 
     /// Match identity seed: recorded `setup.seed`, else CRC32 of the trimmed map name.
@@ -414,13 +441,14 @@ pub(crate) fn parse_from(
     args: impl IntoIterator<Item = String>,
     assets_env: Option<std::ffi::OsString>,
 ) -> Result<Config, String> {
-    parse_with_profile(args, assets_env, None)
+    parse_with_profile(args, assets_env, None, None)
 }
 
-fn parse_with_profile(
+pub(crate) fn parse_with_profile(
     args: impl IntoIterator<Item = String>,
     assets_env: Option<std::ffi::OsString>,
     profile_env: Option<&str>,
+    settings: Option<&Path>,
 ) -> Result<Config, String> {
     let mut profile = None;
     let mut map = None;
@@ -631,10 +659,11 @@ fn parse_with_profile(
         ));
     }
     // Profile default only when `--map` was omitted; never rewrite an explicit path.
+    let explicit_map = map.is_some();
     let map = map.unwrap_or_else(|| default_map_for_profile(&profile).to_string());
     setup.rows[0].country = chief_country_for_faction(faction);
     setup.seed = seed;
-    Ok(Config {
+    let mut cfg = Config {
         roots,
         manage_mods,
         mod_id,
@@ -653,7 +682,14 @@ fn parse_with_profile(
         snapshot,
         script,
         setup,
-    })
+    };
+    if !explicit_map {
+        cfg.restore_skirmish(settings);
+        if let Some(speed) = speed {
+            cfg.speed = speed;
+        }
+    }
+    Ok(cfg)
 }
 
 fn resolve_roots(
