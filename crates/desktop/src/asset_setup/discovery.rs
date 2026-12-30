@@ -119,6 +119,13 @@ impl Guide {
         }
     }
 
+    /// Use one download for both slots only when neither slot was selected locally.
+    pub fn bundled_base(&self, catalog: &Catalog, profile: ProfileId) -> bool {
+        profile == Yuri
+            && !self.has_files()
+            && catalog.package(Yuri).is_some_and(|p| p.includes_ra2)
+    }
+
     pub fn can_offer(&self, catalog: &Catalog, profile: ProfileId) -> bool {
         let base = self.selected(Ra2).is_some();
         let expansion = self.selected(Yuri).is_some();
@@ -126,7 +133,9 @@ impl Guide {
             Ra2 => !base && !expansion && catalog.package(Ra2).is_some(),
             Yuri => {
                 (!base || !expansion)
-                    && (base || catalog.package(Ra2).is_some())
+                    && (base
+                        || catalog.package(Ra2).is_some()
+                        || self.bundled_base(catalog, profile))
                     && (expansion || catalog.package(Yuri).is_some())
             }
         }
@@ -315,6 +324,9 @@ impl Page {
         let local = |id| self.guide.selected(id).map(|c| c.request.clone());
         let ra = local(Ra2);
         let md = local(Yuri);
+        let bundled = catalog
+            .as_ref()
+            .is_some_and(|c| self.guide.bundled_base(c, profile));
         if catalog.is_none() && (ra.is_none() || (profile == Yuri && md.is_none())) {
             return;
         }
@@ -336,6 +348,10 @@ impl Page {
                 archives.push(file);
                 Ok(Request::Import(path))
             };
+            if bundled {
+                let zip = resolve(Yuri, None)?;
+                return store::prepare_pair(base, profile, zip.clone(), zip, progress);
+            }
             let ra = resolve(Ra2, ra)?;
             if profile == Yuri || md.is_some() {
                 let md = resolve(Yuri, md)?;

@@ -55,12 +55,19 @@ def populate(files, origin):
         return dict(name=name, bytes=len(data), sha256=hashlib.sha256(data).hexdigest(),
                     mirrors=[f"{origin}/{profile}-corrupt.zip", f"{origin}/{profile}.zip"])
 
-    ra2 = package("ra2", "Red Alert 2", ["language", "ra2", "multi"])
-    yuri = package("yuri", "Yuri's Revenge", ["langmd", "ra2md", "multimd"])
+    base = ["language", "ra2", "multi"]
+    expansion = ["langmd", "ra2md", "multimd"]
+    ra2 = package("ra2", "Red Alert 2", base)
+    yuri = package("yuri", "Yuri's Revenge", expansion)
+    bundled = package("bundled", "Yuri's Revenge", base + expansion)
+    bundled["mirrors"] = [origin + "/bundled.zip"]
     now = int(time.time())
-    catalog = dict(version=1, channel="stable", expires=now + 86400, ra2=ra2, yuri=yuri)
+    metadata = dict(version=1, channel="stable", expires=now + 86400)
+    catalog = dict(metadata, ra2=ra2, yuri=yuri)
     docs = {
         "/catalog": catalog,
+        "/catalog-bundled": dict(metadata, yuri=dict(bundled, includes_ra2=True)),
+        "/catalog-mislabeled": dict(metadata, yuri=bundled),
         "/modified": dict(catalog, ra2=dict(ra2, name="Modified")),
         "/catalog-bad-channel": dict(catalog, channel="other"),
         "/catalog-bad-version": dict(catalog, version=2),

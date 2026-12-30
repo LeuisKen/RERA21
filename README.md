@@ -115,7 +115,7 @@ The HTTPS response is JSON up to 64 KiB with two fields, `payload` (standard Bas
 | `sha256` | 64 hexadecimal digits for that ZIP |
 | `mirrors` | 1–8 direct HTTPS URLs for identical bytes, tried in order |
 
-Keep base and expansion downloads separate. A player who has one set of files can supply it locally. The client verifies the signature, channel and expiration before presenting options. It downloads only after confirmation, rejects redirects, and verifies both length and digest before importing either package. The existing manual URL importer remains separate.
+The optional boolean `includes_ra2` defaults to `false`. Set it to `true` only on a `yuri` entry whose ZIP contains both games. In a fresh setup the client downloads that ZIP once and registers both games. A selected local base takes precedence over the bundled base. Separate expansion archives still require a local or downloadable base. The client verifies the signature, channel and expiration before presenting options. It downloads only after confirmation, rejects redirects, and verifies both length and digest before importing either package. The existing manual URL importer remains separate.
 
 Run `python3 tools/test-resource-catalog.py` with Node.js and OpenSSL for a working loopback example using temporary keys and synthetic archives.
 

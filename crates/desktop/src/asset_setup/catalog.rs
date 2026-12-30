@@ -171,11 +171,14 @@ struct Archive {
     bytes: u64,
     sha256: String,
     mirrors: Vec<String>,
+    #[serde(default)]
+    includes_ra2: bool,
 }
 
 impl Archive {
     fn check(self, profile: ProfileId, expires: i64) -> Result<Package> {
-        if self.name.trim().is_empty()
+        if (self.includes_ra2 && profile != ProfileId::Yuri)
+            || self.name.trim().is_empty()
             || self.name.chars().count() > 80
             || self.name.chars().any(char::is_control)
             || !(1..=LIMIT).contains(&self.bytes)
@@ -190,6 +193,7 @@ impl Archive {
         Ok(Package {
             name: self.name,
             bytes: self.bytes,
+            includes_ra2: self.includes_ra2,
             profile,
             expires,
             host: uri.host().ok_or("Missing server name")?.to_owned(),
@@ -218,6 +222,7 @@ impl Catalog {
 pub(super) struct Package {
     pub name: String,
     pub bytes: u64,
+    pub includes_ra2: bool,
     profile: ProfileId,
     expires: i64,
     host: String,
@@ -251,7 +256,7 @@ impl Package {
             if let Ok(file) = result {
                 progress.add(0)?;
                 let wanted = (
-                    self.profile == ProfileId::Ra2,
+                    self.profile == ProfileId::Ra2 || self.includes_ra2,
                     self.profile == ProfileId::Yuri,
                 );
                 if store::detect(file.path(), progress)? != wanted {

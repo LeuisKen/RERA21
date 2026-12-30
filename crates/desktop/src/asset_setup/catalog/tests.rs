@@ -100,6 +100,28 @@ fn signed_but_wrong_or_unsafe_entries_are_rejected() {
 }
 
 #[test]
+fn only_a_signed_expansion_bundle_can_supply_its_own_base() {
+    use super::super::discovery::Guide;
+    use ProfileId::{Ra2, Yuri};
+    let (cfg, signer, mut data) = setup();
+    let guide = Guide::default();
+    data["yuri"] = data["ra2"].clone();
+    let split = cfg.verify(&signed(&signer, &data), 120).unwrap();
+    assert!(guide.can_offer(&split, Yuri));
+    assert!(!guide.bundled_base(&split, Yuri));
+    data["ra2"]["includes_ra2"] = json!(true);
+    assert!(cfg.verify(&signed(&signer, &data), 120).is_err());
+    data["ra2"] = Value::Null;
+    let expansion = cfg.verify(&signed(&signer, &data), 120).unwrap();
+    assert!(!guide.can_offer(&expansion, Yuri));
+    data["yuri"]["includes_ra2"] = json!(true);
+    let bundle = cfg.verify(&signed(&signer, &data), 120).unwrap();
+    assert!(guide.can_offer(&bundle, Yuri));
+    assert!(guide.bundled_base(&bundle, Yuri));
+    assert!(!guide.can_offer(&bundle, Ra2));
+}
+
+#[test]
 fn streaming_checks_both_size_and_digest_and_respects_cancellation() {
     let (cfg, signer, data) = setup();
     let catalog = cfg.verify(&signed(&signer, &data), 120).unwrap();
@@ -125,6 +147,66 @@ fn streaming_checks_both_size_and_digest_and_respects_cancellation() {
             .is_err()
     );
     assert_eq!(result, b"abc");
+}
+
+#[test]
+#[ignore = "uses the signed loopback HTTPS fixture"]
+fn loopback_signed_catalog_bundle_preserves_local_base_and_supports_retry() {
+    use super::super::{
+        Action, Discovery, Outcome,
+        tests::{page, source, wait, wait_for_scan},
+    };
+    use ProfileId::{Ra2, Yuri};
+    let server = env::var("RERA21_TEST_HTTPS").unwrap();
+    let key = env::var("RERA21_RESOURCE_PUBLIC_KEY").unwrap();
+    let fetch = |suffix: &str| {
+        let url = format!("{server}/catalog-{suffix}");
+        Config::new(&url, &key, "stable")
+            .unwrap()
+            .fetch(&client(10), &Progress::default())
+            .unwrap()
+    };
+    let mislabeled = fetch("mislabeled");
+    assert!(
+        mislabeled
+            .package(Yuri)
+            .unwrap()
+            .download(&Progress::default())
+            .is_err()
+    );
+    let catalog = fetch("bundled");
+    assert!(catalog.package(Ra2).is_none());
+    for local in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("settings");
+        let root = tmp.path().join("local");
+        let mut p = page(&base);
+        p.open_guide();
+        if local {
+            source(&root, Ra2);
+            p.choose(&root);
+            wait_for_scan(&mut p);
+        }
+        assert_eq!(p.guide.bundled_base(&catalog, Yuri), !local);
+        p.discovery = Discovery::Online(Box::new(catalog.clone()), None);
+        p.scan_action(Action::PickDownload(Yuri));
+        p.scan_action(Action::Download);
+        let progress = p.job.as_ref().unwrap().progress.clone();
+        p.key("Escape");
+        assert!(progress.cancel.load(Relaxed));
+        assert!(store::entries(&base).unwrap().is_empty());
+        p.scan_action(Action::Download);
+        let Some(Outcome::Start(Yuri, roots, _)) = wait(&mut p) else {
+            panic!("{:?}", p.status)
+        };
+        assert_eq!(roots.len(), 2);
+        assert_eq!(store::entries(&base).unwrap().len(), 2);
+        assert_eq!(store::saved_in(&base, Some("ra2")).unwrap().1, roots[1..]);
+        assert_eq!(store::saved_in(&base, Some("yuri")).unwrap().1, roots);
+        if local {
+            assert_eq!(roots[1], root.canonicalize().unwrap());
+        }
+    }
 }
 
 #[test]

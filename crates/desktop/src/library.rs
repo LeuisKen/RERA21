@@ -23,6 +23,7 @@ pub(crate) const MAX_ENTRIES: usize = 10_000;
 pub(crate) const MAX_READ: usize = 64 * 1024 * 1024;
 const MAX_CAMPAIGN_JSON: usize = 1024 * 1024;
 const MAX_CAMPAIGN_ENTRIES: usize = 4096;
+const YURI_PATCH: &str = "expandmd01.mix";
 
 const LOOSE_EXT: &[&str] = &[
     "map", "mpr", "yrm", "ini", "pal", "shp", "sha", "vxl", "hva", "tem", "sno", "urb", "ubn",
@@ -139,18 +140,19 @@ impl ProfileId {
         }
     }
 
-    pub(crate) fn import_archives(self) -> Vec<&'static str> {
-        self.base()
-            .iter()
+    pub(crate) fn import_archives(self, include_base: bool) -> Vec<&'static str> {
+        let base = if include_base { self.base() } else { &[] };
+        base.iter()
             .chain(self.campaign_archives())
             .copied()
+            .chain((self == Self::Yuri).then_some(YURI_PATCH))
             .collect()
     }
 
     fn prefer(self) -> &'static [&'static str] {
         match self {
             Self::Ra2 => &[],
-            Self::Yuri => &["expandmd01.mix", "localmd.mix", "loadmd.mix"],
+            Self::Yuri => &[YURI_PATCH, "localmd.mix", "loadmd.mix"],
         }
     }
 

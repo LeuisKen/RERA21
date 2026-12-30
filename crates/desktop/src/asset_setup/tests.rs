@@ -17,7 +17,7 @@ pub(super) fn source(path: &Path, profile: ProfileId) {
     }
 }
 
-fn page(base: &Path) -> Page {
+pub(super) fn page(base: &Path) -> Page {
     let mut page = Page::new(ProfileId::Ra2, &[], true, None);
     page.base = Some(base.to_owned());
     page.entries = store::entries(base).unwrap();
@@ -29,7 +29,7 @@ fn click(page: &mut Page, x: i32, y: i32) {
     page.pointer("up", x, y);
 }
 
-fn wait(page: &mut Page) -> Option<Outcome> {
+pub(super) fn wait(page: &mut Page) -> Option<Outcome> {
     let mut canvas = Canvas::new();
     let start = Instant::now();
     while page.job.is_some() {
@@ -308,7 +308,7 @@ fn setup_opens_without_mounting_assets_and_rejects_direct_play() {
     assert!(crate::config::parse_from(conflict, None).is_err());
 }
 
-fn wait_for_scan(page: &mut Page) {
+pub(super) fn wait_for_scan(page: &mut Page) {
     let start = Instant::now();
     while matches!(
         page.discovery,

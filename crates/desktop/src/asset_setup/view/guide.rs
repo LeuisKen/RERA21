@@ -357,6 +357,7 @@ impl Page {
                 }
             }
             Discovery::Online(data, Some(profile)) => {
+                let bundled = self.guide.bundled_base(data, *profile);
                 let mut bytes = 0;
                 let mut y = 306;
                 for id in [Ra2, Yuri] {
@@ -372,6 +373,11 @@ impl Page {
                                 self.t("使用本地文件", "Using local files")
                             ),
                             choice.path.display().to_string(),
+                        )
+                    } else if id == Ra2 && bundled {
+                        (
+                            self.profile_name(id).to_owned(),
+                            self.t("已包含在《尤里的复仇》下载包中，无需单独下载。", "Included in the Yuri’s Revenge package. No separate download needed.").to_owned(),
                         )
                     } else if let Some(pkg) = data.package(id) {
                         bytes += pkg.bytes;

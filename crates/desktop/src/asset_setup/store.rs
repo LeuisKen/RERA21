@@ -84,7 +84,7 @@ impl Entry {
     fn files(&self) -> Result<Vec<&str>> {
         let mut names = self.profile.required().to_vec();
         if let Source::Import { additional, .. } = &self.source {
-            let packs = self.profile.import_archives();
+            let packs = self.profile.import_archives(true);
             for name in additional.keys() {
                 if name.contains(['/', '\\', ':', '\0'])
                     || !(name.ends_with(".map") || packs.contains(&name.as_str()))
@@ -477,20 +477,14 @@ fn stage(
             progress.bytes.store(0, Relaxed);
             progress.add(0)?;
             // A combined ZIP may supply both slots. Extract the base files
-            // once and keep each mode's campaign archives in its own slot.
+            // once and keep each mode's optional archives in its own slot.
             let mut remaining = paired_budget.unwrap_or(LIMIT);
-            let optional;
-            let archives = if paired_budget.is_some() {
-                profile.campaign_archives()
-            } else {
-                optional = profile.import_archives();
-                &optional
-            };
+            let archives = profile.import_archives(paired_budget.is_none());
             let installed = install::install_package(
                 input,
                 &dir.path().join("data"),
                 names,
-                archives,
+                &archives,
                 |staged| {
                     let roots = roots_for(base, list, profile, staged.to_owned(), None)?;
                     let lib = Library::open(&roots, profile.name())?;
