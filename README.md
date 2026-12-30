@@ -8,9 +8,11 @@
 
 **RERA21 is an independent, open-source real-time strategy (RTS) engine written in Rust by RA2WEB.** It supports game profiles for *Command & Conquer: Red Alert 2* (RA2) and *Yuri’s Revenge* (YR). The engine code is MIT-licensed.
 
-**Can I play it today?** The native macOS client runs skirmishes with game files you own or have permission to use. Campaign support is in progress. The WebAssembly (Wasm) adapter lets platforms test match setup. Live multiplayer is still in development.
+**Can I play it today?** Both the Red Alert 2 and Yuri’s Revenge campaigns are now supported. We’re continuing to improve online multiplayer. Give them a try!
 
-[中文简介](README.zh-CN.md) · RERA21 是用 Rust 开发的《红色警戒2》（红警2）与《尤里的复仇》开源即时战略引擎。macOS 客户端已可试玩遭遇战。
+The native client also supports skirmishes. Use game files you own or have permission to use. The WebAssembly (Wasm) adapter lets platforms test match setup.
+
+[中文简介](README.zh-CN.md) · RERA21 是用 Rust 开发的《红色警戒2》（红警2）与《尤里的复仇》开源即时战略引擎。红警2战役和尤里的复仇战役均已支持，联机功能也在逐步完善中，欢迎您的体验～
 
 ## How to test tank movement in a clean-room exercise
 
