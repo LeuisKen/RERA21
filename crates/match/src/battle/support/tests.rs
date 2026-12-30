@@ -2,6 +2,30 @@ use super::*;
 use rera21_sim::battle::{SIDE_ENEMY, Unit};
 use std::collections::BTreeMap;
 
+#[test]
+fn force_shield_blackout_reads_signed_integer_ticks() {
+    let mut sections = Sections::new();
+    let ticks = |rules: &Sections| Support::new(Some(rules), 0).globals.strike.force_blackout;
+    assert_eq!(ticks(&sections), 800);
+    for (raw, expected) in [
+        ("1000", 1000),
+        ("+10", 10),
+        ("0", 0),
+        ("-2", 0),
+        ("$10", 16),
+        ("10H", 16),
+        ("FFFFFFFEh", 0),
+        ("50%", 50),
+        ("2e3", 2),
+    ] {
+        sections.insert(
+            "General".into(),
+            vec![("ForceShieldBlackoutDuration".into(), raw.into())],
+        );
+        assert_eq!(ticks(&sections), expected, "{raw}");
+    }
+}
+
 fn meta_entry(id: u32, type_id: &str) -> (u32, UnitMeta) {
     (
         id,

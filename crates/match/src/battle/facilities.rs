@@ -270,18 +270,19 @@ impl Facilities {
         self.pending.take()
     }
 
-    /// Push stolen-tech planning sides into the player production catalog.
-    /// AI spy unlocks remain in pending for [`Self::take_infiltrate_effects`].
-    pub(super) fn apply_stolen_tech(&mut self, factory: &mut super::factory::Factory) {
-        let mut keep = Vec::new();
-        for (spy_side, planning) in self.pending.stolen_tech.drain(..) {
-            if spy_side == SIDE_PLAYER {
-                factory.add_stolen_tech(planning);
-            } else {
-                keep.push((spy_side, planning));
+    pub(super) fn set_spy_profile(&mut self, base_game: bool) {
+        self.spy.base_game = base_game;
+    }
+
+    /// Forward computer acquisitions to the owning production queues later.
+    fn apply_stolen_tech(&mut self, factory: &mut super::factory::Factory) {
+        self.pending.stolen_tech.retain(|&(side, tech)| {
+            if side != SIDE_PLAYER {
+                return true;
             }
-        }
-        self.pending.stolen_tech = keep;
+            factory.add_stolen_tech(tech);
+            false
+        });
     }
 
     /// Push spy factory infiltrations into veteran production unlocks.
@@ -301,8 +302,8 @@ impl Facilities {
     /// Apply pending player-side power blackouts and fold ExtraPower into the grid.
     pub(super) fn apply_power_to_factory(&mut self, factory: &mut super::factory::Factory) {
         factory.set_extra_output(self.extra_power(SIDE_PLAYER));
-        self.pending.power_blackout.retain(|&(side, frames)| {
-            if side != SIDE_PLAYER {
+        self.pending.power_blackout.retain(|&(owner, frames)| {
+            if owner.side != SIDE_PLAYER {
                 return true;
             }
             factory.apply_power_blackout(frames);
@@ -450,7 +451,7 @@ impl Facilities {
                 || target.storage > 0
                 || target.factory_kind != 0
                 || target.super_weapon.is_some()
-                || target.build_tech
+                || target.lab.is_some()
             {
                 self.infiltrate_targets.insert(id.clone(), target);
             }

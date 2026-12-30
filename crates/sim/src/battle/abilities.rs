@@ -1410,9 +1410,15 @@ impl Battle {
             .replace_prices(prices);
     }
 
+    /// Country side of the current owner, including transfers between mission
+    /// houses represented by the same tactical side.
+    pub fn owner_faction_at(&self, index: usize) -> Option<u8> {
+        self.owner_faction(self.units.get(index)?.side, self.agents.get(index)?)
+    }
+
     /// A passenger retains its own house while off the map. Several mission
     /// houses can share a tactical side and still field different weapons.
-    pub(super) fn passenger_faction(&self, side: u8, agent: &super::Agent) -> Option<u8> {
+    pub(super) fn owner_faction(&self, side: u8, agent: &super::Agent) -> Option<u8> {
         self.owner_slot(side, agent.house)
             .and_then(|slot| self.abilities.mission_crew.get(&slot))
             .or_else(|| self.abilities.crew_houses.get(usize::from(side)))

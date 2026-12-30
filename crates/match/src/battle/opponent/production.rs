@@ -120,7 +120,8 @@ impl Opponent {
         }
         // BuildRate already includes the power factor at admission. The
         // classic cadence only applies when no rate table is present.
-        let skip = !self.grid_online() && (rules.build_rate.is_none() || self.blackout_remain > 0);
+        let skip =
+            !self.grid_online() && (rules.build_rate.is_none() || self.blackout_frames() > 0);
         self.low_power_skip = skip && !self.low_power_skip;
         for factory in [P_BUILDING, P_WAR, P_INFANTRY, P_AIR] {
             let slot = if factory == P_BUILDING {

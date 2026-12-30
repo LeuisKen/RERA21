@@ -5,9 +5,11 @@ use std::collections::HashMap;
 
 use rera21_sim::battle::{Battle, BuildingPulse, KIND_BASE, SIDE_PLAYER};
 
-use crate::rules::{eq_key, parse_bool, parse_i32_floor, parse_number};
+use crate::rules::{
+    CountrySide, StolenTech, eq_key, parse_bool, parse_i32_floor, parse_ini_i32, parse_number,
+};
 
-use super::super::UnitMeta;
+use super::super::{UnitMeta, support::PowerOwner};
 
 /// Millipercent clamp for SpyMoneyStealPercent (1000 = 100%).
 const MAX_STEAL_1000: u32 = 1000;
@@ -15,6 +17,8 @@ const MAX_STEAL_1000: u32 = 1000;
 /// Once-parsed spy globals from `[General]`.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct SpyGlobals {
+    /// Classic laboratories award their owner's research, even after capture.
+    pub base_game: bool,
     /// Frames of house power blackout when a power plant is infiltrated.
     pub blackout_frames: u32,
     /// Steal share as millipercent of victim credits (0..=1000).
@@ -30,10 +34,8 @@ pub(super) struct InfiltrateTarget {
     pub super_weapon: Option<u32>,
     /// 0 none, 1 infantry factory, 2 vehicle factory.
     pub factory_kind: u8,
-    /// Listed in `[AI] BuildTech=`.
-    pub build_tech: bool,
-    /// `AIBasePlanningSide` (0 Allied / 1 Soviet / 2|4 Third).
-    pub planning_side: u8,
+    /// Expansion research for a type listed in [AI] BuildTech.
+    pub lab: Option<StolenTech>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,11 +70,9 @@ pub(crate) struct InfiltrateEffects {
     /// Victim sides that need shroud reset (radar infiltrate, no SpySat).
     pub shroud_reset: Vec<u8>,
     pub cues: Vec<InfiltrationCue>,
-    /// `(victim_side, frames)` power blackouts.
-    pub power_blackout: Vec<(u8, u32)>,
-    /// `(spy_side, planning_side)` for [`super::super::factory::Factory::add_stolen_tech`].
-    /// `planning_side` is the lab's AIBasePlanningSide (0 Allied / 1 Soviet / 2|4 Third).
-    pub stolen_tech: Vec<(u8, u8)>,
+    /// Target grid and duration, independent of the building's later owner.
+    pub power_blackout: Vec<(PowerOwner, u32)>,
+    pub stolen_tech: Vec<(u8, StolenTech)>,
     /// `(spy_side, factory_kind)` veteran unlocks (1 infantry / 2 unit).
     pub veteran_factory: Vec<(u8, u8)>,
     /// Non-player credit deltas keyed by side (spy gains / victim losses).
@@ -109,8 +109,10 @@ impl InfiltrateEffects {
 
 pub(super) fn parse_spy_globals(index: &HashMap<String, &[(String, String)]>) -> SpyGlobals {
     let mut g = SpyGlobals::default();
-    if let Some(v) = section_value(index, "general", "SpyPowerBlackout") {
-        g.blackout_frames = clamp_u32_trunc(v, 0, u32::MAX);
+    if let Some(frames) =
+        section_value(index, "general", "SpyPowerBlackout").and_then(parse_ini_i32)
+    {
+        g.blackout_frames = frames.max(0) as u32;
     }
     if let Some(v) = section_value(index, "general", "SpyMoneyStealPercent") {
         // Accept 0..1 float or 0..100 percent; store millipercent.
@@ -144,7 +146,8 @@ pub(super) fn parse_infiltrate_target(
         return InfiltrateTarget::default();
     };
     let mut t = InfiltrateTarget::default();
-    let mut factory = String::new();
+    let mut planning_side = -1;
+    let mut factory = "";
     for (k, v) in entries {
         if eq_key(k, "Radar") {
             t.radar = parse_bool(v, false);
@@ -155,17 +158,23 @@ pub(super) fn parse_infiltrate_target(
         } else if eq_key(k, "Storage") {
             t.storage = clamp_u32_trunc(v, 0, u32::MAX);
         } else if eq_key(k, "Factory") {
-            factory = v.trim().to_ascii_lowercase();
+            factory = v.trim();
         } else if eq_key(k, "AIBasePlanningSide") {
-            t.planning_side = parse_i32_floor(v).unwrap_or(0).clamp(0, 4) as u8;
+            planning_side = parse_ini_i32(v).unwrap_or(-1);
         }
     }
-    if factory == "infantrytype" {
+    if eq_key(factory, "InfantryType") {
         t.factory_kind = 1;
-    } else if factory == "unittype" {
+    } else if eq_key(factory, "UnitType") {
         t.factory_kind = 2;
     }
-    t.build_tech = build_tech.iter().any(|id| id == type_id_lower);
+    if build_tech.iter().any(|id| id == type_id_lower) {
+        t.lab = Some(match planning_side {
+            0 => StolenTech::Allied,
+            1 => StolenTech::Soviet,
+            _ => StolenTech::Third,
+        });
+    }
     t
 }
 
@@ -193,7 +202,9 @@ pub(super) fn apply_infiltrated(
     };
     let unit = &battle.units()[bi];
     let victim = unit.side;
-    if unit.kind != KIND_BASE || unit.hp <= 0 || victim == spy_side {
+    // The visit already checked the acting house's treaties. Two hostile
+    // mission houses can share a tactical side.
+    if unit.kind != KIND_BASE || unit.hp <= 0 || (victim == spy_side && !battle.is_campaign()) {
         return;
     }
     let Some(target) = meta
@@ -204,6 +215,7 @@ pub(super) fn apply_infiltrated(
         return;
     };
     let (x, y) = (unit.x, unit.y);
+    let victim_house = battle.mission_house_at(bi);
     // A multi-function building resolves one effect. Radar takes precedence
     // over airfield training and support powers even with satellite coverage.
     let kind = if target.radar {
@@ -215,15 +227,27 @@ pub(super) fn apply_infiltrated(
         }
         InfiltrationKind::Radar
     } else if target.power > 0 {
-        if spy.blackout_frames > 0 {
-            effects.power_blackout.push((victim, spy.blackout_frames));
-        }
+        effects
+            .power_blackout
+            .push(((victim, victim_house).into(), spy.blackout_frames));
         InfiltrationKind::Power
-    } else if target.build_tech {
-        effects.stolen_tech.push((spy_side, target.planning_side));
-        InfiltrationKind::Technology
-    } else if let Some(rule) = target.super_weapon {
+    } else if let Some(rule) = target
+        .super_weapon
+        .filter(|_| spy.base_game || target.lab.is_none())
+    {
         InfiltrationKind::SuperWeapon(rule)
+    } else if let Some(planned) = target.lab {
+        // In the base game a captured lab switches the technology it grants.
+        // In the expansion the building type retains its planning side.
+        let tech = if !spy.base_game {
+            planned
+        } else if battle.owner_faction_at(bi) == Some(CountrySide::Gdi as u8) {
+            StolenTech::Allied
+        } else {
+            StolenTech::Soviet
+        };
+        effects.stolen_tech.push((spy_side, tech));
+        InfiltrationKind::Technology
     } else if target.storage > 0 {
         let stolen = steal_amount(battle, victim, spy.steal_1000, side_purse);
         if stolen > 0 {
@@ -244,7 +268,7 @@ pub(super) fn apply_infiltrated(
         y,
         spy: spy_side,
         victim,
-        victim_house: battle.mission_house(building),
+        victim_house,
         kind,
     });
 }

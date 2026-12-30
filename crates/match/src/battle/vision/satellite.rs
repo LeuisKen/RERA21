@@ -119,10 +119,12 @@ impl BattleSession {
             } else {
                 t.power
             };
+            let net = match battle.mission_house_at(ui) {
+                Some(slot) if centers => battle.add_house_power(slot, net),
+                Some(slot) if net > 0 && battle.mission_blacked_out(slot) => 0,
+                _ => net,
+            };
             balance[side] += i64::from(net);
-            if centers && let Some(slot) = battle.mission_house(unit.id) {
-                battle.add_house_power(slot, net);
-            }
         };
         for i in 0..battle.units().len() {
             let unit = battle.units()[i];

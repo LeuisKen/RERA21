@@ -2183,6 +2183,8 @@ impl BattleSession {
         let side = unit_by_sorted_id(battle.units(), id)?.side;
         let frames = if side == SIDE_PLAYER {
             self.factory.blackout_frames()
+        } else if let Some(slot) = battle.mission_house(id) {
+            return Some(battle.mission_blacked_out(slot) || battle.grid_drained(side));
         } else {
             self.opponents
                 .iter()
@@ -2779,7 +2781,10 @@ impl BattleSession {
         {
             return Some(Request::PlantCharge { id: *id, target });
         }
-        if tgt.kind != KIND_BASE && battle.orders_allied(0, tgt.side) {
+        // In a mission each repairer's house can have its own treaties.
+        if tgt.kind != KIND_BASE
+            && (battle.is_campaign() || battle.orders_allied(SIDE_PLAYER, tgt.side))
+        {
             let repairers: Vec<_> = ids
                 .iter()
                 .copied()
@@ -3922,7 +3927,8 @@ impl BattleSession {
         // After tick-0 mission work; borrow rules sections before `req` ends.
         let mut facilities = facilities::Facilities::new(req.rules.as_ref(), &prepared, &unit_meta);
         // Spy / hospital / grind Quarters live before the first economy tick.
-        prepared.set_clone_recycling(req.profile_id.eq_ignore_ascii_case("ra2"));
+        facilities.set_spy_profile(base_game);
+        prepared.set_clone_recycling(base_game);
         facilities.bind_quarters(&mut prepared, &unit_meta);
         // Final ownership sync (no charge advance yet on open).
         support.sync(&prepared, &unit_meta, factory.control_powered());
@@ -5218,6 +5224,7 @@ impl BattleSession {
             mission.observe_population_iter(population, battle.credits(), |id| {
                 unit_meta.get(&id)?.type_id.as_deref()
             });
+            mission.houses.supply.player_blackout = self.factory.blackout_frames() > 0;
             observe_mission_world(mission, battle, rules, unit_meta);
             // Prior-frame shroud only; no shroud → never pretend explored. Locked → empty.
             let focus_buf;
@@ -6192,6 +6199,7 @@ impl BattleSession {
         }
         // One house visit for all outages. Expire old timers before accepting
         // new spy events or shields, including houses with idle factories.
+        battle.advance_mission_blackouts();
         self.factory.decay_blackout();
         for opponent in &mut self.opponents {
             opponent.decay_blackout();
@@ -6300,6 +6308,20 @@ impl BattleSession {
         }
     }
 
+    /// Campaign computers can share a side, or have no skirmish controller.
+    fn blackout_foreign(
+        battle: &mut Battle,
+        opponents: &mut [opponent::Opponent],
+        owner: support::PowerOwner,
+        frames: u32,
+    ) {
+        if let Some(slot) = owner.house {
+            battle.blackout_mission_house(slot, owner.side, frames);
+        } else if let Some(opp) = opponents.iter_mut().find(|o| o.side() == owner.side) {
+            opp.apply_power_blackout(frames);
+        }
+    }
+
     /// Apply [`facilities::Facilities::take_infiltrate_effects`] to vision + AI purses.
     fn apply_infiltrate_effects(&mut self) {
         let effects = self.facilities.take_infiltrate_effects();
@@ -6339,14 +6361,14 @@ impl BattleSession {
                 self.settlement.players_mut().set_credits(side, next);
             }
         }
-        for (side, frames) in effects.power_blackout {
-            if let Some(opp) = self.opponents.iter_mut().find(|o| o.side() == side) {
-                opp.apply_power_blackout(frames);
+        if let Some(battle) = &mut self.battle {
+            for (owner, frames) in effects.power_blackout {
+                Self::blackout_foreign(battle, &mut self.opponents, owner, frames);
             }
         }
-        for (spy_side, planning) in effects.stolen_tech {
+        for (spy_side, tech) in effects.stolen_tech {
             if let Some(opp) = self.opponents.iter_mut().find(|o| o.side() == spy_side) {
-                opp.note_stolen_tech(planning);
+                opp.note_stolen_tech(tech);
             }
         }
         for (spy_side, kind) in effects.veteran_factory {
@@ -7371,12 +7393,12 @@ impl BattleSession {
             }
         }
         let mut grid_changed = false;
-        for (side, frames) in self.support.drain_blackouts() {
-            if side == SIDE_PLAYER {
+        for (owner, frames) in self.support.drain_blackouts() {
+            if owner.side == SIDE_PLAYER {
                 self.factory.apply_power_blackout(frames);
                 self.factory.refresh(battle, rules, &self.unit_meta);
-            } else if let Some(opp) = self.opponents.iter_mut().find(|o| o.side() == side) {
-                opp.apply_power_blackout(frames);
+            } else {
+                Self::blackout_foreign(battle, &mut self.opponents, owner, frames);
             }
             grid_changed = true;
         }

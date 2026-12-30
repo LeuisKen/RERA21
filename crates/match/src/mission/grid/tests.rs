@@ -251,9 +251,40 @@ fn low_and_full_power_use_numeric_house() {
         unit(1, SIDE_PLAYER, KIND_BASE, 1, 1),
         unit(2, SIDE_PLAYER, KIND_BASE, 2, 2),
     ]);
-    mission.observe_grid(&b, lookup_map(&full));
-    assert!(!mission.grid_matches(0, 30, 0));
-    assert!(mission.grid_matches(0, 58, 0));
+    for outage in [false, true, false] {
+        mission.houses.supply.player_blackout = outage;
+        mission.observe_grid(&b, lookup_map(&full));
+        assert_eq!(mission.grid_matches(0, 30, 0), outage);
+        assert_eq!(mission.grid_matches(0, 58, 0), !outage);
+    }
+}
+
+#[test]
+fn a_mission_blackout_suppresses_generation_without_erasing_the_load() {
+    let mut mission = two_house_mission("1,30,0,1");
+    mission.register_owner(1, "Soviets");
+    mission.register_owner(2, "Soviets");
+    let types = HashMap::from([(1, techno("LOAD", -10, "")), (2, techno("PLANT", 120, ""))]);
+    let mut b = battle(vec![
+        unit(1, SIDE_ENEMY, KIND_BASE, 1, 1),
+        unit(2, SIDE_ENEMY, KIND_BASE, 3, 1),
+    ]);
+    b.set_campaign(true);
+    let slot = mission.grid_house_slot(1).unwrap() as u32;
+    b.assign_mission_house(1, slot);
+    b.blackout_mission_house(slot, SIDE_ENEMY, 3);
+    for low in [true, true, false] {
+        b.begin_house_grid();
+        b.add_house_power(slot, 120);
+        assert_eq!(b.mission_grid_online(1), Some(true));
+        b.add_house_power(slot, -10);
+        assert_eq!(b.mission_grid_online(1), Some(!low));
+        mission.observe_grid(&b, lookup_map(&types));
+        assert_eq!(mission.grid_matches(0, 30, 1), low);
+        assert_eq!(mission.grid_matches(0, 58, 1), !low);
+        b.tick();
+        b.advance_mission_blackouts();
+    }
 }
 
 #[test]

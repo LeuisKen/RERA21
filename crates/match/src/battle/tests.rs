@@ -2578,6 +2578,98 @@ fn first_production_catalog_respects_house_level_and_country() {
 }
 
 #[test]
+fn lab_infiltration_respects_owner_profile_and_production_level() {
+    for (profile, owner, planning, level, weapon, expected) in [
+        ("ra2", "North", "1", 8, "", [true, false, false, false]),
+        ("ra2", "North", "1", 9, "", [true, true, false, false]),
+        ("ra2", "South", "0", 9, "", [false, false, true, false]),
+        ("yuri", "South", "0", 9, "", [true, true, false, false]),
+        ("yuri", "North", "1", 9, "", [false, false, true, false]),
+        ("yuri", "North", "2", 9, "", [false, false, false, true]),
+        ("ra2", "North", "0", 9, "SPECIAL", [false; 4]),
+        (
+            "yuri",
+            "North",
+            "0",
+            9,
+            "SPECIAL",
+            [true, true, false, false],
+        ),
+    ] {
+        let mut body = start_body();
+        body["blocked"] = json!([]);
+        body["campaign"] = json!(true);
+        body["profileId"] = json!(profile);
+        body["scenario"] = json!({
+            "Basic":[["Player","Blue"]],
+            "Houses":[["0","Blue"],["1","Amber"]],
+            "Blue":[["Country","South"],["TechLevel",level.to_string()]],
+            "Amber":[["Country",owner]]
+        });
+        body["rules"] = json!({
+            "Countries":[["0","North"],["1","South"]],
+            "North":[["Side","GDI"]], "South":[["Side","Nod"]],
+            "AI":[["BuildTech","LAB"]],
+            "BuildingTypes":[["0","HALL"],["1","LAB"]],
+            "InfantryTypes":[["0","AGENT"],["1","EARLY"],["2","LATE"],["3","SECOND"],["4","THIRD"]],
+            "HALL":[["Strength","800"],["Factory","InfantryType"],["Owner","North,South"]],
+            "SuperWeaponTypes":[["0","SPECIAL"]],
+            "LAB":[["Strength","800"],["Spyable","yes"],["AIBasePlanningSide",planning],["SuperWeapon",weapon]],
+            "AGENT":[["Strength","100"],["Infiltrate","yes"],["Speed","4"]]
+        });
+        for (name, tech, key) in [
+            ("EARLY", "1", "RequiresStolenAlliedTech"),
+            ("LATE", "9", "RequiresStolenAlliedTech"),
+            ("SECOND", "1", "RequiresStolenSovietTech"),
+            ("THIRD", "1", "RequiresStolenThirdTech"),
+        ] {
+            body["rules"][name] = json!([
+                ["Owner", "North,South"],
+                ["Cost", "100"],
+                ["TechLevel", tech],
+                ["Prerequisite", "HALL"],
+                [key, "yes"]
+            ]);
+        }
+        body["types"] = json!({"1":"HALL","2":"LAB","3":"AGENT"});
+        body["owners"] = json!({"1":"Blue","2":"Amber","3":"Blue"});
+        body["units"] = json!([
+            {"id":1,"side":0,"kind":2,"x":1,"y":1,"hp":800},
+            {"id":2,"side":1,"kind":2,"x":4,"y":3,"hp":800},
+            {"id":3,"side":0,"kind":0,"x":3,"y":3,"hp":100}
+        ]);
+        let cards = |response: BattleResponse| {
+            let BattleResponse::State { catalog, .. } = response else {
+                panic!("expected battle state")
+            };
+            ["EARLY", "LATE", "SECOND", "THIRD"].map(|id| {
+                catalog
+                    .iter()
+                    .any(|card| card.type_id.eq_ignore_ascii_case(id))
+            })
+        };
+        let mut session = BattleSession::new();
+        assert_eq!(cards(handle(&mut session, &body)), [false; 4]);
+        let order = session.contextual_order(&[3], 2).unwrap();
+        assert_eq!(cards(session.dispatch(order)), [false; 4]);
+        assert_eq!(
+            cards(session.step(2, &[])),
+            expected,
+            "{profile} {owner} {planning} {level} {weapon}"
+        );
+        let cue = session.drain_infiltration_cues().next().unwrap();
+        assert_eq!(
+            cue.kind,
+            if !weapon.is_empty() && profile == "ra2" {
+                InfiltrationKind::SuperWeapon(0)
+            } else {
+                InfiltrationKind::Technology
+            }
+        );
+    }
+}
+
+#[test]
 fn infiltration_updates_already_visible_cards_per_factory() {
     let mut body = start_body();
     body["rules"] = rules_sections();
@@ -4027,7 +4119,7 @@ fn garrison_rules() -> serde_json::Value {
     })
 }
 
-fn boarded_repair_gunner(profile: &str, x: i32, y: i32) -> BattleSession {
+fn boarded_repair_gunner(profile: &str, x: i32, y: i32, controlled: bool) -> BattleSession {
     let mut body = start_body();
     body["profileId"] = json!(profile);
     body["width"] = json!(10);
@@ -4056,9 +4148,54 @@ fn boarded_repair_gunner(profile: &str, x: i32, y: i32) -> BattleSession {
         {"id":3,"side":0,"kind":0,"x":1,"y":3,"hp":100},
         {"id":4,"side":1,"kind":1,"x":7,"y":5,"hp":180}
     ]);
+    if controlled {
+        body["rules"]["InfantryTypes"] = json!([["0", "MECH"], ["1", "PSI"]]);
+        body["rules"]["PSI"] = json!([["Strength", "100"], ["Sight", "6"], ["Primary", "Link"]]);
+        body["rules"]["Link"] = json!([
+            ["Damage", "1"],
+            ["Range", "5"],
+            ["ROF", "10"],
+            ["Warhead", "Capture"]
+        ]);
+        body["rules"]["Capture"] = json!([
+            ["MindControl", "yes"],
+            [
+                "Verses",
+                "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%"
+            ]
+        ]);
+        body["units"][0]["side"] = json!(1);
+        body["units"][1]["side"] = json!(1);
+        for (id, x) in [(5, 2), (6, 4)] {
+            body["types"][id.to_string()] = json!("PSI");
+            body["units"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"id":id,"side":0,"kind":0,"x":x,"y":4,"hp":100}));
+        }
+    }
     let mut session = BattleSession::new();
     let start = handle(&mut session, &body);
     assert!(matches!(start, BattleResponse::State { .. }), "{start:?}");
+    if controlled {
+        for (id, target) in [(5, 1), (6, 2)] {
+            assert!(matches!(
+                session.dispatch(Request::Attack {
+                    ids: vec![id],
+                    target
+                }),
+                BattleResponse::State { .. }
+            ));
+        }
+        for _ in 0..32 {
+            session.step(1, &[]);
+            if session.battle.as_ref().unwrap().control_links().count() == 2 {
+                break;
+            }
+        }
+        let battle = session.battle.as_ref().unwrap();
+        assert!(battle.is_controlled(1) && battle.is_controlled(2));
+    }
     assert!(session.contextual_order(&[1], 2).is_none());
     let load = session.contextual_order(&[3], 1).unwrap();
     assert!(matches!(
@@ -4082,8 +4219,13 @@ fn guard_uses_the_carriers_first_two_weapons_for_search_and_the_rider_for_repair
     // The carrier scans twice the longer range (3 cells) while the
     // passenger needs to be within 1.8 cells to actually repair.
     for profile in ["ra2", "yuri"] {
-        for (distance, served) in [(2, true), (5, true), (6, false)] {
-            let mut session = boarded_repair_gunner(profile, 2 + distance, 3);
+        for (distance, served, controlled) in [
+            (2, true, false),
+            (5, true, false),
+            (6, false, false),
+            (2, true, true),
+        ] {
+            let mut session = boarded_repair_gunner(profile, 2 + distance, 3, controlled);
             assert!(matches!(
                 handle(&mut session, &json!({"op":"guard","ids":[1]})),
                 BattleResponse::State { .. }
@@ -4106,7 +4248,54 @@ fn guard_uses_the_carriers_first_two_weapons_for_search_and_the_rider_for_repair
 
 #[test]
 fn boarding_a_repair_gunner_changes_the_contextual_order_and_rechecks_health() {
-    let mut session = boarded_repair_gunner("ra2", 3, 4);
+    check_repair_round(boarded_repair_gunner("ra2", 3, 4, false));
+}
+
+#[test]
+fn a_mission_repair_order_needs_both_command_rights_and_the_carriers_alliance() {
+    let mut session = boarded_repair_gunner("ra2", 3, 4, false);
+    let b = session.battle.as_mut().unwrap();
+    b.set_campaign(true);
+    b.scenario_transfer(&[1], rera21_sim::battle::SIDE_ALLY);
+    b.configure_mission_houses(Some(5), [(5, 7), (8, 7)]);
+    b.assign_mission_house(1, 7);
+    b.assign_mission_house(4, 8);
+    b.set_mission_controlled_houses([7]);
+    assert!(session.repair_only_selection(&[1]));
+    assert!(session.contextual_order(&[1], 4).is_none());
+
+    let b = session.battle.as_mut().unwrap();
+    b.set_house_alliance(7, 8, true);
+    assert!(!b.orders_allied(SIDE_PLAYER, rera21_sim::battle::SIDE_ENEMY));
+    let request = session.contextual_order(&[1], 4).unwrap();
+    assert!(matches!(&request, Request::RepairTarget { ids, target: 4 } if ids == &[1]));
+    assert!(matches!(
+        session.dispatch(request),
+        BattleResponse::State { .. }
+    ));
+    assert_eq!(
+        session.player_order_target(1),
+        Some(OrderTarget::Repair { target: 4 })
+    );
+
+    session
+        .battle
+        .as_mut()
+        .unwrap()
+        .set_mission_controlled_houses([]);
+    assert!(!session.repair_only_selection(&[1]));
+    assert!(session.contextual_order(&[1], 4).is_none());
+    assert!(!session.battle.as_ref().unwrap().can_repair_target(1, 4));
+}
+
+#[test]
+fn a_repair_gunner_can_board_a_controlled_vehicle_and_repair_another() {
+    for profile in ["ra2", "yuri"] {
+        check_repair_round(boarded_repair_gunner(profile, 3, 4, true));
+    }
+}
+
+fn check_repair_round(mut session: BattleSession) {
     let truck_hp = |s: &BattleSession| {
         s.battle
             .as_ref()
@@ -8933,7 +9122,6 @@ fn a_blackout_marks_every_structure_of_its_house_but_a_shortage_does_not() {
         [Some(true), Some(true), Some(true), Some(false)]
     );
     session.factory.decay_blackout();
-    session.factory.decay_blackout();
     assert_eq!(dark(&session), [Some(false); 4]);
     assert_eq!(session.structure_blacked_out(99), None);
 }
@@ -8973,8 +9161,146 @@ fn a_spy_in_one_plant_blacks_out_the_whole_computer_house_for_a_while() {
             assert_eq!(dark(&session), [Some(false); 3]);
         }
     }
-    assert!((5..=6).contains(&steps), "{steps}");
+    assert_eq!(steps, 5);
     assert_eq!(dark(&session), [Some(false); 3]);
+}
+
+#[test]
+fn spy_blackout_in_a_campaign_turns_off_only_the_target_house_and_recovers() {
+    for profile in ["ra2", "yuri"] {
+        for (raw, frames) in [
+            ("0", 0),
+            ("1", 1),
+            ("2", 2),
+            ("6", 6),
+            ("+6", 6),
+            ("-2", 0),
+            ("$6", 6),
+            ("6h", 6),
+            ("AH", 10),
+            ("$FFFFFFFE", 0),
+        ] {
+            check_campaign_blackout(profile, raw, frames);
+        }
+    }
+}
+
+fn check_campaign_blackout(profile: &str, raw: &str, frames: u32) {
+    let mut body = start_body();
+    body["blocked"] = json!([]);
+    body["profileId"] = json!(profile);
+    body["campaign"] = json!(true);
+    body["scenario"] = json!({
+        "Basic":[["Player","Blue"]],
+        "Houses":[["0","Blue"],["1","Amber"],["2","Gold"]],
+        "Blue":[["Country","North"]],
+        "Amber":[["Country","South"]],
+        "Gold":[["Country","South"]]
+    });
+    body["rules"] = json!({
+        "Countries":[["0","North"],["1","South"]],
+        "North":[["Side","GDI"]],
+        "South":[["Side","Nod"]],
+        "General":[["SpyPowerBlackout",raw]],
+        "BuildingTypes":[["0","PLANT"],["1","TOWER"]],
+        "InfantryTypes":[["0","AGENT"]],
+        "PLANT":[["Strength","800"],["Power","150"],["Spyable","yes"]],
+        "TOWER":[["Strength","800"],["Powered","yes"],["Power","-50"]],
+        "AGENT":[["Strength","100"],["Infiltrate","yes"],["Speed","4"]]
+    });
+    body["types"] = json!({"1":"PLANT","2":"PLANT","3":"TOWER","4":"PLANT","5":"TOWER","6":"AGENT","7":"PLANT"});
+    body["owners"] =
+        json!({"1":"Blue","2":"Amber","3":"Amber","4":"Gold","5":"Gold","6":"Blue","7":"Amber"});
+    body["units"] = json!([
+        {"id":1,"side":0,"kind":2,"x":1,"y":1,"hp":800},
+        {"id":2,"side":1,"kind":2,"x":4,"y":3,"hp":800},
+        {"id":3,"side":1,"kind":2,"x":4,"y":1,"hp":800},
+        {"id":4,"side":1,"kind":2,"x":7,"y":1,"hp":800},
+        {"id":5,"side":1,"kind":2,"x":7,"y":4,"hp":800},
+        {"id":6,"side":0,"kind":0,"x":3,"y":3,"hp":100},
+        {"id":7,"side":1,"kind":2,"x":1,"y":4,"hp":800}
+    ]);
+    let mut session = BattleSession::new();
+    let open = handle(&mut session, &body);
+    assert!(matches!(open, BattleResponse::State { .. }), "{open:?}");
+    let amber = session.campaign_house_slot("Amber").unwrap();
+    let check = |s: &BattleSession, remaining: u32| {
+        let outage = remaining > 0;
+        for id in [1, 4, 5] {
+            assert_eq!(s.structure_blacked_out(id), Some(false));
+        }
+        for id in [2, 3, 7] {
+            assert_eq!(s.structure_blacked_out(id), Some(outage));
+        }
+        assert_eq!(s.building_operational(3, false), Some(!outage));
+        assert_eq!(s.structure_supplied(3, false), Some(!outage));
+        assert_eq!(s.building_operational(5, false), Some(true));
+        let mut timers = s.tactical_clocks().filter(|c| c.weapon.is_none());
+        assert_eq!(
+            timers.next().map(|c| (c.house, c.remaining)),
+            outage.then_some((Some(amber), remaining))
+        );
+        assert!(timers.next().is_none());
+    };
+    session.step(1, &[]);
+    check(&session, 0);
+    assert!(session.contextual_order(&[6], 1).is_none());
+    let order = session.contextual_order(&[6], 2).unwrap();
+    assert!(matches!(order, Request::Infiltrate { id: 6, target: 2 }));
+    assert!(matches!(
+        session.dispatch(order),
+        BattleResponse::State { .. }
+    ));
+    check(&session, 0);
+    session.step(1, &[]);
+    let cue = session.drain_infiltration_cues().next().unwrap();
+    assert_eq!(cue.kind, InfiltrationKind::Power);
+    assert_eq!(cue.victim_house, Some(amber));
+    for remaining in (2..=frames).rev() {
+        check(&session, remaining);
+        session.step(1, &[]);
+    }
+    check(&session, 0);
+}
+
+#[test]
+fn outages_restart_together_on_the_house_visit_not_on_a_grid_refresh() {
+    let mut session = BattleSession::new();
+    assert!(matches!(
+        handle(&mut session, &start_body()),
+        BattleResponse::State { .. }
+    ));
+    let mut ai = opponent::Opponent::new(1000);
+    let battle = session.battle.as_mut().unwrap();
+    battle.set_campaign(true);
+    let saved = battle.save_stamp();
+    let sync = battle.sync_stamp();
+    for frames in [6, 2, 6, 1, 6, 0, 2, 6] {
+        session.factory.apply_power_blackout(frames);
+        ai.apply_power_blackout(frames);
+        battle.blackout_mission_house(7, 1, frames);
+        let expected = if frames < 2 { 0 } else { frames };
+        assert_eq!(session.factory.blackout_frames(), expected);
+        assert_eq!(ai.blackout_frames(), expected);
+        battle.begin_house_grid();
+        battle.begin_house_grid();
+        assert_eq!(
+            battle.mission_blackouts().next(),
+            (expected > 0).then_some((1, 7, expected))
+        );
+        assert_eq!(battle.save_stamp() != saved, expected > 0);
+        assert_eq!(battle.sync_stamp() != sync, expected > 0);
+        session.factory.decay_blackout();
+        ai.decay_blackout();
+        battle.advance_mission_blackouts();
+        let next = if frames == 6 { 5 } else { 0 };
+        assert_eq!(session.factory.blackout_frames(), next);
+        assert_eq!(ai.blackout_frames(), next);
+        assert_eq!(
+            battle.mission_blackouts().next(),
+            (next > 0).then_some((1, 7, next))
+        );
+    }
 }
 
 #[test]

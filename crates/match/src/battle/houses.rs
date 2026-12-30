@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, HashMap};
 /// lanes and power events can then share the same passenger counts.
 #[derive(Default)]
 pub(crate) struct Supply {
+    /// The local factory owns this clock. Sample it with the campaign ledger.
+    pub(crate) player_blackout: bool,
     // Extra power per passenger and current total.
     absorbed: HashMap<u32, (i32, i32)>,
 }
@@ -35,6 +37,14 @@ impl Supply {
                 (bonus, 0)
             });
             *total = total.saturating_add(*rate);
+        }
+    }
+
+    pub(crate) fn blacked_out(&self, battle: &Battle, side: u8, slot: u32) -> bool {
+        if side == super::SIDE_PLAYER {
+            self.player_blackout
+        } else {
+            battle.mission_blacked_out(slot)
         }
     }
 
@@ -69,7 +79,12 @@ impl Capacity {
         }
         let net = supply.net(unit, site);
         if net > 0 {
-            self.output = self.output.saturating_add(net);
+            if !battle
+                .mission_house(unit.id)
+                .is_some_and(|slot| supply.blacked_out(battle, unit.side, slot))
+            {
+                self.output = self.output.saturating_add(net);
+            }
         } else {
             self.drain = self.drain.saturating_sub(net);
         }

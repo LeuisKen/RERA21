@@ -41,7 +41,7 @@ use self::weather::{LightningEffect, WeatherGlobals};
 use super::UnitMeta;
 use super::live::LiveBattle;
 use crate::rules::{
-    Rules, Sections, clamp_name, eq_key, parse_bool, parse_i32_floor, parse_number,
+    Rules, Sections, clamp_name, eq_key, parse_bool, parse_i32_floor, parse_ini_i32, parse_number,
 };
 
 pub(crate) use self::powers::SkyOverlay;
@@ -123,8 +123,8 @@ pub(crate) struct TeamSuperGate {
 /// charges and scripts. Local input and skirmish seats address their side.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct PowerOwner {
-    side: u8,
-    house: Option<u32>,
+    pub(super) side: u8,
+    pub(super) house: Option<u32>,
 }
 
 impl From<u8> for PowerOwner {
@@ -270,7 +270,16 @@ impl super::BattleSession {
                 weapon: None,
                 remaining,
             });
-        powers.chain(outages)
+        let mission_outages = self.battle.iter().flat_map(Battle::mission_blackouts).map(
+            |(side, slot, remaining)| TacticalClock {
+                side,
+                house: Some(slot),
+                order: u64::MAX,
+                weapon: None,
+                remaining,
+            },
+        );
+        powers.chain(outages).chain(mission_outages)
     }
 
     pub fn drain_power_cues(&mut self) -> impl Iterator<Item = PowerCue> + '_ {
@@ -823,7 +832,7 @@ impl Support {
         self.powers.captures.drain(..)
     }
 
-    pub(super) fn drain_blackouts(&mut self) -> impl Iterator<Item = (u8, u32)> + '_ {
+    pub(super) fn drain_blackouts(&mut self) -> impl Iterator<Item = (PowerOwner, u32)> + '_ {
         self.powers.blackout_pending.drain(..)
     }
 
@@ -1257,7 +1266,7 @@ impl Support {
             }
             PowerKind::ForceShield => {
                 self.powers
-                    .add_force_shield(ForceShieldEffect::new(side, x, y));
+                    .add_force_shield(ForceShieldEffect::new(owner, x, y));
                 true
             }
             PowerKind::PsychicDominator => {
@@ -1495,7 +1504,7 @@ impl Support {
                 .and_then(parse_i32_floor)
                 .unwrap_or(0),
             force_blackout: entry_value(general, "ForceShieldBlackoutDuration")
-                .and_then(parse_i32_floor)
+                .and_then(parse_ini_i32)
                 .unwrap_or(800)
                 .max(0) as u32,
             force_fade: entry_value(general, "ForceShieldPlayFadeSoundTime")

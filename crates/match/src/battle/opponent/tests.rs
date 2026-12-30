@@ -3075,14 +3075,19 @@ fn allied_buildup_rules() -> Rules {
 #[test]
 fn an_idle_house_recovers_power_and_a_recast_refreshes_the_timer() {
     let mut ai = Opponent::new(1000);
-    assert!(ai.grid_online());
-    ai.apply_power_blackout(3);
+    ai.power_out = 100;
+    ai.apply_power_blackout(6);
+    assert!(ai.grid_online(), "zero output still covers an empty grid");
+    ai.power_drain = 10;
+    assert!(!ai.grid_online());
     ai.decay_blackout();
     ai.apply_power_blackout(3);
-    for _ in 0..3 {
+    for expected in [3, 2] {
+        assert_eq!(ai.blackout_frames(), expected);
         assert!(!ai.grid_online());
         ai.decay_blackout();
     }
+    assert_eq!(ai.blackout_frames(), 0);
     assert!(ai.grid_online());
 }
 

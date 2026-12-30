@@ -1114,8 +1114,15 @@ impl Mission {
                 continue;
             };
             let add = self.type_power.get(tid).copied().unwrap_or(0);
-            let e = power.entry(slot).or_insert(0);
-            *e = e.saturating_add(add);
+            if add <= 0
+                || !self
+                    .houses
+                    .supply
+                    .blacked_out(battle, unit.side, slot as u32)
+            {
+                let e = power.entry(slot).or_insert(0);
+                *e = e.saturating_add(add);
+            }
         }
         let houses: Vec<(String, usize)> = self
             .recruits
