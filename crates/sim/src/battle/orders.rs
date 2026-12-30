@@ -1355,6 +1355,7 @@ impl Battle {
                 self.agents[i].maneuver = Maneuver::None;
             }
             let a = &mut self.agents[i];
+            a.way.group_walk = false;
             let post = match a.order {
                 Order::Move { x, y } => {
                     a.maneuver = Maneuver::GuardMove;

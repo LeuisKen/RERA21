@@ -2595,10 +2595,17 @@ impl Battle {
             self.cancel_unloading(&ids);
         }
         for &id in &ids {
-            if self.has_traffic_route(id) || self.has_passing_detour(id) {
+            // A replacement order can change the formation without changing
+            // the destination. Retained group paths belong to the old order.
+            let index = self.index_of(id);
+            if index.is_some_and(|i| self.agents[i].way.group_walk)
+                || self.has_traffic_route(id)
+                || self.has_passing_detour(id)
+            {
                 self.ground_path.discard_route(id);
             }
-            if let Some(i) = self.index_of(id) {
+            if let Some(i) = index {
+                self.agents[i].way.group_walk = false;
                 self.agents[i].garrison_target = None;
                 self.agents[i].ingress_visit = 0;
                 // Stop cancels navigation. An idle sleeper has no navigation
