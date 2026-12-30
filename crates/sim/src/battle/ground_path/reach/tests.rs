@@ -1,3 +1,5 @@
+mod cache;
+
 use crate::battle::{
     Ballistics, Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_WATER, Order, SIDE_ENEMY,
     SIDE_NEUTRAL, SIDE_PLAYER, Unit, UnitSpec, WeaponSpec, garrison::Quarters,
@@ -84,6 +86,87 @@ fn run(b: &mut Battle, steps: u32) {
 fn at(b: &Battle, id: u32) -> (i32, i32) {
     let u = b.units()[b.index_of(id).unwrap()];
     (u.x, u.y)
+}
+
+#[test]
+fn only_a_diverted_selection_needs_a_goal_list() {
+    let mut b = sea(
+        vec![
+            unit(1, SIDE_PLAYER, KIND_TANK, 2, 8),
+            unit(2, SIDE_PLAYER, KIND_TANK, 10, 9),
+            unit(3, SIDE_PLAYER, KIND_TANK, 4, 9),
+            unit(4, SIDE_PLAYER, KIND_TANK, 11, 8),
+        ],
+        |x, _| x >= 9,
+    );
+    let goal = (6, 11);
+    for ids in [
+        &[1, 3][..],
+        &[81, 82],
+        &[1, 2, 3, 4],
+        &[2, 3],
+        &[1, 81, 3, 4],
+    ] {
+        let admitted: Vec<_> = ids.iter().copied().filter(|&id| id <= 4).collect();
+        let mut expected = Vec::new();
+        for &id in &admitted {
+            let ui = b.index_of(id).unwrap();
+            let cell = b
+                .reachable_goal(ui, goal, &mut super::GoalSearch::default(), true)
+                .unwrap();
+            expected.push((cell, id));
+        }
+        expected.sort_unstable();
+        b.order_ids.extend_from_slice(ids);
+        let found = b.group_goals(goal, true);
+        assert_eq!(b.order_ids, admitted);
+        if expected.iter().all(|&(cell, _)| cell == goal) {
+            assert_eq!(found.capacity(), 0);
+        } else {
+            assert_eq!(found, expected);
+        }
+        b.order_ids.clear();
+    }
+}
+
+#[test]
+fn immediate_selection_matches_separate_prechecks_and_preserves_rejected_queues() {
+    use crate::orders::{OrderFocus, OrderKind, OrderSpec};
+    let create = || {
+        let mut b = sea(
+            vec![
+                unit(1, SIDE_PLAYER, KIND_TANK, 2, 8),
+                unit(2, SIDE_PLAYER, KIND_TANK, 5, 9),
+                unit(3, SIDE_PLAYER, KIND_TANK, 20, 8),
+            ],
+            |x, _| (9..15).contains(&x),
+        );
+        for y in 0..W {
+            for x in 15..W {
+                b.terrain_grid_mut().unwrap().get_mut(x, y).unwrap().z = 5;
+            }
+        }
+        assert_eq!(b.order_move(&[3], 17, 17, true), 1);
+        b
+    };
+    let (mut first, mut second) = (create(), create());
+    for kind in [OrderKind::Move, OrderKind::AttackMove] {
+        let (x, y) = (6, 13);
+        let mut ids = vec![3, 2, 1, 2];
+        let targets = first.units_with_a_way(&ids, (x, y));
+        assert_eq!(targets, [2, 1, 2]);
+        let spec = OrderSpec::immediate(kind, OrderFocus::Cell { x, y });
+        let count = first.issue_player_orders(&targets, spec);
+        assert_eq!(second.issue_immediate_move(&mut ids, kind, x, y), count);
+        assert_eq!(ids, targets);
+        assert_eq!(first.sync_stamp(), second.sync_stamp());
+        for _ in 0..32 {
+            first.tick();
+            second.tick();
+            assert_eq!(first.sync_stamp(), second.sync_stamp());
+        }
+    }
+    assert_eq!(at(&second, 3), (17, 17));
 }
 
 #[test]

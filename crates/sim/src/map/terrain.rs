@@ -5,6 +5,7 @@
 //! Call chain mirrored from baseline `Terrain` / `TileOccupation` / `TerrainRules`
 //! (passable speed, bridge vs ground nodes, elevation links, wall crush, sub-cells).
 
+mod connected;
 mod objects;
 pub use objects::TerrainObject;
 
@@ -409,6 +410,12 @@ impl IslandBank {
 }
 
 impl Grid {
+    /// Lower bounds based on full-speed terrain require that no land
+    /// modifier in this movement class grants a speed bonus.
+    pub(crate) fn has_speed_bonus(&self, speed: SpeedClass) -> bool {
+        self.speeds.0.iter().any(|row| row[speed as usize] > 1000)
+    }
+
     pub(crate) fn surface_speed(&self, land: LandKind, class: SpeedClass) -> u16 {
         self.speeds.get(land, class)
     }
@@ -769,8 +776,8 @@ impl Grid {
     /// Rebuild dual-deck island ids into `ids` (length `2 * cell_count`).
     ///
     /// Even index = ground deck, odd = bridge deck. `0` = impassable.
-    /// Uses 8-neighbour [`Self::edge_ok`] + [`Self::passable_speed`].
-    /// `stack` is a reusable flood buffer (cleared).
+    /// Label both layers in scan order. The reusable buffer stores only
+    /// provisional component parents, not the whole traversal frontier.
     pub fn rebuild_islands(
         &self,
         speed: SpeedClass,
@@ -789,6 +796,27 @@ impl Grid {
             ids.fill(0);
         }
         stack.clear();
+        let key = IslandKey {
+            speed,
+            infantry,
+            crush_walls,
+        };
+        if !self.label_islands(key, ids, stack) {
+            // A fragmented map can exhaust provisional labels even when
+            // the final components fit. Keep the original wrap semantics.
+            ids.fill(0);
+            self.flood_islands(key, ids, stack);
+        }
+        stack.clear();
+    }
+
+    fn flood_islands(&self, key: IslandKey<WallPass>, ids: &mut [u16], stack: &mut Vec<usize>) {
+        let IslandKey {
+            speed,
+            infantry,
+            crush_walls,
+        } = key;
+        let cells = self.cells.len();
         let w = i32::from(self.width);
         let h = i32::from(self.height);
         let mut next_id: u16 = 1;

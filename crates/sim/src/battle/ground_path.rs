@@ -34,6 +34,7 @@
 
 mod corridor;
 mod detour;
+mod direct;
 mod edit;
 pub use edit::{CellEdit, TerrainEdit};
 mod idle;
@@ -1410,6 +1411,24 @@ impl Battle {
             return None;
         }
 
+        let span = if corridor.is_none() {
+            self.span_corridor(start_i, goal_i, mover, start_bridge)
+        } else {
+            None
+        };
+        if dual
+            && best_effort
+            && !start_bridge
+            && corridor.is_none()
+            && span.is_none()
+            && let Some((first, second)) = self.direct_drive(start, goal, mover)
+        {
+            self.ground_path.route = Some((0, 0));
+            self.ground_path.last_arrive_bridge = false;
+            self.ground_path.next_floor = Some(second);
+            return Some(first);
+        }
+
         // Tiny sealed pockets: prove unreachable before A* on medium+ maps.
         if self.ground_goal_sealed(start_i, start_bridge, goal_i, mover, dual) {
             if !best_effort {
@@ -1420,11 +1439,6 @@ impl Battle {
             return Some(step);
         }
 
-        let span = if corridor.is_none() {
-            self.span_corridor(start_i, goal_i, mover, start_bridge)
-        } else {
-            None
-        };
         self.expand_ground_route(start, goal, mover, best_effort, corridor, span)
     }
 

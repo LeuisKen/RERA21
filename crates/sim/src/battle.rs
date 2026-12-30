@@ -2401,19 +2401,32 @@ impl Battle {
     fn group_goals(&mut self, goal: (i32, i32), surface_order: bool) -> Vec<((i32, i32), u32)> {
         let mut ids = core::mem::take(&mut self.order_ids);
         let mut search = ground_path::GoalSearch::default();
-        let mut goals = Vec::with_capacity(ids.len());
+        let count = ids.len();
+        let mut goals = Vec::new();
         ids.retain(|&id| {
-            let found = self
+            let Some(cell) = self
                 .index_of(id)
-                .and_then(|i| self.reachable_goal(i, goal, &mut search, surface_order));
-            goals.extend(found.map(|cell| (cell, id)));
-            found.is_some()
+                .and_then(|i| self.reachable_goal(i, goal, &mut search, surface_order))
+            else {
+                return false;
+            };
+            // The common case needs just the admitted IDs. Start recording
+            // the suffix at the first unit diverted to a different cell.
+            if goals.is_empty() {
+                if cell == goal {
+                    return true;
+                }
+                goals.reserve(count);
+            }
+            goals.push((cell, id));
+            true
         });
-        self.order_ids = ids;
-        if goals.iter().all(|&(cell, _)| cell == goal) {
-            goals.clear();
+        if !goals.is_empty() {
+            let prefix = ids.len() - goals.len();
+            goals.extend(ids[..prefix].iter().map(|&id| (goal, id)));
+            goals.sort_unstable();
         }
-        goals.sort_unstable();
+        self.order_ids = ids;
         goals
     }
 

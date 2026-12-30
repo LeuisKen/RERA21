@@ -5383,15 +5383,14 @@ impl BattleSession {
         }
         // Validate the full request first. A rejected recipient must not lose
         // its script, boarding reservation, or current order to a mixed move.
-        ids.retain(|&id| !battle.infantry_holds_ground(id));
-        let ids = battle.units_with_a_way(&ids, (x, y));
+        let accepted = battle.issue_immediate_move(&mut ids, kind, x, y);
         if ids.is_empty() {
             return self.snapshot_shots(Vec::new(), Vec::new());
         }
         let ids = ids.as_slice();
         let tick = battle.tick_count();
         let focus = OrderFocus::Cell { x, y };
-        if battle.issue_player_orders(ids, OrderSpec::immediate(kind, focus)) == 0 {
+        if accepted == 0 {
             return BattleResponse::error("invalid_request");
         }
         if matches!(kind, OrderKind::Move | OrderKind::AttackMove)

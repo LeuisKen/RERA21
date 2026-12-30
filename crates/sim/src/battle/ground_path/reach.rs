@@ -199,15 +199,19 @@ impl Battle {
     /// The units that a move to the cell leads anywhere. The others keep their
     /// present work. A structure takes the cell as its rally point.
     pub fn units_with_a_way(&mut self, ids: &[u32], goal: (i32, i32)) -> Vec<u32> {
-        let mut search = GoalSearch::default();
         let mut found = ids.to_vec();
-        found.retain(|&id| {
+        self.retain_units_with_a_way(&mut found, goal);
+        found
+    }
+
+    pub(in crate::battle) fn retain_units_with_a_way(&mut self, ids: &mut Vec<u32>, goal: Cell) {
+        let mut search = GoalSearch::default();
+        ids.retain(|&id| {
             self.index_of(id).is_none_or(|ui| {
                 self.units[ui].kind == KIND_BASE
                     || self.reachable_goal(ui, goal, &mut search, true).is_some()
             })
         });
-        found
     }
 
     fn nearest_in_zone(&mut self, goal: Cell, mover: &MoverFacts, zone: u16) -> Option<Cell> {
