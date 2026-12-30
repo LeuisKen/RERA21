@@ -86,7 +86,7 @@ impl SectorChain {
         let coarse = Sectors::new(start, end, 8);
         self.inner.clear();
         self.inner.extend((0..=coarse.length).map(|i| coarse.at(i)));
-        refine(
+        let refined = refine(
             &self.inner,
             &mut self.outer,
             (start.0 / 4, start.1 / 4),
@@ -96,21 +96,59 @@ impl SectorChain {
             &mut self.inner,
             (start.0 / 2, start.1 / 2),
             (end.0 / 2, end.1 / 2),
-        )
+        );
+        if !refined {
+            return false;
+        }
+        // A monotone route advances by one or two Manhattan ranks per
+        // stride. Reuse the parent scratch space for direct membership
+        // queries. The missing rank on a diagonal is not part of the lane.
+        self.outer.clear();
+        for &point in &self.inner {
+            let rank = self.rank(point);
+            if rank < self.outer.len() {
+                return false;
+            }
+            // A diagonal fills the gap with the following point. It has a
+            // different rank, so an exact comparison can never match there.
+            self.outer.resize(rank + 1, point);
+        }
+        true
+    }
+
+    fn rank(&self, p: Point) -> usize {
+        let from = self.inner[0];
+        (from.0.abs_diff(p.0) + from.1.abs_diff(p.1)) as usize
     }
 
     fn contains(&self, p: Point) -> bool {
-        let from = self.inner[0];
-        let rank = |q: Point| from.0.abs_diff(q.0) + from.1.abs_diff(q.1);
-        self.inner
-            .binary_search_by_key(&rank(p), |&q| rank(q))
-            .is_ok_and(|i| self.inner[i] == p)
+        self.outer.get(self.rank(p)) == Some(&p)
     }
 }
 
 #[cfg(test)]
 mod chain_tests {
     use super::SectorChain;
+
+    #[test]
+    fn sector_membership_matches_the_refined_chain_across_replans() {
+        let mut chain = SectorChain::default();
+        // This crossing leaves its parent chain. Reuse the same scratch on success.
+        assert!(!chain.plan((-8, 0), (0, 8)));
+        let endpoints = [0, 15, 31, 16, 7, 8, 23, 24];
+        for x in endpoints {
+            for y in endpoints {
+                assert!(chain.plan((15, 15), (x, y)));
+                // Include diagonal gaps, equal-distance neighbours and one outer ring.
+                for sx in -1..=16 {
+                    for sy in -1..=16 {
+                        let p = (sx, sy);
+                        assert_eq!(chain.contains(p), chain.inner.contains(&p), "{x} {y} {p:?}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn child_route_obeys_the_corner_between_parents_in_every_orientation() {
