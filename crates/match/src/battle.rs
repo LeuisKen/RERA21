@@ -1019,10 +1019,13 @@ pub struct ControlArc<'a> {
 )]
 struct SnapshotBuffers {
     units: Box<Vec<UnitDto>>,
+    depleted: Box<Vec<[i32; 2]>>,
+    deployed: Option<Box<[u32]>>,
     queue: Box<Vec<u8>>,
     catalog: Box<Vec<Card>>,
     current: Option<Box<Current>>,
     queues: Option<Box<[QueueView]>>,
+    cargo: Option<Box<[CargoDto]>>,
 }
 
 /// One live battle per match instance. Failed `start` keeps the previous fight.
@@ -7650,19 +7653,25 @@ impl BattleSession {
     pub fn recycle_response(&mut self, response: BattleResponse) {
         if let BattleResponse::State {
             units,
+            depleted,
+            deployed,
             queue,
             catalog,
             current,
             queues,
+            cargo,
             ..
         } = response
         {
             self.retired = Some(SnapshotBuffers {
                 units,
+                depleted,
+                deployed,
                 queue,
                 catalog,
                 current,
                 queues,
+                cargo,
             });
         }
     }
@@ -7682,24 +7691,30 @@ impl BattleSession {
         let battle = self.battle.as_ref().expect("session present");
         let SnapshotBuffers {
             mut units,
+            mut depleted,
+            deployed,
             mut queue,
             mut catalog,
             mut current,
             mut queues,
+            cargo,
         } = buffers;
         let power = self
             .factory
             .project_into(&mut catalog, &mut current, &mut queues);
         queue.clear();
         queue.extend_from_slice(battle.queue());
+        depleted.clear();
+        depleted.extend(self.harvest.depleted_cells());
         let vision = self.vision.as_ref();
-        let mut deployed = Vec::new();
+        let mut deployed = deployed.unwrap_or_default().into_vec();
+        deployed.clear();
         let mut written = 0;
         for (index, unit) in battle.units().iter().enumerate().filter(|&(index, unit)| {
             // Released passengers already have an identity and a projected hit target.
             !battle.rocket_aircraft_at(index) && unit_visible_at(unit, index, vision, battle)
         }) {
-            if unit.hp > 0 && battle.is_deployed(unit.id) {
+            if unit.hp > 0 && battle.is_deployed_at(index) {
                 deployed.push(unit.id);
             }
             // Fog-filtered roster only: never expose flashUntil for shrouded units.
@@ -7798,10 +7813,10 @@ impl BattleSession {
             current,
             queues,
             power,
-            depleted: Box::new(self.harvest.depleted()),
+            depleted,
             vision: vision.map(|v| Box::new(v.dto())),
             mission,
-            cargo: cargo_snapshot(battle, &self.unit_meta, self.rules.as_ref(), vision),
+            cargo: cargo_snapshot(battle, &self.unit_meta, self.rules.as_ref(), vision, cargo),
             controls: controls_snapshot(battle, vision),
             deployed: (!deployed.is_empty()).then(|| deployed.into_boxed_slice()),
             support: self.support.view(),
@@ -7922,43 +7937,54 @@ fn cargo_snapshot(
     unit_meta: &HashMap<u32, UnitMeta>,
     rules: Option<&Rules>,
     vision: Option<&VisionState>,
+    retired: Option<Box<[CargoDto]>>,
 ) -> Option<Box<[CargoDto]>> {
     if battle.carried_count() == 0 {
         return None;
     }
     let units = battle.units();
-    let mut by_carrier: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-    for (carrier, unit) in battle.passengers() {
-        by_carrier.entry(carrier).or_default().push(unit.id);
-    }
-    let cargo: Box<[CargoDto]> = by_carrier
-        .into_iter()
-        .filter_map(|(carrier, passengers)| {
-            let carrier_unit = unit_by_sorted_id(units, carrier)?;
-            // An occupied shelter advertises a garrison to every observer.
-            // Transports, absorbers and other private stores do not.
-            if carrier_unit.hp <= 0
-                || (!battle.allied(SIDE_PLAYER, carrier_unit.side)
-                    && !(carrier_unit.kind == KIND_BASE && battle.is_shelter(carrier)))
-                || !unit_visible(carrier_unit, vision, battle)
-            {
-                return None;
-            }
-            let used = passengers.iter().fold(0u16, |acc, &id| {
-                let size = rules
-                    .and_then(|rules| techno_for(unit_meta, rules, id))
-                    .map(|techno| techno.size)
-                    .unwrap_or(1);
-                acc.saturating_add(u16::from(size))
-            });
-            Some(CargoDto {
+    let mut cargo = retired.map(|rows| rows.into_vec()).unwrap_or_default();
+    let mut written = 0;
+    for (carrier, group) in battle.passenger_groups() {
+        let Some(host) = unit_by_sorted_id(units, carrier) else {
+            continue;
+        };
+        // Only occupied shelters disclose their garrison to non-allies.
+        if host.hp <= 0
+            || (!battle.allied(SIDE_PLAYER, host.side)
+                && !(host.kind == KIND_BASE && battle.is_shelter(carrier)))
+            || !unit_visible(host, vision, battle)
+        {
+            continue;
+        }
+        let mut riders = group.peekable();
+        if riders.peek().is_none() {
+            continue;
+        }
+        // Slots track visible order. Never reuse a previous owner's data.
+        if written == cargo.len() {
+            cargo.push(CargoDto {
                 carrier,
-                passengers,
-                used,
-            })
-        })
-        .collect();
-    if cargo.is_empty() { None } else { Some(cargo) }
+                passengers: Vec::new(),
+                used: 0,
+            });
+        }
+        let row = &mut cargo[written];
+        row.carrier = carrier;
+        row.used = 0;
+        row.passengers.clear();
+        for unit in riders {
+            let size = rules
+                .and_then(|rules| techno_for(unit_meta, rules, unit.id))
+                .map(|techno| techno.size)
+                .unwrap_or(1);
+            row.used = row.used.saturating_add(u16::from(size));
+            row.passengers.push(unit.id);
+        }
+        written += 1;
+    }
+    cargo.truncate(written);
+    (!cargo.is_empty()).then(|| cargo.into_boxed_slice())
 }
 
 /// Living, visible mind-control links ordered by controller then target. Empty → omit.

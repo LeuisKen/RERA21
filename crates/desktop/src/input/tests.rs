@@ -2831,3 +2831,16 @@ fn boarding_swaps_reuse_scratch_without_reusing_membership() {
         assert_eq!(input.selected, [1, 2]);
     }
 }
+
+#[test]
+fn unload_checks_visible_carrier_ids_and_skips_empty_seats() {
+    let entries = [2, 8, 99].map(|carrier| CargoDto {
+        carrier,
+        passengers: if carrier == 8 { vec![] } else { vec![7] },
+        used: 1,
+    });
+    for id in 0..=100 {
+        assert_eq!(carrier_has_cargo(Some(&entries), id), matches!(id, 2 | 99));
+    }
+    assert!(!carrier_has_cargo(None, 2));
+}

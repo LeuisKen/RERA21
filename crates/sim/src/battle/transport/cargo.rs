@@ -115,6 +115,21 @@ impl Cargo {
             .map(|e| e.1 as usize)
     }
 
+    pub(super) fn passenger_groups(
+        &self,
+    ) -> impl Iterator<Item = (u32, impl Iterator<Item = &Unit>)> {
+        let rows = &self.rows;
+        self.by_carrier
+            .chunk_by(|a, b| a.0 == b.0)
+            .map(move |seats| {
+                let passengers = seats.iter().filter_map(move |&(_, slot)| {
+                    let entry = &rows[slot as usize];
+                    (entry.admission != Admission::Depot).then_some(&entry.unit)
+                });
+                (seats[0].0, passengers)
+            })
+    }
+
     pub(super) fn first(&self, carrier: u32) -> Option<&CargoEntry> {
         self.slots(carrier).next().map(|slot| &self.rows[slot])
     }

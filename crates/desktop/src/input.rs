@@ -1909,10 +1909,11 @@ fn unit_is_passenger(cargo: Option<&[CargoDto]>, id: u32) -> bool {
 }
 
 fn carrier_has_cargo(cargo: Option<&[CargoDto]>, id: u32) -> bool {
+    // The visible manifest contains at most one group per carrier, in ID order.
     cargo.is_some_and(|entries| {
         entries
-            .iter()
-            .any(|c| c.carrier == id && !c.passengers.is_empty())
+            .binary_search_by_key(&id, |c| c.carrier)
+            .is_ok_and(|i| !entries[i].passengers.is_empty())
     })
 }
 

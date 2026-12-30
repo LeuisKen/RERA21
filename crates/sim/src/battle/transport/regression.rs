@@ -43,6 +43,25 @@ fn unit(id: u32, kind: u8, x: i32, y: i32) -> Unit {
     }
 }
 
+/// Independent of the seat index, including holds with no public passengers.
+#[track_caller]
+fn assert_passenger_groups(b: &Battle) {
+    let mut hosts: Vec<_> = b.transport.cargo.iter().map(|e| e.carrier_id).collect();
+    hosts.sort_unstable();
+    hosts.dedup();
+    let mut groups = b.passenger_groups();
+    for host in hosts {
+        let (carrier, riders) = groups.next().expect("missing occupied hold");
+        assert_eq!(carrier, host);
+        let expected = b
+            .passengers()
+            .filter(|&(id, _)| id == host)
+            .map(|(_, u)| u.id);
+        assert!(riders.map(|u| u.id).eq(expected), "riders of {host}");
+    }
+    assert!(groups.next().is_none());
+}
+
 /// `expected` is the literal `(carrier, passenger)` boarding order.
 #[track_caller]
 fn assert_cargo(b: &Battle, expected: &[(u32, u32)]) {
@@ -57,6 +76,7 @@ fn assert_cargo(b: &Battle, expected: &[(u32, u32)]) {
     let public: Vec<(u32, u32)> = b.passengers().map(|(c, u)| (c, u.id)).collect();
     assert_eq!(public, order, "passenger order");
     assert_eq!(b.carried_count(), list.len(), "carried count");
+    assert_passenger_groups(b);
 
     for carrier in [A, B, 9_999] {
         let living = list.iter().filter(|e| e.0 == carrier && e.2).count();
@@ -87,6 +107,45 @@ fn assert_cargo(b: &Battle, expected: &[(u32, u32)]) {
 #[track_caller]
 fn load(b: &mut Battle, carrier: u32, rider: u32) {
     assert!(b.board(&[(rider, 1)], carrier, 8, 1), "load {rider}");
+}
+
+#[test]
+fn passenger_groups_keep_depot_holds_but_exclude_their_workers() {
+    let mut b = Battle::new(
+        8,
+        3,
+        vec![
+            unit(A, KIND_TANK, 1, 1),
+            unit(55, KIND_INFANTRY, 2, 1),
+            unit(90, KIND_INFANTRY, 1, 2),
+            unit(300, KIND_INFANTRY, 6, 1),
+            unit(B, KIND_TANK, 5, 1),
+        ],
+        vec![false; 8 * 3],
+    );
+    b.set_campaign(true);
+    load(&mut b, B, 300);
+    b.watch_worker_depot(A);
+    b.set_worker(55, true);
+    // A mobile depot admits a worker on its own cell.
+    let worker = b.index_of(55).unwrap();
+    b.units[worker].x = 1;
+    b.occ_dirty = true;
+    assert!(b.store_worker(A, 55));
+    assert_eq!(b.passengers_of(A).count(), 0);
+    assert_passenger_groups(&b);
+    load(&mut b, A, 90);
+    assert!(b.passengers_of(A).map(|u| u.id).eq([90]));
+    assert_passenger_groups(&b);
+    assert!(b.unload_all(A));
+    assert!(b.is_carried(55));
+    assert!(!b.is_carried(90));
+    assert_passenger_groups(&b);
+    assert!(b.release_worker(A, 55));
+    assert_passenger_groups(&b);
+    // A casualty is still a passenger until the cargo row is culled.
+    b.transport.cargo.rider_mut(300).unwrap().unit.hp = 0;
+    assert_passenger_groups(&b);
 }
 
 #[test]

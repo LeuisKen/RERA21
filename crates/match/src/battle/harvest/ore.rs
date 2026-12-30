@@ -134,10 +134,6 @@ impl OreField {
         }
     }
 
-    pub(super) fn depleted_list(&self) -> Vec<[i32; 2]> {
-        self.depleted.iter().map(|&(x, y)| [x, y]).collect()
-    }
-
     pub(super) fn kind_at(&self, pos: (i32, i32)) -> ResourceKind {
         if self.gems.contains(&pos) {
             ResourceKind::Gem

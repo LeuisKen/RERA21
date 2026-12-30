@@ -11317,13 +11317,36 @@ fn cargo_keeps_boarding_order_without_changing_wire_ids() {
 }
 
 #[test]
+fn projected_passengers_reuse_only_storage_when_disclosure_changes() {
+    let mut session = BattleSession::new();
+    handle(&mut session, &deploy_selected_passenger_mix_start(7));
+    let battle = session.battle.as_mut().unwrap();
+    battle.set_campaign(true);
+    assert!(battle.board(&[(2, 1)], 4, 5, 2));
+    let project = |b: &Battle, retired| {
+        cargo_snapshot(b, &session.unit_meta, session.rules.as_ref(), None, retired)
+    };
+    let mut slots = project(battle, None).unwrap();
+    let backing = slots[0].passengers.as_ptr();
+    slots[0].carrier = 99;
+    slots[0].used = u16::MAX;
+    slots[0].passengers[0] = 77;
+    let visible = project(battle, Some(slots)).unwrap();
+    assert_eq!(visible[0].passengers.as_ptr(), backing);
+    assert_eq!(visible.as_ref(), project(battle, None).unwrap().as_ref());
+    battle.scenario_transfer(&[4], rera21_sim::battle::SIDE_ENEMY);
+    assert!(project(battle, Some(visible)).is_none());
+}
+
+#[test]
 fn visible_vehicle_discloses_its_passengers_only_to_allies() {
     let mut session = BattleSession::new();
     handle(&mut session, &deploy_selected_passenger_mix_start(7));
     let battle = session.battle.as_mut().unwrap();
     battle.set_campaign(true);
     assert!(battle.board(&[(2, 1)], 4, 5, 2));
-    let snapshot = |b: &Battle| cargo_snapshot(b, &session.unit_meta, session.rules.as_ref(), None);
+    let snapshot =
+        |b: &Battle| cargo_snapshot(b, &session.unit_meta, session.rules.as_ref(), None, None);
     assert_eq!(snapshot(battle).unwrap()[0].passengers, [2]);
     battle.scenario_transfer(&[4], 1);
     assert_eq!(battle.cargo_count(4), 1);

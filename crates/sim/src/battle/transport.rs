@@ -817,6 +817,13 @@ impl Battle {
             .map(|e| (e.carrier_id, &e.unit))
     }
 
+    /// Visit occupied holds in ascending carrier ID order. Each group yields
+    /// the same passengers in boarding order as `passengers_of`, regardless
+    /// of HP. A hold containing only depot workers yields an empty group.
+    pub fn passenger_groups(&self) -> impl Iterator<Item = (u32, impl Iterator<Item = &Unit>)> {
+        self.transport.cargo.passenger_groups()
+    }
+
     /// The same members and order as `passengers` for a single host.
     pub fn passengers_of(&self, carrier: u32) -> impl Iterator<Item = &Unit> + '_ {
         let cargo = &self.transport.cargo;

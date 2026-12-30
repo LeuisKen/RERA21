@@ -237,3 +237,72 @@ fn a_restart_ignores_storage_from_the_previous_battle() {
     assert_eq!(pair.send(&json!({"op": "step", "ticks": 1})), None);
     assert_eq!(pair.send(&json!({"op": "state"})), None);
 }
+
+#[test]
+fn deployed_slice_reuses_storage_and_clears_after_undeploy() {
+    let mut pair = Pair::open(&deploy_selected_start());
+    let toggle = json!({"op": "deploySelected", "ids": [2, 1]});
+    let state = json!({"op": "state"});
+    let check = |pair: &Pair| {
+        let battle = pair.live.battle.as_ref().unwrap();
+        for (index, unit) in battle.units().iter().enumerate() {
+            assert_eq!(battle.is_deployed_at(index), battle.is_deployed(unit.id));
+        }
+        assert!(!battle.is_deployed_at(battle.units().len()));
+    };
+    assert_eq!(pair.send(&toggle), None);
+    check(&pair);
+    let BattleResponse::State {
+        deployed: Some(ids),
+        ..
+    } = &pair.shown
+    else {
+        panic!("missing braced infantry");
+    };
+    assert_eq!(&**ids, &[1, 2]);
+    let storage = ids.as_ptr();
+    assert_eq!(pair.send(&state), None);
+    assert_eq!(pair.send(&state), None);
+    let BattleResponse::State {
+        deployed: Some(ids),
+        ..
+    } = &pair.shown
+    else {
+        panic!("lost braced infantry");
+    };
+    assert_eq!(ids.as_ptr(), storage);
+    assert_eq!(pair.send(&toggle), None);
+    check(&pair);
+    assert!(matches!(
+        pair.shown,
+        BattleResponse::State { deployed: None, .. }
+    ));
+    assert_eq!(pair.send(&toggle), None);
+    assert_eq!(deployed_ids(&pair.shown), [1, 2]);
+}
+
+#[test]
+fn depleted_box_and_cells_survive_refill_and_rebuild() {
+    let mut pair = Pair::open(&fixture(false));
+    let state = json!({"op": "state"});
+    let mut update = |frame: i32, expected: &[[i32; 2]]| {
+        for session in [&mut pair.live, &mut pair.fresh] {
+            let cells = [[5, 1, frame, 25], [2, 3, frame, 25], [2, 1, frame, 25]];
+            session
+                .harvest
+                .refresh_map_ore(session.battle.as_mut().unwrap(), &cells);
+        }
+        // Rotate the displayed generation through the spare slot.
+        assert_eq!(pair.send(&state), None);
+        assert_eq!(pair.send(&state), None);
+        let BattleResponse::State { depleted, .. } = &pair.shown else {
+            panic!("expected state");
+        };
+        assert_eq!(depleted.as_slice(), expected);
+        (std::ptr::from_ref(&**depleted), depleted.as_ptr())
+    };
+    let drained = [[2, 1], [2, 3], [5, 1]];
+    let storage = update(-1, &drained);
+    assert_eq!(update(2, &[]), storage);
+    assert_eq!(update(-1, &drained), storage);
+}
