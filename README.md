@@ -8,6 +8,10 @@
 
 **RERA21 is an independent, open-source real-time strategy (RTS) engine written in Rust by RA2WEB.** The engine code is MIT-licensed.
 
+160 players
+
+<img width="2074" height="1574" alt="d8758eecc52d2d4c1883d430a6a0d712" src="https://github.com/user-attachments/assets/df975a44-d82d-459d-8c49-9022189b74cc" />
+
 **Both Command & Conquer: Red Alert 2 and Yuri’s Revenge are playable in the native client.** Switch between the two modes for skirmishes or the complete Allied and Soviet campaigns. The client supports **all 38 campaign missions** (24 in Red Alert 2 and 14 in Yuri’s Revenge) and two training missions. We’re continuing to improve online multiplayer.
 
 Use game files you own or have permission to use. The WebAssembly (Wasm) adapter lets platforms test match setup.
