@@ -1887,3 +1887,192 @@ fn area_guard_merges_off_grid_air_and_ground_once_with_shared_or_split_centres()
         assert_eq!(scan(ContactSource::Spatial), full);
     }
 }
+
+fn assert_team_matches_scan(b: &mut Battle, attacker: u32, side: u8) -> Option<u32> {
+    let ui = b.index_of(attacker).unwrap();
+    b.prepare_team_search();
+    let team = b
+        .try_nearest_living_in_weapon_range_spatial(ui, side)
+        .expect("active index");
+    let scan = b.nearest_living_in_weapon_range_scan(ui, side);
+    assert_eq!(team, scan, "attacker {attacker} side {side}");
+    team
+}
+
+#[test]
+fn with_team_searches_air_and_oob_match_full_scan() {
+    let mut b = Battle::new(
+        32,
+        8,
+        vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 6, 3),
+            u(3, SIDE_PLAYER, KIND_TANK, 5, 3),
+            u(9, SIDE_ENEMY, KIND_TANK, 5, 3),
+        ],
+        open_map(32, 8),
+    );
+    assert!(b.set_mobility(1, MOBILITY_FLY));
+    assert!(b.set_mobility(3, MOBILITY_FLY));
+    // Near on-map flyer at dist 1; just-off-map flyer at Chebyshev 6.
+    assert!(b.configure(9, ground_primary_air_secondary(2, 8)));
+    b.test_set_unit_xy(3, -1, 3);
+
+    b.with_team_searches(|b| {
+        assert!(b.targeting.as_ref().is_some_and(|s| s.team_phase));
+        b.prepare_team_search();
+        let state = b.targeting.as_ref().unwrap();
+        assert!(state.ready);
+        let outside = &state.outside;
+        assert!(outside.contains(&b.index_of(1).unwrap()));
+        assert!(outside.contains(&b.index_of(3).unwrap()));
+        assert!(!outside.contains(&b.index_of(9).unwrap()));
+
+        assert_eq!(assert_team_matches_scan(b, 9, SIDE_PLAYER), Some(1));
+
+        b.test_set_unit_hp(1, 0);
+        b.invalidate_targeting_index();
+        assert_eq!(assert_team_matches_scan(b, 9, SIDE_PLAYER), Some(3));
+    });
+
+    let state = b.targeting.as_ref().unwrap();
+    assert!(!state.team_phase);
+    assert!(!state.ready);
+}
+
+#[test]
+fn with_team_searches_tied_contacts_match_full_scan() {
+    let mut ground = Battle::new(
+        7,
+        3,
+        vec![
+            u(10, SIDE_PLAYER, KIND_INFANTRY, 0, 1),
+            u(3, SIDE_PLAYER, KIND_INFANTRY, 4, 1),
+            u(7, SIDE_ENEMY, KIND_TANK, 2, 1),
+        ],
+        open_map(7, 3),
+    );
+    assert!(ground.configure(7, range_spec(3)));
+    ground.with_team_searches(|b| {
+        // Equal Chebyshev distance 2: west wins in both paths.
+        assert_eq!(assert_team_matches_scan(b, 7, SIDE_PLAYER), Some(10));
+    });
+
+    let mut air = Battle::new(
+        12,
+        10,
+        vec![
+            u(1, SIDE_PLAYER, KIND_BASE, 1, 4),
+            u(2, SIDE_ENEMY, KIND_TANK, 5, 5),
+            u(3, SIDE_ENEMY, KIND_TANK, 5, 3),
+        ],
+        open_map(12, 10),
+    );
+    assert!(air.configure(1, range_spec(8)));
+    assert!(air.set_mobility(2, MOBILITY_FLY));
+    assert!(air.set_mobility(3, MOBILITY_FLY));
+    air.with_team_searches(|b| {
+        // Same insertion-order tie as the ordinary spatial path.
+        assert_eq!(assert_team_matches_scan(b, 1, SIDE_ENEMY), Some(2));
+    });
+}
+
+#[test]
+fn with_team_searches_rebuilds_after_an_insert_invalidates_the_index() {
+    let mut b = Battle::new(
+        40,
+        4,
+        vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 8, 0),
+            u(9, SIDE_ENEMY, KIND_INFANTRY, 5, 0),
+        ],
+        open_map(40, 4),
+    );
+    assert!(b.configure(9, range_spec(4)));
+
+    b.with_team_searches(|b| {
+        assert_eq!(assert_team_matches_scan(b, 9, SIDE_PLAYER), Some(1));
+        assert!(b.targeting.as_ref().unwrap().ready);
+
+        // Production inserts call `on_unit_row_insert`, which drops the index.
+        assert!(b.reinforce(u(12, SIDE_PLAYER, KIND_INFANTRY, 6, 0)));
+        assert!(!b.targeting.as_ref().unwrap().ready);
+
+        assert_eq!(assert_team_matches_scan(b, 9, SIDE_PLAYER), Some(12));
+        assert!(b.targeting.as_ref().unwrap().ready);
+        assert!(
+            !b.targeting
+                .as_ref()
+                .unwrap()
+                .outside
+                .contains(&b.index_of(12).unwrap())
+        );
+    });
+}
+
+#[test]
+fn team_search_covers_air_beyond_ground_rings_after_takeoff() {
+    let mut b = Battle::new(
+        110,
+        4,
+        vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 100, 1),
+            u(2, SIDE_ENEMY, KIND_TANK, 1, 1),
+        ],
+        open_map(110, 4),
+    );
+    let mut spec = ground_primary_air_secondary(3, 8);
+    spec.secondary.as_mut().unwrap().range_256 = i32::MAX;
+    assert!(b.configure(2, spec));
+    b.with_team_searches(|b| {
+        assert_eq!(assert_team_matches_scan(b, 2, SIDE_PLAYER), None);
+        assert!(b.set_mobility(1, MOBILITY_FLY));
+        assert_eq!(assert_team_matches_scan(b, 2, SIDE_PLAYER), Some(1));
+    });
+}
+
+#[test]
+fn selling_a_structure_between_team_orders_rebuilds_ground_and_air_indices() {
+    let mut b = Battle::new(
+        40,
+        6,
+        vec![
+            u(1, SIDE_PLAYER, KIND_BASE, 25, 1),
+            u(2, SIDE_ENEMY, KIND_TANK, 1, 1),
+            u(3, SIDE_PLAYER, KIND_TANK, 5, 1),
+        ],
+        open_map(40, 6),
+    );
+    assert!(b.configure(2, range_spec(8)));
+    assert!(b.set_mobility(3, MOBILITY_FLY));
+    b.with_team_searches(|b| {
+        assert_eq!(assert_team_matches_scan(b, 2, SIDE_PLAYER), Some(3));
+        assert_eq!(b.sell_owned_structures(SIDE_PLAYER, &[1]), [1]);
+        assert!(!b.targeting.as_ref().unwrap().ready);
+        assert_eq!(assert_team_matches_scan(b, 2, SIDE_PLAYER), Some(3));
+    });
+}
+
+#[test]
+fn cancelled_ingress_refreshes_the_team_search_at_the_door() {
+    let mut b = Battle::new(
+        32,
+        12,
+        vec![
+            u(1, SIDE_PLAYER, KIND_BASE, 10, 5),
+            u(2, SIDE_PLAYER, KIND_INFANTRY, 10, 5),
+            u(3, SIDE_ENEMY, KIND_TANK, 6, 5),
+        ],
+        open_map(32, 12),
+    );
+    assert!(b.configure(3, range_spec(9)));
+    b.ensure_occupancy();
+    b.agents[1].garrison_target = Some(1);
+    b.with_team_searches(|b| {
+        b.prepare_team_search();
+        assert!(b.targeting.as_ref().unwrap().ready);
+        b.cancel_garrison(&[2]);
+        assert!(!b.on_shelter_footprint(1, 0));
+        assert!(!b.targeting.as_ref().unwrap().ready);
+        assert!(assert_team_matches_scan(b, 3, SIDE_PLAYER).is_some());
+    });
+}

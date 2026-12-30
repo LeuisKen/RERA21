@@ -52,6 +52,7 @@ mod opening;
 mod opponent;
 pub(crate) use opponent::under_strength;
 mod orders;
+mod parallel;
 mod reinforcement;
 mod score;
 mod settlement;
@@ -6310,9 +6311,8 @@ impl BattleSession {
                 );
             }
             // One shared base/hit rebuild per logic tick; seats reuse it.
-            opponent::Opponent::prepare_strategy_share(&mut self.strategy_share, battle);
             if rules.has_skirmish_teams {
-                opponent::Opponent::sample_houses(
+                opponent::Opponent::prepare_team_strategy(
                     &mut self.strategy_share,
                     &self.opponents,
                     battle,
@@ -6320,26 +6320,30 @@ impl BattleSession {
                     &self.factory,
                     &self.support,
                 );
+            } else {
+                opponent::Opponent::prepare_strategy_share(&mut self.strategy_share, battle);
             }
-            for i in 0..self.opponents.len() {
-                let side = self.opponents[i].side();
-                if self.settlement.defeated(side) {
-                    continue;
+            battle.with_team_searches(|battle| {
+                for i in 0..self.opponents.len() {
+                    let side = self.opponents[i].side();
+                    if self.settlement.defeated(side) {
+                        continue;
+                    }
+                    let gained = income[usize::from(side)];
+                    self.opponents[i].tick_with_share(
+                        &mut LiveBattle::new(battle, rules, &mut self.unit_meta, &mut self.next_id),
+                        gained,
+                        &self.strategy_share,
+                        &mut self.support,
+                    );
+                    self.factory
+                        .doorway_births
+                        .append(&mut self.opponents[i].doorway_births);
+                    if let Some(producer) = self.opponents[i].ship_launch.take() {
+                        self.factory.record_launch(producer, battle.tick_count());
+                    }
                 }
-                let gained = income[usize::from(side)];
-                self.opponents[i].tick_with_share(
-                    &mut LiveBattle::new(battle, rules, &mut self.unit_meta, &mut self.next_id),
-                    gained,
-                    &self.strategy_share,
-                    &mut self.support,
-                );
-                self.factory
-                    .doorway_births
-                    .append(&mut self.opponents[i].doorway_births);
-                if let Some(producer) = self.opponents[i].ship_launch.take() {
-                    self.factory.record_launch(producer, battle.tick_count());
-                }
-            }
+            });
         }
         let spawned = produced || self.next_id > id_before;
         self.bind_additions(first_new_id);

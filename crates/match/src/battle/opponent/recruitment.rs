@@ -24,7 +24,7 @@ impl Opponent {
 
     /// Sample all seats before the first can spend money this tick. No AI
     /// may see a different balance just because it runs later in seat order.
-    pub(in crate::battle) fn sample_houses(
+    pub(in crate::battle) fn prepare_team_strategy(
         share: &mut StrategyShare,
         ais: &[Self],
         b: &Battle,
@@ -34,34 +34,42 @@ impl Opponent {
     ) {
         let tick = b.tick_count();
         if !ais.iter().any(|ai| ai.planning_due(tick)) {
-            return;
+            return Self::prepare_strategy_share(share, b);
         }
-        let last = ais.iter().map(|ai| ai.side).max().unwrap_or(0);
-        share
-            .houses
-            .resize(usize::from(last) + 1, HouseSample::default());
-        share.houses[0] = HouseSample {
-            credits: b.credits(),
-            power: factory.power_balance(),
-            ..HouseSample::default()
-        };
-        for ai in ais {
-            let side = ai.side;
-            // Every house can be a rival. Only the planning house consults
-            // its own superweapon gates when choosing a team.
-            let mut sample = HouseSample {
-                credits: ai.credits.saturating_add(income[usize::from(side)]),
-                power: ai.grid_output().saturating_sub(ai.power_drain),
-                ..HouseSample::default()
-            };
-            if ai.planning_due(tick) {
-                let iron = support.team_super_gate(side, true);
-                let chrono = support.team_super_gate(side, false);
-                sample.iron = iron.ready || iron.nearly;
-                sample.chrono = chrono.ready || chrono.nearly;
-            }
-            share.houses[usize::from(side)] = sample;
-        }
+        // Read both views of the same pre-order world. Neither side touches
+        // the decision stream or observes an earlier house spending funds.
+        let mut houses = std::mem::take(&mut share.houses);
+        super::super::parallel::join(
+            b.units().len(),
+            || Self::prepare_strategy_share(share, b),
+            || {
+                let last = ais.iter().map(|ai| ai.side).max().unwrap_or(0);
+                houses.resize(usize::from(last) + 1, HouseSample::default());
+                houses[0] = HouseSample {
+                    credits: b.credits(),
+                    power: factory.power_balance(),
+                    ..HouseSample::default()
+                };
+                for ai in ais {
+                    let side = ai.side;
+                    // Every house can be a rival. Only the planning house consults
+                    // its own superweapon gates when choosing a team.
+                    let mut sample = HouseSample {
+                        credits: ai.credits.saturating_add(income[usize::from(side)]),
+                        power: ai.grid_output().saturating_sub(ai.power_drain),
+                        ..HouseSample::default()
+                    };
+                    if ai.planning_due(tick) {
+                        let iron = support.team_super_gate(side, true);
+                        let chrono = support.team_super_gate(side, false);
+                        sample.iron = iron.ready || iron.nearly;
+                        sample.chrono = chrono.ready || chrono.nearly;
+                    }
+                    houses[usize::from(side)] = sample;
+                }
+            },
+        );
+        share.houses = houses;
     }
 
     #[cfg(test)]

@@ -3,9 +3,7 @@
 //! floors and permits diagonals. Foundations are walls unless a vehicle can
 //! drive over a part of them. Slopes and transient units are ignored.
 //! Only a separation, never membership, proves anything about a live route.
-use super::{
-    Battle, MOBILITY_AMPHIBIOUS, MOBILITY_FLY, MOBILITY_WATER, MoverFacts, NEIGH8, SpeedClass,
-};
+use super::{Battle, MOBILITY_AMPHIBIOUS, MOBILITY_FLY, MOBILITY_WATER, MoverFacts, SpeedClass};
 use alloc::vec::Vec;
 
 #[derive(Clone, Copy)]
@@ -244,27 +242,78 @@ impl Battle {
             top,
             bottom: top,
         };
-        labels[start] = label;
         self.bfs_queue.clear();
-        self.bfs_queue.push_back(start as i32);
-        while let Some(index) = self.bfs_queue.pop_front() {
-            let (x, y) = self.cell_xy(index as usize);
-            area.left = area.left.min(x);
-            area.right = area.right.max(x);
+        let width = self.width as usize;
+        let row = start - left as usize;
+        self.claim_surface_run(labels, label, start, row..row + width, mover);
+        while let (Some(first), Some(last)) =
+            (self.bfs_queue.pop_front(), self.bfs_queue.pop_front())
+        {
+            let (left, y) = self.cell_xy(first as usize);
+            let right = left + (last - first);
+            area.left = area.left.min(left);
+            area.right = area.right.max(right);
             area.top = area.top.min(y);
             area.bottom = area.bottom.max(y);
-            for (dx, dy) in NEIGH8 {
-                let Some(next) = self.cell_index(x + dx, y + dy) else {
+            // Include the two corners on each adjacent row. A single
+            // diagonal contact connects the full run on the next row.
+            for ny in [y - 1, y + 1] {
+                if ny < 0 || ny >= self.height {
                     continue;
-                };
-                if labels[next] == 0 && self.potential_surface(next, mover) {
-                    labels[next] = label;
-                    self.bfs_queue.push_back(next as i32);
+                }
+                let row = ny as usize * width;
+                let begin = row + (left - 1).max(0) as usize;
+                let mut next = begin;
+                let end = row + (right + 1).min(self.width - 1) as usize;
+                while next <= end {
+                    if labels[next] == 0 && self.potential_surface(next, mover) {
+                        // Only the initial run can extend past the left edge.
+                        let lo = if next == begin { row } else { next };
+                        // The first cell past the run already failed its extension test.
+                        next =
+                            self.claim_surface_run(labels, label, next, lo..row + width, mover) + 2;
+                    } else {
+                        next += 1;
+                    }
                 }
             }
         }
         plane.bounds.push(area);
         self.ground_path.regions.planes[slot] = plane;
+    }
+
+    /// Mark a maximal horizontal run before enqueueing its inclusive
+    /// endpoints in the existing search scratch.
+    fn claim_surface_run(
+        &mut self,
+        labels: &mut [u32],
+        label: u32,
+        seed: usize,
+        range: core::ops::Range<usize>,
+        mover: &MoverFacts,
+    ) -> usize {
+        let mut first = seed;
+        let mut last = seed;
+        while first > range.start
+            && labels[first - 1] == 0
+            && self.potential_surface(first - 1, mover)
+        {
+            first -= 1;
+        }
+        while last + 1 < range.end
+            && labels[last + 1] == 0
+            && self.potential_surface(last + 1, mover)
+        {
+            last += 1;
+        }
+        if first == last {
+            labels[first] = label;
+        } else {
+            labels[first..=last].fill(label);
+        }
+        self.bfs_queue.push_back(first as i32);
+        self.bfs_queue.push_back(last as i32);
+        last
     }
 }
 
@@ -283,6 +332,62 @@ mod tests {
             y: 0,
             hp: 100,
             side: SIDE_PLAYER,
+        }
+    }
+
+    #[test]
+    fn surface_runs_match_eight_way_flood_components_and_extents() {
+        for (width, height) in [(1, 19), (19, 1), (20, 20), (35, 23)] {
+            let count = (width * height) as usize;
+            for density in [0, 3, 7, 11] {
+                let walls = (0..width * height)
+                    .map(|i| {
+                        let (x, y) = (i % width, i / width);
+                        x != y && (x * 17 + y * 37 + x * y * 7) % 11 >= density
+                    })
+                    .collect();
+                let mut battle = Battle::new(width, height, vec![tank(1, 0)], walls);
+                let mover = battle.ground_mover_facts(1, MOBILITY_LAND);
+                let slot = battle.surface_plane(&mover);
+                let mut expected = vec![0; count];
+                let mut bounds = Vec::new();
+                for seed in (0..count).rev() {
+                    battle.label_surface(seed, &mover);
+                    if expected[seed] != 0 || !battle.potential_surface(seed, &mover) {
+                        continue;
+                    }
+                    let label = bounds.len() as u32 + 1;
+                    let (sx, sy) = battle.cell_xy(seed);
+                    let mut extent = (sx, sy, sx, sy);
+                    let mut pending = vec![seed];
+                    expected[seed] = label;
+                    while let Some(cell) = pending.pop() {
+                        let (x, y) = battle.cell_xy(cell);
+                        extent.0 = extent.0.min(x);
+                        extent.1 = extent.1.min(y);
+                        extent.2 = extent.2.max(x);
+                        extent.3 = extent.3.max(y);
+                        for (dx, dy) in super::super::NEIGH8 {
+                            if let Some(next) = battle.cell_index(x + dx, y + dy)
+                                && expected[next] == 0
+                                && battle.potential_surface(next, &mover)
+                            {
+                                expected[next] = label;
+                                pending.push(next);
+                            }
+                        }
+                    }
+                    bounds.push(extent);
+                }
+                let plane = &battle.ground_path.regions.planes[slot];
+                assert_eq!(plane.labels, expected);
+                let actual: Vec<_> = plane
+                    .bounds
+                    .iter()
+                    .map(|b| (b.left, b.top, b.right, b.bottom))
+                    .collect();
+                assert_eq!(actual, bounds);
+            }
         }
     }
 

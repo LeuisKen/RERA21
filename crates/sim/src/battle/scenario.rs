@@ -1188,6 +1188,7 @@ impl Battle {
             return None;
         }
         let foe = foe?;
+        self.prepare_team_search();
         let target = self.nearest_living_in_weapon_range(ui, foe)?;
         let ti = self.index_of(target)?;
         if !self.can_engage_target(ui, ti) {
@@ -1204,6 +1205,7 @@ impl Battle {
         let foe = foe?;
         let ux = self.units[ui].x;
         let uy = self.units[ui].y;
+        self.prepare_team_search();
         // Prefer an in-range quarry via the spatial index before a full nearest scan.
         if let Some(target) = self.nearest_living_in_weapon_range(ui, foe)
             && let Some(ti) = self.index_of(target)

@@ -290,13 +290,15 @@ impl Battle {
 
     /// Read-only quarters snapshot for a living unit (facility / shelter marks).
     pub fn quarters(&self, id: u32) -> Option<Quarters> {
-        let i = self.index_of(id)?;
-        if self.units[i].hp <= 0 {
+        self.quarters_at(self.index_of(id)?).copied()
+    }
+
+    /// Borrow admission state while visiting the current unit roster.
+    pub fn quarters_at(&self, index: usize) -> Option<&Quarters> {
+        if self.units.get(index)?.hp <= 0 {
             return None;
         }
-        self.agents
-            .get(i)
-            .and_then(|a| a.quarters.as_ref().map(|q| **q))
+        self.agents.get(index)?.quarters.as_deref()
     }
 
     /// Read-only admission: shelter / capacity / first-occupant / control (no pathing).
@@ -979,6 +981,7 @@ impl Battle {
         }
         let nx = self.units[ui].x;
         let ny = self.units[ui].y;
+        self.invalidate_targeting_index();
         if let Some(t) = self.cell_index(nx, ny) {
             let cur = self.layer_mark(t, mode);
             if cur != 0 && cur != mark && self.mark_is_living_infantry(cur) {

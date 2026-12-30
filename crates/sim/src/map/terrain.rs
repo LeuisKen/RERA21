@@ -487,13 +487,14 @@ impl Grid {
         Some(&mut self.cells[i])
     }
 
-    /// Commit an edit on a bound battle grid and keep the wall index current.
+    /// Commit an edit and return whether path caches need invalidating.
+    /// Driving reads overlay rates live. Rates alone never change a route.
     pub(crate) fn replace_cell(&mut self, index: usize, cell: Cell) -> bool {
-        let old = self.cells[index];
+        let mut old = core::mem::replace(&mut self.cells[index], cell);
+        old.travel_land = cell.travel_land;
         if old == cell {
             return false;
         }
-        self.cells[index] = cell;
         if old.wall_crushable != cell.wall_crushable {
             if cell.wall_crushable {
                 self.crushable_walls += 1;

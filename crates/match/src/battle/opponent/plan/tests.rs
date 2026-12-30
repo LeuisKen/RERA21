@@ -427,12 +427,14 @@ fn a_house_orders_both_team_classes_while_building_and_refunds_only_the_lost_fac
         assert!(ai.job.is_none());
     }
     let before = ai.credits;
-    ai.plan_factories(&mut b, &rules, &mut meta, &StrategyShare::default());
+    let fleet = super::super::ore_fleet(&b, &rules, &meta, ai.side);
+    ai.plan_factories(&mut b, &rules, &mut meta, &StrategyShare::default(), fleet);
     assert_eq!(ai.job.as_ref().unwrap().type_id, "Dock");
     assert_eq!(ai.mobiles[0].as_ref().unwrap().type_id, "Guard");
     assert_eq!(ai.mobiles[1].as_ref().unwrap().type_id, "Scout");
     assert_eq!(ai.credits, before - 600);
-    ai.plan_factories(&mut b, &rules, &mut meta, &StrategyShare::default());
+    let fleet = super::super::ore_fleet(&b, &rules, &meta, ai.side);
+    ai.plan_factories(&mut b, &rules, &mut meta, &StrategyShare::default(), fleet);
     assert_eq!(ai.credits, before - 600);
     ai.progress_job(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
     for job in ai.mobiles.iter().flatten() {

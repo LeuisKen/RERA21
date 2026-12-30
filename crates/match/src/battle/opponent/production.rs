@@ -145,6 +145,7 @@ impl Opponent {
         rules: &Rules,
         meta: &mut HashMap<u32, UnitMeta>,
         share: &StrategyShare,
+        fleet: OreFleet,
     ) {
         // Team clocks and roster repairs run even while a factory is busy.
         self.recruit(b, rules, meta, share);
@@ -165,7 +166,7 @@ impl Opponent {
             return;
         }
         if self.mobiles[usize::from(KIND_VEHICLE)].is_none() {
-            self.try_queue_economy_harvester(b, rules, meta);
+            self.try_queue_economy_harvester(rules, fleet);
         }
         let mining = self.mobiles[usize::from(KIND_VEHICLE)]
             .as_ref()

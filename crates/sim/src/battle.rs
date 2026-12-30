@@ -1181,6 +1181,8 @@ pub struct Battle {
     /// Ground marks overwritten during occupancy paint (same-cell stacks). Sparse;
     /// consumed when the covering unit lifts to air so the prior mark can return.
     occ_covered: BTreeMap<usize, u32>,
+    /// Sorted one-based holes for a single compaction of stacked occupants.
+    removed_marks: Vec<u32>,
     /// Ground arrivals sharing a cell, ordered by roster mark. The last
     /// two marks are also visible to ordinary occupancy and cover queries.
     vehicle_columns: BTreeMap<usize, Vec<u32>>,
@@ -1363,6 +1365,7 @@ impl Battle {
             target_watch_ready: false,
             airfield: airfield::AirTraffic::default(),
             occ_covered: BTreeMap::new(),
+            removed_marks: Vec::new(),
             vehicle_columns: BTreeMap::new(),
             column_drives: BTreeMap::new(),
             path_delay: 14,
@@ -1524,6 +1527,7 @@ impl Battle {
             if dest != 0 && dest != mark && !(new_air && self.agents[i].motion.jet != 0) {
                 return false;
             }
+            self.invalidate_targeting_index();
             if new_air {
                 if self.units[i].kind == KIND_INFANTRY {
                     self.infantry_release_at(id, x, y);
@@ -4357,6 +4361,7 @@ impl Battle {
     /// Stable in-place compact (preserves id order). When `remap_occ`, rewrite marks for shifted indices.
     fn compact_living_units(&mut self, remap_occ: bool) {
         self.abilities.ensure_len(self.units.len());
+        self.removed_marks.clear();
         // Forget subsystem rows while dead units are still indexed.
         for i in 0..self.units.len() {
             if self.units[i].hp <= 0 {
@@ -4367,6 +4372,9 @@ impl Battle {
                 }
                 self.detach_deployment(i);
                 self.forget_unit_systems(id);
+                if remap_occ && !self.occ_covered.is_empty() {
+                    self.removed_marks.push(i as u32 + 1);
+                }
             }
         }
         let mut w = 0;
@@ -4374,7 +4382,7 @@ impl Battle {
             if self.units[i].hp > 0 {
                 if w != i {
                     if remap_occ {
-                        self.occ_remap_unit_index(i, w);
+                        self.occ_remap_surface(i, i as u32 + 1, w as u32 + 1);
                     }
                     self.units[w] = self.units[i];
                     // Agent is Clone-only (stance Box); swap avoids cloning the stash.
@@ -4386,6 +4394,15 @@ impl Battle {
         }
         if w < self.units.len() {
             self.side_rows.invalidate();
+            self.invalidate_targeting_index();
+            // Clearing dead cells already promoted any occupants underneath.
+            // Shift the remaining marks once, regardless of the number of survivors.
+            if !self.removed_marks.is_empty() {
+                for mark in self.occ_covered.values_mut() {
+                    *mark -= self.removed_marks.partition_point(|&dead| dead < *mark) as u32;
+                }
+                self.removed_marks.clear();
+            }
         }
         self.units.truncate(w);
         self.agents.truncate(w);
@@ -5720,17 +5737,7 @@ impl Battle {
     /// Append (common): only the new cell; middle insert remaps later units' footprints only.
     pub(super) fn occ_note_insert(&mut self, pos: usize, x: i32, y: i32) {
         let pos_u = pos as u32;
-        // Appended at end: no later unit indices exist, so skip remap.
-        // Middle insert: units now at pos+1.. were previously at pos..; remap high→low
-        // so a unit's new mark is never mistaken for a still-pending neighbor's old mark.
-        if pos.saturating_add(1) < self.units.len() {
-            for j in (pos.saturating_add(1)..self.units.len()).rev() {
-                // Current row j was previously j-1 → old mark == j, new mark == j+1.
-                let old_mark = j as u32;
-                let new_mark = (j as u32).saturating_add(1);
-                self.occ_remap_unit_marks(j, old_mark, new_mark);
-            }
-        }
+        self.occ_shift_for_insert(pos);
         if let Some(c) = self.cell_index(x, y) {
             let mode = self.unit_occ_mode(pos);
             self.set_layer_mark(c, mode, pos_u.saturating_add(1));
@@ -5774,7 +5781,7 @@ impl Battle {
                     let cy = u.y.saturating_add(dy);
                     if let Some(c) = self.cell_index(cx, cy) {
                         if dx == fp.w - 1 && self.apron_cells.get(&c) == Some(&u.id) {
-                            self.apron_cells.remove(&c);
+                            self.release_apron_cell(c, cx, cy, u.id);
                         }
                         self.occ_vacate_ground(c, MOBILITY_LAND, mark);
                     }
@@ -5792,23 +5799,28 @@ impl Battle {
         }
     }
 
-    /// Rewrite occupancy marks when a living unit slides from `old_i` to `new_i` during compact.
-    fn occ_remap_unit_index(&mut self, old_i: usize, new_i: usize) {
-        if old_i == new_i {
+    /// A middle insertion shifts a suffix of one-based marks. Traverse
+    /// stacked predecessors only once, independently of the shifted rows.
+    fn occ_shift_for_insert(&mut self, pos: usize) {
+        let n = self.units.len();
+        if pos + 1 >= n {
             return;
         }
-        let old_mark = (old_i as u32).saturating_add(1);
-        let new_mark = (new_i as u32).saturating_add(1);
-        self.occ_remap_unit_marks(old_i, old_mark, new_mark);
+        for mark in self.occ_covered.values_mut() {
+            if (*mark as usize) > pos && (*mark as usize) < n {
+                *mark += 1;
+            }
+        }
+        for j in (pos + 1..n).rev() {
+            self.occ_remap_surface(j, j as u32, j as u32 + 1);
+        }
     }
 
-    /// Remap occupancy for the unit currently stored at `ui` from `old_mark` to `new_mark`.
-    fn occ_remap_unit_marks(&mut self, ui: usize, old_mark: u32, new_mark: u32) {
-        if old_mark == new_mark {
-            return;
-        }
+    fn occ_remap_surface(&mut self, ui: usize, old_mark: u32, new_mark: u32) {
         let u = self.units[ui];
-        if let Some(fp) = self.footprint(u.id) {
+        if u.kind == KIND_BASE
+            && let Some(fp) = self.footprint(u.id)
+        {
             let mut dy = 0;
             while dy < fp.h {
                 let mut dx = 0;
@@ -5843,12 +5855,6 @@ impl Battle {
                 if self.layer_mark(c, mode) == old_mark {
                     self.set_layer_mark(c, mode, new_mark);
                 }
-            }
-        }
-        // Covered-prior marks are index+1 values; keep them aligned on compact/insert.
-        for prev in self.occ_covered.values_mut() {
-            if *prev == old_mark {
-                *prev = new_mark;
             }
         }
     }

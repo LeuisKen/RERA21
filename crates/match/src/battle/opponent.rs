@@ -91,6 +91,17 @@ struct Job {
     h: i32,
 }
 
+/// One strategy decision. Sale proceeds and completed orders invalidate these
+/// observations, so they are never carried into the next planning visit.
+#[derive(Clone, Copy)]
+struct Economy<'a> {
+    fleet: OreFleet,
+    refinery: Option<&'a Techno>,
+    miner: Option<&'a Techno>,
+    war: Option<&'a Techno>,
+    has_war_factory: bool,
+}
+
 /// Skirmish AI controller for one combat side. Credits are local — never touch player ledger.
 #[derive(Default)]
 pub(super) struct Opponent {
@@ -464,10 +475,14 @@ impl Opponent {
                 self.triggers.record_outcome(false);
                 self.liquidate_buildings(live.battle, rules, live.meta);
                 self.issue_attack(live.battle, rules, live.meta, share);
-            } else if !self.economy_viable(live.battle, rules, live.meta)
-                && self.recover_economy_sales(live.battle, rules, live.meta)
-            {
-                self.issue_attack(live.battle, rules, live.meta, share);
+            } else {
+                let fleet = ore_fleet(live.battle, rules, live.meta, self.side);
+                let economy = self.economy(rules, fleet);
+                if !self.economy_viable(live.battle, rules, economy)
+                    && self.recover_economy_sales(economy, live.battle, rules, live.meta)
+                {
+                    self.issue_attack(live.battle, rules, live.meta, share);
+                }
             }
             self.finish_strategy(live.battle);
         }
@@ -528,8 +543,7 @@ impl Opponent {
     ) {
         // Production frame reuses the same tick's base / roster index.
         self.threat.sync_base_from(&share.bases, self.side);
-        self.refresh(b, rules, meta);
-        self.mark_harvesters(b, rules, meta);
+        let mut fleet = self.refresh_for_plan(b, rules, meta);
         if !production::separate_lanes(rules) && self.job.is_some() {
             return;
         }
@@ -542,19 +556,21 @@ impl Opponent {
         if b.skirmish_configured() && !self.has_construction_yard(rules) {
             super::deploy::deploy_idle_ai(b, rules, meta, self.side);
             self.refresh(b, rules, meta);
+            // The unfolded type can itself accept ore or gather resources.
+            fleet = ore_fleet(b, rules, meta, self.side);
         }
 
         if production::separate_lanes(rules) {
-            self.plan_factories(b, rules, meta, share);
+            self.plan_factories(b, rules, meta, share, fleet);
             return;
         }
         let units_first = self.strategy.production.prioritize_units();
-        let economy_ok = self.economy_viable(b, rules, meta);
+        let economy_ok = self.economy_viable(b, rules, self.economy(rules, fleet));
 
         // Broke / can't fund economy: prefer recovery mobiles before expansion.
         if !economy_ok && !self.strategy.emergency.defers_expansion() {
             if b.skirmish_configured() {
-                if self.try_queue_economy_harvester(b, rules, meta) {
+                if self.try_queue_economy_harvester(rules, fleet) {
                     return;
                 }
             } else if !has_harvester(b, rules, meta, self.side)
@@ -571,7 +587,7 @@ impl Opponent {
 
         // Harvester top-up: configured uses resource marks + economy lists; else legacy.
         if b.skirmish_configured() {
-            if self.try_queue_economy_harvester(b, rules, meta) {
+            if self.try_queue_economy_harvester(rules, fleet) {
                 return;
             }
         } else if self.kit.allows_harvester()
@@ -645,6 +661,32 @@ impl Opponent {
     }
 
     pub(super) fn refresh(&mut self, b: &Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>) {
+        self.refresh_ownership::<false>(b, rules, meta);
+    }
+
+    fn refresh_for_plan(
+        &mut self,
+        b: &mut Battle,
+        rules: &Rules,
+        meta: &HashMap<u32, UnitMeta>,
+    ) -> OreFleet {
+        self.dispatch_ids.clear();
+        let fleet = self.refresh_ownership::<true>(b, rules, meta);
+        for id in self.dispatch_ids.drain(..) {
+            b.set_worker(id, true);
+        }
+        fleet
+    }
+
+    /// Resolve each living type once on a planning visit. Other ownership
+    /// refreshes need only buildings and leave worker assignments alone.
+    fn refresh_ownership<const PLANNING: bool>(
+        &mut self,
+        b: &Battle,
+        rules: &Rules,
+        meta: &HashMap<u32, UnitMeta>,
+    ) -> OreFleet {
+        let mut fleet = OreFleet::default();
         let mut owned = 0;
         let mut expanding = 0;
         self.build_plan.refresh();
@@ -656,7 +698,7 @@ impl Opponent {
         }
         let mut yard_faction = None;
         for (ui, unit) in b.units_on_side(self.side) {
-            if unit.hp <= 0 || unit.kind != KIND_BUILDING {
+            if unit.hp <= 0 || (!PLANNING && unit.kind != KIND_BUILDING) {
                 continue;
             }
             let Some(info) = meta.get(&unit.id) else {
@@ -665,10 +707,20 @@ impl Opponent {
             let Some(tid) = info.type_id.as_ref() else {
                 continue;
             };
+            let techno = rules.get(tid);
+            if PLANNING && let Some(t) = techno {
+                fleet.note(rules, t);
+                if unit.kind != KIND_BUILDING && t.harvester {
+                    self.dispatch_ids.push(unit.id);
+                }
+            }
+            if unit.kind != KIND_BUILDING {
+                continue;
+            }
             if let Some(f) = faction_from_yard(tid) {
                 yard_faction = Some(f);
             }
-            if let Some(techno) = rules.get(tid) {
+            if let Some(techno) = techno {
                 if rules.ai_plan.is_some() {
                     self.build_plan.note_at(techno.index, unit.x, unit.y);
                 }
@@ -702,24 +754,7 @@ impl Opponent {
         self.expanding.truncate(expanding);
         self.expanding.dedup_by(|a, b| eq_id(a, b));
         self.faction = self.house_faction(rules, yard_faction);
-    }
-
-    fn mark_harvesters(&mut self, b: &mut Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>) {
-        self.dispatch_ids.clear();
-        for (_, unit) in b.units_on_side(self.side) {
-            if unit.hp <= 0 || unit.kind == KIND_BUILDING {
-                continue;
-            }
-            let Some(tid) = meta.get(&unit.id).and_then(|m| m.type_id.as_deref()) else {
-                continue;
-            };
-            if rules.get(tid).is_some_and(|t| t.harvester) {
-                self.dispatch_ids.push(unit.id);
-            }
-        }
-        for id in self.dispatch_ids.drain(..) {
-            b.set_worker(id, true);
-        }
+        fleet
     }
 
     fn owns(&self, type_id: &str) -> bool {
@@ -1050,12 +1085,7 @@ impl Opponent {
     /// order stands until a War Factory takes it. A new refinery without its
     /// free harvester therefore gives the house one more, at every difficulty.
     /// Skips when a job is already open (caller gates).
-    fn try_queue_economy_harvester(
-        &mut self,
-        b: &Battle,
-        rules: &Rules,
-        meta: &HashMap<u32, UnitMeta>,
-    ) -> bool {
+    fn try_queue_economy_harvester(&mut self, rules: &Rules, fleet: OreFleet) -> bool {
         if self.gatherer_order.is_none() {
             let policy = GathererPolicy {
                 miner: rules.standard_miner_for(self.faction),
@@ -1065,9 +1095,7 @@ impl Opponent {
                 ore_short: self.ore_short,
                 tech_level: self.kit.max_tech,
             };
-            self.gatherer_order = policy
-                .wanted(rules, ore_fleet(b, rules, meta, self.side))
-                .map(|product| product.index);
+            self.gatherer_order = policy.wanted(rules, fleet).map(|product| product.index);
         }
         let product = self.gatherer_order.and_then(|id| rules.get_by_index(id));
         let started = product.is_some_and(|product| self.try_start(rules, &product.id));
@@ -1221,16 +1249,32 @@ impl Opponent {
         self.squad.clear_choices();
     }
 
-    fn economy_viable(&self, b: &Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>) -> bool {
-        let fleet = ore_fleet(b, rules, meta, self.side);
+    fn economy<'a>(&self, rules: &'a Rules, fleet: OreFleet) -> Economy<'a> {
         let (refinery, miner, war) = self.economy_products(rules);
+        Economy {
+            fleet,
+            refinery,
+            miner,
+            war,
+            has_war_factory: self.has_factory(rules, FACTORY_UNIT),
+        }
+    }
+
+    fn economy_viable(&self, b: &Battle, rules: &Rules, economy: Economy<'_>) -> bool {
+        let Economy {
+            fleet,
+            refinery,
+            miner,
+            war,
+            has_war_factory,
+        } = economy;
         let has_base = self.has_construction_yard(rules) || self.own_base_cell(b).is_some();
         can_make_money(EconomyResources {
             credits: self.credits,
             has_base,
             has_destination: fleet.refineries > 0,
             has_gatherer: fleet.gatherers > 0,
-            has_war_factory: self.has_factory(rules, FACTORY_UNIT),
+            has_war_factory,
             refinery_cost: refinery.map(|t| self.prices.price(rules, t)),
             war_factory_cost: war.map(|t| self.prices.price(rules, t)),
             miner_cost: miner.map(|t| self.prices.price(rules, t)),
@@ -1750,6 +1794,7 @@ impl Opponent {
     /// True when the plan ran out of sale nodes and combatants should attack.
     fn recover_economy_sales(
         &mut self,
+        economy: Economy<'_>,
         b: &mut Battle,
         rules: &Rules,
         meta: &mut HashMap<u32, UnitMeta>,
@@ -1768,14 +1813,12 @@ impl Opponent {
         }) {
             return false;
         }
-        let fleet = ore_fleet(b, rules, meta, self.side);
-        let (refinery, miner, war) = self.economy_products(rules);
         let Some(target) = recovery_rebuild_target(
-            refinery,
-            miner,
-            war,
-            self.has_factory(rules, FACTORY_UNIT),
-            fleet.refineries > 0,
+            economy.refinery,
+            economy.miner,
+            economy.war,
+            economy.has_war_factory,
+            economy.fleet.refineries > 0,
         ) else {
             return false;
         };

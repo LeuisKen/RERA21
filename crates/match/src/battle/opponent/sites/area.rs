@@ -100,8 +100,7 @@ impl BaseArea {
         }
         let mut buildings = b
             .building_rows()
-            .filter_map(|(_, u)| (u.hp > 0).then_some(u))
-            .peekable();
+            .filter_map(|(_, u)| (u.hp > 0).then_some(u));
         let mut lost = Vec::new();
         let mut raised = Vec::new();
         let mut incoming = |unit: &rera21_sim::battle::Unit| {
@@ -132,32 +131,50 @@ impl BaseArea {
         // before capture is significant, but it must not claim new ground
         // just because its owner changed. New construction normally appends.
         let mut inserted = Vec::new();
-        self.holdings.retain_mut(|known| {
-            while let Some(u) = buildings.next_if(|u| u.id < known.id) {
+        // Both lists are sorted by id. Advance the live cursor just once per
+        // building and leave unchanged rows in place until a gap opens.
+        let mut current = buildings.next();
+        let mut kept = 0;
+        for read in 0..self.holdings.len() {
+            let known = self.holdings[read];
+            while let Some(u) = current
+                && u.id < known.id
+            {
                 inserted.push(incoming(u));
+                current = buildings.next();
             }
-            let live = buildings.next_if(|u| u.id == known.id);
+            let live = current.filter(|u| u.id == known.id);
+            if live.is_some() {
+                current = buildings.next();
+            }
             if let Some(u) = live
                 && (known.rect.0, known.rect.1) == (u.x, u.y)
             {
-                known.side = u.side;
-                return true;
+                if read != kept || known.side != u.side {
+                    self.holdings[kept] = Holding {
+                        side: u.side,
+                        ..known
+                    };
+                }
+                kept += 1;
+                continue;
             }
             if known.side == side && known.claims {
                 lost.push(known.rect);
             }
             if let Some(u) = live {
-                *known = incoming(u);
-                return true;
+                self.holdings[kept] = incoming(u);
+                kept += 1;
             }
-            false
-        });
+        }
+        self.holdings.truncate(kept);
         if !inserted.is_empty() {
             // An older mobile id can unfold into the middle of the list.
             self.holdings.extend(inserted);
             self.holdings.sort_unstable_by_key(|h| h.id);
         }
-        self.holdings.extend(buildings.map(incoming));
+        self.holdings
+            .extend(current.into_iter().chain(buildings).map(incoming));
         for rect in lost {
             self.release(rect, side);
         }

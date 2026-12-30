@@ -211,6 +211,27 @@ fn mounted_inland_full_roster_is_repeatable() {
                     break;
                 }
             }
+            if run == 1
+                && let Some(dir) = std::env::var_os("RERA21_SOAK_OUTPUT")
+            {
+                use std::io::{BufWriter, Write};
+                let dir = std::path::Path::new(&dir);
+                let mut out = BufWriter::new(
+                    std::fs::File::create(dir.join(format!("{profile}.tape"))).unwrap(),
+                );
+                for (stamp, digest) in &tape {
+                    out.write_all(&stamp.to_le_bytes()).unwrap();
+                    out.write_all(digest).unwrap();
+                }
+                out.flush().unwrap();
+                let mut times = BufWriter::new(
+                    std::fs::File::create(dir.join(format!("{profile}.ns"))).unwrap(),
+                );
+                for time in &elapsed {
+                    writeln!(times, "{}", time.as_nanos()).unwrap();
+                }
+                times.flush().unwrap();
+            }
             elapsed.sort_unstable();
             let n = elapsed.len();
             let percentile = |p: usize| elapsed[(n * p).div_ceil(100) - 1].as_secs_f64() * 1_000.;

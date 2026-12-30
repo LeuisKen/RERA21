@@ -43,6 +43,9 @@ impl Sectors {
 /// use the fewest diagonals and prefer the straight prefix.
 #[derive(Default)]
 pub(super) struct SectorChain {
+    /// Only sector geometry is shared. Each mover validates the terrain
+    /// and resolves its own cell path, including its exact endpoints.
+    endpoints: Option<(Point, Point)>,
     outer: Vec<Point>,
     inner: Vec<Point>,
     /// Cell-level refinement for one walk. Reuse across movers and failed attempts.
@@ -85,6 +88,11 @@ fn refine(parents: &[Point], path: &mut Vec<Point>, start: Point, end: Point) ->
 
 impl SectorChain {
     fn plan(&mut self, start: Point, end: Point) -> bool {
+        let endpoints = ((start.0 / 2, start.1 / 2), (end.0 / 2, end.1 / 2));
+        if self.endpoints == Some(endpoints) {
+            return true;
+        }
+        self.endpoints = None;
         let coarse = Sectors::new(start, end, 8);
         self.inner.clear();
         self.inner.extend((0..=coarse.length).map(|i| coarse.at(i)));
@@ -93,12 +101,7 @@ impl SectorChain {
             &mut self.outer,
             (start.0 / 4, start.1 / 4),
             (end.0 / 4, end.1 / 4),
-        ) && refine(
-            &self.outer,
-            &mut self.inner,
-            (start.0 / 2, start.1 / 2),
-            (end.0 / 2, end.1 / 2),
-        );
+        ) && refine(&self.outer, &mut self.inner, endpoints.0, endpoints.1);
         if !refined {
             return false;
         }
@@ -115,6 +118,7 @@ impl SectorChain {
             // different rank, so an exact comparison can never match there.
             self.outer.resize(rank + 1, point);
         }
+        self.endpoints = Some(endpoints);
         true
     }
 
@@ -131,6 +135,31 @@ impl SectorChain {
 #[cfg(test)]
 mod chain_tests {
     use super::SectorChain;
+
+    #[test]
+    fn shared_sectors_do_not_reuse_an_individuals_cell_route() {
+        let mut chain = SectorChain::default();
+        for start in [(4, 4), (5, 5), (4, 5), (5, 4)] {
+            for end in [(12, 16), (13, 17), (13, 16), (12, 17)] {
+                assert!(chain.plan(start, end));
+                let mut independent = SectorChain::default();
+                assert!(independent.plan(start, end));
+                assert_eq!(chain.inner, independent.inner);
+                assert_eq!(chain.outer, independent.outer);
+                let refined = super::refine(&chain.inner, &mut chain.walk, start, end);
+                assert_eq!(chain.walk.first(), Some(&start));
+                assert_eq!(chain.walk.last(), Some(&end));
+                assert_eq!(
+                    refined,
+                    super::refine(&independent.inner, &mut independent.walk, start, end)
+                );
+                assert_eq!(chain.walk, independent.walk);
+            }
+            // Failed refinements overwrite scratch but must not keep the old key.
+            assert!(!chain.plan((-8, 0), (0, 8)));
+            assert!(chain.endpoints.is_none());
+        }
+    }
 
     #[test]
     fn sector_membership_matches_the_refined_chain_across_replans() {

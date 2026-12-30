@@ -232,3 +232,60 @@ fn claims_allocate_only_occupied_blocks_and_clip_at_the_edge() {
     }
     assert!(a.claimed.iter().all(Option::is_none));
 }
+
+#[test]
+fn building_cursor_tracks_insertions_removals_and_captures_in_one_visit() {
+    let rules = Rules::new(&crate::rules::Sections::from([
+        ("BuildingTypes".into(), vec![("0".into(), "Yard".into())]),
+        (
+            "Yard".into(),
+            vec![("Factory".into(), "BuildingType".into())],
+        ),
+        ("AI".into(), vec![("BuildConst".into(), "Yard".into())]),
+    ]));
+    let plan = rules.ai_plan.as_ref().unwrap();
+    let mut base = BaseArea::default();
+    let update = |base: &mut BaseArea, rows: &[(u32, u8, i32)], indexed: bool| {
+        let units = rows
+            .iter()
+            .map(|&(id, side, x)| Unit {
+                id,
+                side,
+                x,
+                y: 20,
+                hp: 100,
+                kind: KIND_BASE,
+            })
+            .collect();
+        let mut b = Battle::new(FIELD, FIELD, units, vec![false; (FIELD * FIELD) as usize]);
+        if indexed {
+            b.prepare_side_rows();
+        }
+        base.sync(&b, &rules, plan, &HashMap::new(), SIDE_ENEMY);
+        let current: Vec<_> = base
+            .holdings
+            .iter()
+            .map(|h| (h.id, h.side, h.rect.0))
+            .collect();
+        assert_eq!(current, rows);
+    };
+    update(
+        &mut base,
+        &[(2, 1, 4), (4, 0, 16), (6, 1, 28), (8, 1, 40)],
+        false,
+    );
+    let changed = [(1, 0, 2), (3, 1, 8), (4, 1, 16), (6, 1, 32), (9, 1, 48)];
+    update(&mut base, &changed, true);
+    for x in [8, 32, 48] {
+        assert!(base.is_claimed(x, 20));
+    }
+    assert!(
+        !base.is_claimed(16, 20),
+        "a capture must not extend the rim"
+    );
+    let rim = base.rim.clone();
+    update(&mut base, &changed, false);
+    assert_eq!(base.rim, rim);
+    update(&mut base, &[], true);
+    assert!(base.rim.is_empty());
+}

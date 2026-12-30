@@ -130,6 +130,8 @@ pub(super) struct Facilities {
     types: HashMap<String, TypeBonus>,
     /// Lowercased type id → facility / Quarters marks (parsed once).
     facilities: HashMap<String, FacilityMarks>,
+    /// Roster offsets are valid only until this binding pass commits.
+    admission_changes: [Vec<(usize, FacilityMarks)>; 2],
     /// Lowercased type id → infiltrate resolution marks.
     infiltrate_targets: HashMap<String, InfiltrateTarget>,
     /// Lowercased vehicle / aircraft type id → organic / aircraft flags (parsed once).
@@ -163,6 +165,7 @@ impl Default for Facilities {
         Self {
             types: HashMap::new(),
             facilities: HashMap::new(),
+            admission_changes: Default::default(),
             infiltrate_targets: HashMap::new(),
             mobile: HashMap::new(),
             wells: BTreeMap::new(),
@@ -504,11 +507,39 @@ impl Facilities {
         if !self.any_facility {
             return;
         }
-        // Reuse adjacent type lookups only within this pass. Unit types and
-        // admission flags can change between ticks, including for reused ids.
+        let roster = &*battle;
+        let count = roster.units().len();
+        let middle = count / 2;
+        let [first, second] = &mut self.admission_changes;
+        let types = &self.facilities;
+        super::parallel::join(
+            count,
+            || Self::observe_admission(roster, meta, types, 0..middle, first),
+            || Self::observe_admission(roster, meta, types, middle..count, second),
+        );
+        // Registering a cloning site appends to the production visit order.
+        // Neither the unit list nor its indices change while binding marks.
+        for (i, marks) in first.drain(..).chain(second.drain(..)) {
+            let mut q = battle.quarters_at(i).copied().unwrap_or_default();
+            apply_marks_to_quarters(&mut q, marks);
+            let id = battle.units()[i].id;
+            let _ = battle.configure_quarters(id, q);
+        }
+    }
+
+    fn observe_admission(
+        battle: &Battle,
+        meta: &HashMap<u32, UnitMeta>,
+        types: &HashMap<String, FacilityMarks>,
+        rows: std::ops::Range<usize>,
+        changed: &mut Vec<(usize, FacilityMarks)>,
+    ) {
+        // Type and admission can both change on a reused id. Only adjacent
+        // lookups in this immutable pass may share a result.
+        changed.clear();
         let mut last = None;
-        for i in 0..battle.units().len() {
-            let unit = battle.units()[i];
+        for i in rows {
+            let unit = &battle.units()[i];
             if unit.hp <= 0 {
                 continue;
             }
@@ -518,17 +549,15 @@ impl Facilities {
             let marks = match last {
                 Some((key, marks)) if key == tid => marks,
                 _ => {
-                    let marks = self.lookup_facility(tid);
+                    let marks = Self::lookup_mark(types, tid);
                     last = Some((tid, marks));
                     marks
                 }
             };
-            let Some(marks) = marks else { continue };
-            let previous = battle.quarters(unit.id);
-            let mut q = previous.unwrap_or_default();
-            apply_marks_to_quarters(&mut q, marks);
-            if previous != Some(q) {
-                let _ = battle.configure_quarters(unit.id, q);
+            if let Some(marks) = marks
+                && battle.quarters_at(i).is_none_or(|q| !marks.bound_to(q))
+            {
+                changed.push((i, marks));
             }
         }
     }
@@ -940,6 +969,25 @@ fn ingest_mobile_list(
         if aircraft_list {
             entry.aircraft = true;
         }
+    }
+}
+
+impl FacilityMarks {
+    /// Compare only fields written by the facility rules. Weapon profiles,
+    /// passengers and pending claims stay in the simulation.
+    fn bound_to(self, q: &Quarters) -> bool {
+        self.repairable.is_none_or(|v| q.repairable == v)
+            && q.too_big_to_fit_under_bridge == self.too_big_to_fit_under_bridge
+            && q.spyable == self.spyable
+            && q.hospital == self.hospital
+            && q.grinding == self.grinding
+            && q.cloning == self.cloning
+            && q.bunker == self.bunker
+            && q.infantry_absorb == self.infantry_absorb
+            && q.unit_absorb == self.unit_absorb
+            && q.infiltrate == self.infiltrate
+            && q.bunkerable == self.bunkerable
+            && (self.refund == 0 || q.refund == self.refund)
     }
 }
 
