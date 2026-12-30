@@ -1,6 +1,8 @@
 //! Folder for the settings the player changes in the client. It is separate from the mounted game data.
+use crate::config::{Config, MAX_SPEED, Seat, seat_country_valid};
+use rera21_match::battle::SkirmishAssists;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// `None` when the system names no home folder. Settings then last for the session only.
 pub(crate) fn directory() -> Option<PathBuf> {
@@ -23,7 +25,60 @@ fn locate(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     })
 }
 
-use rera21_match::battle::SkirmishAssists;
+/// The committed skirmish map is independent of the current campaign mission.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SkirmishMap {
+    pub name: String,
+    pub mode: usize,
+}
+
+/// Only lobby choices belong here. Match seeds and the shared assists have
+/// separate lifetimes, and random seats must stay random across launches.
+#[derive(Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Skirmish {
+    pub map: SkirmishMap,
+    pub rows: [Seat; 8],
+    pub credits: u32,
+    pub unit_count: u32,
+    pub flags: [bool; 5],
+    pub speed: u32,
+}
+
+impl Skirmish {
+    fn filename(cfg: &Config) -> std::io::Result<String> {
+        let profile = &cfg.profile;
+        match cfg.mod_id.as_deref() {
+            None => Ok(format!("{profile}.skirmish.json")),
+            Some(id) if crate::mod_session::valid_id(id) => {
+                Ok(format!("{profile}.{id}.skirmish.json"))
+            }
+            Some(_) => Err(std::io::ErrorKind::InvalidInput.into()),
+        }
+    }
+
+    pub(crate) fn load(folder: &Path, cfg: &Config) -> Option<Self> {
+        let bytes = std::fs::read(folder.join(Self::filename(cfg).ok()?)).ok()?;
+        let saved: Self = serde_json::from_slice(&bytes).ok()?;
+        if saved.map.name.is_empty()
+            || saved.rows[0].cpu != 0
+            || saved.speed > MAX_SPEED
+            || saved.rows.iter().any(|seat| {
+                seat.cpu > 3
+                    || seat.color > 8
+                    || seat.team > 4
+                    || seat.start > 8
+                    || !seat_country_valid(&cfg.profile, seat.country)
+            })
+        {
+            return None;
+        }
+        Some(saved)
+    }
+
+    pub(crate) fn save(&self, folder: &Path, cfg: &Config) -> std::io::Result<()> {
+        write_json(folder, &Self::filename(cfg)?, self)
+    }
+}
 
 const ASSISTS_FILE: &str = "skirmish-assists.json";
 
@@ -33,7 +88,7 @@ pub(crate) fn load_assists() -> SkirmishAssists {
         .unwrap_or_default()
 }
 
-fn read_assists(folder: &std::path::Path) -> SkirmishAssists {
+fn read_assists(folder: &Path) -> SkirmishAssists {
     std::fs::read(folder.join(ASSISTS_FILE))
         .ok()
         .and_then(|data| serde_json::from_slice(&data).ok())
@@ -47,14 +102,18 @@ pub(crate) fn save_assists(value: SkirmishAssists) -> std::io::Result<()> {
     Ok(())
 }
 
-fn write_assists(folder: &std::path::Path, value: SkirmishAssists) -> std::io::Result<()> {
+fn write_assists(folder: &Path, value: SkirmishAssists) -> std::io::Result<()> {
+    write_json(folder, ASSISTS_FILE, &value)
+}
+
+fn write_json(folder: &Path, name: &str, value: &impl serde::Serialize) -> std::io::Result<()> {
     use std::io::Write;
     std::fs::create_dir_all(folder)?;
-    let path = folder.join(ASSISTS_FILE);
+    let path = folder.join(name);
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let mut file = std::fs::File::create_new(&tmp)?;
     let result = (|| {
-        serde_json::to_writer(&mut file, &value)?;
+        serde_json::to_writer(&mut file, value)?;
         file.write_all(b"\n")?;
         file.sync_all()?;
         drop(file);

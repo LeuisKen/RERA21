@@ -475,6 +475,8 @@ impl Game {
             assists: crate::settings::load_assists(),
             ..Default::default()
         };
+        cfg.speed = crate::config::DEFAULT_SPEED;
+        cfg.restore_skirmish(crate::settings::directory().as_deref());
         let next = Self::with_library(cfg, *lib, None).expect("setup enters the menu");
         if let Err(error) = crate::mod_session::remember(profile, next.cfg.mod_id.clone()) {
             self.manage_mods(Some(error));
