@@ -60,7 +60,10 @@ fn unsuccessful_search_leaves_on_the_next_harvest_visit_even_without_a_peer() {
     s.advance(105, false);
     assert!(!s.b.worker_order_active(1));
     s.advance(106, false);
-    assert_eq!(s.h.miners[&1].clock, WorkClock::Yielding);
+    assert!(matches!(
+        s.h.miners[&1].clock,
+        WorkClock::LeavingRefinery(_)
+    ));
     assert!(s.b.worker_order_active(1));
     s.advance(450, false);
     assert_eq!(s.h.miners[&1].phase, Phase::Stationed);
@@ -160,5 +163,68 @@ fn guard_resumption_depends_on_owner_dock_proximity_and_teleporter() {
             resumes,
             "{name} {side} {x} {shortage}"
         );
+    }
+}
+
+#[test]
+fn computer_arrival_starts_a_search_even_while_the_house_is_short_of_ore() {
+    for truck in ["HARV", "CMIN"] {
+        for found in [false, true] {
+            let mut s = Scene::new(truck, SIDE_ENEMY, 5, 3);
+            s.advance(106, true);
+            let WorkClock::LeavingRefinery(goal) = s.h.miners[&1].clock else {
+                panic!("worker must leave the refinery");
+            };
+            if found {
+                s.h.set_map_ore(&[[9, 3, 2, 25]]);
+            }
+            let mut arrival = 106;
+            while arrival < 450 && s.b.worker_order_active(1) {
+                arrival += 1;
+                s.advance(arrival, true);
+            }
+            assert_eq!((s.b.units()[0].x, s.b.units()[0].y), goal);
+            assert_eq!(s.h.miners[&1].clock, WorkClock::Restart(arrival + 1));
+            s.advance(arrival + 1, true);
+            if found {
+                assert_eq!(s.h.miners[&1].target_ore, Some((9, 3)));
+            } else {
+                assert_eq!(s.h.miners[&1].clock, WorkClock::Exhausted(arrival + 106));
+                s.advance(arrival + 106, true);
+                assert_eq!(s.h.miners[&1].phase, Phase::Stationed);
+                s.h.set_map_ore(&[[9, 3, 2, 25]]);
+                s.advance(arrival + 300, true);
+                assert_eq!(s.h.miners[&1].phase, Phase::Stationed);
+            }
+        }
+    }
+}
+
+#[test]
+fn traffic_changes_the_route_without_restarting_the_harvest_wait() {
+    for request in [2, 105] {
+        let mut s = Scene::new("HARV", SIDE_ENEMY, 5, 3);
+        let vehicle = crate::battle::techno_to_spec(s.rules.get("HARV").unwrap());
+        assert!(s.b.configure(1, vehicle));
+        assert!(s.b.configure_motion(1, 65));
+        assert!(s.b.configure_locomotor(1, rera21_sim::battle::LocomotorKind::Drive));
+        s.advance(request, true);
+        s.h.request_berth(&mut s.b, 1, 2, request);
+        assert!(s.b.worker_order_active(1));
+        s.advance(105, true);
+        assert!(matches!(
+            s.h.miners[&1].clock,
+            WorkClock::Yielding { due: 106, .. }
+        ));
+        assert_eq!(s.b.worker_order_active(1), request == 105);
+        s.advance(106, true);
+        if request == 105 {
+            assert!(matches!(
+                s.h.miners[&1].clock,
+                WorkClock::LeavingRefinery(_)
+            ));
+        } else {
+            assert_eq!(s.h.miners[&1].phase, Phase::Stationed);
+        }
     }
 }

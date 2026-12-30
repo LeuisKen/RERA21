@@ -103,8 +103,14 @@ enum WorkClock {
     Restart(u32),
     /// Revisit an unsuccessful Harvest before giving up the unloading cell.
     Exhausted(u32),
-    /// A guard destination, separate from a player's Move mission.
-    Yielding,
+    /// An exhausted worker leaves under Guard. Only reaching this destination
+    /// transfers control back to the owner's idle logic.
+    LeavingRefinery((i32, i32)),
+    /// Traffic displaced a worker while its harvest mission was still active.
+    Yielding {
+        due: u32,
+        destination: (i32, i32),
+    },
 }
 
 /// Throttle full ore / refinery rescans while a miner is waiting.
@@ -1518,6 +1524,18 @@ impl Harvest {
     ) -> bool {
         if let Some(miner) = self.miners.get_mut(&step.id) {
             miner.visit_return(b, rules, step.tick);
+            // A traffic request changes the route, not the Harvest deadline.
+            // Arrival only resumes idle logic if the move outlasts Harvest.
+            if let WorkClock::Yielding { due, destination } = miner.clock {
+                if step.tick < due {
+                    return false;
+                }
+                miner.clock = if b.worker_order_active(step.id) {
+                    WorkClock::LeavingRefinery(destination)
+                } else {
+                    WorkClock::Exhausted(due)
+                };
+            }
             match miner.clock {
                 WorkClock::Exhausted(due) => {
                     if step.tick < due {
@@ -1529,19 +1547,34 @@ impl Harvest {
                         .docks
                         .owns_mining_dock(b, rules, meta, step.id, step.side)
                         && let Some(pad) = self.docks.refinery_under(rules, step.pos)
-                        && b.yield_refinery_cell(
+                        && let Some(destination) = b.yield_refinery_cell(
                             step.id,
                             rera21_sim::battle::BerthRelease::Exhausted(pad),
                         )
                     {
-                        miner.clock = WorkClock::Yielding;
+                        miner.clock = WorkClock::LeavingRefinery(destination);
                     } else {
                         miner.guard_after_harvest(b, step.id, rules.general.guard_ground_ticks);
                     }
                     return false;
                 }
-                WorkClock::Yielding => {
-                    if !b.worker_order_active(step.id) {
+                WorkClock::LeavingRefinery(destination) => {
+                    if b.worker_order_active(step.id) {
+                        return false;
+                    }
+                    if destination == step.pos
+                        && (b.worker_auto_harvest_on_arrival(step.id)
+                            || self.field.stock(step.pos) > 0)
+                        && self
+                            .docks
+                            .owns_mining_dock(b, rules, meta, step.id, step.side)
+                    {
+                        // Arrival is an event, independent of later Guard visits.
+                        // An unsuccessful search must not reset the house's shortage.
+                        miner.release_job(step.tick);
+                        miner.last_scan_tick = None;
+                        miner.clock = WorkClock::Restart(step.tick.saturating_add(1));
+                    } else {
                         miner.guard_after_harvest(b, step.id, rules.general.guard_ground_ticks);
                     }
                     return false;
@@ -1613,18 +1646,26 @@ impl Harvest {
         if worker.as_ref().is_some_and(|m| {
             !m.is_empty()
                 || !matches!(m.phase, Phase::Idle | Phase::Stationed)
-                || m.clock == WorkClock::Yielding
+                || matches!(
+                    m.clock,
+                    WorkClock::LeavingRefinery(_) | WorkClock::Yielding { .. }
+                )
                 || self.docks.forced_pad(id).is_some()
         }) {
             return;
         }
-        if b.yield_refinery_cell(id, rera21_sim::battle::BerthRelease::Requested(requester))
+        if let Some(destination) =
+            b.yield_refinery_cell(id, rera21_sim::battle::BerthRelease::Requested(requester))
             && let Some(miner) = worker
         {
-            miner.release_job(tick);
-            miner.phase = Phase::Idle;
-            miner.last_scan_tick = None;
-            miner.clock = WorkClock::Yielding;
+            if let WorkClock::Exhausted(due) = miner.clock {
+                miner.clock = WorkClock::Yielding { due, destination };
+            } else {
+                miner.release_job(tick);
+                miner.phase = Phase::Idle;
+                miner.last_scan_tick = None;
+                miner.clock = WorkClock::LeavingRefinery(destination);
+            }
         }
     }
 

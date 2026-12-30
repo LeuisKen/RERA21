@@ -77,19 +77,15 @@ impl Battle {
 
     /// A returning vehicle requests room at the occupied cell. An exhausted
     /// worker leaving on its own searches around the refinery instead.
-    pub fn yield_refinery_cell(&mut self, id: u32, cause: BerthRelease) -> bool {
-        let Some(i) = self.index_of(id) else {
-            return false;
-        };
+    pub fn yield_refinery_cell(&mut self, id: u32, cause: BerthRelease) -> Option<(i32, i32)> {
+        let i = self.index_of(id)?;
         let u = self.units[i];
         if u.hp <= 0 || !self.idle_vehicle_can_move(i) || self.in_chrono_transition(id) {
-            return false;
+            return None;
         }
         let target = match cause {
             BerthRelease::Exhausted(pad) => {
-                let Some(k) = self.index_of(pad) else {
-                    return false;
-                };
+                let k = self.index_of(pad)?;
                 let [x, y, _] = self.object_center_256(k);
                 (x / 256, y / 256)
             }
@@ -98,15 +94,20 @@ impl Battle {
                     .index_of(requester)
                     .is_some_and(|j| self.declared_ally(i, j))
                 {
-                    return false;
+                    return None;
                 }
                 (u.x, u.y)
             }
         };
-        let Some((x, y)) = self.vacant_ground_for_vehicle(i, target) else {
-            return false;
-        };
-        self.guard_move_to(i, x, y)
+        let (x, y) = self.vacant_ground_for_vehicle(i, target)?;
+        self.guard_move_to(i, x, y).then_some((x, y))
+    }
+
+    /// A completed departure enters idle under the current owner's authority.
+    /// A remote human seat has the same control over its miners as a local one.
+    pub fn worker_auto_harvest_on_arrival(&self, id: u32) -> bool {
+        self.index_of(id)
+            .is_some_and(|i| self.computer_controlled(i))
     }
 
     /// Drop only the navigation order. An already committed crossing still
