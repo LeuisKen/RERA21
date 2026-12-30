@@ -2607,8 +2607,7 @@ fn idle_cycle_plays(unit_id: u32, cycle: u32) -> bool {
     unit_id
         .wrapping_mul(2654435761)
         .wrapping_add(cycle.wrapping_mul(1597334677))
-        % 2
-        == 0
+        .is_multiple_of(2)
 }
 
 fn idle_cooldown_ticks(unit_id: u32, period_full: u32) -> u32 {

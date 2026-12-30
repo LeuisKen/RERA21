@@ -128,7 +128,7 @@ impl Battle {
         let moving = agent.move_cooldown != 0
             || agent.ground_handoff
             || agent.body.and_then(|body| body.drive_heading()).is_some();
-        let contact = !moving && self.tick % 8 != 0 && self.disguise_contact(i);
+        let contact = !moving && !self.tick.is_multiple_of(8) && self.disguise_contact(i);
         let state = self.abilities.rows[i].disguise;
         let active = if moving || contact {
             let d = &mut self.abilities.rows[i].disguise;

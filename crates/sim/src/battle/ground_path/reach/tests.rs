@@ -1181,11 +1181,11 @@ impl Trouble {
         let bases: Vec<usize> = (0..b.units.len())
             .filter(|&i| b.units[i].kind == KIND_BASE)
             .collect();
-        if b.tick % 140 == 0 && !bases.is_empty() {
+        if b.tick.is_multiple_of(140) && !bases.is_empty() {
             let i = bases[self.rng.range(0..=bases.len() as u32 - 1) as usize];
             b.assign_side(i, b.units[i].side);
         }
-        if b.tick % 230 == 0 {
+        if b.tick.is_multiple_of(230) {
             for &i in &bases {
                 b.units[i].hp = 100;
             }
@@ -1208,7 +1208,7 @@ impl Trouble {
                 b.rebuild_occupancy();
             }
         }
-        if b.tick % 170 == 0 {
+        if b.tick.is_multiple_of(170) {
             for (group, goal, attack) in &self.orders {
                 give(b, group, *goal, *attack);
             }

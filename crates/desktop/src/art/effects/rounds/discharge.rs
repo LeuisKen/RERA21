@@ -104,17 +104,18 @@ impl Ink<'_> {
                 }
             }
         }
-        for k in 0..3 {
-            middle[0][k] += if span <= MIN_SPAN * 2 {
+        let [main, left, right] = &mut middle;
+        for ((center, a), b) in main.iter_mut().zip(left).zip(right) {
+            *center += if span <= MIN_SPAN * 2 {
                 self.scatter(1) * f64::from(radius * 2)
             } else {
                 self.scatter(radius)
             };
-            for i in 1..3 {
-                middle[i][k] = if span > self.split_span {
-                    middle[0][k] + self.scatter(radius) * 0.5
+            for strand in [a, b] {
+                *strand = if span > self.split_span {
+                    *center + self.scatter(radius) * 0.5
                 } else {
-                    middle[i][k] + self.scatter(radius)
+                    *strand + self.scatter(radius)
                 };
             }
         }

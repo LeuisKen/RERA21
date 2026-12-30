@@ -137,7 +137,7 @@ impl PowerMeter {
             if phase >= 2 * FLASH_CYCLES {
                 self.flash_start = None;
             }
-            self.highlighted = self.flash_start.is_some() && phase % 2 == 0;
+            self.highlighted = self.flash_start.is_some() && phase.is_multiple_of(2);
         }
     }
 

@@ -1035,7 +1035,7 @@ impl Recruiter {
 
     /// Action 13 houses: every 90 ticks queue Autocreate=yes TeamTypes (recruit path).
     fn run_autocreate(&mut self, tick: u32, scripted: &Teams) {
-        if tick == self.last_autocreate || tick % 90 != 0 {
+        if tick == self.last_autocreate || !tick.is_multiple_of(90) {
             return;
         }
         self.last_autocreate = tick;

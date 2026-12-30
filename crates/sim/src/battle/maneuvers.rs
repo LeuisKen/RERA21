@@ -796,7 +796,7 @@ impl Battle {
                 continue;
             }
             if self.chrono_frozen(ui) {
-                if self.tick % 24 == 0 && self.units[ui].kind != super::KIND_BASE {
+                if self.tick.is_multiple_of(24) && self.units[ui].kind != super::KIND_BASE {
                     // Ground sparkle origin is displaced equally along both
                     // map axes. Keep the real subcell and floor elevation.
                     let (mut origin, _) = self.surface_position_at(ui);

@@ -1653,7 +1653,7 @@ pub(super) fn flight_vector(yaw: u16, speed: i32) -> (i32, i32) {
 pub(super) fn socket_direction(dir: usize) -> (i64, i64) {
     let sine = |quarter: usize| {
         let half = quarter * 45 / 2;
-        if quarter % 2 == 0 {
+        if quarter.is_multiple_of(2) {
             SIN_HALF[half]
         } else {
             (SIN_HALF[half] + SIN_HALF[half + 1]) / 2

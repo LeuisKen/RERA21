@@ -179,8 +179,8 @@ pub(super) fn choose_defense(
             continue;
         }
         let q = defense_quadrant(b.cell.0 - center.0, b.cell.1 - center.1);
-        for c in 0..3 {
-            coverage[q][c] = coverage[q][c].saturating_add(b.values[c]);
+        for (value, &extra) in coverage[q].iter_mut().zip(&b.values) {
+            *value = value.saturating_add(extra);
         }
     }
 

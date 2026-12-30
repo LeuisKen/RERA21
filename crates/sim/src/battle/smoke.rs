@@ -73,7 +73,7 @@ impl Puff {
     }
 
     fn update(&mut self, frame: u32, rng: &mut ScenarioRng, p: &SmokeProfile) -> bool {
-        if frame % 2 != 0 && rng.next_u32() & 3 == 0 {
+        if !frame.is_multiple_of(2) && rng.next_u32() & 3 == 0 {
             let axis = (rng.next_u32() & 1) as usize;
             let adjustment = (rng.next_u32() as i32).unsigned_abs() % 3;
             self.drift[axis] = (self.drift[axis] + adjustment as i32 - 1).clamp(-5, 5);

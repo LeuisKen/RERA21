@@ -33,7 +33,7 @@ impl LandingClip {
 
     fn sequence(art: &Ini, name: &str, file: String, count: usize) -> Option<Self> {
         let field = |key| art.get(name, key)?.trim().parse::<usize>().ok();
-        let shadow = if flag_yes(art.get(name, "Shadow")) && count % 2 == 0 {
+        let shadow = if flag_yes(art.get(name, "Shadow")) && count.is_multiple_of(2) {
             count / 2
         } else {
             0
