@@ -1,20 +1,60 @@
 //! Skirmish standings on the same logical canvas as the rest of the shell.
+mod pager;
+
 use super::{
     Canvas, Config, LOGIC_H, LOGIC_W, Library, RailNav, Skin, clear_logic, font, present_logic,
     rail_row_at, setup, to_logic, ui_ticks,
 };
 use crate::{canvas::Image, library::ProfileId};
+use pager::Pager;
 use rera21_match::battle::SkirmishResult;
+use rera21_profiles::seats::{COMPACT_ROWS, row_for_side};
 use std::time::Instant;
 
 const YELLOW: [u8; 4] = [255, 255, 0, 255];
 const COL_RIGHT: [i32; 4] = [288, 370, 452, 530];
 const FONTSIZE: u32 = 15;
+/// Left edge and width of the player name, alone or behind a seat number.
+const COL_NAME: (i32, i32) = (99, 113);
+const COL_SEAT_NAME: (i32, i32) = (151, 89);
+const INK: [u8; 4] = [240, 224, 184, 255];
+const OWN_FILL: [u8; 4] = [139, 19, 11, 170];
+const OWN_EDGE: [u8; 4] = [255, 174, 33, 255];
 
 struct Line {
     player: String,
     color: [u8; 4],
     fields: [String; 4],
+    /// Lobby seat, counted from one.
+    seat: Option<usize>,
+    own: bool,
+}
+
+impl Line {
+    /// Seat number and colour swatch, over a highlight for the local player.
+    /// Some of the 160 colours are too dark for text. Returns the text colour.
+    fn draw_seat(&self, c: &mut Canvas, y: i32) -> [u8; 4] {
+        let ink = if self.own { YELLOW } else { INK };
+        if self.own {
+            c.rect(96, y - 6, 437, 27, OWN_FILL);
+            c.outline(96, y - 6, 437, 27, OWN_EDGE);
+        }
+        let seat = self
+            .seat
+            .map_or_else(|| "---".to_owned(), |n| format!("{n:03}"));
+        font::label(c, &seat, 99, y, 32, FONTSIZE, false, ink);
+        c.rect(134, y + 1, 12, 13, self.color);
+        c.outline(134, y + 1, 12, 13, [0, 0, 0, 255]);
+        ink
+    }
+}
+
+/// The classic table identifies players by colour alone. That no longer works
+/// once a seat beyond the first eight takes part.
+fn needs_seat_numbers(standings: &[SkirmishResult]) -> bool {
+    standings
+        .iter()
+        .any(|r| row_for_side(r.side).is_none_or(|row| row >= COMPACT_ROWS))
 }
 
 /// The classic dialog shades a single rectangle around the populated
@@ -54,6 +94,9 @@ pub(crate) struct Results {
     skin: Skin,
     table: ScoreTable,
     lines: Vec<Line>,
+    numbered: bool,
+    /// Own seat and rank for the bottom strip. Empty in the classic table.
+    summary: String,
     time: String,
     logic: Canvas,
     pub(crate) rail: ScoreRail,
@@ -61,8 +104,9 @@ pub(crate) struct Results {
 
 pub(super) const CONTINUE_ROW: usize = 8;
 
-/// Each score screen uses the same single-button rail. The two slide cues
-/// belong to the first presented frame of their respective phases.
+/// Each score screen uses the same rail with a single button, plus the page
+/// buttons of a long table. The two slide cues belong to the first presented
+/// frame of their respective phases.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stage {
     Entering,
@@ -87,6 +131,7 @@ pub(crate) struct ScoreRail {
     phase: Phase,
     started: Option<u128>,
     pub(super) pressed: bool,
+    pager: Pager,
 }
 
 pub(super) struct Frame {
@@ -109,6 +154,7 @@ impl ScoreRail {
 
     pub(crate) fn cancel_press(&mut self) {
         self.pressed = false;
+        self.pager.cancel();
     }
 
     /// Signal the click sound on press. Only a matching release starts the exit.
@@ -116,18 +162,19 @@ impl ScoreRail {
         if self.transitioning() {
             return false;
         }
+        let paging = self.pager.pointer(action, x, y);
         let held = self.pressed;
         if continue_press(&mut self.pressed, action, x, y) {
             self.proceed();
         }
-        !held && self.pressed
+        paging || (!held && self.pressed)
     }
 
     pub(crate) fn proceed(&mut self) -> bool {
         if self.transitioning() {
             return false;
         }
-        self.pressed = false;
+        self.cancel_press();
         self.phase = Phase::Leave;
         self.started = None;
         true
@@ -225,18 +272,35 @@ impl Results {
             2 => "mpyscrn",
             _ => "mpascrn",
         };
-        let lines = standings
+        let numbered = needs_seat_numbers(standings);
+
+        let lines: Vec<_> = standings
             .iter()
-            .map(|r| Line {
-                player: hud.skirmish_player_name(r.side).to_owned(),
-                color: hud.seat_ink(r.side).unwrap_or(YELLOW),
-                fields: [r.killed, r.lost, r.built, r.score].map(|n| n.to_string()),
+            .map(|r| {
+                let color = hud.seat_ink(r.side);
+                Line {
+                    player: hud.skirmish_player_name(r.side).to_owned(),
+                    color: color.unwrap_or(YELLOW),
+                    fields: [r.killed, r.lost, r.built, r.score].map(|n| n.to_string()),
+                    seat: row_for_side(r.side).map(|row| row + 1),
+                    own: r.side == 0,
+                }
             })
             .collect();
+        let own = lines.iter().position(|line| line.own);
+        let summary = match own {
+            Some(n) if numbered => format!(
+                "您的席位 {:03}    第 {} / {} 名",
+                lines[n].seat.unwrap_or_default(),
+                n + 1,
+                lines.len()
+            ),
+            _ => String::new(),
+        };
         let table = match lib.profile() {
             ProfileId::Ra2 => ScoreTable::Classic,
             ProfileId::Yuri => ScoreTable::Strips(
-                (1..=standings.len() + 2)
+                (1..=lines.len().min(COMPACT_ROWS) + 2)
                     .map(|n| setup::load_pcx(lib, &format!("{stem}lbar{n:02}.pcx")))
                     .collect(),
             ),
@@ -244,7 +308,13 @@ impl Results {
         Self {
             skin: Skin::with_backdrop(lib, Some((&format!("{stem}l.shp"), &format!("{stem}.pal")))),
             table,
+            rail: ScoreRail {
+                pager: Pager::new(lines.len(), own),
+                ..ScoreRail::default()
+            },
             lines,
+            numbered,
+            summary,
             time: clock(elapsed),
             logic: Canvas {
                 labels: Default::default(),
@@ -252,8 +322,18 @@ impl Results {
                 h: LOGIC_H as usize,
                 pixels: vec![0; (LOGIC_W * LOGIC_H * 4) as usize],
             },
-            rail: ScoreRail::default(),
         }
+    }
+
+    /// Turn pages with the keyboard. Takes `Chord::index` and returns whether
+    /// the page changed. Enter and Escape stay with the caller.
+    pub(crate) fn key(&mut self, code: usize) -> bool {
+        !self.rail.transitioning() && self.rail.pager.key(code)
+    }
+
+    /// Turn pages with the wheel, up for the previous one.
+    pub(crate) fn wheel(&mut self, lines: f32) -> bool {
+        !self.rail.transitioning() && self.rail.pager.wheel(lines)
     }
 
     pub(crate) fn cancel_press(&mut self) {
@@ -272,36 +352,53 @@ impl Results {
         let mut nav = frame.nav;
         nav.show_title |= frame.closing_ticks.is_some();
         if nav.show_title {
-            self.table.draw(c, self.lines.len());
+            self.table.draw(c, self.lines.len().min(COMPACT_ROWS));
             font::label(c, "遊戲:1", 99, 123, 174, FONTSIZE, false, YELLOW);
             aligned(c, &self.time, 530, 123, YELLOW);
+            if let Some(caption) = self.rail.pager.caption() {
+                font::label(c, &caption, 170, 123, 250, FONTSIZE, true, YELLOW);
+            }
             let header = match self.table {
                 ScoreTable::Classic => 163,
                 ScoreTable::Strips(_) => 159,
             };
-            font::label(c, "玩家", 99, header, 113, FONTSIZE, false, YELLOW);
+            let (name_x, name_w) = if self.numbered {
+                font::label(c, "席位", 99, header, 45, FONTSIZE, false, YELLOW);
+                COL_SEAT_NAME
+            } else {
+                COL_NAME
+            };
+            font::label(c, "玩家", name_x, header, name_w, FONTSIZE, false, YELLOW);
             for (text, right) in ["摧毀數", "損失數", "建造數", "分數"]
                 .into_iter()
                 .zip(COL_RIGHT)
             {
                 aligned(c, text, right, header, YELLOW);
             }
-            for (n, line) in self.lines.iter().enumerate() {
+            let page = &self.lines[self.rail.pager.visible()];
+            for (n, line) in page.iter().enumerate() {
                 let y = self.table.player_y(n);
-                font::label(c, &line.player, 99, y, 113, FONTSIZE, false, line.color);
+                let ink = if self.numbered {
+                    line.draw_seat(c, y)
+                } else {
+                    line.color
+                };
+                font::label(c, &line.player, name_x, y, name_w, FONTSIZE, false, ink);
                 for (text, right) in line.fields.iter().zip(COL_RIGHT) {
-                    aligned(c, text, right, y, line.color);
+                    aligned(c, text, right, y, ink);
                 }
             }
         }
+        let mut buttons = self.rail.pager.buttons();
+        buttons.push((CONTINUE_ROW, "繼續", true));
         self.skin.rail(
             c,
             "results",
             "遭遇戰積分",
-            &[(CONTINUE_ROW, "繼續", true)],
+            &buttons,
             to_logic(hover.0, hover.1),
             self.rail.pressed,
-            "",
+            &self.summary,
             nav,
         );
         present_logic(c, dest);
@@ -378,6 +475,48 @@ mod tests {
         assert!(rail.proceed());
         assert!(!rail.proceed());
         assert_eq!(rail.frame(now, false).stage, Stage::Gone);
+    }
+
+    #[test]
+    fn page_buttons_share_the_rail_without_leaving_the_score_screen() {
+        let now = Instant::now();
+        let mut rail = ScoreRail {
+            pager: Pager::new(160, Some(159)),
+            ..ScoreRail::default()
+        };
+        // The entry slide accepts no input.
+        assert!(!rail.pointer("down", 1140, 822));
+        rail.frame(now, false);
+        assert!(rail.pointer("down", 1140, 822));
+        assert!(!rail.pointer("up", 1140, 822));
+        assert_eq!(rail.pager.visible(), 8..16);
+        assert!(!rail.transitioning());
+        // A press on one button never fires another one.
+        assert!(rail.pointer("down", 1140, 822));
+        assert!(!rail.pointer("up", 1140, 890));
+        assert!(rail.pointer("down", 1140, 890));
+        assert!(!rail.pointer("up", 1140, 822));
+        assert_eq!(rail.pager.visible(), 8..16);
+        assert!(!rail.transitioning());
+        rail.pointer("down", 1140, 890);
+        rail.pointer("up", 1140, 890);
+        assert!(rail.transitioning());
+    }
+
+    #[test]
+    fn seat_numbers_appear_with_the_ninth_seat_even_in_a_short_table() {
+        let result = |side| SkirmishResult {
+            side,
+            won: false,
+            killed: 0,
+            lost: 0,
+            built: 0,
+            score: 0,
+        };
+        let classic: Vec<_> = [0, 1, 4, 5, 6, 7, 8, 9].map(result).to_vec();
+        assert!(!needs_seat_numbers(&classic));
+        assert!(needs_seat_numbers(&[result(0), result(10)]));
+        assert!(needs_seat_numbers(&[result(161), result(0)]));
     }
 
     #[test]

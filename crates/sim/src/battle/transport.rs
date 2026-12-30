@@ -1770,6 +1770,7 @@ impl Battle {
         }
         // Pad ability rows before ordered remove so take_row hits the same index as units.
         self.abilities.ensure_len(self.units.len());
+        self.side_rows.invalidate();
         let mut unit = self.units.remove(ui);
         let mut agent = self.agents.remove(ui);
         let ability = self.abilities.take_row(ui);

@@ -2547,7 +2547,7 @@ pub(super) fn test_art_with_palette(rules: Ini, art_ini: Ini) -> Art {
         art_ini,
         palette,
         player_color: 0,
-        seat_colors: [None; 10],
+        seat_colors: [None; rera21_profiles::seats::SIDE_SLOTS],
         pips: crate::pips::Pips::default(),
         neutral_rgb,
         types: HashMap::new(),

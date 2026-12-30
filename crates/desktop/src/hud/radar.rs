@@ -76,13 +76,13 @@ impl RadarSources {
 
 /// Minimap blip: neutral gray, then skirmish seat RGB, else campaign own/enemy.
 #[cfg(test)]
-pub fn radar_unit_rgba(side: u8, seat_colors: &[Option<u8>; 10]) -> [u8; 4] {
+pub fn radar_unit_rgba(side: u8, seat_colors: &[Option<u8>]) -> [u8; 4] {
     seat_rgba(side, seat_colors, &crate::art::SeatPalette::default(), None)
 }
 
 pub(super) fn seat_rgba(
     side: u8,
-    seat_colors: &[Option<u8>; 10],
+    seat_colors: &[Option<u8>],
     palette: &crate::art::SeatPalette,
     local: Option<[u8; 4]>,
 ) -> [u8; 4] {
@@ -90,7 +90,7 @@ pub(super) fn seat_rgba(
         return COLOR_NEUTRAL;
     }
     if let Some(idx) = seat_colors.get(usize::from(side)).copied().flatten() {
-        return palette.0[usize::from(idx) % palette.0.len()];
+        return palette.color(idx);
     }
     if side == 0 {
         local.unwrap_or(COLOR_OWN)

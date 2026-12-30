@@ -9,6 +9,7 @@ use crate::config::{Config, Setup};
 use crate::menu::dialogs::{Channel, GAME_BARS, List, Pick, Slots, Storage};
 use crate::menu::{self, font};
 use rera21_match::battle::BattleSession;
+use rera21_profiles::seats::COMPACT_ROWS;
 
 type Rect = (i32, i32, i32, i32);
 const INK: [u8; 4] = [255, 255, 0, 255];
@@ -18,6 +19,15 @@ const SLIDER_X: i32 = 454;
 const TRACK_W: i32 = 196;
 const RAIL_X: i32 = SIDEBAR_X + (SIDEBAR_W - 125) / 2;
 const RAIL_START: i32 = 227;
+// Keep the local player pinned above a page of opponents.
+const PEER_ROWS: usize = COMPACT_ROWS - 1;
+const ROSTER_HEIGHT: i32 = 434;
+const ROSTER_TOP: i32 = (crate::game::BAR_Y0 - ROSTER_HEIGHT) / 2;
+const ROSTER_PAGE_Y: i32 = ROSTER_TOP + 346;
+const ROSTER_BUTTONS: [(Rect, bool, &str, &str); 2] = [
+    ((344, ROSTER_PAGE_Y, 126, 25), true, "gui:previous", "Prev"),
+    ((645, ROSTER_PAGE_Y, 126, 25), false, "gui:next", "Next"),
+];
 const RAIL_BACK: i32 = CANVAS_H - 58;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +71,7 @@ pub(crate) enum PanelCommand {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Button {
     Resume,
+    RosterPage(bool),
     Back,
     Controls,
     Abort,
@@ -170,7 +181,7 @@ const FIELDS: &[(Rect, Button)] = &[
 
 #[derive(Default)]
 struct Graphics {
-    background: Option<ShpArt>,
+    background: Option<Image>,
     buttons: Option<ShpArt>,
     grip: Option<Image>,
     counter: Option<Image>,
@@ -182,8 +193,35 @@ struct Graphics {
     arrow: Option<Image>,
     up: Option<Image>,
 }
+// Keep the sheet edges and faction insignia. The field is wider than the
+// original dialog. Fit the visible pixels just once per extended match.
+fn panel_background(image: Image, extended: bool) -> Image {
+    use crate::canvas::{as_pixels, as_pixels_mut};
+    let w = BATTLE_W as usize;
+    let h = crate::game::BAR_Y0 as usize;
+    if !extended {
+        return image;
+    }
+    let Some((x0, y0, x1, y1)) = opaque_bounds(&image) else {
+        return image;
+    };
+    let sw = (x1 - x0 + 1) as usize;
+    let sh = (y1 - y0 + 1) as usize;
+    let src = as_pixels(&image.pixels);
+    let mut pixels = vec![0; w * h * 4];
+    for (y, row) in as_pixels_mut(&mut pixels).chunks_exact_mut(w).enumerate() {
+        let sy = y0 as usize + y * sh / h;
+        let start = sy * image.w + x0 as usize;
+        let source = &src[start..start + sw];
+        for (x, pixel) in row.iter_mut().enumerate() {
+            *pixel = source[x * sw / w];
+        }
+    }
+    Image::new(w, h, pixels)
+}
+
 impl Graphics {
-    fn load(lib: &Library, side: u8) -> Self {
+    fn load(lib: &Library, side: u8, extended: bool) -> Self {
         let background = |img, pal| load_shp_art(lib, img, load_pal(lib, pal).as_ref());
         let back = if side == 2 {
             background("bkgdlgy.shp", "uibkgdy.pal")
@@ -191,7 +229,10 @@ impl Graphics {
             None
         };
         Self {
-            background: back.or_else(|| background("bkgdlg.shp", "uibkgd.pal")),
+            background: back
+                .or_else(|| background("bkgdlg.shp", "uibkgd.pal"))
+                .and_then(|art| art.frames.into_iter().next())
+                .map(|img| panel_background(img, extended)),
             buttons: background("sidebttn.shp", "sidebar.pal"),
             button: background("mnbttn.shp", "mainbttn.pal"),
             arrow: menu::load_pcx(lib, "dnarrowr.pcx"),
@@ -216,6 +257,14 @@ impl Graphics {
 struct Seat {
     side: u8,
     country: u8,
+    number: u8,
+    team: u8,
+}
+#[derive(Default)]
+struct Roster {
+    page: usize,
+    digits: Option<u16>,
+    highlight: Option<u8>,
 }
 pub(super) struct Panel {
     pub(super) page: PanelPage,
@@ -227,6 +276,7 @@ pub(super) struct Panel {
     art: Option<Box<Graphics>>,
     campaign: bool,
     seats: Vec<Seat>,
+    roster: Roster,
     map_label: String,
     briefing: String,
     local_name: String,
@@ -247,6 +297,7 @@ impl Default for Panel {
             art: None,
             campaign: false,
             seats: Vec::new(),
+            roster: Roster::default(),
             map_label: String::new(),
             briefing: String::new(),
             local_name: String::new(),
@@ -259,6 +310,102 @@ impl Default for Panel {
 }
 
 impl Panel {
+    fn numbered(&self) -> bool {
+        self.seats
+            .last()
+            .is_some_and(|seat| usize::from(seat.number) > COMPACT_ROWS)
+    }
+
+    pub(super) fn seat_identity(&self, side: u8) -> Option<(u8, u8, u8)> {
+        if !self.numbered() {
+            return None;
+        }
+        let i = self.seats.binary_search_by_key(&side, |s| s.side).ok()?;
+        let seat = &self.seats[i];
+        Some((seat.number, seat.team, seat.country))
+    }
+
+    fn roster_rows(&self) -> impl Iterator<Item = &Seat> {
+        self.seats.first().into_iter().chain(
+            self.seats
+                .iter()
+                .skip(1 + self.roster.page * PEER_ROWS)
+                .take(PEER_ROWS),
+        )
+    }
+
+    fn last_page(&self) -> usize {
+        self.seats.len().saturating_sub(2) / PEER_ROWS
+    }
+
+    fn can_page(&self, up: bool) -> bool {
+        if up {
+            self.roster.page > 0
+        } else {
+            self.roster.page < self.last_page()
+        }
+    }
+
+    fn roster_wheel(&mut self, up: bool) {
+        if self.can_page(up) {
+            self.roster = Roster {
+                page: if up {
+                    self.roster.page - 1
+                } else {
+                    self.roster.page + 1
+                },
+                ..Roster::default()
+            };
+        }
+    }
+
+    // Seats can be sparse. A number refers to a lobby position, never the
+    // filtered ordinal or the simulation owner.
+    fn roster_key(&mut self, key: &str) -> Option<PanelCommand> {
+        if !self.numbered() {
+            return None;
+        }
+        match key {
+            "PageUp" | "ArrowUp" | "ArrowLeft" => self.roster_wheel(true),
+            "PageDown" | "ArrowDown" | "ArrowRight" => self.roster_wheel(false),
+            "Home" | "End" => {
+                self.roster = Roster {
+                    page: if key == "Home" { 0 } else { self.last_page() },
+                    ..Roster::default()
+                }
+            }
+            "Delete" => self.roster.digits = None,
+            "Backspace" => {
+                self.roster.digits = self.roster.digits.filter(|&n| n >= 10).map(|n| n / 10)
+            }
+            "Enter" | "NumpadEnter" => {
+                let number = self.roster.digits?;
+                if let Ok(index) = self
+                    .seats
+                    .binary_search_by_key(&number, |s| u16::from(s.number))
+                {
+                    self.roster = Roster {
+                        page: index.saturating_sub(1) / PEER_ROWS,
+                        highlight: Some(self.seats[index].number),
+                        digits: None,
+                    };
+                }
+            }
+            _ => {
+                let digit = key
+                    .strip_prefix("Digit")
+                    .or_else(|| key.strip_prefix("Numpad"))?;
+                let [d @ b'0'..=b'9'] = *digit.as_bytes() else {
+                    return None;
+                };
+                let prefix = self.roster.digits.filter(|&n| n < 100).unwrap_or_default();
+                self.roster.digits = Some(prefix * 10 + u16::from(d - b'0'));
+                self.roster.highlight = None;
+            }
+        }
+        Some(PanelCommand::None)
+    }
+
     fn rail(&self) -> &'static [Rail] {
         match self.page {
             PanelPage::Options => OPTIONS,
@@ -283,6 +430,13 @@ impl Panel {
             && let Some(button) = self.sound.hit(xy)
         {
             return Some(button);
+        }
+        if self.page == PanelPage::Diplomacy {
+            for (rect, up, _, _) in ROSTER_BUTTONS {
+                if self.can_page(up) && point_in_box(xy, rect) {
+                    return Some(Button::RosterPage(up));
+                }
+            }
         }
         if self.page == PanelPage::Controls {
             for &(rect, button) in FIELDS {
@@ -353,6 +507,7 @@ impl Panel {
     fn activate(&mut self, action: Button, x: i32, now: Instant) -> PanelCommand {
         match action {
             Button::Resume => return PanelCommand::Resume,
+            Button::RosterPage(up) => self.roster_wheel(up),
             Button::Leave => return PanelCommand::Leave,
             Button::Restart => return PanelCommand::Restart,
             Button::Controls => self.page = PanelPage::Controls,
@@ -470,6 +625,8 @@ impl Hud {
                         panel.seats.push(Seat {
                             side: Setup::side_for_row(row),
                             country: seat.country,
+                            number: (row + 1) as u8,
+                            team: seat.team,
                         });
                     }
                 }
@@ -515,6 +672,7 @@ impl Hud {
         self.menu = true;
         self.paused = true;
         self.panel.page = page;
+        self.panel.roster.digits = None;
         self.panel.prompt = None;
         self.panel.pressed = None;
         self.hits.clear();
@@ -607,7 +765,184 @@ impl Hud {
             "action_lines":self.panel.lines,"show_hidden":self.panel.show_hidden,"tooltips":self.panel.tooltips,
             "records":self.panel.files.rows.len(),"selected":self.panel.files.list.index,
             "name":self.panel.files.name(),"prompt":self.panel.prompt.as_ref().map(files::Prompt::tag),
+            "roster_page":self.panel.roster.page,
+            "roster_highlight":self.panel.roster.highlight,
             "volume":self.panel.sound.report()})
+    }
+
+    fn draw_diplomacy(
+        &self,
+        c: &mut Canvas,
+        gfx: &Graphics,
+        hover: (i32, i32),
+        session: Option<&BattleSession>,
+    ) {
+        use std::fmt::Write;
+        let panel = &self.panel;
+        let numbered = panel.numbered();
+        let mut scratch = String::with_capacity(48);
+        let header_y = if numbered {
+            let (x, y, w, h) = ((BATTLE_W - 488) / 2, ROSTER_TOP, 488, ROSTER_HEIGHT);
+            c.rect(x, y, w, h, [0, 0, 0, 161]);
+            c.outline(x, y, w, h, TRACK);
+            c.outline(x + 3, y + 3, w - 6, h - 6, [93, 100, 107, 255]);
+            c.rect(x + 26, y + 42, w - 52, 1, TRACK);
+            font::label(c, &panel.map_label, x + 26, y + 13, w - 52, 18, true, INK);
+            y + 53
+        } else {
+            266
+        };
+        for (x, k, f) in [
+            (405, "gui:player", "Player"),
+            (579, "gui:allies", "Allies"),
+            (714, "gui:kills", "Kills"),
+        ] {
+            font::label(
+                c,
+                self.panel_text(k, f),
+                x,
+                header_y,
+                if numbered && k == "gui:allies" {
+                    62
+                } else {
+                    120
+                },
+                16,
+                false,
+                INK,
+            );
+        }
+        if numbered {
+            font::label(
+                c,
+                self.panel_text("txt_team", "Team"),
+                642,
+                header_y,
+                68,
+                16,
+                false,
+                INK,
+            );
+        }
+        for (n, seat) in panel.roster_rows().enumerate() {
+            let y = header_y + 23 + n as i32 * 32;
+            let color = radar::seat_rgba(
+                seat.side,
+                &self.seat_colors,
+                &self.seat_palette,
+                self.campaign_ink,
+            );
+            let name = self.skirmish_player_name(seat.side);
+            let ink = if numbered {
+                let own = seat.side == 0;
+                let selected = panel.roster.highlight == Some(seat.number);
+                if own || selected {
+                    c.rect(340, y - 4, 432, 29, [113, 17, 12, 185]);
+                    c.outline(
+                        340,
+                        y - 4,
+                        432,
+                        29,
+                        if selected { INK } else { [255, 159, 37, 255] },
+                    );
+                }
+                // Swatches preserve dark paint colours without sacrificing text contrast.
+                let ink = if own || selected {
+                    INK
+                } else {
+                    [240, 224, 184, 255]
+                };
+                scratch.clear();
+                write!(scratch, "{:03}", seat.number).unwrap();
+                font::label(c, &scratch, 405, y + 2, 32, 15, false, ink);
+                c.rect(440, y + 3, 13, 14, color);
+                c.outline(440, y + 3, 13, 14, TRACK);
+                font::label(c, name, 459, y + 2, 112, 15, false, ink);
+                scratch.clear();
+                if seat.team == 0 {
+                    scratch.push('-');
+                } else {
+                    write!(scratch, "{}", seat.team).unwrap();
+                }
+                font::label(c, &scratch, 642, y + 2, 62, 15, false, ink);
+                ink
+            } else {
+                font::label(c, name, 405, y + 2, 165, 16, false, color);
+                color
+            };
+            if let Some(Some(icon)) = gfx.flags.get(usize::from(seat.country)) {
+                c.blit(icon, 344, y);
+            }
+            if let Some(session) = session {
+                if seat.side != 0 {
+                    gfx.checkbox(c, 579, y + 2, session.skirmish_allied(seat.side));
+                }
+                scratch.clear();
+                write!(scratch, "{}", session.skirmish_kills(seat.side)).unwrap();
+                font::label(c, &scratch, 714, y + 3, 65, 13, false, ink);
+            }
+        }
+        if numbered {
+            let localized = self
+                .panel_text("gui:player", "")
+                .chars()
+                .any(|ch| matches!(ch, '\u{4e00}'..='\u{9fff}'));
+            for (rect, up, key, fallback) in ROSTER_BUTTONS {
+                let fallback = match (localized, up) {
+                    (true, true) => "上一頁",
+                    (true, false) => "下一頁",
+                    _ => fallback,
+                };
+                let (x, y, w, _) = rect;
+                let enabled = panel.can_page(up);
+                let frame = usize::from(enabled && point_in_box(hover, rect));
+                if let Some(img) = gfx
+                    .button
+                    .as_ref()
+                    .and_then(|a| a.frames.get(frame).or_else(|| a.frames.first()))
+                {
+                    c.blit(img, x, y);
+                }
+                font::label(
+                    c,
+                    self.panel_text(key, fallback),
+                    x,
+                    y + 5,
+                    w,
+                    15,
+                    true,
+                    if enabled { INK } else { TRACK },
+                );
+            }
+            scratch.clear();
+            write!(
+                scratch,
+                "{} / {}",
+                panel.roster.page + 1,
+                panel.last_page() + 1
+            )
+            .unwrap();
+            font::label(c, &scratch, 472, ROSTER_PAGE_Y + 5, 170, 15, true, INK);
+            scratch.clear();
+            let ink = if let Some(number) = panel.roster.digits {
+                let active = panel
+                    .seats
+                    .binary_search_by_key(&number, |s| u16::from(s.number))
+                    .is_ok();
+                write!(scratch, "#{number:03}   +   Enter").unwrap();
+                if active { INK } else { [255, 96, 71, 255] }
+            } else {
+                scratch.push_str(if localized {
+                    "Home   /   End         輸入席號   +   Enter"
+                } else {
+                    "Home   /   End         Seat #   +   Enter"
+                });
+                TRACK
+            };
+            font::label(c, &scratch, 344, ROSTER_PAGE_Y + 39, 427, 14, true, ink);
+        } else {
+            font::label(c, &panel.map_label, 343, 608, 410, 16, false, INK);
+        }
     }
 
     /// Draw over the already cleared command strip. No world labels or live radar
@@ -622,9 +957,10 @@ impl Hud {
     ) {
         self.ensure_assets(lib);
         let side = self.side;
+        let extended = self.panel.numbered();
         self.panel
             .art
-            .get_or_insert_with(|| Box::new(Graphics::load(lib, side)));
+            .get_or_insert_with(|| Box::new(Graphics::load(lib, side, extended)));
         if matches!(self.panel.prompt, Some(files::Prompt::Delete)) {
             self.panel
                 .art
@@ -635,9 +971,9 @@ impl Hud {
         }
         let gfx = self.panel.art.as_ref().unwrap();
         c.labels.cover(0, 0, CANVAS_W, CANVAS_H, c.w as i32);
-        c.rect(0, 0, BATTLE_W, 928, [0, 0, 0, 255]);
+        c.rect(0, 0, BATTLE_W, crate::game::BAR_Y0, [0, 0, 0, 255]);
         c.rect(SIDEBAR_X, 0, SIDEBAR_W, CANVAS_H, [0, 0, 0, 255]);
-        if let Some(img) = gfx.background.as_ref().and_then(|art| art.frames.first()) {
+        if let Some(img) = gfx.background.as_ref() {
             c.blit(img, 0, 0);
         }
         let radar = if side == 2 && self.sheet("radary.shp").is_some() {
@@ -708,45 +1044,7 @@ impl Hud {
                 };
                 font::label_wrap(c, text, 331, 253, 451, 424, 16, INK);
             }
-            PanelPage::Diplomacy => {
-                for (x, k, f) in [
-                    (405, "gui:player", "Player"),
-                    (579, "gui:allies", "Allies"),
-                    (714, "gui:kills", "Kills"),
-                ] {
-                    font::label(c, self.panel_text(k, f), x, 266, 120, 16, false, INK);
-                }
-                for (n, seat) in self.panel.seats.iter().enumerate() {
-                    let y = 289 + n as i32 * 32;
-                    if let Some(Some(icon)) = gfx.flags.get(usize::from(seat.country)) {
-                        c.blit(icon, 344, y);
-                    }
-                    let color = radar::seat_rgba(
-                        seat.side,
-                        &self.seat_colors,
-                        &self.seat_palette,
-                        self.campaign_ink,
-                    );
-                    let name = self.skirmish_player_name(seat.side);
-                    font::label(c, name, 405, y + 2, 165, 16, false, color);
-                    if let Some(session) = session {
-                        if seat.side != 0 {
-                            gfx.checkbox(c, 579, y + 2, session.skirmish_allied(seat.side));
-                        }
-                        font::label(
-                            c,
-                            &session.skirmish_kills(seat.side).to_string(),
-                            714,
-                            y + 3,
-                            65,
-                            13,
-                            false,
-                            color,
-                        );
-                    }
-                }
-                font::label(c, &self.panel.map_label, 343, 608, 410, 16, false, INK);
-            }
+            PanelPage::Diplomacy => self.draw_diplomacy(c, gfx, hover, session),
             PanelPage::Controls => {
                 for (y, k, title, v, limit) in [
                     (341, "gui:gamespeed", "Game Speed", speed, SLIDER_MAX_SPEED),
@@ -840,6 +1138,100 @@ mod tests {
         let mut speed = 6;
         h.panel_pointer("down", x, y, &mut speed);
         h.panel_pointer("up", x, y, &mut speed)
+    }
+
+    fn roster(numbers: impl Iterator<Item = u8>) -> Hud {
+        let mut h = Hud::default();
+        h.panel.seats = numbers
+            .map(|number| Seat {
+                side: Setup::side_for_row(usize::from(number - 1)),
+                number,
+                country: 0,
+                team: 0,
+            })
+            .collect();
+        h.show_panel(PanelPage::Diplomacy);
+        h
+    }
+
+    #[test]
+    fn extended_panel_fits_the_field_without_padding_or_overdrawing_the_bar() {
+        let mut sheet = Image::new(4, 4, vec![0; 4 * 4 * 4]);
+        let source = crate::canvas::as_pixels_mut(&mut sheet.pixels);
+        source[5] = [1; 4];
+        source[6] = [2; 4];
+        source[9] = [3; 4];
+        source[10] = [4; 4];
+        assert_eq!(panel_background(sheet.clone(), false), sheet);
+        let fitted = panel_background(sheet, true);
+        assert_eq!(fitted.w, BATTLE_W as usize);
+        assert_eq!(fitted.h, crate::game::BAR_Y0 as usize);
+        let pixels = crate::canvas::as_pixels(&fitted.pixels);
+        assert_eq!(pixels[0], [1; 4]);
+        assert_eq!(pixels[fitted.w - 1], [2; 4]);
+        assert_eq!(pixels[pixels.len() - fitted.w], [3; 4]);
+        assert_eq!(pixels[pixels.len() - 1], [4; 4]);
+    }
+
+    #[test]
+    fn paged_diplomacy_pins_player_and_shows_all_active_seats_once() {
+        let last = rera21_profiles::seats::SOLO_MAX_SEATS as u8;
+        let mut h = roster(1..=last);
+        assert_eq!(tap(&mut h, 350, ROSTER_PAGE_Y + 12), PanelCommand::None);
+        assert_eq!(tap(&mut h, 650, ROSTER_PAGE_Y + 12), PanelCommand::Click);
+        assert_eq!(h.panel.roster.page, 1);
+        h.panel_wheel(true);
+        let mut seen = Vec::new();
+        for _ in 0..=h.panel.last_page() {
+            let mut visible = h.panel.roster_rows();
+            assert_eq!(visible.next().unwrap().number, 1);
+            let peers: Vec<_> = visible.map(|s| s.number).collect();
+            assert!(peers.len() <= PEER_ROWS);
+            seen.extend(peers);
+            h.panel_wheel(false);
+        }
+        assert!(seen.into_iter().eq(2..=last));
+        assert_eq!(tap(&mut h, 650, ROSTER_PAGE_Y + 12), PanelCommand::None);
+        assert_eq!(h.dialog_key("Home"), Some(PanelCommand::None));
+        assert_eq!(h.panel.roster.page, 0);
+        assert_eq!(h.dialog_key("End"), Some(PanelCommand::None));
+        assert_eq!(h.panel.roster.page, h.panel.last_page());
+    }
+
+    #[test]
+    fn diplomacy_lookup_uses_lobby_numbers_even_when_slots_are_closed() {
+        let mut h = roster((1..=9).chain([160]));
+        for key in ["Digit1", "Numpad6", "Digit0", "Enter"] {
+            assert_eq!(h.dialog_key(key), Some(PanelCommand::None));
+        }
+        assert_eq!(h.panel.roster.highlight, Some(160));
+        assert!(h.panel.roster_rows().map(|s| s.number).eq([1, 9, 160]));
+        for key in ["Digit1", "Digit0", "Enter"] {
+            assert_eq!(h.dialog_key(key), Some(PanelCommand::None));
+        }
+        assert_eq!(h.panel.roster.highlight, None);
+        assert_eq!(h.panel.roster.page, 1);
+        assert_eq!(h.dialog_key("Backspace"), Some(PanelCommand::None));
+        assert_eq!(h.dialog_key("Enter"), Some(PanelCommand::None));
+        assert_eq!(h.panel.roster.highlight, Some(1));
+        assert_eq!(h.panel.roster.page, 0);
+        let mut sparse = roster([1, 160].into_iter());
+        assert!(sparse.panel.numbered());
+        sparse.panel.seats[1].team = 20;
+        sparse.panel.seats[1].country = 4;
+        assert_eq!(sparse.panel.seat_identity(161), Some((160, 20, 4)));
+        assert_eq!(sparse.panel.seat_identity(2), None);
+        assert_eq!(sparse.panel.seat_identity(160), None);
+        sparse.panel_wheel(false);
+        assert_eq!(sparse.panel.roster.page, 0);
+        let mut compact = roster(1..=COMPACT_ROWS as u8);
+        assert_eq!(compact.panel.seat_identity(1), None);
+        assert_eq!(compact.dialog_key("Digit1"), None);
+        assert_eq!(compact.dialog_key("End"), None);
+        assert_eq!(
+            tap(&mut compact, 650, ROSTER_PAGE_Y + 12),
+            PanelCommand::None
+        );
     }
 
     #[test]

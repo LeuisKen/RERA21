@@ -1644,7 +1644,7 @@ fn start_origins_honour_fixed_slots_dedup_and_random_fill() {
     for id in 0..4u32 {
         map.waypoints.insert(id, ((id as i32) * 10, 1));
     }
-    let seats = [
+    let mut seats = [
         (
             0,
             Seat {
@@ -1669,13 +1669,13 @@ fn start_origins_honour_fixed_slots_dedup_and_random_fill() {
             },
         ),
     ];
-    let origins = assign_start_origins(&map, &seats).expect("origins");
+    let origins = assign_start_origins(&map, &mut seats, None).expect("origins");
     assert_eq!(origins[0], (0, 1)); // start 1 → wp0
     assert_eq!(origins[2], (20, 1)); // start 3 → wp2
     // Random seat takes the lowest free waypoint (wp1).
     assert_eq!(origins[1], (10, 1));
 
-    let dup = [
+    let mut dup = [
         (
             0,
             Seat {
@@ -1692,10 +1692,10 @@ fn start_origins_honour_fixed_slots_dedup_and_random_fill() {
             },
         ),
     ];
-    let err = assign_start_origins(&map, &dup).unwrap_err();
+    let err = assign_start_origins(&map, &mut dup, None).unwrap_err();
     assert!(err.contains("already taken"), "{err}");
 
-    let missing = [
+    let mut missing = [
         (
             0,
             Seat {
@@ -1712,10 +1712,10 @@ fn start_origins_honour_fixed_slots_dedup_and_random_fill() {
             },
         ),
     ];
-    let err = assign_start_origins(&map, &missing).unwrap_err();
+    let err = assign_start_origins(&map, &mut missing, None).unwrap_err();
     assert!(err.contains("missing waypoint"), "{err}");
 
-    let crowded = [
+    let mut crowded = [
         (
             0,
             Seat {
@@ -1756,7 +1756,7 @@ fn start_origins_honour_fixed_slots_dedup_and_random_fill() {
             },
         ),
     ];
-    let err = assign_start_origins(&map, &crowded).unwrap_err();
+    let err = assign_start_origins(&map, &mut crowded, None).unwrap_err();
     assert!(err.contains("no free start"), "{err}");
 }
 

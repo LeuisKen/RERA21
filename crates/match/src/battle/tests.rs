@@ -8159,13 +8159,13 @@ fn skirmish_same_team_command_boundary() {
 }
 
 #[test]
-fn skirmish_rejects_seat_list_longer_than_161() {
+fn skirmish_rejects_seat_list_longer_than_solo_limit() {
     let mut session = BattleSession::new();
     let mut seats = vec![
         json!({"side": 0, "team": 0, "cpu": 0}),
         json!({"side": 1, "team": 0, "cpu": 1}),
     ];
-    while seats.len() < 162 {
+    while seats.len() <= rera21_profiles::seats::SOLO_MAX_SEATS {
         seats.push(json!({"side": 1, "team": 0, "cpu": 1}));
     }
     let mut body = start_body();
@@ -8173,7 +8173,7 @@ fn skirmish_rejects_seat_list_longer_than_161() {
     assert_eq!(
         handle(&mut session, &body),
         BattleResponse::error("invalid_request"),
-        "more than 161 seats must reject before seat scan"
+        "excess seats must reject before seat scan"
     );
 }
 

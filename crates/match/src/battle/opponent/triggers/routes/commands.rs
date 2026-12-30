@@ -81,9 +81,9 @@ impl ScriptContext<'_> {
             )
         };
         self.b
-            .units()
-            .iter()
-            .filter(|u| u.hp > 0 && u.side == owner)
+            .units_on_side(owner)
+            .map(|(_, u)| u)
+            .filter(|u| u.hp > 0)
             .filter(|u| match spec {
                 Some(index) => {
                     u.kind == KIND_BASE && self.techno(u.id).is_some_and(|t| t.index == index)

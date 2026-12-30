@@ -37,8 +37,8 @@ const KIND_BASE: u8 = 2;
 const SIDE_PLAYER: u8 = 0;
 const SIDE_ENEMY: u8 = 1;
 const SIDE_NEUTRAL: u8 = 3;
-/// Desktop skirmish seats map to sides 0, 1, 4..=9.
-const SKIRMISH_SIDE_SLOTS: usize = 10;
+/// Raw owner tables include the reserved campaign and neutral sides.
+use rera21_profiles::seats::SIDE_SLOTS as SKIRMISH_SIDE_SLOTS;
 
 /// Interaction mode for place / repair / sell / attack-move / support targeting.
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
@@ -59,7 +59,7 @@ pub enum Mode {
 }
 
 /// Once-per-match player-relative seat table (hostile / allied by raw side).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 struct SkirmishTable {
     hostile: [bool; SKIRMISH_SIDE_SLOTS],
     allied: [bool; SKIRMISH_SIDE_SLOTS],
@@ -238,7 +238,7 @@ impl Input {
             if row > 0 && seat.cpu == 0 {
                 continue;
             }
-            let side = seat_side_for_row(row) as usize;
+            let side = crate::config::Setup::side_for_row(row) as usize;
             if side >= SKIRMISH_SIDE_SLOTS {
                 continue;
             }
@@ -246,7 +246,10 @@ impl Input {
             team[side] = seat.team;
         }
         let player_team = team[SIDE_PLAYER as usize];
-        let mut table = SkirmishTable::default();
+        let mut table = SkirmishTable {
+            hostile: [false; SKIRMISH_SIDE_SLOTS],
+            allied: [false; SKIRMISH_SIDE_SLOTS],
+        };
         for side in 1..SKIRMISH_SIDE_SLOTS {
             if !present[side] {
                 continue;
@@ -1723,16 +1726,6 @@ pub(crate) fn press_target(
 pub(crate) fn pose_by_id(poses: &[Pose], id: u32) -> Option<&Pose> {
     let i = poses.binary_search_by_key(&id, |p| p.id).ok()?;
     Some(&poses[i])
-}
-
-/// Setup row → raw owner side (0, 1, then 4..=9). Matches desktop seat contract.
-fn seat_side_for_row(row: usize) -> u8 {
-    match row {
-        0 => 0,
-        1 => 1,
-        2..=7 => (row as u8).saturating_add(2),
-        _ => 0,
-    }
 }
 
 /// Test a half-open rectangle in map space. Poses and input already use

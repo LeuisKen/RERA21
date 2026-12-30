@@ -63,7 +63,7 @@ pub(super) struct EconomyResources {
     pub miner_cost: Option<u32>,
 }
 
-/// Reject sides outside the skirmish table (computer seat 160 → side 162).
+/// Reject sides outside the skirmish table.
 #[inline]
 pub(super) fn seat_in_range(side: u8) -> bool {
     (side as usize) < super::threat::SIDE_SLOTS

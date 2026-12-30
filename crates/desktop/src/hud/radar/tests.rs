@@ -4,7 +4,7 @@ use super::*;
 fn seat_radar_uses_the_resolved_rule_and_preserves_named_mission_paint() {
     let rules = Ini::parse(b"[Colors]\nDarkGreen=81,200,210\nDarkSky=131,200,230\n").unwrap();
     let palette = crate::art::SeatPalette::resolve(&rules);
-    let mut seats = [None; 10];
+    let mut seats = [None; rera21_profiles::seats::SIDE_SLOTS];
     let local = [53, 191, 115, 255];
     assert_eq!(seat_rgba(0, &seats, &palette, Some(local)), local);
     seats[0] = Some(2);
@@ -17,14 +17,14 @@ fn seat_radar_uses_the_resolved_rule_and_preserves_named_mission_paint() {
 
 #[test]
 fn radar_unit_rgba_neutral_seat_and_campaign() {
-    let mut seats = [None; 10];
+    let mut seats = [None; rera21_profiles::seats::SIDE_SLOTS];
     assert_eq!(radar_unit_rgba(1, &seats), COLOR_ENEMY);
     assert_eq!(radar_unit_rgba(3, &seats), COLOR_NEUTRAL);
     assert_eq!(radar_unit_rgba(0, &seats), COLOR_OWN);
     seats[4] = Some(2);
     let rgb = crate::art::PLAYER_COLORS[2];
     assert_eq!(radar_unit_rgba(4, &seats), [rgb[0], rgb[1], rgb[2], 255]);
-    let campaign = [None; 10];
+    let campaign = [None; rera21_profiles::seats::SIDE_SLOTS];
     assert_eq!(radar_unit_rgba(0, &campaign), COLOR_OWN);
     assert_eq!(radar_unit_rgba(1, &campaign), COLOR_ENEMY);
     assert_eq!(radar_unit_rgba(3, &campaign), COLOR_NEUTRAL);
@@ -164,7 +164,7 @@ impl Setup {
             rules: &self.rules,
             trim: [1, 2, 3, 255],
         };
-        let seats = [None; 10];
+        let seats = [None; rera21_profiles::seats::SIDE_SLOTS];
         screen.draw(&mut c, &scene, &RadarEventState::default(), |side| {
             radar_unit_rgba(side, &seats)
         });

@@ -30,7 +30,7 @@ fn base_sites(
 ) -> Vec<BaseSite> {
     let buildings = || {
         let owned = |&(_, u): &(usize, &Unit)| u.kind == KIND_BASE && owned_by(side, u);
-        battle.units().iter().enumerate().filter(owned)
+        battle.units_on_side(side).filter(owned)
     };
     // The centre samples the house roster before appending arrivals.
     // At scenario start the final placement is the pending arrival.

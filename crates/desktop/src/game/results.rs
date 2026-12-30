@@ -113,6 +113,8 @@ impl Game {
         if let Some(results) = &mut self.results {
             if matches!(key.index(), 13 | 27) {
                 results.rail.proceed();
+            } else {
+                results.key(key.index());
             }
             return true;
         }

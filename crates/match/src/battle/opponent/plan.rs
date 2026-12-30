@@ -490,9 +490,8 @@ impl Opponent {
     ) -> Option<(i32, i32)> {
         self.job.as_mut()?.slot = self.build_plan.open_slot(b, rules, t);
         let (w, h) = techno_foundation(t);
-        let yard = b.units().iter().find(|u| {
-            u.side == self.side
-                && u.hp > 0
+        let yard = b.units_on_side(self.side).map(|(_, u)| u).find(|u| {
+            u.hp > 0
                 && u.kind == KIND_BUILDING
                 && crate::battle::techno_for(meta, rules, u.id).is_some_and(|t| t.construction_yard)
         });

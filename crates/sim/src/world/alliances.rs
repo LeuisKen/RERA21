@@ -1,8 +1,7 @@
 //! Directional / mutual alliance edges for world diplomacy.
 //! Continuous sparse pair table — no string keys, no per-tick allocation.
 
-/// Highest owner side (computer seat 160 → side 162).
-pub const SIDE_MAX: u8 = 162;
+pub use rera21_profiles::seats::SIDE_MAX;
 const SIDE_SLOTS: usize = (SIDE_MAX as usize) + 1;
 
 use alloc::vec::Vec;

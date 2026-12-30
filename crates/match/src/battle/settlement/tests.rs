@@ -260,6 +260,38 @@ fn ally_alive_player_defeat_still_ends_with_result_zero() {
 }
 
 #[test]
+fn local_defeat_does_not_end_another_humans_fight() {
+    let rules = settle_rules();
+    let m = meta(&[(1, "E1"), (2, "E1"), (4, "E1")]);
+    for opponent_cpu in [0, 2] {
+        for resign in [false, true] {
+            let seats = [seat(0, 0, 0), seat(1, 0, 0), seat(4, 0, opponent_cpu)];
+            let units = vec![
+                u(1, 0, KIND_INFANTRY, 0, 0, if resign { 100 } else { 0 }),
+                u(2, 1, KIND_INFANTRY, 2, 0, 100),
+                u(4, 4, KIND_INFANTRY, 8, 0, 100),
+            ];
+            let mut b = Battle::new(16, 16, units, open(16, 16));
+            assert!(b.set_skirmish_seats(seats.iter().map(|s| (s.side, s.team, s.cpu != 0))));
+            b.manage_skirmish_end();
+            let mut s = Settlement::new(&seats, false);
+            if resign {
+                assert!(s.resign(&mut b, Some(&rules), &m, 0));
+            }
+            s.check(&mut b, Some(&rules), &m);
+            assert!(s.defeated(0));
+            assert!(!s.defeated(1) && !s.defeated(4));
+            assert_eq!(b.winner(), None);
+            assert!(s.decision.is_none());
+
+            assert!(s.resign(&mut b, Some(&rules), &m, 4));
+            assert!(s.defeated(4) && !s.defeated(1));
+            assert_eq!(b.winner(), Some(1), "the local player lost");
+        }
+    }
+}
+
+#[test]
 fn announcing_multiple_eliminations_does_not_consume_the_life_ledger() {
     let seats = [seat(0, 0, 0), seat(4, 0, 2), seat(1, 0, 2)];
     let units = vec![

@@ -6,8 +6,7 @@
 //! and faction hit buckets are not rebuilt per AI — including production plan
 //! frames. Strategy evaluation and gap rolls run only when the house strategy
 //! clock expires; combat wounds still apply the same tick.
-//! Dense side slots cover computer seat 160 (side 162); hit buckets no longer
-//! truncate past 16 factions / 64 packets.
+//! The side table covers every registered owner and preserves wound order.
 
 mod defense;
 mod plan;
@@ -105,6 +104,8 @@ pub(super) struct Opponent {
     pub(super) doorway_births: Vec<(u32, i32, i32)>,
     low_power_skip: bool,
     ticks_since_plan: u32,
+    /// Frozen at session creation. A defeat never changes another house's turn.
+    plan_phase: u32,
     faction: u8,
     country: Option<String>,
     observed_types: Vec<[i32; 3]>,
@@ -195,6 +196,29 @@ impl Opponent {
         }
     }
 
+    /// Freeze phases in ascending computer-owner order. Remote humans occupy
+    /// seats but do not consume planning turns.
+    pub(super) fn set_plan_order(ais: &mut [Self], seats: usize) {
+        ais.sort_unstable_by_key(Self::side);
+        for (rank, ai) in ais.iter_mut().enumerate() {
+            ai.plan_phase = if seats > rera21_profiles::seats::CLASSIC_MAX_SEATS {
+                rank as u32 % SKIRMISH_PLAN_MOD
+            } else {
+                0
+            };
+        }
+    }
+
+    fn planning_due(&self, tick: u32) -> bool {
+        // Keep the common opening turn. Starting with the next complete
+        // planning window, each controller is visited once per window.
+        if tick < 2 * SKIRMISH_PLAN_MOD {
+            tick.is_multiple_of(SKIRMISH_PLAN_MOD)
+        } else {
+            tick % SKIRMISH_PLAN_MOD == self.plan_phase
+        }
+    }
+
     /// Refresh parsed seat parameters without resetting active teams or timers.
     pub(super) fn bind_rules(&mut self, rules: &Rules) {
         self.kit.bind_loaded(&rules.general);
@@ -213,6 +237,34 @@ impl Opponent {
 
     pub(super) fn ore_is_short(&self) -> bool {
         self.ore_short
+    }
+
+    /// Include private purchases and planning clocks before they produce
+    /// visible units. Never hash spatial caches or temporary candidate lists.
+    pub(super) fn stamp_decisions(&self, state: &mut rera21_sim::battle::SyncStamp) {
+        state.word(u32::from(self.side));
+        state.word(u32::from(self.level));
+        state.word(self.credits);
+        state.word(self.next_repair);
+        state.word(self.plan_phase);
+        state.word(self.ticks_since_plan);
+        state.word(self.threat.next_strategy_tick());
+        state.optional(self.threat.enemy().map(u32::from));
+        for job in std::iter::once(&self.job).chain(&self.mobiles) {
+            state.word(u32::from(job.is_some()));
+            if let Some(job) = job {
+                state.optional(job.producer);
+                state.word(job.type_id.len() as u32);
+                for byte in job.type_id.bytes() {
+                    state.word(u32::from(byte));
+                }
+                state.word(job.cost);
+                state.word(job.paid);
+                state.word(job.remaining);
+                state.word(job.retry);
+                state.word(u32::from(job.ready));
+            }
+        }
     }
 
     pub(super) fn side(&self) -> u8 {
@@ -324,6 +376,9 @@ impl Opponent {
         share: &StrategyShare,
         powers: &mut super::support::Support,
     ) {
+        // Keep live ownership separate from the frozen threat sample. Ordinary
+        // construction and transfers update these rows without a global scan.
+        live.battle.prepare_side_rows();
         let rules = live.rules;
         self.settle_base(live.battle, rules, live.meta);
         self.act(live, income, share, powers);
@@ -408,7 +463,7 @@ impl Opponent {
         }
         if live.battle.skirmish_configured() {
             // Real battle clock only — do not advance a local counter past the gate.
-            if live.battle.tick_count().is_multiple_of(SKIRMISH_PLAN_MOD) {
+            if self.planning_due(live.battle.tick_count()) {
                 self.plan(live.battle, rules, live.meta, share);
             }
         } else {
@@ -576,18 +631,18 @@ impl Opponent {
     }
 
     pub(super) fn refresh(&mut self, b: &Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>) {
-        self.owned.clear();
+        let mut owned = 0;
+        let mut expanding = 0;
         self.build_plan.refresh();
         self.prices.reset_plants();
-        self.expanding.clear();
         self.power_out = 0;
         self.power_drain = 0;
         if let Some(plan) = &rules.ai_plan {
             self.area.sync(b, rules, plan, meta, self.side);
         }
         let mut yard_faction = None;
-        for (ui, unit) in b.units().iter().enumerate() {
-            if unit.side != self.side || unit.hp <= 0 || unit.kind != KIND_BUILDING {
+        for (ui, unit) in b.units_on_side(self.side) {
+            if unit.hp <= 0 || unit.kind != KIND_BUILDING {
                 continue;
             }
             let Some(info) = meta.get(&unit.id) else {
@@ -604,7 +659,7 @@ impl Opponent {
                     self.build_plan.note_at(techno.index, unit.x, unit.y);
                 }
                 if b.buildup(unit.id).is_some() {
-                    self.expanding.push(tid.clone());
+                    record_name(&mut self.expanding, &mut expanding, tid);
                 } else {
                     self.prices.consider(rules, techno);
                 }
@@ -623,32 +678,32 @@ impl Opponent {
                         .saturating_add(techno.power.saturating_neg());
                 }
             }
-            self.owned.push(tid.clone());
+            record_name(&mut self.owned, &mut owned, tid);
         }
         if b.grid_drained(self.side) {
             self.power_out = 0;
         }
-        self.owned.sort();
+        self.owned.truncate(owned);
         self.owned.dedup_by(|a, b| eq_id(a, b));
-        self.expanding.sort();
+        self.expanding.truncate(expanding);
         self.expanding.dedup_by(|a, b| eq_id(a, b));
         self.faction = self.house_faction(rules, yard_faction);
     }
 
-    fn mark_harvesters(&self, b: &mut Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>) {
-        let mut ids = Vec::new();
-        for unit in b.units() {
-            if unit.side != self.side || unit.hp <= 0 || unit.kind == KIND_BUILDING {
+    fn mark_harvesters(&mut self, b: &mut Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>) {
+        self.dispatch_ids.clear();
+        for (_, unit) in b.units_on_side(self.side) {
+            if unit.hp <= 0 || unit.kind == KIND_BUILDING {
                 continue;
             }
             let Some(tid) = meta.get(&unit.id).and_then(|m| m.type_id.as_deref()) else {
                 continue;
             };
             if rules.get(tid).is_some_and(|t| t.harvester) {
-                ids.push(unit.id);
+                self.dispatch_ids.push(unit.id);
             }
         }
-        for id in ids {
+        for id in self.dispatch_ids.drain(..) {
             b.set_worker(id, true);
         }
     }
@@ -894,7 +949,7 @@ impl Opponent {
         if !live.battle.reinforce_as(unit, u8::from(techno.water_bound)) {
             return;
         }
-        let placed = live.battle.units().iter().find(|u| u.id == id);
+        let placed = super::unit_by_sorted_id(live.battle.units(), id);
         if placed.map(|u| u.x != x || u.y != y).unwrap_or(true) {
             // Enemy structures cannot use remove_structure; leave orphan only if spiral drifts
             // (should not happen after can_place). Drop the job refund path via meta-less unit
@@ -1258,8 +1313,8 @@ impl Opponent {
         if let Some(peer) = enemy {
             let peer_units = share.roster.for_side(peer);
             if peer_units.is_empty() {
-                for u in b.units() {
-                    if u.side != peer || u.hp <= 0 || u.kind == KIND_BUILDING {
+                for (_, u) in b.units_on_side(peer) {
+                    if u.hp <= 0 || u.kind == KIND_BUILDING {
                         continue;
                     }
                     let techno = meta
@@ -1303,8 +1358,8 @@ impl Opponent {
             }
         };
         if own.is_empty() {
-            for u in b.units() {
-                if u.side != self.side || u.hp <= 0 || u.kind != KIND_BUILDING {
+            for (_, u) in b.units_on_side(self.side) {
+                if u.hp <= 0 || u.kind != KIND_BUILDING {
                     continue;
                 }
                 push_building(u.id, u.x, u.y);
@@ -1427,8 +1482,8 @@ impl Opponent {
         };
         // Read the current roster, including transfers since the last strategy
         // sample. Each id occurs once. Score ties retain distance and id order.
-        for (index, u) in b.units().iter().enumerate() {
-            if u.hp <= 0 || (u.side != self.side && u.side != enemy) {
+        for (index, u) in b.units_on_side(self.side).chain(b.units_on_side(enemy)) {
+            if u.hp <= 0 {
                 continue;
             }
             let definition = || {
@@ -1602,7 +1657,9 @@ impl Opponent {
             })
         };
         if fire_sale {
-            b.units().iter().filter_map(|u| candidate(u, 0)).collect()
+            b.units_on_side(self.side)
+                .filter_map(|(_, u)| candidate(u, 0))
+                .collect()
         } else {
             // A starting yard or captured structure without a plan node must
             // never enter a recovery sale, even if it was built most recently.
@@ -1888,14 +1945,9 @@ impl Opponent {
         }
         self.owned_building_ids.clear();
         self.owned_building_ids.extend(
-            b.units()
-                .iter()
-                .filter(|u| {
-                    u.side == self.side
-                        && u.hp > 0
-                        && u.kind == KIND_BUILDING
-                        && b.buildup(u.id).is_none()
-                })
+            b.units_on_side(self.side)
+                .map(|(_, u)| u)
+                .filter(|u| u.hp > 0 && u.kind == KIND_BUILDING && b.buildup(u.id).is_none())
                 .map(|u| u.id),
         );
     }
@@ -1911,7 +1963,7 @@ impl Opponent {
             return false;
         };
         // Confirm still living under a hostile / foreign owner.
-        let Some(target) = b.units().iter().find(|u| u.id == lost_id && u.hp > 0) else {
+        let Some(target) = super::unit_by_sorted_id(b.units(), lost_id).filter(|u| u.hp > 0) else {
             self.threat.clear_lost_building(lost_id);
             return false;
         };
@@ -1922,8 +1974,8 @@ impl Opponent {
         let _ = owner;
         let engineer_name = rules.general.engineer_type.as_str();
         let mut eng_id = None;
-        for u in b.units() {
-            if u.side != self.side || u.hp <= 0 || u.kind != KIND_INFANTRY {
+        for (_, u) in b.units_on_side(self.side) {
+            if u.hp <= 0 || u.kind != KIND_INFANTRY {
                 continue;
             }
             if !b.free_for_task(u.id) {
@@ -1988,7 +2040,15 @@ pub(super) fn difficulty_row(level: u8) -> usize {
 }
 
 fn ore_fleet(b: &Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>, side: u8) -> OreFleet {
-    OreFleet::of(b, rules, meta, |unit| unit.side == side)
+    let mut fleet = OreFleet::default();
+    for (_, u) in b.units_on_side(side) {
+        if u.hp > 0
+            && let Some(t) = super::techno_for(meta, rules, u.id)
+        {
+            fleet.note(rules, t);
+        }
+    }
+    fleet
 }
 
 fn has_harvester(b: &Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>, side: u8) -> bool {
@@ -1997,8 +2057,8 @@ fn has_harvester(b: &Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>, side:
 
 fn count_harvesters(b: &Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>, side: u8) -> u32 {
     let mut n = 0u32;
-    for unit in b.units() {
-        if unit.side != side || unit.hp <= 0 || unit.kind == KIND_BUILDING {
+    for (_, unit) in b.units_on_side(side) {
+        if unit.hp <= 0 || unit.kind == KIND_BUILDING {
             continue;
         }
         let harvester = meta
@@ -2015,8 +2075,8 @@ fn count_harvesters(b: &Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>, si
 
 fn count_army(b: &Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>, side: u8) -> u32 {
     let mut n = 0u32;
-    for unit in b.units() {
-        if unit.side != side || unit.hp <= 0 || unit.kind == KIND_BUILDING {
+    for (_, unit) in b.units_on_side(side) {
+        if unit.hp <= 0 || unit.kind == KIND_BUILDING {
             continue;
         }
         let harvester = meta
@@ -2132,6 +2192,23 @@ fn spawn_named_near(
     let _ = configure_techno(b, id, techno);
     *next_id = next_id.saturating_add(1);
     Some(id)
+}
+
+/// The sorted prefix holds each exact spelling once. Reuse the previous
+/// refresh's strings in the tail. Case folding still follows lexical order.
+fn record_name(names: &mut Vec<String>, used: &mut usize, id: &str) {
+    let Err(position) = names[..*used].binary_search_by(|name| name.as_str().cmp(id)) else {
+        return;
+    };
+    if let Some(spare) = names.get_mut(*used) {
+        if spare != id {
+            id.clone_into(spare);
+        }
+    } else {
+        names.push(id.to_owned());
+    }
+    names[position..=*used].rotate_right(1);
+    *used += 1;
 }
 
 fn eq_id(a: &str, b: &str) -> bool {

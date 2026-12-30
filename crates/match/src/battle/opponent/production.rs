@@ -93,8 +93,8 @@ impl Opponent {
                 continue;
             }
             job.producer = b
-                .units()
-                .iter()
+                .units_on_side(self.side)
+                .map(|(_, u)| u)
                 .find(|unit| matches(unit))
                 .map(|unit| unit.id);
             if job.producer.is_none() {

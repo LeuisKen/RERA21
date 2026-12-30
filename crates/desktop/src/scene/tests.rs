@@ -1139,12 +1139,18 @@ fn skirmish_seats_and_campaign_passive_hover_pips() {
     assert!(hoverable_side(SIDE_ENEMY));
     assert!(hoverable_side(2));
     assert!(hoverable_side(3));
-    for side in 4u8..=9 {
-        let u = unit(u32::from(side), side, KIND_INFANTRY, 0, 0, "E1");
+    for side in [4u8, 9, 10, 161] {
+        let mut u = unit(u32::from(side), side, KIND_INFANTRY, 0, 0, "E1");
         assert!(hoverable_unit(&u), "side {side} should show HP on hover");
         assert!(hoverable_side(side));
+        u.hp = 0;
+        assert!(!hoverable_unit(&u));
     }
-    assert!(!hoverable_side(10));
+    for side in [162u8, u8::MAX] {
+        assert!(!hoverable_side(side));
+        let unknown = unit(u32::from(side), side, KIND_INFANTRY, 0, 0, "E1");
+        assert!(!hoverable_unit(&unknown));
+    }
     let passive = unit(20, 2, KIND_VEHICLE, 0, 0, "MTNK");
     let neutral = unit(21, 3, KIND_BASE, 0, 0, "GAPILL");
     assert!(hoverable_unit(&passive));

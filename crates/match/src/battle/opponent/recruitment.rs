@@ -29,7 +29,8 @@ impl Opponent {
         factory: &super::super::factory::Factory,
         support: &super::super::support::Support,
     ) {
-        if !b.tick_count().is_multiple_of(super::SKIRMISH_PLAN_MOD) {
+        let tick = b.tick_count();
+        if !ais.iter().any(|ai| ai.planning_due(tick)) {
             return;
         }
         let last = ais.iter().map(|ai| ai.side).max().unwrap_or(0);
@@ -43,14 +44,20 @@ impl Opponent {
         };
         for ai in ais {
             let side = ai.side;
-            let iron = support.team_super_gate(side, true);
-            let chrono = support.team_super_gate(side, false);
-            share.houses[usize::from(side)] = HouseSample {
+            // Every house can be a rival. Only the planning house consults
+            // its own superweapon gates when choosing a team.
+            let mut sample = HouseSample {
                 credits: ai.credits.saturating_add(income[usize::from(side)]),
                 power: ai.grid_output().saturating_sub(ai.power_drain),
-                iron: iron.ready || iron.nearly,
-                chrono: chrono.ready || chrono.nearly,
+                ..HouseSample::default()
             };
+            if ai.planning_due(tick) {
+                let iron = support.team_super_gate(side, true);
+                let chrono = support.team_super_gate(side, false);
+                sample.iron = iron.ready || iron.nearly;
+                sample.chrono = chrono.ready || chrono.nearly;
+            }
+            share.houses[usize::from(side)] = sample;
         }
     }
 
@@ -194,28 +201,32 @@ impl Opponent {
                 if let Some(object) = team.object.as_deref() {
                     if !counted {
                         counts.fill([0; 3]);
-                        for u in b.units().iter().filter(|u| u.hp > 0) {
-                            let col = if u.side == self.side {
+                        // The object condition observes counts, never cross-side
+                        // ordering. Do not visit unrelated armies or lose passive houses.
+                        for side in b.unit_sides() {
+                            let col = if side == self.side {
                                 0
-                            } else if Some(u.side) == enemy {
+                            } else if Some(side) == enemy {
                                 1
-                            } else if u.side == SIDE_NEUTRAL || !b.is_combatant(u.side) {
+                            } else if side == SIDE_NEUTRAL || !b.is_combatant(side) {
                                 2
                             } else {
                                 continue;
                             };
-                            let Some(t) = meta
-                                .get(&u.id)
-                                .and_then(|m| m.type_id.as_deref())
-                                .and_then(|name| rules.get(name))
-                            else {
-                                continue;
-                            };
-                            let i = usize::from(t.index);
-                            if counts.len() <= i {
-                                counts.resize(i + 1, [0; 3]);
+                            for (_, u) in b.units_on_side(side).filter(|(_, u)| u.hp > 0) {
+                                let Some(t) = meta
+                                    .get(&u.id)
+                                    .and_then(|m| m.type_id.as_deref())
+                                    .and_then(|name| rules.get(name))
+                                else {
+                                    continue;
+                                };
+                                let i = usize::from(t.index);
+                                if counts.len() <= i {
+                                    counts.resize(i + 1, [0; 3]);
+                                }
+                                counts[i][col] += 1;
                             }
-                            counts[i][col] += 1;
                         }
                         counted = true;
                     }

@@ -97,6 +97,7 @@ impl Battle {
         if side != u.side && self.agents[ui].wing_slots != 0 {
             self.wing_missions.remove(&u.id);
         }
+        self.side_rows.transfer(ui, u.side, side);
         self.units[ui].side = side;
         self.agents[ui].house = house;
         if transfer {
@@ -1076,6 +1077,7 @@ impl Battle {
 
         self.units[ui].x = x;
         self.units[ui].y = y;
+        self.side_rows.convert(ui, self.units[ui].kind, kind);
         self.units[ui].kind = kind;
         self.units[ui].hp = hp;
 

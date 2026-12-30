@@ -6,8 +6,7 @@
 
 use rera21_sim::world::{VisionParty, WorldRelations};
 
-/// Highest skirmish owner side (computer seat 160 → side 162).
-pub const SIDE_MAX: u8 = 162;
+pub use rera21_profiles::seats::SIDE_MAX;
 const SIDE_SLOTS: usize = (SIDE_MAX as usize) + 1;
 /// Kind buckets: infantry / vehicle / aircraft / building.
 pub const KIND_BUCKETS: usize = 4;

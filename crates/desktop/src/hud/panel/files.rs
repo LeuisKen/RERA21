@@ -276,6 +276,7 @@ impl Hud {
         }
         let pick = if up { Pick::Up } else { Pick::Down };
         match self.panel.page {
+            PanelPage::Diplomacy => self.panel.roster_wheel(up),
             PanelPage::Files(mode) => {
                 self.panel.files.pick(pick, mode.bounds(), None);
             }
@@ -303,6 +304,7 @@ impl Hud {
             return None;
         }
         match self.panel.page {
+            PanelPage::Diplomacy => self.panel.roster_key(key),
             PanelPage::Files(mode) => Some(if enter {
                 self.panel.commit()
             } else {

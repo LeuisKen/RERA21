@@ -331,8 +331,8 @@ fn find_idle_base_unit(
     meta: &HashMap<u32, UnitMeta>,
     side: u8,
 ) -> Option<u32> {
-    for unit in b.units() {
-        if unit.side != side || unit.hp <= 0 || unit.kind != KIND_VEHICLE {
+    for (_, unit) in b.units_on_side(side) {
+        if unit.hp <= 0 || unit.kind != KIND_VEHICLE {
             continue;
         }
         if !b.order_idle(unit.id) {
@@ -361,8 +361,8 @@ fn side_has_construction_yard(
     meta: &HashMap<u32, UnitMeta>,
     side: u8,
 ) -> bool {
-    for unit in b.units() {
-        if unit.side != side || unit.hp <= 0 || unit.kind != KIND_BUILDING {
+    for (_, unit) in b.units_on_side(side) {
+        if unit.hp <= 0 || unit.kind != KIND_BUILDING {
             continue;
         }
         let Some(tid) = meta.get(&unit.id).and_then(|m| m.type_id.as_deref()) else {

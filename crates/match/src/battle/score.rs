@@ -104,6 +104,66 @@ impl BattleSession {
     }
 }
 
+/// Test-only census of all seats, including those outside local sight.
+/// Live counts include survivors from the opening; production counts use
+/// the same completed transactions as the final scoreboard.
+#[cfg(feature = "skirmish-probe")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SeatCensus {
+    pub side: u8,
+    pub structures: u32,
+    pub mobiles: u32,
+    pub placed: u32,
+    pub trained: u32,
+    pub killed: u32,
+    pub lost: u32,
+    pub score: u32,
+    pub defeated: bool,
+}
+
+#[cfg(feature = "skirmish-probe")]
+impl BattleSession {
+    pub fn skirmish_census(&self) -> Vec<SeatCensus> {
+        use rera21_profiles::seats::SIDE_SLOTS;
+        use rera21_sim::battle::KIND_BASE;
+
+        let Some(battle) = self.battle.as_ref() else {
+            return Vec::new();
+        };
+        let players = self.settlement.players();
+        let mut live = [(0, 0); SIDE_SLOTS];
+        for unit in battle.units().iter().filter(|u| u.hp > 0) {
+            if let Some((structures, mobiles)) = live.get_mut(usize::from(unit.side)) {
+                if unit.kind == KIND_BASE {
+                    *structures += 1;
+                } else {
+                    *mobiles += 1;
+                }
+            }
+        }
+        players
+            .order()
+            .iter()
+            .map(|&side| {
+                let seat = players.seat(side);
+                let (structures, mobiles) = live[usize::from(side)];
+                let placed = seat.built[usize::from(KIND_BASE)];
+                SeatCensus {
+                    side,
+                    structures,
+                    mobiles,
+                    placed,
+                    trained: seat.units_built().saturating_sub(placed),
+                    killed: seat.units_killed(),
+                    lost: seat.units_lost(),
+                    score: seat.score,
+                    defeated: self.settlement.defeated(side),
+                }
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

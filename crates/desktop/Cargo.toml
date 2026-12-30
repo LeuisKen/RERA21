@@ -39,3 +39,6 @@ arboard = { version = "3.6", default-features = false }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSButton", "NSColor", "NSControl", "NSImage", "NSImageView", "NSResponder", "NSView", "NSWindow", "objc2-core-foundation"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSGeometry", "objc2-core-foundation"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+rera21-match = { path = "../match", features = ["skirmish-probe"] }

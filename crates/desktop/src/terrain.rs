@@ -248,6 +248,20 @@ pub struct Terrain {
 impl Terrain {
     /// Load theater config, palette, and every TMP referenced by `map`.
     pub fn load(lib: &Library, profile: &str, map: Map) -> Result<Self, String> {
+        Self::load_ground(lib, profile, map, false)
+    }
+
+    /// A generated inland map requests clear ground in the active theater.
+    pub(crate) fn load_inland(lib: &Library, profile: &str, map: Map) -> Result<Self, String> {
+        Self::load_ground(lib, profile, map, true)
+    }
+
+    fn load_ground(
+        lib: &Library,
+        profile: &str,
+        mut map: Map,
+        inland: bool,
+    ) -> Result<Self, String> {
         let profile = normalize_profile(profile);
         let theater = resolve_theater(&map.theater, profile)?;
         let ini_bytes = lib.read(theater.ini)?;
@@ -283,6 +297,11 @@ impl Terrain {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .and_then(|i| sets.get(i))
             .map_or(0, |set| set.first);
+        if inland {
+            for tile in &mut map.tiles {
+                tile.index = clear_tile;
+            }
+        }
         let mut pictured: HashMap<(usize, usize), bool> = HashMap::new();
 
         for tile in &map.tiles {
@@ -401,6 +420,15 @@ impl Terrain {
             let idx = cells.len();
             by_cell.insert((tile.rx, tile.ry), idx);
             cells.push(cell);
+        }
+
+        if inland
+            && (missing != 0
+                || cells
+                    .iter()
+                    .any(|c| surface_of(c.terrain) != SURFACE_LAND || c.ramp != 0))
+        {
+            return Err("inland maps require flat, traversable ClearTile terrain".into());
         }
 
         cells.sort_by(|a, b| {

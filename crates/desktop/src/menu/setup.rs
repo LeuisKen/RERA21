@@ -3,6 +3,8 @@
 //! Loads player-local PCX chrome (flags, checkboxes, track grip, arrow) and
 //! writes every interaction into the shared [`Config`].
 
+mod roster;
+
 use super::dialogs::{Name, Rect, contains};
 use crate::canvas::{Canvas, Image};
 use crate::config::{
@@ -10,10 +12,12 @@ use crate::config::{
     faction_for_country,
 };
 use crate::library::Library;
+use crate::seat_color::RANDOM_COLOR;
 use rera21_assets::ini::Ini;
 use rera21_assets::pal::{Palette, Pcx};
 use rera21_assets::shp::Shp;
 use rera21_match::rules::{MpDialog, Sections};
+use rera21_profiles::seats::{CLASSIC_COLORS, COMPACT_ROWS, SOLO_MAX_SEATS, team_limit};
 
 const PANEL_RIGHT: i32 = 632;
 const HEADER_Y: i32 = 35;
@@ -41,7 +45,7 @@ pub(crate) const FLAG_FILES: &[&str] = &[
     "japi.pcx", "yrii.pcx", "rani.pcx",
 ];
 
-const COUNTRY_NAMES: &[&str] = &[
+pub(crate) const COUNTRY_NAMES: &[&str] = &[
     "美國",
     "法國",
     "德國",
@@ -106,18 +110,7 @@ const COLOR_ITEM_H: i32 = 23;
 
 // Lobby swatches are flat UI colors. Keep the saved seat ids (blue first)
 // separate from their menu order (gold first) and the shaded unit palettes.
-const SWATCHES: [[u8; 4]; crate::art::HOUSE_COLORS.len()] = [
-    [41, 117, 230, 255],
-    [255, 24, 24, 255],
-    [57, 210, 41, 255],
-    [222, 226, 8, 255],
-    [255, 161, 24, 255],
-    [148, 40, 189, 255],
-    [49, 214, 230, 255],
-    [255, 153, 238, 255],
-];
-const COLOR_ORDER: [u8; SWATCHES.len()] = [3, 1, 0, 2, 4, 6, 5, 7];
-const RANDOM_COLOR: u8 = SWATCHES.len() as u8;
+const COLOR_ORDER: [u8; CLASSIC_COLORS] = [3, 1, 0, 2, 4, 6, 5, 7];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Field {
@@ -200,6 +193,7 @@ pub struct Panel {
     base_dialog: Option<Vec<(String, String)>>,
     pub(super) palette: crate::art::SeatPalette,
     dialog: MpDialog,
+    roster: roster::Roster,
 }
 
 impl Panel {
@@ -217,6 +211,7 @@ impl Panel {
         let base_dialog = rules.section(DIALOG).map(<[_]>::to_vec);
         Self {
             local_name: lib.local_player_name().to_owned(),
+            roster: Default::default(),
             palette: crate::art::SeatPalette::resolve(&rules),
             dialog: dialog_rules(base_dialog.as_deref(), &[]),
             base_dialog,
@@ -233,6 +228,7 @@ impl Panel {
     }
 
     pub(super) fn prepare(&mut self, cfg: &mut Config, overlay: &[(String, String)]) {
+        self.roster = Default::default();
         self.dialog = dialog_rules(self.base_dialog.as_deref(), overlay);
         let mp = &self.dialog;
         let setup = &mut cfg.setup;
@@ -268,12 +264,17 @@ impl Panel {
 
     /// Paint headers, seats, flags, checkboxes, and sliders into an 800×600 canvas.
     pub fn draw(&mut self, c: &mut Canvas, cfg: &Config, players: usize, hover: (i32, i32)) {
-        let n = seat_count(players);
+        let n = seat_count(players).min(cfg.setup.rows.len());
         for &(x, title) in HEADERS {
             super::font::label(c, title, x, HEADER_Y, 80, HEADER_SIZE, false, YELLOW);
         }
 
-        for (row, &seat) in cfg.setup.rows[..n].iter().enumerate() {
+        if n > COMPACT_ROWS {
+            self.roster.preview_colors(&cfg.setup, n);
+            self.roster.draw(c, &cfg.setup.rows[..n], hover);
+        }
+        for row in self.roster.visible(n) {
+            let seat = cfg.setup.rows[row];
             let y = row_y(row);
             let active = seat_active(row, seat);
             draw_cell_border(c, COL_PLAYER.0, y, COL_PLAYER.1 - COL_PLAYER.0 + 1, ROW_H);
@@ -367,12 +368,20 @@ impl Panel {
                 fill_if_hot(c, COL_COLOR, y, hover, self.open_is(row, Field::Color));
                 draw_color_swatch(
                     c,
-                    seat.color,
+                    if n > COMPACT_ROWS {
+                        self.roster.color(row)
+                    } else {
+                        seat.color
+                    },
                     COL_COLOR.0 + 4,
                     y + 3,
                     COL_COLOR.1 - COL_COLOR.0 + 1 - ARROW_BTN_W - 8,
                     ROW_H - 6,
                 );
+                if n > COMPACT_ROWS && seat.color == RANDOM_COLOR {
+                    c.rect(COL_COLOR.0 + 14, y + 10, 12, 13, VALUE_BG);
+                    super::font::label(c, "?", COL_COLOR.0 + 14, y + 10, 12, 12, true, YELLOW);
+                }
                 blit_arrow_btn(
                     c,
                     self.arrow.as_ref(),
@@ -385,14 +394,14 @@ impl Panel {
 
             if active {
                 fill_if_hot(c, COL_START, y, hover, self.open_is(row, Field::Start));
-                let start_txt = start_label(seat.start);
+                let start_txt = seat_number(seat.start, "???");
                 super::font::label(
                     c,
                     start_txt,
                     COL_START.0 + 2,
-                    y + 5,
+                    y + if seat.start >= 100 { 7 } else { 5 },
                     COL_START.1 - COL_START.0 - ARROW_BTN_W,
-                    TEXT_SIZE,
+                    if seat.start >= 100 { 10 } else { TEXT_SIZE },
                     true,
                     YELLOW,
                 );
@@ -408,7 +417,7 @@ impl Panel {
 
             if active {
                 fill_if_hot(c, COL_TEAM, y, hover, self.open_is(row, Field::Team));
-                let team_txt = team_label(seat.team);
+                let team_txt = seat_number(seat.team, "-");
                 super::font::label(
                     c,
                     team_txt,
@@ -507,8 +516,15 @@ impl Panel {
             );
         }
 
-        if let Some(open) = self.open {
-            self.draw_dropdown(c, cfg, n, open, hover);
+        if let Some(open) = self
+            .open
+            .filter(|drop| self.roster.visible(n).contains(&drop.row))
+        {
+            if let Some(picker) = self.roster.picker(open, n) {
+                picker.draw(c, &cfg.setup.rows[..n], hover, &self.roster.locked);
+            } else {
+                self.draw_dropdown(c, cfg, n, open, hover);
+            }
         }
     }
 
@@ -521,7 +537,7 @@ impl Panel {
         cfg: &mut Config,
         players: usize,
     ) -> bool {
-        let n = seat_count(players);
+        let n = seat_count(players).min(cfg.setup.rows.len());
         match action {
             "right" => {
                 if self.open.is_some() {
@@ -559,7 +575,16 @@ impl Panel {
         }
 
         if let Some(open) = self.open {
+            if !self.roster.visible(n).contains(&open.row) {
+                self.open = None;
+                return true;
+            }
+            if let Some(picker) = self.roster.picker(open, n) {
+                self.pick_cell(picker, cfg, (x, y));
+                return true;
+            }
             if let Some(choice) = open.list(cfg, n).hit(x, y) {
+                self.roster.invalidate_undo();
                 apply_dropdown(cfg, open, choice, n);
                 self.open = None;
                 return true;
@@ -571,7 +596,15 @@ impl Panel {
             }
         }
 
-        if contains((x, y), NAME_RECT) {
+        if n > COMPACT_ROWS && self.roster.press((x, y), &mut cfg.setup.rows[..n]) {
+            return true;
+        }
+
+        if n > COMPACT_ROWS && self.roster.protected_at((x, y), n) {
+            return true;
+        }
+
+        if self.roster.visible(n).start == 0 && contains((x, y), NAME_RECT) {
             if let Some(name) = &mut self.name {
                 name.click(x);
             } else {
@@ -603,7 +636,8 @@ impl Panel {
             }
         }
 
-        for (row, &seat) in cfg.setup.rows[..n].iter().enumerate() {
+        for row in self.roster.visible(n) {
+            let seat = cfg.setup.rows[row];
             let ry = row_y(row);
             let active = seat_active(row, seat);
 
@@ -622,6 +656,7 @@ impl Panel {
                 return true;
             }
             if active && hit_col(x, y, COL_COLOR, ry) {
+                self.roster.reveal_color(seat.color);
                 self.open = Some(OpenDrop {
                     row,
                     field: Field::Color,
@@ -711,11 +746,11 @@ impl Panel {
                     draw_color_swatch(c, i as u8, x0 + 4, iy + 2, w - 8, list.item_h - 4);
                 }
                 Field::Start => {
-                    let text = if i == 0 { "???" } else { START_NUM[i.min(8)] };
+                    let text = seat_number(i as u8, "???");
                     super::font::label(c, text, x0 + 2, iy + 2, w - 4, TEXT_SIZE, true, YELLOW);
                 }
                 Field::Team => {
-                    let text = if i == 0 { "-" } else { TEAM_NUM[i.min(4)] };
+                    let text = seat_number(i as u8, "-");
                     super::font::label(c, text, x0 + 2, iy + 2, w - 4, TEXT_SIZE, true, YELLOW);
                 }
             }
@@ -723,15 +758,12 @@ impl Panel {
     }
 }
 
-const START_NUM: &[&str] = &["???", "1", "2", "3", "4", "5", "6", "7", "8"];
-const TEAM_NUM: &[&str] = &["-", "1", "2", "3", "4"];
-
 fn seat_count(players: usize) -> usize {
-    players.clamp(2, 8)
+    players.clamp(2, SOLO_MAX_SEATS)
 }
 
 fn row_y(row: usize) -> i32 {
-    ROW0_Y + row as i32 * ROW_H
+    ROW0_Y + (row % COMPACT_ROWS) as i32 * ROW_H
 }
 
 fn seat_active(row: usize, seat: Seat) -> bool {
@@ -763,10 +795,13 @@ impl OpenDrop {
             Field::Cpu => 4,
             Field::Country => country_dropdown_len(&cfg.profile),
             Field::Color => {
-                let mut taken = [false; SWATCHES.len()];
+                let mut taken = [false; COLOR_ORDER.len()];
                 for (i, &seat) in cfg.setup.rows[..seats].iter().enumerate() {
-                    if i != self.row && seat_active(i, seat) && seat.color < RANDOM_COLOR {
-                        taken[seat.color as usize] = true;
+                    if i != self.row
+                        && seat_active(i, seat)
+                        && let Some(entry) = taken.get_mut(seat.color as usize)
+                    {
+                        *entry = true;
                     }
                 }
                 let mut ids = [RANDOM_COLOR; COLOR_ORDER.len() + 1];
@@ -781,7 +816,7 @@ impl OpenDrop {
                 len
             }
             Field::Start => seats + 1,
-            Field::Team => seats.min(4) + 1,
+            Field::Team => team_limit(seats) + 1,
         };
         let (item_h, y) = if self.field == Field::Color {
             // The expanded palette overlays the lower controls on larger maps.
@@ -824,12 +859,21 @@ fn dropdown_y(row: usize, list_h: i32) -> i32 {
     }
 }
 
-fn start_label(start: u8) -> &'static str {
-    START_NUM[start.min(8) as usize]
-}
-
-fn team_label(team: u8) -> &'static str {
-    TEAM_NUM[team.min(4) as usize]
+// Reuse numeric labels in the visible rows, the seat index, and the pickers.
+fn seat_number(value: u8, unset: &'static str) -> &'static str {
+    if value == 0 {
+        return unset;
+    }
+    static NUMBERS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        use std::fmt::Write;
+        let mut digits = String::with_capacity(3 * 256);
+        for number in 0..=u8::MAX {
+            write!(digits, "{number:03}").unwrap();
+        }
+        digits
+    });
+    let first = value as usize * 3;
+    NUMBERS[first..first + 3].trim_start_matches('0')
 }
 
 fn hit(x: i32, y: i32, rx: i32, ry: i32, rw: i32, rh: i32) -> bool {
@@ -858,8 +902,8 @@ fn fill_if_hot(c: &mut Canvas, col: (i32, i32), y: i32, hover: (i32, i32), open:
 }
 
 fn draw_color_swatch(c: &mut Canvas, color: u8, x: i32, y: i32, w: i32, h: i32) {
-    if let Some(&ink) = SWATCHES.get(color as usize) {
-        c.rect(x, y, w, h, ink);
+    if color != RANDOM_COLOR {
+        c.rect(x, y, w, h, crate::seat_color::rgba(color));
     } else {
         super::font::label(c, "???", x, y + 3, w, 12, false, YELLOW);
     }
@@ -986,9 +1030,24 @@ fn apply_slider(cfg: &mut Config, mp: &MpDialog, kind: SliderKind, x: i32) {
     }
 }
 
+fn set_cpu(seat: &mut Seat, cpu: u8) {
+    if cpu == 0 {
+        *seat = Seat::default();
+    } else {
+        if seat.cpu == 0 {
+            *seat = Seat {
+                country: crate::config::RANDOM_COUNTRY,
+                color: RANDOM_COLOR,
+                ..Seat::default()
+            };
+        }
+        seat.cpu = cpu;
+    }
+}
+
 fn apply_dropdown(cfg: &mut Config, open: OpenDrop, choice: usize, n: usize) {
     let row = open.row;
-    if row >= 8 {
+    if row >= n {
         return;
     }
     match open.field {
@@ -996,21 +1055,7 @@ fn apply_dropdown(cfg: &mut Config, open: OpenDrop, choice: usize, n: usize) {
             if row == 0 {
                 return;
             }
-            let prev = cfg.setup.rows[row].cpu;
-            let cpu = choice.min(3) as u8;
-            if cpu == 0 {
-                // Closing an AI seat clears that player entirely.
-                cfg.setup.rows[row] = Seat::default();
-                return;
-            }
-            cfg.setup.rows[row].cpu = cpu;
-            // Newly opened AI seat: random country/color/start, no team.
-            if prev == 0 {
-                cfg.setup.rows[row].country = 10;
-                cfg.setup.rows[row].color = RANDOM_COLOR;
-                cfg.setup.rows[row].start = 0;
-                cfg.setup.rows[row].team = 0;
-            }
+            set_cpu(&mut cfg.setup.rows[row], choice.min(3) as u8);
         }
         Field::Country => {
             let country = country_from_dropdown(cfg.profile.as_str(), choice);
@@ -1028,7 +1073,7 @@ fn apply_dropdown(cfg: &mut Config, open: OpenDrop, choice: usize, n: usize) {
             assign_start(cfg, row, start, n);
         }
         Field::Team => {
-            let max_team = n.min(4);
+            let max_team = team_limit(n);
             cfg.setup.rows[row].team = choice.min(max_team) as u8;
         }
     }

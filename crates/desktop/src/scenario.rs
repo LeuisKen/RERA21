@@ -5,6 +5,7 @@
 //! playable / ground / facing binds before the first script tick.
 
 mod gas;
+pub(crate) mod generated;
 mod opening;
 mod sites;
 mod skirmish_ai;
@@ -27,6 +28,7 @@ use rera21_match::rules::{InfantryDeployTiming, Rules};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rera21_match::battle::MAX_MAP_AXIS as MAX_DIM;
+use rera21_profiles::seats::{CLASSIC_MAX_SEATS, SOLO_MAX_SEATS};
 const KIND_INFANTRY: u8 = 0;
 const KIND_TANK: u8 = 1;
 const KIND_BASE: u8 = 2;
@@ -37,7 +39,6 @@ const BASE_FOOTPRINT: i32 = 4;
 const DEPLOY_ANCHOR_OFFSET: i32 = 1;
 const ORE_STAGE_CREDITS: u32 = 25;
 const GEM_STAGE_CREDITS: u32 = 50;
-const SKIRMISH_START_SLOTS: u8 = 8;
 
 /// Opening construction vehicle by faction: 0 allied, 1 soviet, 2 yuri.
 const FACTION_MCV: [&str; 3] = ["AMCV", "SMCV", "PCV"];
@@ -65,7 +66,7 @@ pub struct LoadedScenario {
 /// Local skirmish and campaign both set `StartRequest.shroud` so fog can consume
 /// `match::vision` (large maps limited by that carrier). Returns the parsed map
 /// [`Ini`] for decor/render. Skirmish reads [`Config::setup`]: player faction
-/// follows seat country, starts use seat locations (random fills unused 1..8
+/// follows seat country, starts use seat locations (random fills unused
 /// slots without reuse), and escorts follow match opening budgets from
 /// UnitCount + country-owned costs (MCV always separate; still present at 0).
 /// Every enabled seat opens as a faction MCV on its map start cell (waypoint is
@@ -82,10 +83,23 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
         return Err("missing map name".into());
     }
 
-    let map_bytes = lib.read(map_name)?;
-    let (map, title) = Map::parse_with_name(&map_bytes).map_err(|e| format!("{map_name}: {e}"))?;
-    let map_ini = Ini::parse(&map_bytes).map_err(|e| format!("{map_name}: {e}"))?;
     let mut rules = load_rules_sections(lib, profile)?;
+    let recipe = generated::parse(map_name);
+    let (map, title, map_ini) = if let Some((players, seed)) = recipe {
+        if cfg.campaign {
+            return Err("generated maps are for skirmishes only".into());
+        }
+        (
+            generated::build(players, seed, &rules)?,
+            Some(format!("Inland · {players} · {seed}")),
+            Ini::default(),
+        )
+    } else {
+        let bytes = lib.read(map_name)?;
+        let (map, title) = Map::parse_with_name(&bytes).map_err(|e| format!("{map_name}: {e}"))?;
+        let ini = Ini::parse(&bytes).map_err(|e| format!("{map_name}: {e}"))?;
+        (map, title, ini)
+    };
     let map_sections = ini_to_sections(&map_ini);
     let front_types = selection_front_types(&rules, &map_sections);
     rules = apply_map_rules_overlay(rules, &map_sections);
@@ -99,7 +113,13 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
         cfg.faction = side;
     }
     lib.select_theater(&map.theater)?;
-    let mut land = Terrain::load(lib, profile, map)?;
+    let mut land = if recipe.is_some() {
+        let land = Terrain::load_inland(lib, profile, map)?;
+        generated::validate_land(&land)?;
+        land
+    } else {
+        Terrain::load(lib, profile, map)?
+    };
     land.scenario_title = title;
     let cliff_back = section_field(Some(&rules), "General", "CliffBackImpassability")
         .and_then(|s| s.trim().parse::<u8>().ok())
@@ -132,6 +152,9 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
     let skirmish_setup = if cfg.campaign {
         None
     } else {
+        if !(2..=SOLO_MAX_SEATS).contains(&cfg.setup.rows.len()) {
+            return Err("invalid skirmish roster length".into());
+        }
         Some(resolved_skirmish_setup(cfg))
     };
     if let Some(setup) = &skirmish_setup {
@@ -685,7 +708,10 @@ fn player_faction_from_setup(setup: &Setup) -> u8 {
 /// Human on row 0 plus every enabled CPU seat (cpu > 0). Never drops extras.
 /// Rejects setups where every computer shares the player's non-zero team.
 fn active_skirmish_seats(setup: &Setup) -> Result<Vec<(usize, Seat)>, String> {
-    let mut seats = Vec::with_capacity(8);
+    if !(2..=SOLO_MAX_SEATS).contains(&setup.rows.len()) || setup.rows[0].cpu != 0 {
+        return Err("invalid skirmish roster".into());
+    }
+    let mut seats = Vec::with_capacity(setup.rows.len());
     seats.push((0, setup.rows[0]));
     let mut cpus = 0usize;
     for (row, seat) in setup.rows.iter().enumerate().skip(1) {
@@ -744,79 +770,63 @@ fn bind_skirmish_seats(req: &mut StartRequest, setup: &Setup) -> Result<(), Stri
     Ok(())
 }
 
-fn start_waypoint_id(start: u8) -> Option<u32> {
-    if (1..=SKIRMISH_START_SLOTS).contains(&start) {
-        Some(u32::from(start - 1))
-    } else {
-        None
+/// Authored maps can use subsequent waypoints for scripting. Only a
+/// validated generated recipe can expose the larger range as player starts.
+fn assign_start_origins(
+    map: &Map,
+    seats: &mut [(usize, Seat)],
+    recipe_capacity: Option<usize>,
+) -> Result<Vec<(i32, i32)>, String> {
+    let limit = recipe_capacity.unwrap_or(CLASSIC_MAX_SEATS);
+    let mut free: Vec<_> = map
+        .waypoints
+        .range(..limit as u32)
+        .map(|(&id, &pt)| (id as u8 + 1, pt))
+        .collect();
+    if free.is_empty() {
+        return Err("skirmish requires start waypoints".into());
     }
-}
-
-/// Available multiplayer starts: waypoints 0..7 present on the map.
-fn available_start_waypoints(map: &Map) -> Vec<u32> {
-    (0..u32::from(SKIRMISH_START_SLOTS))
-        .filter(|id| map.waypoints.contains_key(id))
-        .collect()
-}
-
-/// Honour fixed starts first; fill random / unset from unused ids without reuse.
-fn assign_start_origins(map: &Map, seats: &[(usize, Seat)]) -> Result<Vec<(i32, i32)>, String> {
-    let available = available_start_waypoints(map);
-    if available.is_empty() {
-        return Err("skirmish requires start waypoints 0..7".into());
-    }
-
-    let mut claimed: HashSet<u32> = HashSet::new();
-    let mut assigned: Vec<Option<u32>> = vec![None; seats.len()];
-
+    let mut claimed = vec![false; limit];
+    let mut origins = vec![(0, 0); seats.len()];
     for (i, (row, seat)) in seats.iter().enumerate() {
-        let Some(wp) = start_waypoint_id(seat.start) else {
+        let Some(index) = seat.start.checked_sub(1) else {
             continue;
         };
-        if !map.waypoints.contains_key(&wp) {
+        let waypoint = u32::from(index);
+        let Some(&pt) = map
+            .waypoints
+            .get(&waypoint)
+            .filter(|_| usize::from(index) < limit)
+        else {
             return Err(format!(
-                "skirmish seat {row}: start {} missing waypoint {wp}",
+                "skirmish seat {row}: start {} missing waypoint {waypoint}",
                 seat.start
             ));
-        }
-        if !claimed.insert(wp) {
+        };
+        if std::mem::replace(&mut claimed[usize::from(index)], true) {
             return Err(format!(
                 "skirmish seat {row}: start {} already taken",
                 seat.start
             ));
         }
-        assigned[i] = Some(wp);
+        origins[i] = pt;
     }
-
-    let mut free: Vec<u32> = available
-        .into_iter()
-        .filter(|id| !claimed.contains(id))
-        .collect();
-    free.sort_unstable();
-
-    // TODO(compat): unset / random starts take the lowest free waypoint id in
-    // ascending order. Full replacement needs the recorded random-start shuffle,
-    // conflict policy, and whether map player-count trims the candidate pool.
-    for (i, (row, _)) in seats.iter().enumerate() {
-        if assigned[i].is_some() {
+    free.retain(|&(start, _)| !claimed[usize::from(start - 1)]);
+    // The generated waypoint order maximizes separation. For existing maps
+    // continue to assign the lowest free authored waypoint in roster order.
+    let mut free = free.into_iter();
+    for (i, (row, seat)) in seats.iter_mut().enumerate() {
+        if seat.start != 0 {
             continue;
         }
-        let Some(wp) = free.first().copied() else {
+        let Some((start, pt)) = free.next() else {
             return Err(format!(
                 "skirmish seat {row}: no free start location (need {} distinct starts)",
-                seats.len()
+                origins.len()
             ));
         };
-        free.remove(0);
-        claimed.insert(wp);
-        assigned[i] = Some(wp);
-    }
-
-    let mut origins = Vec::with_capacity(seats.len());
-    for wp in assigned {
-        let id = wp.expect("start assigned");
-        let pt = waypoint_at(map, id).ok_or_else(|| format!("skirmish missing waypoint {id}"))?;
-        origins.push(pt);
+        seat.start = start;
+        origins[i] = pt;
     }
     Ok(origins)
 }
@@ -1986,21 +1996,24 @@ fn parse_ore_gem_value(raw: &str, fallback: u32) -> u32 {
     }
 }
 
+fn mineral_image(rules: Option<&Sections>, i: usize) -> (&str, i32) {
+    let names = ["Riparius", "Cruentus", "Vinifera", "Aboreus"];
+    let section = section_field(rules, "Tiberiums", &i.to_string())
+        .unwrap_or(names[i])
+        .trim();
+    let image = section_field(rules, section, "Image")
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .unwrap_or(i as i32 + 1);
+    (section, image)
+}
+
 /// Map the merged species list to its image groups once. First group wins
 /// when multiple species use the same artwork.
 fn resolve_ore_unit_prices(rules: Option<&Sections>) -> [Option<u32>; 256] {
     let mut prices = [None; 256];
     let mut ordinary = ORE_STAGE_CREDITS;
-    for (i, default) in ["Riparius", "Cruentus", "Vinifera", "Aboreus"]
-        .iter()
-        .enumerate()
-    {
-        let section = section_field(rules, "Tiberiums", &i.to_string())
-            .unwrap_or(default)
-            .trim();
-        let image = section_field(rules, section, "Image")
-            .and_then(|s| s.trim().parse::<i32>().ok())
-            .unwrap_or(i as i32 + 1);
+    for i in 0..4 {
+        let (section, image) = mineral_image(rules, i);
         let Some((base, count)) = rera21_match::battle::mineral_image_range(image) else {
             continue;
         };
@@ -2129,10 +2142,6 @@ fn bind_surface_masks(req: &mut StartRequest, tile: impl Fn(i32, i32) -> (u8, bo
     if voids.iter().any(|&v| v != 0) {
         req.void_bits = codec.encode(voids);
     }
-}
-
-fn waypoint_at(map: &Map, id: u32) -> Option<(i32, i32)> {
-    map.waypoints.get(&id).copied()
 }
 
 fn deploys_into_of(rules: Option<&Sections>, type_id: &str) -> String {
@@ -2303,8 +2312,9 @@ fn skirmish_units_with_sites(
     map_id: &str,
     seed: u32,
 ) -> Result<(HashMap<u32, u8>, OpeningPlan), String> {
-    let seats = active_skirmish_seats(setup)?;
-    let origins = assign_start_origins(&land.map, &seats)?;
+    let mut seats = active_skirmish_seats(setup)?;
+    let capacity = generated::parse(map_id).map(|(players, _)| players);
+    let origins = assign_start_origins(&land.map, &mut seats, capacity)?;
     let mut ground = origins.iter().copied().collect();
     let (mut facings, mut order) = campaign::populate_neutral(req, map_ini, land, &mut ground)?;
     let mut occupied = ground.into_iter().map(|(x, y)| cell_key(x, y)).collect();

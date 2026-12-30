@@ -9,6 +9,9 @@ publish.workspace = true
 [lib]
 crate-type = ["rlib", "cdylib"]
 
+[features]
+skirmish-probe = []
+
 [dependencies]
 base64 = "0.22"
 http = "1"

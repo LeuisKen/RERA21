@@ -40,9 +40,9 @@ impl Default for OpeningDefaults {
             max_credits: u32::MAX,
             default_unit_count: 10,
             max_unit_count: u32::MAX,
-            max_seats: 8,
+            max_seats: crate::seats::CLASSIC_MAX_SEATS as u8,
             country_count: 10,
-            color_count: 8,
+            color_count: crate::seats::CLASSIC_COLORS as u8,
             map_rules_overlay: true,
             allow_pause: true,
         }
@@ -152,9 +152,9 @@ const RA2_OPENING: OpeningDefaults = OpeningDefaults {
     max_credits: u32::MAX,
     default_unit_count: 10,
     max_unit_count: u32::MAX,
-    max_seats: 8,
+    max_seats: crate::seats::CLASSIC_MAX_SEATS as u8,
     country_count: 9,
-    color_count: 8,
+    color_count: crate::seats::CLASSIC_COLORS as u8,
     map_rules_overlay: true,
     allow_pause: true,
 };
@@ -164,10 +164,10 @@ const YURI_OPENING: OpeningDefaults = OpeningDefaults {
     max_credits: u32::MAX,
     default_unit_count: 10,
     max_unit_count: u32::MAX,
-    max_seats: 8,
+    max_seats: crate::seats::CLASSIC_MAX_SEATS as u8,
     // America..Yuri inclusive → 10 countries; random sentinel = 10.
     country_count: 10,
-    color_count: 8,
+    color_count: crate::seats::CLASSIC_COLORS as u8,
     map_rules_overlay: true,
     allow_pause: true,
 };

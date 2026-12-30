@@ -1438,7 +1438,7 @@ fn movement_clock_wraps_on_the_authored_strip_and_bounds_cache_entries() {
 #[test]
 fn team_colors_by_side() {
     // Campaign / unset seats: side 0 follows player_color; others keep fixed tints.
-    let none = [None; 10];
+    let none = [None; rera21_profiles::seats::SIDE_SLOTS];
     let grey = [240, 240, 240];
     assert_eq!(team_rgb(0, 0, &none, grey), PLAYER_COLORS[0]);
     assert_eq!(team_rgb(0, 3, &none, grey), PLAYER_COLORS[3]);
@@ -1472,7 +1472,7 @@ fn test_art(rules: Ini, art_ini: Ini) -> Art {
         art_ini,
         palette: None,
         player_color: 0,
-        seat_colors: [None; 10],
+        seat_colors: [None; rera21_profiles::seats::SIDE_SLOTS],
         pips: crate::pips::Pips::default(),
         neutral_rgb,
         types: HashMap::new(),
@@ -1575,7 +1575,7 @@ fn set_player_color_updates_and_clears_cache() {
 fn set_seat_colors_2v2_and_empty_seats_bind_real_path() {
     // 2v2 on sides 0,1,4,5 with middle/later seats empty — real team_rgb path.
     let mut art = test_art(Ini::default(), Ini::default());
-    let mut colors = [None; 10];
+    let mut colors = [None; rera21_profiles::seats::SIDE_SLOTS];
     colors[0] = Some(0);
     colors[1] = Some(2);
     colors[4] = Some(3);

@@ -79,6 +79,7 @@ mod scenario;
 pub use scenario::{Holder, RecruitMission, ScriptTarget};
 mod sailing;
 mod score;
+mod side_rows;
 mod sinking;
 mod stamp;
 pub use score::ScoreEvent;
@@ -1111,6 +1112,7 @@ pub struct Battle {
     /// Whether optional water/void bitmaps are active (absent → legacy blocked-only).
     surfaces: bool,
     units: Vec<Unit>,
+    side_rows: side_rows::SideRows,
     agents: Vec<Agent>,
     chrono: ChronoRules,
     tick: u32,
@@ -1309,6 +1311,7 @@ impl Battle {
             voids: vec![false; cells],
             surfaces: false,
             units,
+            side_rows: Default::default(),
             agents,
             chrono: ChronoRules::default(),
             tick: 0,
@@ -4378,6 +4381,9 @@ impl Battle {
                 }
                 w += 1;
             }
+        }
+        if w < self.units.len() {
+            self.side_rows.invalidate();
         }
         self.units.truncate(w);
         self.agents.truncate(w);

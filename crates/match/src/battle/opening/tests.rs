@@ -909,3 +909,41 @@ fn classic_cost_edges_ownership_disable_zero_and_empty() {
     }];
     assert!(generate_classic_lines(5, &[9], &zeros, 0b1, 0b1).is_empty());
 }
+
+#[test]
+fn rules_opening_sizes_palette_and_reserves_explicit_choices_once() {
+    use rera21_profiles::seats::{RANDOM_COLOR, SOLO_MAX_SEATS, side_for_row};
+    let drafts = (0..SOLO_MAX_SEATS)
+        .map(|row| SeatDraft {
+            side: side_for_row(row).unwrap(),
+            team: 0,
+            cpu: u8::from(row != 0),
+            country: 0,
+            color: RANDOM_COLOR,
+            start: RANDOM_START,
+        })
+        .collect();
+    let mut req = OpeningRequest::from_rules(
+        &Rules::new(&Default::default()),
+        MapOverride::new("map", true),
+        drafts,
+        SOLO_MAX_SEATS as u8,
+        true,
+        true,
+    );
+    let resolve = |r: &OpeningRequest| plan_opening(r, &mut Random::from_seed(91));
+    let colors: std::collections::BTreeSet<_> = resolve(&req)
+        .unwrap()
+        .seats
+        .iter()
+        .map(|s| s.color)
+        .collect();
+    assert_eq!(colors.len(), SOLO_MAX_SEATS);
+    req.seats[0].color = 30;
+    req.seats[1].color = 30;
+    assert_eq!(resolve(&req).unwrap_err(), "invalid_color");
+    req.seats[1].color = RANDOM_COLOR;
+    req.seats[0].start = 128;
+    req.seats[1].start = 128;
+    assert_eq!(resolve(&req).unwrap_err(), "invalid_seats");
+}

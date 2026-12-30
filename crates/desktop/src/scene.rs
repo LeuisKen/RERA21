@@ -1808,7 +1808,8 @@ fn hoverable_unit(unit: &UnitDto) -> bool {
 /// Rendering already consumes the visibility-filtered snapshot. Ownership
 /// restricts control, not the ability to inspect a visible unit.
 fn hoverable_side(side: u8) -> bool {
-    side <= 9
+    // Campaign allies and neutral objects occupy the two reserved owner slots.
+    matches!(side, 2 | 3) || rera21_profiles::seats::row_for_side(side).is_some()
 }
 
 /// True when `(px,py)` lands on a real body pixel — not empty canvas or ground shadow.

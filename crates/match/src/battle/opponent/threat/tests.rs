@@ -52,6 +52,56 @@ fn no_threat_until_hate_delay_and_base() {
 }
 
 #[test]
+fn large_rosters_spread_opening_rivals_and_honor_alliances_and_nearest_rules() {
+    use rera21_profiles::seats::{ONLINE_INITIAL_SEATS, SOLO_MAX_SEATS, side_for_row};
+
+    for count in [ONLINE_INITIAL_SEATS, SOLO_MAX_SEATS] {
+        let seats: Vec<_> = (0..count).map(|row| side_for_row(row).unwrap()).collect();
+        let units = seats
+            .iter()
+            .enumerate()
+            .map(|(i, &side)| unit(i as u32 + 1, side, i as i32, 1, KIND_BUILDING))
+            .collect();
+        let mut b = Battle::new(count as i32, 4, units, vec![false; count * 4]);
+        let mut share = StrategyShare::default();
+        share.ensure(&b, 0);
+        for teamed in [false, true] {
+            assert!(
+                b.set_skirmish_seats(seats.iter().enumerate().map(|(rank, &side)| {
+                    let team = if teamed { (rank / 4 + 1) as u8 } else { 0 };
+                    (side, team, side != 0)
+                }))
+            );
+            let mut hits = [0; SIDE_SLOTS];
+            for &owner in &seats[1..] {
+                let mut t = ThreatState::default();
+                let peer = t
+                    .pick_seed_peer_indexed(&b, owner, Some(&share.bases))
+                    .unwrap();
+                assert!(b.hostile(owner, peer));
+                hits[usize::from(peer)] += 1;
+                t.prefers_nearest = true;
+                let near = t
+                    .pick_seed_peer_indexed(&b, owner, Some(&share.bases))
+                    .unwrap();
+                let start = share.bases.cell(owner).unwrap().0;
+                let expected = seats
+                    .iter()
+                    .copied()
+                    .filter(|&s| b.hostile(owner, s))
+                    .min_by_key(|&s| start.abs_diff(share.bases.cell(s).unwrap().0))
+                    .unwrap();
+                assert_eq!(near, expected);
+            }
+            assert!(hits[0] <= 1);
+            if !teamed {
+                assert_eq!(hits.iter().filter(|&&hits| hits == 1).count(), count - 1);
+            }
+        }
+    }
+}
+
+#[test]
 fn no_seed_without_base() {
     let b = open_three_way();
     let mut t = ThreatState::default();
@@ -115,16 +165,18 @@ fn prefers_nearest_seed_picks_closer_base() {
 #[test]
 fn base_index_one_pass_covers_all_sides() {
     let b = open_three_way();
-    let mut index = BaseIndex::default();
-    index.rebuild(&b, 7);
-    assert_eq!(index.tick(), Some(7));
-    assert_eq!(index.cell(1), Some((2, 2)));
-    assert_eq!(index.cell(0), Some((20, 20)));
-    assert_eq!(index.cell(4), Some((8, 2)));
-    // Second ensure for the same tick is a no-op stamp check at StrategyShare.
-    let again = index.cell(1);
-    index.rebuild(&b, 7);
-    assert_eq!(index.cell(1), again);
+    let mut share = StrategyShare::default();
+    share.ensure(&b, 7);
+    assert!(share.ready_for(7));
+    assert_eq!(share.bases.cell(1), Some((2, 2)));
+    assert_eq!(share.bases.cell(0), Some((20, 20)));
+    assert_eq!(share.bases.cell(4), Some((8, 2)));
+    for side in [0, 1, 4] {
+        assert_eq!(share.bases.cell(side), base_center(&b, side));
+    }
+    let again = share.bases.cell(1);
+    share.ensure(&b, 7);
+    assert_eq!(share.bases.cell(1), again);
 }
 
 #[test]
@@ -227,7 +279,7 @@ fn more_than_sixteen_factions_keep_base_and_hit_ranges() {
     let mut b = Battle::new(64, 64, units, vec![false; 4096]);
     assert!(b.set_skirmish_teams(&teams));
     let mut bases = BaseIndex::default();
-    bases.rebuild(&b, 1);
+    SideRoster::default().rebuild(&b, 1, &mut bases);
     for &s in &seats {
         assert!(
             bases.cell(s).is_some(),
@@ -278,14 +330,14 @@ fn side_roster_covers_high_seat_indices() {
     let mut b = Battle::new(32, 32, units, vec![false; 1024]);
     assert!(b.set_skirmish_teams(&[(0, 0), (160, 1), (SIDE_MAX, 2)]));
     let mut roster = SideRoster::default();
-    roster.rebuild(&b, 3);
+    let mut bases = BaseIndex::default();
+    roster.rebuild(&b, 3, &mut bases);
     assert_eq!(roster.for_side(0).len(), 1);
     assert_eq!(roster.for_side(160).len(), 1);
     assert_eq!(roster.for_side(160)[0].id, 2);
     assert_eq!(roster.for_side(SIDE_MAX).len(), 1);
     assert_eq!(roster.entries.len(), 3);
-    let mut bases = BaseIndex::default();
-    bases.rebuild(&b, 3);
+
     assert_eq!(bases.cell(160), Some((4, 4)));
     assert_eq!(bases.cell(SIDE_MAX), Some((8, 8)));
 }

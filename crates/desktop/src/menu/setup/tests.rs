@@ -1,6 +1,7 @@
 use super::*;
 use crate::config::{RANDOM_COUNTRY, seat_country_valid};
 use rera21_assets::mix;
+use rera21_profiles::seats::MAX_TEAMS;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -192,7 +193,7 @@ fn two_seat_color_picker_reserves_only_other_fixed_picks() {
             row: 1,
             field: Field::Color,
         };
-        let order = [8, 3, 1, 0, 2, 4, 6, 5, 7];
+        let order = [RANDOM_COLOR as usize, 3, 1, 0, 2, 4, 6, 5, 7];
         for seats in 2..=8 {
             assert!(human.list(&cfg, seats).items().eq(order));
         }
@@ -206,7 +207,10 @@ fn two_seat_color_picker_reserves_only_other_fixed_picks() {
                 let mut canvas = logic_canvas();
                 panel.draw(&mut canvas, &cfg, 2, (x, y));
                 let off = (y as usize * canvas.w + x as usize) * 4;
-                assert_eq!(&canvas.pixels[off..off + 4], &SWATCHES[expected]);
+                assert_eq!(
+                    &canvas.pixels[off..off + 4],
+                    &crate::seat_color::rgba(expected as u8)
+                );
             }
             assert!(panel.pointer("down", x, y, &mut cfg, 2));
             assert!(panel.open.is_none());
@@ -217,12 +221,19 @@ fn two_seat_color_picker_reserves_only_other_fixed_picks() {
             }
             assert_ne!(resolved[0], resolved[1]);
         }
-        assert!(ai.list(&cfg, 2).items().eq([8, 3, 1, 0, 2, 4, 6, 5]));
+        assert!(
+            ai.list(&cfg, 2)
+                .items()
+                .eq([RANDOM_COLOR as usize, 3, 1, 0, 2, 4, 6, 5])
+        );
         // Excluding a color in the middle must not shift the selected color id.
         cfg.setup.rows[0].color = 0;
         assert!(panel.pointer("down", x, row_y(1) + 7, &mut cfg, 2));
         let list = ai.list(&cfg, 2);
-        assert!(list.items().eq([8, 3, 1, 2, 4, 6, 5, 7]));
+        assert!(
+            list.items()
+                .eq([RANDOM_COLOR as usize, 3, 1, 2, 4, 6, 5, 7])
+        );
         assert!(panel.pointer("down", x, list.bounds.1 + 3 * list.item_h, &mut cfg, 2));
         assert_eq!(cfg.setup.rows[1].color, 2);
         assert_eq!(cfg.setup.rows[0].color, 0);
@@ -255,7 +266,7 @@ fn full_lobby_keeps_the_current_color_and_random_available() {
             field: Field::Color,
         }
         .list(&cfg, 8);
-        assert!(list.items().eq([8, row]));
+        assert!(list.items().eq([RANDOM_COLOR as usize, row]));
         assert_eq!(
             list.hit(COL_COLOR.0, list.bounds.1 + list.bounds.3 - 1),
             Some(row)
@@ -521,7 +532,7 @@ fn ai_slot_close_reopen_resets_start_after_player_takes_old_point() {
     ));
     assert_eq!(cfg.setup.rows[1].cpu, 2);
     assert_eq!(cfg.setup.rows[1].country, 10);
-    assert_eq!(cfg.setup.rows[1].color, 8);
+    assert_eq!(cfg.setup.rows[1].color, RANDOM_COLOR);
     assert_eq!(cfg.setup.rows[1].start, 0);
     assert_eq!(cfg.setup.rows[1].team, 0);
     assert_eq!(cfg.setup.rows[0].start, 3);
@@ -675,5 +686,159 @@ fn same_field_and_outside_clicks_dismiss_a_dropdown_without_changing_the_seat() 
         assert!(panel.open.is_none());
         assert_eq!(cfg.setup.rows[0].country, initial);
     }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn large_click(panel: &mut Panel, cfg: &mut Config, x: i32, y: i32) {
+    let n = cfg.setup.rows.len();
+    assert!(panel.pointer("down", x, y, cfg, n));
+    panel.pointer("up", x, y, cfg, n);
+}
+
+#[test]
+fn full_roster_batch_fill_balance_lock_and_undo_preserve_identity() {
+    let root = temp_root("large-roster");
+    let mut panel = Panel::new(&open_lib(&root));
+    let mut cfg = base_cfg(&root);
+    cfg.setup.rows.resize(SOLO_MAX_SEATS, Seat::default());
+    let human = cfg.setup.rows[0];
+    large_click(&mut panel, &mut cfg, 242, 420);
+    assert_eq!(cfg.setup.rows[0], human);
+    assert!(
+        cfg.setup.rows[1..].iter().all(|seat| seat.cpu == 2
+            && seat.color == RANDOM_COLOR
+            && seat.country == RANDOM_COUNTRY)
+    );
+    large_click(&mut panel, &mut cfg, 135, 449);
+    let teams = SOLO_MAX_SEATS.div_ceil(rera21_profiles::seats::TARGET_TEAM_SIZE);
+    assert!(
+        cfg.setup
+            .rows
+            .iter()
+            .enumerate()
+            .all(|(i, seat)| seat.team as usize == i % teams + 1)
+    );
+    let balanced = cfg.setup.rows.clone();
+    large_click(&mut panel, &mut cfg, 325, 449);
+    assert!(
+        cfg.setup
+            .rows
+            .iter()
+            .enumerate()
+            .all(|(i, seat)| seat.team as usize == i % MAX_TEAMS + 1)
+    );
+    large_click(&mut panel, &mut cfg, 518, 420);
+    assert_eq!(cfg.setup.rows, balanced);
+    large_click(&mut panel, &mut cfg, 601, row_y(1) + 4);
+    large_click(&mut panel, &mut cfg, 29, row_y(1) + 4);
+    assert!(panel.roster_key("End", SOLO_MAX_SEATS));
+    let last = SOLO_MAX_SEATS - 1;
+    large_click(&mut panel, &mut cfg, 29, row_y(last) + 4);
+    large_click(&mut panel, &mut cfg, 325, 420);
+    assert_eq!(&cfg.setup.rows[..last], &balanced[..last]);
+    assert_eq!(cfg.setup.rows[last].cpu, 3);
+    large_click(&mut panel, &mut cfg, 529, 420);
+    assert_eq!(cfg.setup.rows, balanced);
+    large_click(&mut panel, &mut cfg, 529, 449);
+    large_click(&mut panel, &mut cfg, 428, 420);
+    assert_eq!(cfg.setup.rows[0], balanced[0]);
+    assert_eq!(cfg.setup.rows[1], balanced[1]);
+    assert!(
+        cfg.setup.rows[2..]
+            .iter()
+            .all(|seat| *seat == Seat::default())
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn last_slot_controls_are_editable_in_both_profiles_and_popups_keep_their_page() {
+    let root = temp_root("last-slot");
+    let lib = open_lib(&root);
+    for profile in ["ra2", "yuri"] {
+        let mut cfg = base_cfg(&root);
+        cfg.profile = profile.into();
+        let mut panel = Panel::new(&lib);
+        let n = SOLO_MAX_SEATS;
+        cfg.setup.rows.resize(n, Seat::default());
+        large_click(&mut panel, &mut cfg, 242, 420);
+        for digit in ["Digit1", "Digit6", "Digit0", "Enter"] {
+            assert!(panel.roster_key(digit, n));
+        }
+        assert_eq!(panel.roster.visible(n).end, n);
+        let last = n - 1;
+        let y = row_y(last) + 8;
+        let mut c = logic_canvas();
+        panel.draw(&mut c, &cfg, n, (COL_START.0, y));
+        large_click(&mut panel, &mut cfg, COL_START.0 + 8, y);
+        assert_eq!(
+            panel.open,
+            Some(OpenDrop {
+                row: last,
+                field: Field::Start
+            })
+        );
+        panel.draw(&mut c, &cfg, n, (564, 395));
+        large_click(&mut panel, &mut cfg, 564, 395);
+        assert_eq!(cfg.setup.rows[last].start, n as u8);
+        large_click(&mut panel, &mut cfg, COL_TEAM.0 + 8, y);
+        large_click(&mut panel, &mut cfg, 559, 393);
+        assert_eq!(cfg.setup.rows[last].team, MAX_TEAMS as u8);
+        large_click(&mut panel, &mut cfg, COL_COLOR.0 + 8, y);
+        panel.draw(&mut c, &cfg, n, (49, 116));
+        large_click(&mut panel, &mut cfg, 49, 116);
+        // The human already owns blue.
+        assert!(panel.open.is_some());
+        assert!(panel.wheel(-1.0, n));
+        assert_eq!(panel.roster.visible(n).end, n);
+        large_click(&mut panel, &mut cfg, 49, 116);
+        assert_eq!(cfg.setup.rows[last].color, 30);
+        large_click(&mut panel, &mut cfg, COL_COLOR.0 + 8, y);
+        assert!(panel.roster_key("End", n));
+        large_click(&mut panel, &mut cfg, 530, 174);
+        assert_eq!(cfg.setup.rows[last].color, last as u8);
+        large_click(&mut panel, &mut cfg, COL_COUNTRY.0 + 8, y);
+        let list = panel.open.unwrap().list(&cfg, n);
+        large_click(
+            &mut panel,
+            &mut cfg,
+            COL_COUNTRY.0 + 8,
+            list.bounds.1 + 4 * DROP_ITEM_H + 2,
+        );
+        assert_eq!(cfg.setup.rows[last].country, 4);
+        assert!(panel.roster_key("Home", n));
+        assert!(panel.wheel(-0.5, n));
+        assert_eq!(panel.roster.visible(n).start, 0);
+        assert!(panel.wheel(-0.5, n));
+        large_click(
+            &mut panel,
+            &mut cfg,
+            COL_PLAYER.0 + 8,
+            row_y(COMPACT_ROWS) + 4,
+        );
+        assert!(panel.name.is_none());
+        assert_eq!(panel.open.unwrap().row, COMPACT_ROWS);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn partial_last_page_keeps_empty_rows_inert_and_map_switch_resets_state() {
+    let root = temp_root("partial-page");
+    let mut cfg = base_cfg(&root);
+    let mut panel = Panel::new(&open_lib(&root));
+    let n = COMPACT_ROWS + 1;
+    cfg.setup.rows.resize(n, Seat::default());
+    large_click(&mut panel, &mut cfg, 598, 520);
+    assert_eq!(panel.roster.visible(n), COMPACT_ROWS..n);
+    large_click(&mut panel, &mut cfg, COL_PLAYER.0 + 8, row_y(1) + 4);
+    assert!(panel.open.is_none());
+    large_click(&mut panel, &mut cfg, COL_PLAYER.0 + 8, row_y(0) + 4);
+    assert_eq!(panel.open.unwrap().row, COMPACT_ROWS);
+    panel.close();
+    panel.prepare(&mut cfg, &[]);
+    assert_eq!(panel.roster.visible(n), 0..COMPACT_ROWS);
+    assert!(!panel.wheel(-1.0, COMPACT_ROWS));
+    assert!(!panel.roster_key("End", COMPACT_ROWS));
     std::fs::remove_dir_all(root).unwrap();
 }

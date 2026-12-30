@@ -2831,6 +2831,188 @@ fn production_mode_flips_after_building_exit() {
 }
 
 #[test]
+fn reusable_ownership_names_keep_sort_and_case_semantics() {
+    let mut names = Vec::new();
+    for ids in [
+        &["GAWEAP", "GACNST", "GACNST", "GAPOWR", "gapowr", "GAPOWR"][..],
+        &["GACNST", "GACNST", "gacnst", "GAPILE"],
+        &["GAPILE"],
+        &[],
+    ] {
+        let mut expected = ids.to_vec();
+        expected.sort();
+        expected.dedup_by(|a, b| eq_id(a, b));
+        for _ in 0..2 {
+            let mut used = 0;
+            for id in ids {
+                record_name(&mut names, &mut used, id);
+            }
+            names.truncate(used);
+            names.dedup_by(|a, b| eq_id(a, b));
+            assert_eq!(names, expected);
+        }
+    }
+}
+
+#[test]
+fn planning_balances_large_rosters_without_delaying_the_opening_or_changing_small_games() {
+    use rera21_profiles::seats::{
+        CLASSIC_MAX_SEATS, ONLINE_INITIAL_SEATS, SOLO_MAX_SEATS, side_for_row,
+    };
+
+    for seats in [
+        CLASSIC_MAX_SEATS,
+        CLASSIC_MAX_SEATS + 1,
+        ONLINE_INITIAL_SEATS,
+        SOLO_MAX_SEATS,
+    ] {
+        let mut ais: Vec<_> = (1..seats)
+            .rev()
+            .map(|row| Opponent::for_side(10_000, side_for_row(row).unwrap(), 2))
+            .collect();
+        Opponent::set_plan_order(&mut ais, seats);
+        assert!(ais.windows(2).all(|w| w[0].side < w[1].side));
+        for ai in &ais {
+            for tick in 1..2 * SKIRMISH_PLAN_MOD {
+                assert_eq!(ai.planning_due(tick), tick == SKIRMISH_PLAN_MOD);
+            }
+        }
+        let window = 2 * SKIRMISH_PLAN_MOD..3 * SKIRMISH_PLAN_MOD;
+        for ai in &ais {
+            assert_eq!(window.clone().filter(|&t| ai.planning_due(t)).count(), 1);
+            for t in window.clone() {
+                assert_eq!(ai.planning_due(t), ai.planning_due(t + SKIRMISH_PLAN_MOD));
+            }
+        }
+        let loads: Vec<_> = window
+            .map(|t| ais.iter().filter(|ai| ai.planning_due(t)).count())
+            .collect();
+        assert_eq!(loads.iter().sum::<usize>(), seats - 1);
+        if seats <= CLASSIC_MAX_SEATS {
+            assert_eq!(loads[0], seats - 1);
+        } else {
+            assert!(loads.iter().max().unwrap() - loads.iter().min().unwrap() <= 1);
+        }
+    }
+}
+
+#[test]
+fn indexed_many_house_plans_and_random_stream_match_direct_scans() {
+    use rera21_profiles::seats::{ONLINE_INITIAL_SEATS, SOLO_MAX_SEATS, side_for_row};
+
+    // Keep the strategy sample fixed during each tick. Compare live queries from
+    // two simulations through the opening and two complete distributed windows.
+    let run = |count: usize, humans: usize, indexed: bool| {
+        let rules = allied_rules();
+        let mut units = Vec::new();
+        let mut meta = HashMap::new();
+        let mut seats = Vec::new();
+        let mut controllers = Vec::new();
+        let mut next_id = 1;
+        for row in 0..count {
+            let side = side_for_row(row).unwrap();
+            let computer = row >= humans;
+            seats.push((side, (row / 4 + 1) as u8, computer));
+            if computer {
+                let mut ai = Opponent::for_side(10_000, side, (row % 3 + 1) as u8);
+                let rival = side_for_row((row + 4) % count).unwrap();
+                ai.note_damage(rival, 200, 1000, 3000);
+                controllers.push(ai);
+            }
+            for (kind, name, offset, hp) in [
+                (KIND_BUILDING, "GACNST", 0, 1000),
+                (KIND_VEHICLE, "CMIN", 4, 600),
+            ] {
+                units.push(Unit {
+                    id: next_id,
+                    side,
+                    x: 2 + (row % 16) as i32 * 10 + offset,
+                    y: 2 + (row / 16) as i32 * 10,
+                    kind,
+                    hp,
+                });
+                meta.insert(
+                    next_id,
+                    UnitMeta {
+                        type_id: Some(name.into()),
+                        max_hp: Some(hp),
+                        sight: Some(4),
+                    },
+                );
+                next_id += 1;
+            }
+        }
+        let mut b = Battle::new(160, 100, units, vec![false; 16000]);
+        b.seed_scenario(741);
+        b.set_economy(10_000);
+        if !indexed {
+            seats.reverse();
+            controllers.reverse();
+        }
+        assert!(b.set_skirmish_seats(seats));
+        Opponent::set_plan_order(&mut controllers, count);
+        let mut share = StrategyShare::default();
+        let mut support = crate::battle::support::Support::default();
+        let factory = crate::battle::factory::Factory::default();
+        let mut trace = Vec::new();
+        for tick in 0..4 * SKIRMISH_PLAN_MOD {
+            Opponent::prepare_strategy_share(&mut share, &b);
+            Opponent::sample_houses(
+                &mut share,
+                &controllers,
+                &b,
+                &[tick; 256],
+                &factory,
+                &support,
+            );
+            if controllers.iter().any(|ai| ai.planning_due(tick)) {
+                for ai in &controllers {
+                    assert_eq!(
+                        share.houses[usize::from(ai.side)].credits,
+                        ai.credits + tick
+                    );
+                }
+            }
+            for ai in &mut controllers {
+                let mut live = LiveBattle::new(&mut b, &rules, &mut meta, &mut next_id);
+                if indexed {
+                    ai.tick_with_share(&mut live, tick, &share, &mut support);
+                } else {
+                    ai.settle_base(live.battle, &rules, live.meta);
+                    ai.act(&mut live, tick, &share, &mut support);
+                    ai.settle_base(live.battle, &rules, live.meta);
+                }
+            }
+            b.tick();
+            let plans: Vec<_> = controllers
+                .iter()
+                .map(|ai| {
+                    (
+                        ai.side(),
+                        ai.credits(),
+                        ai.threat.enemy(),
+                        ai.threat.next_strategy_tick(),
+                        ai.job
+                            .as_ref()
+                            .map(|job| (job.type_id.clone(), job.paid, job.remaining)),
+                        ai.owned.clone(),
+                    )
+                })
+                .collect();
+            trace.push((b.save_stamp(), plans));
+        }
+        assert_eq!(controllers.len(), count - humans);
+        assert!(controllers.iter().all(|ai| ai.owns("GACNST")));
+        assert!(controllers.iter().any(|ai| ai.threat.enemy().is_some()));
+        (trace, b.next_ai_choice(0..=65535))
+    };
+
+    for (count, humans) in [(ONLINE_INITIAL_SEATS, 2), (SOLO_MAX_SEATS, 1)] {
+        assert_eq!(run(count, humans, true), run(count, humans, false));
+    }
+}
+
+#[test]
 fn strategy_draws_once_per_due_visit_from_the_scenario_stream() {
     for seed in [3, 21, 741] {
         let make = || {

@@ -267,7 +267,7 @@ fn setup_default_matches_skirmish_seed() {
     // Unsaved lobby: first computer is medium; remaining seats stay closed.
     assert_eq!(setup.rows[1].cpu, 2);
     assert_eq!(setup.rows[1].country, 10);
-    assert_eq!(setup.rows[1].color, 8);
+    assert_eq!(setup.rows[1].color, crate::seat_color::RANDOM_COLOR);
     assert_eq!(setup.rows[2], Seat::default());
     assert_eq!(setup.rows[7], Seat::default());
     for seat in &setup.rows[2..] {
@@ -410,7 +410,8 @@ fn side_for_row_maps_human_first_cpu_and_extra_seats() {
     assert_eq!(Setup::side_for_row(2), 4);
     assert_eq!(Setup::side_for_row(3), 5);
     assert_eq!(Setup::side_for_row(7), 9);
-    assert_eq!(Setup::side_for_row(99), 0);
+    assert_eq!(Setup::side_for_row(99), 101);
+    assert_eq!(Setup::side_for_row(159), 161);
 }
 
 #[test]
@@ -714,5 +715,43 @@ fn campaign_speed_is_independent_of_skirmish_and_respects_launch_options() {
     assert_eq!(parse(&["--direct", "--campaign"]).local_speed(), 4);
     assert_eq!(parse(&["--speed=6", "--campaign"]).local_speed(), 6);
     assert_eq!(parse(&["--campaign", "--speed", "0"]).local_speed(), 0);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn generated_roster_starts_full_and_keeps_edits_when_rerolled() {
+    let root = temp_dir("large-seats");
+    let mut cfg = parse_from(
+        args(&[
+            "--direct",
+            "--map=rmg-v1-160-1.rmg",
+            "--assets",
+            root.to_str().unwrap(),
+        ]),
+        None,
+    )
+    .unwrap();
+    let setup = &mut cfg.setup;
+    assert!(valid_rows(&setup.rows, "yuri", 160));
+    assert_eq!(setup.rows.iter().filter(|r| r.cpu > 0).count(), 159);
+    for team in 1..=20 {
+        assert_eq!(setup.rows.iter().filter(|r| r.team == team).count(), 8);
+    }
+    setup.rows[159].color = 8;
+    setup.rows[158].cpu = 0;
+    setup.populate_generated(160);
+    let colors = setup.resolved_colors();
+    assert_eq!(colors[160], None);
+    assert_eq!(colors[161], Some(8));
+    assert_eq!(
+        colors
+            .iter()
+            .flatten()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        159
+    );
+    assert!(!valid_rows(&setup.rows, "ra2", 8));
     fs::remove_dir_all(root).unwrap();
 }

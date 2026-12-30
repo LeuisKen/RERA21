@@ -1,7 +1,12 @@
 //! CLI / environment configuration for the native desktop binary.
 
 use rera21_match::battle::Random;
-use rera21_profiles::classic;
+use rera21_profiles::{
+    classic,
+    seats::{
+        CLASSIC_COLORS, CLASSIC_MAX_SEATS, COLOR_COUNT, SIDE_SLOTS, SOLO_MAX_SEATS, side_for_row,
+    },
+};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -44,11 +49,11 @@ pub struct Seat {
     pub cpu: u8,
     /// 0 America .. 9 Yuri, 10 random.
     pub country: u8,
-    /// 0..7 fixed colors, 8 random.
+    /// Palette ID or RANDOM_COLOR.
     pub color: u8,
-    /// 0 random, 1..8 start locations.
+    /// 0 random, positive one-based start locations.
     pub start: u8,
-    /// 0 none, 1..4 teams.
+    /// 0 none, positive team IDs.
     pub team: u8,
 }
 
@@ -68,14 +73,14 @@ pub struct Setup {
     pub flags: [bool; 5],
     #[serde(default)]
     pub assists: rera21_match::battle::SkirmishAssists,
-    pub rows: [Seat; 8],
+    pub rows: Vec<Seat>,
     /// Explicit `--seed`, or a once-per-start host seed; `None` → CRC32 of map name.
     pub seed: Option<u32>,
 }
 
 impl Default for Setup {
     fn default() -> Self {
-        let mut rows = [Seat::default(); 8];
+        let mut rows = vec![Seat::default(); CLASSIC_MAX_SEATS];
         // First launch defaults to America and blue.
         rows[0] = Seat {
             cpu: 0,
@@ -88,7 +93,7 @@ impl Default for Setup {
         rows[1] = Seat {
             cpu: 2,
             country: 10,
-            color: 8,
+            color: crate::seat_color::RANDOM_COLOR,
             start: 0,
             team: 0,
         };
@@ -107,14 +112,31 @@ impl Default for Setup {
 }
 
 impl Setup {
-    /// Map setup row → raw owner side: 0→0, 1→1, 2..=7→4..=9.
-    pub fn side_for_row(row: usize) -> u8 {
-        match row {
-            0 => 0,
-            1 => 1,
-            2..=7 => (row as u8).saturating_add(2),
-            _ => 0,
+    /// A new large map opens ready to play. Re-rolling its terrain keeps
+    /// closed seats, edits and assignments made in the current roster.
+    pub(crate) fn populate_generated(&mut self, count: usize) {
+        use rera21_profiles::seats::{RANDOM_COLOR, TARGET_TEAM_SIZE};
+        if !(CLASSIC_MAX_SEATS + 1..=SOLO_MAX_SEATS).contains(&count) || self.rows.len() == count {
+            return;
         }
+        let teams = count.div_ceil(TARGET_TEAM_SIZE);
+        self.rows.resize(count, Seat::default());
+        for (i, s) in self.rows.iter_mut().enumerate() {
+            if i != 0 && s.cpu == 0 {
+                *s = Seat {
+                    cpu: 2,
+                    color: RANDOM_COLOR,
+                    country: RANDOM_COUNTRY,
+                    ..Default::default()
+                };
+            }
+            s.team = (i % teams + 1) as u8;
+        }
+    }
+
+    /// Rows are bounded when a roster enters the lobby or is restored.
+    pub fn side_for_row(row: usize) -> u8 {
+        side_for_row(row).expect("validated roster row")
     }
 
     /// Resolve `RANDOM_COUNTRY` for enabled seats once from `seed`.
@@ -122,10 +144,10 @@ impl Setup {
     /// Each random seat draws `0..=country_count-1` in row order via match
     /// [`Random`]. Fixed picks and closed seats are left unchanged. Does not
     /// mutate `self`.
-    pub fn resolve_random_countries(&self, seed: u32, country_count: u8) -> [u8; 8] {
+    pub fn resolve_random_countries(&self, seed: u32, country_count: u8) -> Vec<u8> {
         let cap = country_count.max(1);
         let mut rng = Random::from_seed(seed);
-        let mut out = [0u8; 8];
+        let mut out = vec![0u8; self.rows.len()];
         for (row, seat) in self.rows.iter().enumerate() {
             if !seat_active(row, *seat) {
                 out[row] = seat.country;
@@ -141,7 +163,7 @@ impl Setup {
     }
 
     /// Write resolved countries onto enabled seats only (closed rows untouched).
-    pub fn apply_countries(&mut self, countries: &[u8; 8]) {
+    pub fn apply_countries(&mut self, countries: &[u8]) {
         for (row, seat) in self.rows.iter_mut().enumerate() {
             if !seat_active(row, *seat) {
                 continue;
@@ -150,58 +172,30 @@ impl Setup {
         }
     }
 
-    /// Resolved 0..7 color index per raw side (length 10). Closed seats stay `None`.
-    ///
-    /// Fixed colors are claimed first so an earlier random seat cannot take a
-    /// later fixed pick; conflicts and random seats then fill leftover colors
-    /// in ascending order.
-    pub fn resolved_colors(&self) -> [Option<u8>; 10] {
-        let mut out = [None; 10];
-        let mut used = [false; 8];
-        let mut pending = [false; 8];
-
-        for (row, seat) in self.rows.iter().enumerate() {
-            if !seat_active(row, *seat) {
-                continue;
-            }
-            let side = usize::from(Self::side_for_row(row));
-            if side >= out.len() {
-                continue;
-            }
-            if seat.color < 8 {
-                let color = usize::from(seat.color);
-                if !used[color] {
-                    used[color] = true;
-                    out[side] = Some(seat.color);
-                } else {
-                    pending[row] = true;
-                }
-            } else {
-                pending[row] = true;
+    /// Preserve the first fixed pick. Assign unclaimed colours in row order.
+    pub fn resolved_colors(&self) -> [Option<u8>; SIDE_SLOTS] {
+        let mut out = [None; SIDE_SLOTS];
+        let mut used = [false; COLOR_COUNT];
+        let count = if self.rows.len() <= CLASSIC_MAX_SEATS {
+            CLASSIC_COLORS
+        } else {
+            COLOR_COUNT
+        };
+        for (row, &seat) in self.rows.iter().enumerate() {
+            if seat_active(row, seat)
+                && usize::from(seat.color) < count
+                && !used[seat.color as usize]
+            {
+                out[Self::side_for_row(row) as usize] = Some(seat.color);
+                used[seat.color as usize] = true;
             }
         }
-
-        // TODO(compat): random/conflict seats take ascending leftover color indices.
-        // Full replacement needs the recorded random-color draw order, conflict
-        // policy when a fixed pick collides, and whether closed seats reserve hues.
-        let mut next = 0usize;
-        for (row, _) in self.rows.iter().enumerate() {
-            if !pending[row] {
-                continue;
+        let mut free = (0..count).filter(|&idx| !used[idx]);
+        for (row, &seat) in self.rows.iter().enumerate() {
+            if seat_active(row, seat) {
+                out[Self::side_for_row(row) as usize]
+                    .get_or_insert_with(|| free.next().expect("one color per active seat") as u8);
             }
-            let side = usize::from(Self::side_for_row(row));
-            if side >= out.len() {
-                continue;
-            }
-            while next < used.len() && used[next] {
-                next = next.saturating_add(1);
-            }
-            if next >= used.len() {
-                break;
-            }
-            used[next] = true;
-            out[side] = Some(next as u8);
-            next = next.saturating_add(1);
         }
         out
     }
@@ -227,6 +221,27 @@ impl Setup {
         }
         false
     }
+}
+
+pub(crate) fn valid_rows(rows: &[Seat], profile: &str, capacity: usize) -> bool {
+    use rera21_profiles::seats::team_limit;
+    let limit = capacity.max(CLASSIC_MAX_SEATS);
+    let colors = if limit == CLASSIC_MAX_SEATS {
+        CLASSIC_COLORS
+    } else {
+        COLOR_COUNT
+    };
+    limit <= SOLO_MAX_SEATS
+        && rows.len() == limit
+        && rows[0].cpu == 0
+        && rows.iter().all(|seat| {
+            seat.cpu <= 3
+                && usize::from(seat.start) <= limit
+                && (seat.color == crate::seat_color::RANDOM_COLOR
+                    || usize::from(seat.color) < colors)
+                && usize::from(seat.team) <= team_limit(limit)
+                && seat_country_valid(profile, seat.country)
+        })
 }
 
 fn seat_active(row: usize, seat: Seat) -> bool {
@@ -743,6 +758,9 @@ pub(crate) fn parse_with_profile(
             ..Default::default()
         },
     };
+    if !campaign && let Some((count, _)) = crate::scenario::generated::parse(&cfg.map) {
+        cfg.setup.populate_generated(count);
+    }
     cfg.initialize_lobby(settings);
     Ok(cfg)
 }

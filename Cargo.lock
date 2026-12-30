@@ -1991,6 +1991,9 @@ dependencies = [
 [[package]]
 name = "rera21-sim"
 version = "0.0.2"
+dependencies = [
+ "rera21-profiles",
+]
 
 [[package]]
 name = "rera21-trace"

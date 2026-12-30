@@ -24,7 +24,7 @@ fn area(gap: i32, rects: &[Rect]) -> BaseArea {
         width: FIELD,
         height: FIELD,
         gap,
-        claimed: vec![false; (FIELD * FIELD) as usize],
+        claimed: empty_claims(FIELD, FIELD),
         ..BaseArea::default()
     };
     for (id, &rect) in (0..).zip(rects) {
@@ -177,7 +177,7 @@ fn exit_assist_only_decides_between_equal_sites() {
     assert!(b.set_refinery_access(2, true));
     let mut base = area(0, &[]);
     (base.width, base.height) = (16, 16);
-    base.claimed = vec![false; 256];
+    base.claimed = empty_claims(16, 16);
     base.claim((4, 5, 3, 3));
     let find = |b: &Battle, focus, preference| base.site(b, SIDE_ENEMY, focus, PAD, preference);
     let queue = (7, 6);
@@ -199,4 +199,36 @@ fn exit_assist_only_decides_between_equal_sites() {
         Some(queue),
         "the only site is used"
     );
+}
+
+#[test]
+fn claims_allocate_only_occupied_blocks_and_clip_at_the_edge() {
+    let mut a = BaseArea {
+        width: 1025,
+        height: 1023,
+        claimed: empty_claims(1025, 1023),
+        ..BaseArea::default()
+    };
+    let rects = [(31, 31, 2, 2), (1024, 1022, 4, 4), (-1, -1, 4, 4)];
+    for r in rects {
+        a.mark(r, true);
+    }
+    assert_eq!(a.claimed.iter().flatten().count(), 5);
+    for y in -1..=a.height {
+        for x in -1..=a.width {
+            assert_eq!(
+                a.is_claimed(x, y),
+                x >= 0
+                    && y >= 0
+                    && x < a.width
+                    && y < a.height
+                    && rects.iter().any(|&r| overlaps(r, (x, y, 1, 1))),
+                "({x},{y})"
+            );
+        }
+    }
+    for r in rects {
+        a.mark(r, false);
+    }
+    assert!(a.claimed.iter().all(Option::is_none));
 }

@@ -92,10 +92,9 @@ impl TriggerEngine {
                 .filter_map(|u| rank(u.id))
                 .min()
         } else {
-            c.b.units()
-                .iter()
-                .filter(|u| u.side == c.side && u.hp > 0)
-                .filter_map(|u| rank(u.id))
+            c.b.units_on_side(c.side)
+                .filter(|(_, u)| u.hp > 0)
+                .filter_map(|(_, u)| rank(u.id))
                 .min()
         }
         .map(|(_, id)| id)

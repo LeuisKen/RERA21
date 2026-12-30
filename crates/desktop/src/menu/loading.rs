@@ -111,6 +111,7 @@ const CPU_LABELS: [&str; 4] = ["開放", "簡單的敵人", "中等", "困難"];
 
 #[derive(Clone, Debug)]
 struct SeatLine {
+    number: String,
     name: String,
     color: [u8; 4],
     team: String,
@@ -161,7 +162,11 @@ impl LoadingScreen {
         if campaign {
             return Self::build_campaign(lib, cfg, &csf, map_label, preview);
         }
-        let players = menu.maps.players(false).clamp(2, 8);
+        let players = menu
+            .maps
+            .players(false)
+            .clamp(2, rera21_profiles::seats::SOLO_MAX_SEATS)
+            .min(cfg.setup.rows.len());
         Self::build_skirmish(
             lib,
             cfg,
@@ -189,7 +194,17 @@ impl LoadingScreen {
         } else {
             let rules = super::setup::profile_rules(lib).unwrap_or_default();
             let palette = crate::art::SeatPalette::resolve(&rules);
-            Self::build_skirmish(lib, cfg, &csf, label, preview, seats.clamp(2, 8), &palette)
+            Self::build_skirmish(
+                lib,
+                cfg,
+                &csf,
+                label,
+                preview,
+                seats
+                    .clamp(2, rera21_profiles::seats::SOLO_MAX_SEATS)
+                    .min(cfg.setup.rows.len()),
+                &palette,
+            )
         }
     }
 
@@ -320,16 +335,39 @@ impl LoadingScreen {
         fill_rect(c, 20, 280, 200, 18, PANEL_BG);
         super::font::label(c, &self.loading_text, 23, 282, 194, 14, false, self.accent);
 
-        let status_h = (self.seats.len() as i32).saturating_mul(STATUS_ROW_H) + 6;
-        if status_h > 0 {
-            fill_rect(c, STATUS_X, STATUS_Y, 520, status_h, PANEL_BG);
+        if self.seats.len() > rera21_profiles::seats::COMPACT_ROWS {
+            let x = STATUS_X;
+            let y = STATUS_Y;
+            fill_rect(c, x, y, 446, 246, PANEL_BG);
+            c.outline(x, y, 446, 246, self.accent);
+            paint_seat_row(c, &self.seats[0], x + 6, y + 5, percent);
+            let cols = 16;
+            for (i, seat) in self.seats.iter().enumerate() {
+                let sx = x + 8 + (i as i32 % cols) * 27;
+                let sy = y + 33 + (i as i32 / cols) * 21;
+                c.rect(sx, sy, 24, 17, seat.color);
+                let [r, g, b, _] = seat.color;
+                let ink = if 299 * r as u32 + 587 * g as u32 + 114 * b as u32 > 134000 {
+                    [0, 0, 0, 255]
+                } else {
+                    WHITE
+                };
+                super::font::label(c, &seat.number, sx + 1, sy + 2, 22, 11, true, ink);
+                if seat.local {
+                    c.outline(sx - 1, sy - 1, 26, 19, WHITE);
+                }
+            }
+        } else {
+            let status_h = (self.seats.len() as i32).saturating_mul(STATUS_ROW_H) + 6;
+            if status_h > 0 {
+                fill_rect(c, STATUS_X, STATUS_Y, 520, status_h, PANEL_BG);
+            }
+            for (i, seat) in self.seats.iter().enumerate() {
+                let y = STATUS_Y + 3 + i as i32 * STATUS_ROW_H;
+                let load = if seat.local { percent } else { 100 };
+                paint_seat_row(c, seat, STATUS_X + 3, y, load);
+            }
         }
-        for (i, seat) in self.seats.iter().enumerate() {
-            let y = STATUS_Y + 3 + i as i32 * STATUS_ROW_H;
-            let load = if seat.local { percent } else { 100 };
-            paint_seat_row(c, seat, STATUS_X + 3, y, load);
-        }
-
         fill_rect(c, 20, LOGIC_H - 36, 360, 20, PANEL_BG);
         super::font::label(
             c,
@@ -451,7 +489,9 @@ fn collect_seats(
     palette: &crate::art::SeatPalette,
     local_name: &str,
 ) -> Vec<SeatLine> {
-    let n = players.clamp(2, 8);
+    let n = players
+        .clamp(2, rera21_profiles::seats::SOLO_MAX_SEATS)
+        .min(cfg.setup.rows.len());
     let colors = cfg.setup.resolved_colors();
     let mut out = Vec::new();
     for (row, &seat) in cfg.setup.rows[..n].iter().enumerate() {
@@ -459,12 +499,7 @@ fn collect_seats(
             continue;
         }
         let side = Setup::side_for_row(row) as usize;
-        let color_idx = colors
-            .get(side)
-            .copied()
-            .flatten()
-            .unwrap_or(seat.color.min(7)) as usize
-            % palette.0.len();
+        let color_idx = colors.get(side).copied().flatten().unwrap_or(seat.color);
         let name = if row == 0 {
             local_name.to_owned()
         } else {
@@ -493,8 +528,9 @@ fn collect_seats(
                 .unwrap_or_else(|| format!("位置: {}", seat.start))
         };
         out.push(SeatLine {
+            number: (row + 1).to_string(),
             name,
-            color: palette.0[color_idx],
+            color: palette.color(color_idx),
             team,
             start,
             local: row == 0,
@@ -508,7 +544,7 @@ fn seat_active(row: usize, seat: Seat) -> bool {
 }
 
 /// Same one-shot match-seed draw as scenario / battle (idempotent if already concrete).
-fn skirmish_countries(cfg: &Config) -> [u8; 8] {
+fn skirmish_countries(cfg: &Config) -> Vec<u8> {
     cfg.setup
         .resolve_random_countries(cfg.match_seed(), country_count_for_profile(&cfg.profile))
 }

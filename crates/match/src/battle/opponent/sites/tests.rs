@@ -181,7 +181,8 @@ fn band_search_matches_legacy_full_rect_order() {
     );
     assert!(b.reserve_structure(2, 2, 2));
     let meta = meta_yard(2, "GACNST");
-    let (anchors, _) = collect_anchors(&b, &meta, 2, 2, SIDE_ENEMY);
+    let mut anchors = Vec::new();
+    collect_anchors(&b, &meta, SIDE_ENEMY, &mut anchors);
     assert!(!anchors.is_empty());
     let band = search_site(&b, &anchors, 2, 2, SIDE_ENEMY);
     let legacy = legacy_search(&b, &meta, &anchors, 2, 2, SIDE_ENEMY);
@@ -275,6 +276,7 @@ fn open_site_clears_miss_gate() {
     let mut miss = SiteMiss {
         retry_at: 99,
         key: 0xdead,
+        ..SiteMiss::default()
     };
     let site = find_site(&b, &meta, 2, 2, SIDE_ENEMY, 1, &mut miss);
     assert!(site.is_some());

@@ -32,8 +32,7 @@ use super::{Battle, KIND_BASE, Order, SensorBind, chebyshev};
 /// Gap shroud refresh period: `5 * BASE_TICKS_PER_SECOND` (75).
 const GAP_REFRESH_TICKS: u16 = 75;
 
-/// Max owner side stored in the compact house table (covers skirmish seat 162).
-const HOUSE_SIDE_MAX: u8 = 162;
+use rera21_profiles::seats::SIDE_MAX as HOUSE_SIDE_MAX;
 const HOUSE_SLOTS: usize = (HOUSE_SIDE_MAX as usize) + 1;
 
 /// Radar event kinds drained by match for HUD pulses.

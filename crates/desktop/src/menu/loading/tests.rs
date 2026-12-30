@@ -207,6 +207,7 @@ fn empty_skirmish_draw_presents_without_art() {
         loading_text: "加载中...".into(),
         accent: ALLIED_ACCENT,
         seats: vec![SeatLine {
+            number: "1".into(),
             name: "Test Pilot".into(),
             color: crate::art::SeatPalette::default().0[0],
             team: "小队: --".into(),
