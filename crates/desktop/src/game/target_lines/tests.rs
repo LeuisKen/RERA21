@@ -491,7 +491,9 @@ fn true_stop_clears_confirmed_so_trailing_cannot_revive() {
         Some((51, 90))
     );
 
-    lines.clear_confirmed(&[7]);
+    lines.stage_clear(&[7]);
+
+    lines.commit_clear();
     assert_eq!(confirmed_move(&lines.confirmed, 7).map(|m| m.cell), None);
     assert_eq!(
         confirmed_move(&lines.confirmed, 3).map(|m| m.cell),
@@ -514,12 +516,15 @@ fn clear_confirmed_batch_single_retain() {
     upsert_confirmed(&mut lines.confirmed, saved(3, 3, 3));
     upsert_confirmed(&mut lines.confirmed, saved(4, 4, 4));
     // Unsorted multi-id clear: one retain, survivors stay sorted.
-    lines.clear_confirmed(&[4, 1, 3]);
+    lines.stage_clear(&[4, 1, 3]);
+    lines.commit_clear();
     assert_eq!(lines.confirmed, vec![saved(2, 2, 2)]);
     // Empty / single-id paths still work after a batch clear.
-    lines.clear_confirmed(&[]);
+    lines.stage_clear(&[]);
+    lines.commit_clear();
     assert_eq!(lines.confirmed, vec![saved(2, 2, 2)]);
-    lines.clear_confirmed(&[2]);
+    lines.stage_clear(&[2]);
+    lines.commit_clear();
     assert!(lines.confirmed.is_empty());
 }
 

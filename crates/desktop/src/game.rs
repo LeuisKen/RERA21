@@ -109,6 +109,7 @@ pub struct Game {
     land: Option<Terrain>,
     ground: crate::terrain::GroundFrame,
     state: Option<BattleResponse>,
+    step_selection: Vec<u32>,
     art: Option<Art>,
     /// Map overlays / terrain objects; cleared on leave / reopen.
     decor: Option<Decor>,
@@ -349,6 +350,7 @@ impl Game {
             land: None,
             ground: Default::default(),
             state: None,
+            step_selection: Vec::new(),
             art: None,
             decor: None,
             fog: Fog::default(),
@@ -2183,7 +2185,8 @@ impl Game {
             if self.hud.paused || self.hud.menu || self.session.is_none() {
                 break;
             }
-            let selected = self.input.selected.clone();
+            let mut selected = std::mem::take(&mut self.step_selection);
+            selected.clone_from(&self.input.selected);
             self.dispatch(Request::Step { ticks: n, selected });
         }
     }
@@ -2267,7 +2270,7 @@ impl Game {
             _ => false,
         };
         self.target_lines.on_dispatch(&request, tick);
-        let clear_trail_ids = match &request {
+        let clear_trail = match &request {
             Request::Stop { ids }
             | Request::GroupTarget { ids, .. }
             | Request::Garrison { ids, .. }
@@ -2283,23 +2286,36 @@ impl Game {
             | Request::ForceAttack { ids, .. }
             | Request::AttackGround { ids, .. }
             | Request::AttackTerrain { ids, .. }
-            | Request::AttackMove { ids, .. } => Some(ids.clone()),
+            | Request::AttackMove { ids, .. } => Some(ids.as_slice()),
             Request::Demolish { id, .. }
             | Request::Capture { id, .. }
             | Request::PlantCharge { id, .. }
             | Request::Infiltrate { id, .. }
-            | Request::EngineerRepair { id, .. } => Some(vec![*id]),
+            | Request::EngineerRepair { id, .. } => Some(std::slice::from_ref(id)),
             _ => None,
         };
         let Some(session) = self.session.as_mut() else {
             return;
+        };
+        let clear_trail = if let Some(ids) = clear_trail {
+            self.target_lines.stage_clear(ids);
+            true
+        } else {
+            false
         };
         let sound = self.audio.receipt(&request, self.state.as_ref(), session);
         self.saves
             .record(tick, &request, self.cfg.campaign, session);
         let announced = debrief::announced(session);
         let cue = OrderCue::from_request(&request, session);
-        let resp = session.dispatch(request);
+        let resp = match request {
+            Request::Step { ticks, selected } => {
+                let response = session.step_while(ticks, &selected, || true);
+                self.step_selection = selected;
+                response
+            }
+            other => session.dispatch(other),
+        };
         if let BattleResponse::State { tick: now, .. } = &resp {
             self.saves.checkpoint(tick, *now, session);
         }
@@ -2486,8 +2502,8 @@ impl Game {
                     session.recycle_response(previous);
                 }
                 self.message = None;
-                if let Some(ids) = clear_trail_ids {
-                    self.target_lines.clear_confirmed(&ids);
+                if clear_trail {
+                    self.target_lines.commit_clear();
                 }
                 if attacking {
                     self.pending_order_tick = Some(tick);
