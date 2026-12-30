@@ -106,9 +106,21 @@ Add `--direct` to start a skirmish without the lobby. You can also set `RERA21_A
 
 The skirmish lobby remembers the confirmed map, mode, player and computer slots, speed, credits, unit count and game options across launches. Each game profile and mod has its own settings. Cancelling map selection keeps the previous map. Random choices stay random.
 
-**160-seat skirmish test.** In either game profile, open Single Player → Skirmish → Select Map → Random Map, choose 160 seats and confirm. The generated inland map starts with 20 teams of eight. Existing maps keep their own capacity. Scroll through the roster or enter a seat number and press Enter. Select or lock seats before applying a batch edit, or undo the last batch. The first 30 colors are named. Other swatches show `#RRGGBB`.
+**Random maps and map management** are available in both profiles under Single Player → Skirmish → Select Map.
 
-Append `--map rmg-v1-160-13.rmg --seed 71 --direct` to the desktop command to reproduce an opening with map seed 13 and match seed 71. Online session validation currently accepts up to 12 seats including AI. Public matchmaking is still in development.
+- **Random Map** generates a field for 2–160 seats. Choose temperate or snow, water, trees and ore. Press Random Map again to reroll, or click the seed field, type a decimal seed and press Enter. Use Map confirms the selection.
+- **Save to Library** stores the generated field locally. **Export Map** writes a standalone `.map` file. Choose a new filename. Maps with more than eight starts or minerals outside the classic overlay grid require an extension-aware RERA21 client. Import them via Map Management to retain their full capacity.
+- **Map Management** opens the local folder, scans a chosen directory recursively or lists maps from an HTTPS server or JSON manifest. Filter by name, import the selection, then confirm with Use Map. Copies are deduplicated by content. Removing a copy moves it to the library’s `Trash` and leaves the source intact. Choose trusted maps because they can include custom rules.
+
+The library uses `maps/ra2` and `maps/yuri` inside the settings directory. Both games accept `.map`, `.mpr` and local `.mmx` packs. Yuri also accepts `.yrm`. A server root defaults to `maps/manifest.json`. Use direct same-origin paths relative to the manifest directory. Each map is limited to 8 MiB. Include `bytes` and `sha256` in each entry for verification when available.
+
+```json
+{"items":[{"path":"map/valley.map","title":"Valley","playerCount":4}]}
+```
+
+**160-seat skirmish test.** In either game profile, open Single Player → Skirmish → Select Map → Random Map, choose 160 seats and confirm. The generated map starts with 20 teams of eight. Existing maps keep their own capacity. Scroll through the roster or enter a seat number and press Enter. Select or lock seats before applying a batch edit, or undo the last batch. The first 30 colors are named. Other swatches show `#RRGGBB`.
+
+Append `--map rmg-v2-160-13-0111.rmg --seed 71 --direct` to the desktop command to reproduce an opening with map seed 13 and match seed 71. Online session validation currently accepts up to 12 seats including AI. Public matchmaking is still in development.
 
 Loading a saved game leaves your usual lobby settings intact. Launching with `--map` or `--campaign` keeps lobby edits for that session only. An explicit `--speed` takes precedence over the saved speed, even after importing game files.
 

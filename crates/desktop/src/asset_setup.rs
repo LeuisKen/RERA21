@@ -3,6 +3,7 @@
 mod catalog;
 mod discovery;
 mod manager;
+pub(crate) use manager::open_folder;
 mod scan;
 mod skin;
 mod store;

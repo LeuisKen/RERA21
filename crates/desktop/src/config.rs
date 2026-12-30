@@ -758,7 +758,7 @@ pub(crate) fn parse_with_profile(
             ..Default::default()
         },
     };
-    if !campaign && let Some((count, _)) = crate::scenario::generated::parse(&cfg.map) {
+    if !campaign && let Some(count) = crate::scenario::generated_capacity(&cfg.profile, &cfg.map) {
         cfg.setup.populate_generated(count);
     }
     cfg.initialize_lobby(settings);

@@ -212,8 +212,12 @@ impl Menu {
     }
 
     pub(crate) fn player_name_area(&self) -> Option<dialogs::Rect> {
-        let (x, y, w, h) = setup::NAME_RECT;
-        self.panel.name.as_ref().map(|_| {
+        let area = if self.page == "maps" {
+            self.maps.field_area()
+        } else {
+            self.panel.name.as_ref().map(|_| setup::NAME_RECT)
+        };
+        area.map(|(x, y, w, h)| {
             (
                 x * PHYS_W / LOGIC_W,
                 y * PHYS_H / LOGIC_H,
@@ -224,7 +228,9 @@ impl Menu {
     }
 
     pub(crate) fn input_player_name(&mut self, text: &str) {
-        if let Some(name) = &mut self.panel.name {
+        if self.page == "maps" {
+            self.maps.input_text(text);
+        } else if let Some(name) = &mut self.panel.name {
             name.insert(text);
         }
     }
@@ -746,7 +752,11 @@ impl Menu {
             return false;
         }
         if !self.transitioning() && !self.nav.load_ready {
-            self.maps.list.wheel(lines);
+            if self.maps.manager.open {
+                self.maps.manager.scroll(-lines.signum() as isize);
+            } else if !self.maps.is_random() {
+                self.maps.list.wheel(lines);
+            }
         }
         true
     }
@@ -776,6 +786,9 @@ impl Menu {
             return false;
         }
         if self.transitioning() || self.nav.load_ready {
+            return false;
+        }
+        if self.page == "maps" && self.maps.field_key(key) {
             return false;
         }
         if self.page == "display" {
@@ -956,6 +969,25 @@ impl Menu {
                 _ => false,
             },
             "maps" => match row {
+                0 if self.maps.manager.open => {
+                    self.maps.manager.select();
+                    false
+                }
+                2 => {
+                    self.maps.list.cancel();
+                    self.maps.manager.show();
+                    false
+                }
+                3 | 4 => {
+                    self.maps
+                        .manager
+                        .save(lib, &self.maps.candidate_name, row == 4);
+                    false
+                }
+                8 if self.maps.manager.open => {
+                    self.maps.manager.close();
+                    false
+                }
                 0 => {
                     self.confirm_map(cfg);
                     false
@@ -1473,11 +1505,31 @@ fn rail_rows<'a>(
             (2, "自訂戰役", true),
             (8, "上一頁", true),
         ],
-        "maps" => vec![
-            (0, "使用地圖", true),
-            (1, "隨機地圖", true),
-            (8, "取消", true),
+        "maps" if maps.manager.open => vec![
+            (
+                0,
+                if maps.manager.installed() {
+                    "選取地圖"
+                } else {
+                    "匯入並選取"
+                },
+                maps.manager.can_select(),
+            ),
+            (8, "返回", true),
         ],
+        "maps" => {
+            let idle = !maps.manager.busy() && maps.field_area().is_none();
+            let mut actions = vec![
+                (0, "使用地圖", idle),
+                (1, "隨機地圖", idle),
+                (2, "地圖管理", idle),
+            ];
+            if maps.is_random() {
+                actions.extend([(3, "存入地圖庫", idle), (4, "匯出地圖", idle)]);
+            }
+            actions.push((8, "取消", true));
+            actions
+        }
         "campaign" => vec![
             (0, "選關", true),
             (8, maps.caption("gui:back", "上一頁"), true),
@@ -1572,6 +1624,10 @@ fn hover_hint(
         ("setup", 2) => "選擇或更換地圖".into(),
         ("setup", 8) => "返回單人遊戲".into(),
         ("maps", 0) => "套用目前選取的地圖".into(),
+        ("maps", 1) => "調整環境與席位，重新生成地圖".into(),
+        ("maps", 2) => "管理本機地圖、搜尋資料夾或瀏覽地圖伺服器".into(),
+        ("maps", 3) => "將目前地圖存入本機地圖庫".into(),
+        ("maps", 4) => "選擇檔案位置並匯出地圖".into(),
         ("maps", 8) => "取消並保留原地圖".into(),
         ("campaign", 0) => "切換陣營與關卡選擇".into(),
         ("campaign", 8) => "返回單人遊戲".into(),

@@ -88,8 +88,8 @@ impl Header {
         let capacity = if self.campaign {
             self.setup.rows.len()
         } else {
-            crate::scenario::generated::parse(&self.map)
-                .map_or(rera21_profiles::seats::CLASSIC_MAX_SEATS, |(n, _)| n)
+            crate::scenario::generated_capacity(profile, &self.map)
+                .unwrap_or(rera21_profiles::seats::CLASSIC_MAX_SEATS)
         };
         if self.map.trim().is_empty()
             || self.map.len() > 2048

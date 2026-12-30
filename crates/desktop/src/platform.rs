@@ -972,9 +972,19 @@ impl App {
                     event.physical_key,
                     PhysicalKey::Code(winit::keyboard::KeyCode::KeyV)
                 ) && !event.repeat
-                    && let Some(page) = &mut self.game.asset_page
                 {
-                    page.paste();
+                    if let Some(page) = &mut self.game.asset_page {
+                        page.paste();
+                    } else {
+                        #[cfg(any(
+                            target_os = "linux",
+                            target_os = "macos",
+                            target_os = "windows"
+                        ))]
+                        if let Ok(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+                            self.game.input_text(text.trim());
+                        }
+                    }
                 }
                 return;
             }

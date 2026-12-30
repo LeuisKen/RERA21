@@ -5,17 +5,19 @@
 //! never retains raw map bytes or decodes the full battlefield.
 
 mod list;
+mod manager;
 mod random;
 
 use crate::canvas::{Canvas, Image};
 use crate::config::{Config, default_map_for_profile};
-use crate::library::Library;
+use crate::library::{Library, ProfileId};
 use crate::scenario::generated;
 use crate::settings::SkirmishMap;
 use list::MapList;
 use rera21_assets::ini::Ini;
 use rera21_assets::map;
 use rera21_assets::pal::parse_csf;
+use rera21_profiles::seats::RandomMap;
 use rera21_profiles::seats::{CLASSIC_MAX_SEATS, SOLO_MAX_SEATS};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -47,7 +49,6 @@ struct MapMode {
 }
 
 fn map_modes(lib: &Library, csf: &HashMap<String, String>) -> Vec<MapMode> {
-    use crate::library::ProfileId;
     let file = match lib.profile() {
         ProfileId::Ra2 => "mpmodes.ini",
         ProfileId::Yuri => "mpmodesmd.ini",
@@ -124,6 +125,8 @@ pub struct Catalog {
     modes: Vec<MapMode>,
     pub(super) list: MapList,
     random: Option<random::Panel>,
+    budget: generated::Budget,
+    pub(super) manager: manager::Manager,
     pub selected: usize,
     pub skirmish: Vec<Entry>,
     dialogs: MapDialogs,
@@ -200,6 +203,8 @@ impl Catalog {
             modes: map_modes(lib, &csf),
             list: MapList::new(lib),
             random: None,
+            budget: generated::Budget::read(lib, profile),
+            manager: manager::Manager::new(lib.profile()),
             selected: 0,
             skirmish,
             dialogs,
@@ -216,6 +221,17 @@ impl Catalog {
             committed_preview: None,
             committed_mode: 0,
         };
+        let initial = cfg
+            .setup
+            .skirmish_map
+            .as_ref()
+            .map_or(cfg.map.as_str(), |m| &m.name);
+        if crate::map_store::is_managed(initial)
+            && let Ok(item) = crate::map_store::lookup(lib.profile(), initial)
+            && let Ok(entry) = manager::Installed::read(lib.profile(), item)
+        {
+            cat.register(entry);
+        }
         if let Some(saved) = &cfg.setup.skirmish_map {
             cat.restore_map(saved, profile);
         } else {
@@ -281,6 +297,7 @@ impl Catalog {
     /// Enter browse mode. Re-open restores the already-committed skirmish pick / mode.
     /// Preview-only: does not rewrite `committed_*` (cancel keeps skirmish pick).
     pub fn open(&mut self, cfg: &Config, campaign: bool) {
+        self.manager.close();
         self.campaign = campaign;
         self.opened = true;
         if campaign {
@@ -312,8 +329,14 @@ impl Catalog {
         if !self.opened {
             return;
         }
+        self.poll_manager();
+        if self.manager.open {
+            self.manager.draw(c, self.list.layout, hover);
+            return;
+        }
         if let Some(panel) = &self.random {
             panel.draw(c, hover);
+            self.manager.draw_notice(c);
             return;
         }
         self.list.tick(now);
@@ -364,15 +387,32 @@ impl Catalog {
             }
         }
         self.list.draw(c);
+        self.manager.draw_notice(c);
     }
 
     pub fn press(&mut self, xy: (i32, i32), now: u128) {
         if !self.opened {
             return;
         }
-        if let Some(panel) = &self.random {
+        if self.manager.open {
+            self.manager
+                .press(xy, &self.committed_name, &self.candidate_name);
+            return;
+        }
+        if self.manager.busy() {
+            return;
+        }
+        self.manager.notice.clear();
+        if let Some(panel) = &mut self.random {
+            if panel.edit(xy) {
+                return;
+            }
+            let current = panel.map;
             match panel.pick(xy) {
-                Some(random::Action::Set(players)) => self.choose_random(players, panel.seed),
+                Some(random::Action::Set(players)) => {
+                    self.choose_random(RandomMap { players, ..current }, None)
+                }
+                Some(random::Action::Change(map)) => self.choose_random(map, None),
                 Some(random::Action::Browse) => self.select_index(self.selected),
                 None => {}
             }
@@ -405,20 +445,122 @@ impl Catalog {
         if !self.opened || self.campaign {
             return;
         }
-        let players = self
-            .random
-            .as_ref()
-            .map_or(SOLO_MAX_SEATS, |_| self.candidate_players);
-        self.choose_random(players, seed);
+        let map = self.random.as_ref().map_or_else(
+            || RandomMap::new(SOLO_MAX_SEATS, seed),
+            |panel| RandomMap { seed, ..panel.map },
+        );
+        self.choose_random(map, None);
     }
 
-    fn choose_random(&mut self, players: usize, seed: u32) {
+    fn choose_random(&mut self, map: RandomMap, legacy: Option<&str>) {
         self.list.cancel();
-        self.random = Some(random::Panel::new(self.list.layout, players, seed));
-        self.candidate_name = generated::name(players, seed);
-        self.candidate_label = random::inland_label(players);
-        self.candidate_players = players;
-        self.candidate_preview = random::image(&self.candidate_name);
+        self.manager.notice.clear();
+        self.random = Some(random::Panel::new(self.list.layout, map, legacy.is_some()));
+        self.candidate_name = legacy.map_or_else(|| map.name(), str::to_owned);
+        self.candidate_label = random::nameplate(&self.candidate_name, map.players);
+        self.candidate_players = map.players;
+        self.candidate_preview = random::image(&self.candidate_name, self.budget);
+    }
+
+    pub(super) fn field_area(&self) -> Option<super::dialogs::Rect> {
+        if self.manager.open {
+            return self.manager.area();
+        }
+        let panel = self.random.as_ref()?;
+        panel.draft.as_ref().map(|_| panel.seed_rect())
+    }
+
+    pub(super) fn input_text(&mut self, text: &str) {
+        if self.manager.open {
+            self.manager.input(text);
+            return;
+        }
+        if let Some(draft) = self.random.as_mut().and_then(|p| p.draft.as_mut()) {
+            if text.bytes().all(|b| b.is_ascii_digit()) && draft.len() + text.len() <= 10 {
+                draft.push_str(text);
+                self.manager.notice.clear();
+            } else {
+                self.manager.notice = "種子僅接受 10 位以內的十進位數字".into();
+            }
+        }
+    }
+
+    pub(super) fn field_key(&mut self, key: &str) -> bool {
+        if self.manager.open {
+            self.manager.key(key);
+            return true;
+        }
+        let Some(panel) = &mut self.random else {
+            return false;
+        };
+        let previous = panel.map;
+        let Some(draft) = panel.draft.as_mut() else {
+            return false;
+        };
+        match key {
+            "Ctrl+KeyA" => draft.clear(),
+            "Backspace" => {
+                draft.pop();
+            }
+            "Escape" => {
+                panel.draft = None;
+                self.manager.notice.clear();
+            }
+            "Enter" | "NumpadEnter" => match draft.parse::<u32>() {
+                Ok(seed) => self.choose_random(RandomMap { seed, ..previous }, None),
+                Err(_) => self.manager.notice = "請輸入有效的種子".into(),
+            },
+            _ => {}
+        }
+        true
+    }
+
+    pub(super) fn is_random(&self) -> bool {
+        self.random.is_some()
+    }
+
+    fn register(&mut self, installed: manager::Installed) {
+        let name = &installed.entry.name;
+        if let Some(values) = installed.dialog {
+            self.dialogs.insert(name.clone(), values);
+        }
+        if let Some(entry) = self.skirmish.iter_mut().find(|e| &e.name == name) {
+            *entry = installed.entry;
+        } else {
+            self.skirmish.push(installed.entry);
+        }
+    }
+
+    fn poll_manager(&mut self) {
+        match self.manager.poll() {
+            Some(manager::Change::Select(installed)) => {
+                let name = installed.entry.name.clone();
+                let Some(mode) = self
+                    .modes
+                    .iter()
+                    .position(|mode| mode_matches(&installed.entry.modes, &mode.filter))
+                else {
+                    self.manager.notice = "此地圖沒有可用的遊戲模式".into();
+                    return;
+                };
+                if !mode_matches(&installed.entry.modes, &self.modes[self.mode].filter) {
+                    self.mode = mode;
+                }
+                self.register(*installed);
+                self.rebuild_filter();
+                self.apply_name(&name, false);
+                self.manager.close();
+                self.manager.notice = "已選取，按「使用地圖」返回房間".into();
+            }
+            Some(manager::Change::Removed(name)) => {
+                self.skirmish.retain(|e| e.name != name);
+                self.dialogs.remove(&name);
+                let selected = self.candidate_name.clone();
+                self.rebuild_filter();
+                self.apply_name(&selected, false);
+            }
+            None => {}
+        }
     }
 
     fn commit_pick(&mut self) {
@@ -444,7 +586,7 @@ impl Catalog {
         }
         self.commit_pick();
         self.committed_mode = self.mode.min(self.modes.len().saturating_sub(1));
-        if generated::parse(&cfg.map).is_some() {
+        if generated::parse(&cfg.map).is_some() || self.committed_players > CLASSIC_MAX_SEATS {
             cfg.setup.populate_generated(self.committed_players);
         }
         normalize_setup(cfg, self.committed_players);
@@ -486,6 +628,9 @@ impl Catalog {
 
     /// Preview image for skin scaling; spawn markers are already baked in.
     pub fn preview(&self, browsing: bool) -> Option<&Image> {
+        if browsing && self.manager.open {
+            return self.manager.preview.as_ref();
+        }
         if browsing {
             self.candidate_preview.as_ref()
         } else {
@@ -551,7 +696,11 @@ impl Catalog {
         if !self.campaign
             && let Some((players, seed)) = generated::parse(name)
         {
-            self.choose_random(players, seed);
+            if let Some(map) = RandomMap::parse(name) {
+                self.choose_random(map, None);
+            } else {
+                self.choose_random(RandomMap::new(players, seed), Some(name));
+            }
             if commit {
                 self.commit_pick();
             }
@@ -818,9 +967,9 @@ pub(super) fn load_preview(
 ) -> MapPreview {
     if let Some((seats, _)) = generated::parse(name) {
         return MapPreview {
-            image: random::image(name),
+            image: random::image(name, generated::Budget::read(lib, lib.profile().name())),
             seats,
-            title: Some(random::inland_label(seats)),
+            title: Some(random::nameplate(name, seats)),
             game_mode: None,
         };
     }
@@ -835,7 +984,12 @@ pub(super) fn load_preview(
     let Ok((p, title)) = map::preview_with_name(&bytes) else {
         return MapPreview::default();
     };
-    let seats = consecutive_starts(&p.waypoints);
+    let seats = if crate::map_store::is_managed(name) {
+        map::exported_seats(&bytes).filter(|&n| n <= SOLO_MAX_SEATS)
+    } else {
+        None
+    }
+    .unwrap_or_else(|| consecutive_starts(&p.waypoints));
     MapPreview {
         image: preview_to_image(&p, seats),
         seats,
@@ -1131,7 +1285,7 @@ pub(crate) fn battlefield_label(
     if !cfg.campaign
         && let Some((players, _)) = generated::parse(&cfg.map)
     {
-        return random::inland_label(players);
+        return random::nameplate(&cfg.map, players);
     }
     let pkt = read_missions(lib, &cfg.profile);
     let stem = stem_of(&cfg.map);

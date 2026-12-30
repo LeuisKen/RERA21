@@ -13,6 +13,8 @@ fn empty_catalog() -> Catalog {
         ),
         list: MapList::new(&Library::empty(crate::library::ProfileId::Yuri)),
         random: None,
+        budget: generated::Budget::read(&Library::empty(ProfileId::Yuri), "yuri"),
+        manager: manager::Manager::new(ProfileId::Yuri),
         selected: 0,
         skirmish: Vec::new(),
         dialogs: MapDialogs::new(),
@@ -472,10 +474,10 @@ fn generated_picker_keeps_capacity_on_reroll_and_restores_the_same_map() {
         let n = rera21_profiles::seats::ONLINE_INITIAL_SEATS;
         assert_eq!(cat.players(true), n);
         cat.roll_candidate(21);
-        assert_eq!(cat.name(true), generated::name(n, 21));
+        assert_eq!(cat.name(true), RandomMap::new(n, 21).name());
         assert_eq!(cat.name(false), original);
         assert!(cat.commit(&mut cfg));
-        assert_eq!(cfg.map, generated::name(n, 21));
+        assert_eq!(cfg.map, RandomMap::new(n, 21).name());
         assert_eq!(cfg.setup.rows.len(), n);
         cfg.setup.skirmish_map = Some(cat.skirmish_map());
         let mut restored = Catalog::new(&lib, &cfg);
@@ -510,4 +512,44 @@ fn authored_map_scripting_waypoints_are_not_extra_seats() {
     assert_eq!(consecutive_starts(&starts), CLASSIC_MAX_SEATS);
     starts.remove(&3);
     assert_eq!(consecutive_starts(&starts), 3);
+}
+
+#[test]
+fn random_options_edit_seed_reroll_and_cancel_without_rewriting_a_legacy_pick() {
+    for profile in [ProfileId::Ra2, ProfileId::Yuri] {
+        let lib = Library::empty(profile);
+        let mut cfg = test_cfg();
+        cfg.profile = profile.name().into();
+        let mut cat = Catalog::new(&lib, &cfg);
+        let classic = generated::name(8, 9);
+        assert!(cat.apply_name(&classic, true));
+        cat.open(&cfg, false);
+        assert_eq!(cat.name(true), classic);
+        cat.roll_candidate(77);
+        let (x, y, w, _) = cat.random.as_ref().unwrap().seed_rect();
+        cat.press((x + 3, y + 4), 1);
+        cat.input_text("4294967296");
+        assert!(cat.field_key("Enter"));
+        assert!(cat.field_area().is_some());
+        assert!(cat.field_key("Ctrl+KeyA"));
+        cat.input_text("71");
+        assert!(cat.field_key("Enter"));
+        assert_eq!(cat.name(true), RandomMap::new(8, 71).name());
+        assert!(cat.field_area().is_none());
+        cat.press((x + w - 1, y + 10), 2);
+        cat.input_text("5");
+        assert!(cat.field_key("Escape"));
+        assert_eq!(cat.name(true), RandomMap::new(8, 71).name());
+        let mut map = RandomMap::new(8, 71);
+        map.snow = true;
+        map.woods = 2;
+        map.ore = 0;
+        map.water = 2;
+        assert!(cat.apply_name(&map.name(), false));
+        cat.roll_candidate(8);
+        map.seed = 8;
+        assert_eq!(cat.name(true), map.name());
+        cat.open(&cfg, false);
+        assert_eq!(cat.name(true), classic);
+    }
 }

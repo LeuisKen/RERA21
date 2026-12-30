@@ -907,6 +907,10 @@ fn normalize_profile(profile: &str) -> &'static str {
     }
 }
 
+pub(crate) fn theater_ini_name(theater: &str, profile: &str) -> Result<&'static str, String> {
+    Ok(resolve_theater(theater, profile)?.ini)
+}
+
 fn resolve_theater(theater: &str, profile: &str) -> Result<TheaterSpec, String> {
     let key = theater.trim().to_ascii_lowercase();
     let spec = match key.as_str() {
