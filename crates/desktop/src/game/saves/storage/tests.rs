@@ -176,6 +176,7 @@ fn mounted_saved_game_rebuilds_and_continues_then_rejects_asset_drift() {
         let dir = Directory::new();
         let store = dir.store(profile);
         let cfg = Config {
+            lobby_launch: Default::default(),
             manage_mods: false,
             mod_id: mod_id.clone(),
             profile: profile.into(),
@@ -287,6 +288,41 @@ fn mounted_saved_game_rebuilds_and_continues_then_rejects_asset_drift() {
         game.leave_battle();
         assert!(game.cfg.setup.assists.disabled());
     }
+}
+
+#[test]
+fn chained_loads_return_to_the_original_unresolved_lobby() {
+    use crate::library::{Library, ProfileId};
+    let root = Directory::new();
+    let mut host = crate::config::parse_from(
+        ["--vanilla", "--profile=yuri"].map(str::to_owned),
+        Some(root.0.clone().into_os_string()),
+    )
+    .unwrap();
+    host.setup.skirmish_map = Some(crate::settings::SkirmishMap {
+        name: "arena.mpr".into(),
+        mode: 1,
+    });
+    host.setup.rows[2].cpu = 3;
+    host.setup.credits = 7000;
+    host.speed = 8;
+    let mut game = Game::with_library(host.clone(), Library::empty(ProfileId::Yuri), None).unwrap();
+    game.commit_skirmish_countries();
+    assert!(game.cfg.setup.seed.is_some());
+    let (mut header, _) = fixture();
+    header.setup.seed = Some(79);
+    game.enter_loaded_match(header.config(&game.cfg));
+    assert_eq!(game.cfg.setup.seed, Some(79));
+    assert_eq!(game.cfg.speed, header.speed);
+    assert_eq!(game.cfg.setup.rows[2].cpu, 0);
+
+    header.campaign = true;
+    game.enter_loaded_match(header.config(&game.cfg));
+    assert!(game.cfg.campaign);
+    game.lobby_faction = Some(1);
+    game.leave_battle();
+    assert_eq!(game.cfg, host);
+    assert!(game.lobby_faction.is_none());
 }
 
 #[test]

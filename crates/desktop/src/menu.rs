@@ -21,7 +21,7 @@ mod skin;
 pub(crate) mod title;
 
 use crate::canvas::{Canvas, as_pixels_mut};
-use crate::config::{Config, Setup};
+use crate::config::{Config, LobbyScope, Setup};
 use crate::display::DisplayState;
 use crate::library::Library;
 use crate::settings::Skirmish;
@@ -1047,10 +1047,15 @@ impl Menu {
     }
 
     fn remember_skirmish(&mut self, cfg: &mut Config) {
-        if !cfg.interactive() || cfg.direct || self.maps.name(false).is_empty() {
+        let scope = cfg.lobby_scope();
+        if scope == LobbyScope::Disabled || self.maps.name(false).is_empty() {
             return;
         }
         let map = self.maps.skirmish_map();
+        if scope == LobbyScope::Session {
+            cfg.setup.skirmish_map = Some(map);
+            return;
+        }
         cfg.setup.skirmish_map = Some(map.clone());
         self.pending_skirmish = Some(Skirmish {
             map,

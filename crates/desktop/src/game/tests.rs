@@ -894,9 +894,10 @@ fn report_seats_show_seeded_random_country_not_sentinel() {
 
 #[test]
 fn interactive_skirmish_seed_restores_then_rearms_for_rematch() {
-    // Mirrors commit_skirmish_countries / restore_lobby_countries seed policy
+    // Mirrors commit_skirmish_countries / restore_lobby seed policy
     // without constructing a full Game (assets not required).
     let mut cfg = Config {
+        lobby_launch: Default::default(),
         manage_mods: false,
         mod_id: None,
         roots: Vec::new(),

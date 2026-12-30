@@ -99,6 +99,54 @@ fn only_interactive_lobbies_inherit_valid_profile_preferences() {
 }
 
 #[test]
+fn resource_switch_reapplies_launch_options_over_the_selected_lobby() {
+    use crate::settings::{Skirmish, SkirmishMap};
+    let folder = tempfile::tempdir().unwrap();
+    let dir = folder.path();
+    let launch = |options: &[&str]| {
+        parse_with_profile(args(options), None, Some("yuri"), Some(dir)).unwrap()
+    };
+    let mut pinned = launch(&["--manage-assets", "--speed=4", "--faction=2", "--seed=77"]);
+    pinned.switch_lobby("yuri", None, Some(dir));
+    assert_eq!((pinned.speed, pinned.faction), (4, 2));
+
+    let mut normal = launch(&["--manage-assets"]);
+    let mut saved = Skirmish {
+        map: SkirmishMap {
+            name: "arena.mpr".into(),
+            mode: 0,
+        },
+        rows: Setup::default().rows,
+        credits: 7000,
+        unit_count: 3,
+        flags: [true; 5],
+        speed: 8,
+    };
+    saved.rows[0].country = 5;
+    saved.rows[2].cpu = 3;
+    saved.save(dir, &normal).unwrap();
+    normal.switch_lobby("yuri", None, Some(dir));
+    assert_eq!((normal.speed, normal.faction), (8, 1));
+    pinned.switch_lobby("yuri", None, Some(dir));
+    assert_eq!((pinned.speed, pinned.setup.rows[0].country), (4, 9));
+    assert_eq!(pinned.setup.rows[2].cpu, 3);
+
+    // A different profile has no saved seats and cannot use the expansion faction.
+    normal.switch_lobby("ra2", None, Some(dir));
+    pinned.switch_lobby("ra2", None, Some(dir));
+    assert_eq!(
+        (normal.speed, normal.setup),
+        (DEFAULT_SPEED, Setup::default())
+    );
+    assert_eq!((pinned.speed, pinned.setup.seed), (4, Some(77)));
+    assert!(!pinned.faction_pinned);
+    assert_eq!(pinned.setup.rows, Setup::default().rows);
+    pinned.switch_lobby("yuri", None, Some(dir));
+    assert_eq!((pinned.speed, pinned.faction), (4, 2));
+    assert_eq!(pinned.setup.rows[2].cpu, 3);
+}
+
+#[test]
 fn offscreen_capture_must_be_bounded() {
     let root = temp_dir("offscreen");
     for flags in [&["--offscreen"][..], &["--frames=0", "--offscreen"]] {

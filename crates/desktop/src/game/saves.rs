@@ -501,9 +501,7 @@ impl Game {
         let ui_now = self.hud.ui_now();
         self.menu = None;
         self.lib = lib;
-        // The journal owns this match's options, not the next lobby's.
-        self.lobby_assists.get_or_insert(self.cfg.setup.assists);
-        self.cfg = cfg;
+        self.enter_loaded_match(cfg);
         self.results = None;
         self.deliver_parts(Parts {
             home: None,

@@ -159,7 +159,8 @@ pub struct Game {
     lobby_faction: Option<u8>,
     /// Lobby `setup.seed` (CLI / unset) restored after skirmish so rematch re-arms.
     lobby_seed: Option<Option<u32>>,
-    lobby_assists: Option<rera21_match::battle::SkirmishAssists>,
+    /// The host lobby survives a chain of loads, including loads from battle.
+    lobby_before_load: Option<Box<Config>>,
 }
 
 /// The camera and sprite geometry must be from the same presentation.
@@ -381,7 +382,7 @@ impl Game {
             lobby_countries: None,
             lobby_faction: None,
             lobby_seed: None,
-            lobby_assists: None,
+            lobby_before_load: None,
         };
         if game.direct {
             game.begin_battle()
@@ -462,21 +463,12 @@ impl Game {
         };
         // A switch also drops the old lobby, per-map caches and command journal.
         cfg.roots = roots;
-        cfg.mod_id = digest;
-        cfg.profile = profile.name().into();
-        cfg.map = crate::config::default_map_for_profile(&cfg.profile).into();
-        cfg.faction = 0;
-        cfg.faction_pinned = false;
-        cfg.campaign = false;
-        cfg.mission_globals = 0;
-        let seed = cfg.setup.seed;
-        cfg.setup = Setup {
-            seed,
-            assists: crate::settings::load_assists(),
-            ..Default::default()
-        };
-        cfg.speed = crate::config::DEFAULT_SPEED;
-        cfg.restore_skirmish(crate::settings::directory().as_deref());
+        cfg.switch_lobby(
+            profile.name(),
+            digest,
+            crate::settings::directory().as_deref(),
+        );
+        cfg.setup.assists = crate::settings::load_assists();
         let next = Self::with_library(cfg, *lib, None).expect("setup enters the menu");
         if let Err(error) = crate::mod_session::remember(profile, next.cfg.mod_id.clone()) {
             self.manage_mods(Some(error));
@@ -1398,7 +1390,7 @@ impl Game {
                 Ok(())
             }
             Err(err) => {
-                self.restore_lobby_countries();
+                self.restore_lobby();
                 Err(err)
             }
         }
@@ -1431,20 +1423,34 @@ impl Game {
         self.cfg.faction = faction_for_country(self.cfg.setup.rows[0].country);
     }
 
-    /// Restore menu random sentinel / fixed picks after battle or failed load.
-    fn restore_lobby_countries(&mut self) {
-        if let Some(assists) = self.lobby_assists.take() {
-            self.cfg.setup.assists = assists;
+    /// Only a successfully loaded match suspends the current lobby. Keep the
+    /// first host configuration if another save replaces this match later.
+    fn enter_loaded_match(&mut self, cfg: Config) {
+        if self.lobby_before_load.is_none() {
+            self.restore_lobby();
+            self.lobby_before_load = Some(Box::new(std::mem::replace(&mut self.cfg, cfg)));
+        } else {
+            self.cfg = cfg;
         }
-        if let Some(saved) = self.lobby_countries.take() {
-            for (i, country) in saved.into_iter().enumerate() {
-                self.cfg.setup.rows[i].country = country;
+    }
+
+    fn restore_lobby(&mut self) {
+        let countries = self.lobby_countries.take();
+        let faction = self.lobby_faction.take();
+        let seed = self.lobby_seed.take();
+        if let Some(host) = self.lobby_before_load.take() {
+            self.cfg = *host;
+            return;
+        }
+        if let Some(saved) = countries {
+            for (seat, country) in self.cfg.setup.rows.iter_mut().zip(saved) {
+                seat.country = country;
             }
         }
-        if let Some(faction) = self.lobby_faction.take() {
+        if let Some(faction) = faction {
             self.cfg.faction = faction;
         }
-        if let Some(seed) = self.lobby_seed.take() {
+        if let Some(seed) = seed {
             self.cfg.setup.seed = seed;
         }
     }
@@ -1634,7 +1640,7 @@ impl Game {
     fn leave_battle(&mut self) {
         self.clear_battle();
         // Restore Random sentinel / fixed lobby picks before Menu rebuild.
-        self.restore_lobby_countries();
+        self.restore_lobby();
         self.cfg.mission_globals = 0;
         self.open_menu();
     }
@@ -1655,8 +1661,8 @@ impl Game {
     /// A mission that follows another one loads without a menu to fall back on.
     fn abandon_load(&mut self, err: String, c: &mut Canvas) {
         self.startup = None;
+        self.restore_lobby();
         self.cfg.mission_globals = 0;
-        self.restore_lobby_countries();
         if self.menu.is_none() {
             self.open_menu();
         }

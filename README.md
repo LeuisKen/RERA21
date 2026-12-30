@@ -102,6 +102,8 @@ Add `--direct` to start a skirmish without the lobby. You can also set `RERA21_A
 
 The skirmish lobby remembers the confirmed map, mode, player and computer slots, speed, credits, unit count and game options across launches. Each game profile and mod has its own settings. Cancelling map selection keeps the previous map. Random choices stay random.
 
+Loading a saved game leaves your usual lobby settings intact. Launching with `--map` or `--campaign` keeps lobby edits for that session only. An explicit `--speed` takes precedence over the saved speed, even after importing game files.
+
 During a battle, move the pointer to an edge or corner to scroll. On macOS the game captures the pointer inside the game area. Hold Command to release it temporarily, or press Command+G to toggle capture. Opening the pause menu or switching apps also releases it.
 
 ### Optional download catalog

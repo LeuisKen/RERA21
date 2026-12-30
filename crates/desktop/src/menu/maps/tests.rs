@@ -44,6 +44,7 @@ fn count_color(pixels: &[u8], want: [u8; 4]) -> usize {
 
 fn test_cfg() -> Config {
     Config {
+        lobby_launch: Default::default(),
         manage_mods: false,
         mod_id: None,
         roots: Vec::new(),

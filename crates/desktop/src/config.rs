@@ -324,11 +324,28 @@ impl Difficulty {
     }
 }
 
+/// Process options survive resource selection and never come from a save file.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct LobbyLaunch {
+    temporary: bool,
+    speed: Option<u32>,
+    faction: Option<u8>,
+}
+
+/// Lifetime of edits made in the skirmish menu.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LobbyScope {
+    Disabled,
+    Session,
+    Profile,
+}
+
 /// Parsed launch configuration for the desktop shell.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Config {
     pub roots: Vec<PathBuf>,
     pub manage_mods: bool,
+    pub(crate) lobby_launch: LobbyLaunch,
     pub mod_id: Option<String>,
     pub profile: String,
     pub map: String,
@@ -394,27 +411,65 @@ impl Config {
         })
     }
 
-    pub(crate) fn restore_skirmish(&mut self, folder: Option<&Path>) {
-        if self.direct || !self.interactive() || self.campaign {
-            return;
-        }
-        let Some(saved) = folder.and_then(|dir| crate::settings::Skirmish::load(dir, self)) else {
-            return;
-        };
-        let setup = &mut self.setup;
-        let player_country = setup.rows[0].country;
-        setup.rows = saved.rows;
-        if self.faction_pinned {
-            setup.rows[0].country = player_country;
+    /// A map or campaign supplied by the launcher belongs to this run only.
+    /// The current map and campaign flag can both change inside the menu.
+    pub(crate) fn lobby_scope(&self) -> LobbyScope {
+        if self.direct || !self.interactive() {
+            LobbyScope::Disabled
+        } else if self.lobby_launch.temporary {
+            LobbyScope::Session
         } else {
-            self.faction = faction_for_country(setup.rows[0].country);
+            LobbyScope::Profile
         }
-        setup.credits = saved.credits;
-        setup.unit_count = saved.unit_count;
-        setup.flags = saved.flags;
-        setup.skirmish_sliders_initialized = true;
-        setup.skirmish_map = Some(saved.map);
-        self.speed = saved.speed;
+    }
+
+    /// Apply the same precedence on first launch, import and profile changes.
+    fn initialize_lobby(&mut self, folder: Option<&Path>) {
+        self.speed = DEFAULT_SPEED;
+        if self.lobby_scope() == LobbyScope::Profile
+            && let Some(saved) = folder.and_then(|dir| crate::settings::Skirmish::load(dir, self))
+        {
+            self.setup.rows = saved.rows;
+            self.setup.credits = saved.credits;
+            self.setup.unit_count = saved.unit_count;
+            self.setup.flags = saved.flags;
+            self.setup.skirmish_sliders_initialized = true;
+            self.setup.skirmish_map = Some(saved.map);
+            self.speed = saved.speed;
+        }
+        if let Some(speed) = self.lobby_launch.speed {
+            self.speed = speed;
+        }
+        let faction = self
+            .lobby_launch
+            .faction
+            .filter(|&side| side <= max_faction_for_profile(&self.profile));
+        self.faction_pinned = faction.is_some();
+        if let Some(side) = faction {
+            self.setup.rows[0].country = chief_country_for_faction(side);
+        }
+        self.faction = faction_for_country(self.setup.rows[0].country);
+    }
+
+    pub(crate) fn switch_lobby(
+        &mut self,
+        profile: &str,
+        mod_id: Option<String>,
+        folder: Option<&Path>,
+    ) {
+        if !self.lobby_launch.temporary || self.profile != profile || self.mod_id != mod_id {
+            self.map = default_map_for_profile(profile).into();
+            self.campaign = false;
+        }
+        self.profile = profile.into();
+        self.mod_id = mod_id;
+        self.mission_globals = 0;
+        self.setup = Setup {
+            seed: self.setup.seed,
+            assists: self.setup.assists,
+            ..Default::default()
+        };
+        self.initialize_lobby(folder);
     }
 
     /// Match identity seed: recorded `setup.seed`, else CRC32 of the trimmed map name.
@@ -462,7 +517,6 @@ pub(crate) fn parse_with_profile(
     let mut snapshot = None;
     let mut script = None;
     let mut seed = None;
-    let mut setup = Setup::default();
     let mut assets = Vec::new();
     let mut manage = false;
     let mut manage_mods = false;
@@ -659,12 +713,15 @@ pub(crate) fn parse_with_profile(
         ));
     }
     // Profile default only when `--map` was omitted; never rewrite an explicit path.
-    let explicit_map = map.is_some();
+    let lobby_launch = LobbyLaunch {
+        temporary: map.is_some() || campaign,
+        speed,
+        faction: requested_faction,
+    };
     let map = map.unwrap_or_else(|| default_map_for_profile(&profile).to_string());
-    setup.rows[0].country = chief_country_for_faction(faction);
-    setup.seed = seed;
     let mut cfg = Config {
         roots,
+        lobby_launch,
         manage_mods,
         mod_id,
         profile,
@@ -673,22 +730,20 @@ pub(crate) fn parse_with_profile(
         difficulty,
         mission_globals: 0,
         faction,
-        faction_pinned: requested_faction.is_some(),
-        speed: speed.unwrap_or(DEFAULT_SPEED),
+        faction_pinned: false,
+        speed: DEFAULT_SPEED,
         campaign_speed: speed.unwrap_or(DEFAULT_CAMPAIGN_SPEED),
         direct,
         offscreen,
         frames,
         snapshot,
         script,
-        setup,
+        setup: Setup {
+            seed,
+            ..Default::default()
+        },
     };
-    if !explicit_map {
-        cfg.restore_skirmish(settings);
-        if let Some(speed) = speed {
-            cfg.speed = speed;
-        }
-    }
+    cfg.initialize_lobby(settings);
     Ok(cfg)
 }
 

@@ -78,6 +78,7 @@ fn open_yuri_lib(root: &Path) -> Library {
 
 fn base_cfg(root: &Path) -> Config {
     Config {
+        lobby_launch: Default::default(),
         manage_mods: false,
         mod_id: None,
         roots: vec![root.to_path_buf()],
@@ -477,6 +478,37 @@ fn skirmish_reopens_confirmed_map_and_seats_before_or_after_start() {
     assert_eq!(reopened.setup.unit_count, cfg.setup.unit_count);
     assert!(reopened.setup.flags[3]);
     assert_eq!(reopened.speed, MAX_SPEED);
+}
+
+#[test]
+fn explicit_map_and_campaign_launches_never_queue_lobby_writes() {
+    let assets = tempfile::tempdir().unwrap();
+    let root = assets.path();
+    write_bytes(&root.join("xmp29u2.map"), map_skirmish("XMP").as_bytes());
+    write_bytes(&root.join("temporary.mpr"), map_skirmish("TEMP").as_bytes());
+    let lib = open_yuri_lib(root);
+    for flag in ["--map=temporary.mpr", "--map=xmp29u2.map", "--campaign"] {
+        let mut cfg = crate::config::parse_from(
+            ["--vanilla", "--profile=yuri", flag].map(str::to_owned),
+            Some(root.into()),
+        )
+        .unwrap();
+        cfg.switch_lobby("yuri", None, None);
+        let mut menu = Menu::new(&lib, &cfg);
+        menu.enter_setup(&mut cfg);
+        if let Some(map) = flag.strip_prefix("--map=") {
+            assert_eq!(menu.maps.name(false), map);
+        }
+        click_logic(&mut menu, &mut cfg, &lib, 481, 298);
+        assert_eq!(cfg.setup.skirmish_map, Some(menu.maps.skirmish_map()));
+        assert_eq!(cfg.speed, MAX_SPEED);
+        assert!(menu.take_skirmish().is_none());
+        click_rail(&mut menu, &mut cfg, &lib, 2);
+        menu.key("Enter", &mut cfg);
+        assert!(menu.take_skirmish().is_none());
+        assert!(menu.key("Enter", &mut cfg));
+        assert!(menu.take_skirmish().is_none());
+    }
 }
 
 #[test]

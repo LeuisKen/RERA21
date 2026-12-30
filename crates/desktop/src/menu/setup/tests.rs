@@ -103,6 +103,7 @@ fn open_lib(root: &Path) -> Library {
 
 fn base_cfg(root: &Path) -> Config {
     Config {
+        lobby_launch: Default::default(),
         manage_mods: false,
         mod_id: None,
         roots: vec![root.to_path_buf()],
