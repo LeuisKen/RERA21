@@ -2442,14 +2442,8 @@ impl Game {
                         self.audio
                             .damage(hit, &mut self.hud, observer, land, self.cam);
                     }
-                    self.audio.updates(
-                        &mut self.hud,
-                        &resp,
-                        self.state.as_ref(),
-                        session,
-                        land,
-                        self.cam,
-                    );
+                    self.audio
+                        .updates(&resp, self.state.as_ref(), session, land, self.cam);
                     for cue in session.drain_power_cues() {
                         self.audio.power_notice(cue, observer, land, self.cam);
                     }

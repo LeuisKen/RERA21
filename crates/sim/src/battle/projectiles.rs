@@ -853,8 +853,17 @@ impl Battle {
         }
     }
 
-    fn simultaneous_salvo(&self, id: u32, gun: &Ballistics) -> bool {
-        gun.burst > 1 && !gun.fire_once && !gun.fixed_rearm() && self.fixed_wing_salvo(id)
+    /// Only aircraft on a release pass override ordinary timed bursts.
+    /// Both collection and rearm must commit to the same number of shots.
+    fn release_rounds(&self, id: u32, gun: &Ballistics) -> Option<u8> {
+        if gun.burst <= 1 || gun.fire_once || gun.fixed_rearm() || !self.fixed_wing_release(id) {
+            return None;
+        }
+        Some(if self.airfield.single_round {
+            1
+        } else {
+            gun.burst
+        })
     }
 
     /// Reserve consecutive requests before dispatch compacts the shot buffer.
@@ -862,12 +871,11 @@ impl Battle {
     pub(super) fn collect_weapon_shot(&mut self, ui: usize, slot: u8, to: u32, x: i32, y: i32) {
         let agent = &self.agents[ui];
         let gun = &agent.ballistics[usize::from(slot)];
-        let rounds =
-            if agent.mobility == MOBILITY_FLY && self.simultaneous_salvo(self.units[ui].id, gun) {
-                gun.burst
-            } else {
-                1
-            };
+        let rounds = if agent.mobility == MOBILITY_FLY {
+            self.release_rounds(self.units[ui].id, gun).unwrap_or(1)
+        } else {
+            1
+        };
         for _ in 0..rounds {
             self.collect_shot(ui, to, x, y);
         }
@@ -2344,6 +2352,12 @@ impl Battle {
         rof: u16,
     ) -> u16 {
         let mut reload = rof;
+        let release = if rider.is_none() {
+            self.release_rounds(unit_id, ballistics)
+        } else {
+            None
+        };
+        let rounds = release.unwrap_or(ballistics.burst);
         if burst.continues_at(to_id) {
             burst.left -= 1;
             burst.index = burst.index.saturating_add(1);
@@ -2351,8 +2365,8 @@ impl Battle {
                 reload = burst.rof;
                 *burst = BurstState::default();
             }
-        } else if ballistics.burst > 1 {
-            let left = ballistics.burst - 1;
+        } else if rounds > 1 {
+            let left = rounds - 1;
             *burst = BurstState {
                 left,
                 index: 0,
@@ -2381,7 +2395,7 @@ impl Battle {
         }
         // Keep the burst index for alternating mounts. Only the last round
         // starts a reload. No gap timer or random draw occurs within a salvo.
-        if rider.is_none() && self.simultaneous_salvo(unit_id, ballistics) {
+        if release.is_some() {
             return 0;
         }
         let index = usize::from(burst.index);
@@ -3592,6 +3606,7 @@ impl Battle {
             return;
         }
         if holding || (!answering && self.base_ai && !self.campaign) {
+            self.watch_new_contact(ti, attacker_id);
             self.agents[ti].order = Order::Guard {
                 target: attacker_id,
             };

@@ -1090,6 +1090,60 @@ fn adjacent_capture_consumes_engineer_and_flips_building() {
 }
 
 #[test]
+fn capture_feedback_records_only_engineer_transfers_to_active_owners() {
+    use crate::battle::FacilityCue;
+    for (prior_side, side, passive) in [
+        (SIDE_PLAYER, SIDE_ENEMY, false),
+        (SIDE_ENEMY, SIDE_PLAYER, false),
+        (SIDE_PLAYER, SIDE_ENEMY, true),
+    ] {
+        let mut battle = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, side, KIND_INFANTRY, 1, 1),
+                u(2, prior_side, KIND_BASE, 2, 1),
+            ],
+            open_map(6, 4),
+        );
+        battle.set_campaign(true);
+        battle.configure_mission_sight(false, passive.then_some(10));
+        battle.assign_mission_house(1, 10);
+        battle.assign_mission_house(2, 20);
+        battle.agents[1].catalog_index = Some(7);
+        mark_engineer(&mut battle, 1);
+        mark_capturable(&mut battle, 2);
+        if side == SIDE_PLAYER {
+            assert!(battle.capture(1, 2));
+        } else {
+            assert!(battle.commit_engineer_approach(0, 1, Errand::Ordered));
+        }
+        assert!(battle.facility_cues().is_empty());
+        battle.tick_engineers();
+        assert_eq!(battle.units()[1].side, side);
+        if passive {
+            assert!(battle.facility_cues().is_empty());
+        } else {
+            assert_eq!(
+                battle.facility_cues(),
+                &[FacilityCue::Captured {
+                    tick: battle.tick_count(),
+                    building: 2,
+                    source: Some(7),
+                    prior_side,
+                    side,
+                    x: 2,
+                    y: 1,
+                }]
+            );
+        }
+        battle.clear_facility_cues();
+        assert_eq!(battle.scenario_transfer(&[2], prior_side), [2]);
+        assert!(battle.facility_cues().is_empty());
+    }
+}
+
+#[test]
 fn distant_capture_sets_edge_move_without_remote_consume() {
     let mut b = Battle::new(
         10,

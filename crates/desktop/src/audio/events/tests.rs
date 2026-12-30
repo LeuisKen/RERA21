@@ -39,6 +39,33 @@ fn hit(u: &UnitDto, previous: i32, tick: u32) -> DamageCue {
     }
 }
 
+#[test]
+fn tech_capture_uses_the_profile_voice_for_each_side() {
+    let mut catalog = Catalog::default();
+    let generic = [Some(1), Some(2), None];
+    let specific = [Some(3), Some(4), Some(5)];
+    catalog
+        .eva
+        .insert("eva_techbuildingcaptured".into(), generic);
+    catalog.eva.insert("eva_custom".into(), specific);
+    let rules = Ini::parse(
+        b"[Tower]\nNeedsEngineer=yes\n[Well]\nNeedsEngineer=yes\nCaptureEvaEvent=EVA_Custom\n",
+    )
+    .unwrap();
+    for classic in [true, false] {
+        let mut cues = Cues {
+            classic_tech_capture: classic,
+            ..Default::default()
+        };
+        cues.bind(&catalog, &rules);
+        assert_eq!(
+            cues.units["well"].capture_eva,
+            Some(if classic { generic } else { specific })
+        );
+        assert_eq!(cues.units["tower"].capture_eva, classic.then_some(generic));
+    }
+}
+
 fn table() -> Cues {
     let mut catalog = Catalog::default();
     for (id, name) in ["gun", "upgraded", "hurt", "engine", "injured", "metal"]

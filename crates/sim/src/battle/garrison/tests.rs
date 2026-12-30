@@ -805,6 +805,54 @@ fn script_garrison_non_player_embarks_and_claims_neutral() {
 }
 
 #[test]
+fn the_last_occupant_ends_old_attacks_even_without_a_civilian_alliance() {
+    use crate::battle::Order;
+    for allied in [false, true] {
+        let unit = |id, side, kind, x| Unit {
+            id,
+            side,
+            kind,
+            x,
+            y: 4,
+            hp: default_hp(kind),
+        };
+        let mut b = open_battle(vec![
+            unit(1, SIDE_NEUTRAL, KIND_BASE, 4),
+            unit(2, SIDE_ENEMY, KIND_INFANTRY, 3),
+            unit(3, SIDE_PLAYER, KIND_TANK, 6),
+            unit(4, SIDE_PLAYER, KIND_BASE, 7),
+        ]);
+        b.set_campaign(true);
+        b.configure_mission_houses(Some(1), []);
+        b.set_mission_civilian(Some(3));
+        b.set_house_alliance(1, 3, allied);
+        b.assign_mission_house(1, 3);
+        b.assign_mission_house(2, 2);
+        assert!(b.configure_quarters(1, quarters_map(3, true, 25)));
+        assert!(b.configure_quarters(2, quarters_occupier(5, 15)));
+        assert_eq!(b.order_force_attack(&[3], 1, false), 1);
+        assert!(b.script_garrison(2, 1));
+        b.tick_garrisons();
+        assert_eq!(b.mission_house(1), Some(2));
+        assert_eq!(b.agents[b.index_of(3).unwrap()].order, Order::Idle);
+        assert_eq!(b.order_attack_now(&[3], 1), &[3]);
+        let tower = b.index_of(4).unwrap();
+        b.agents[tower].order = Order::Guard { target: 1 };
+        let house = b.index_of(1).unwrap();
+        b.units[house].hp = 1;
+        b.tick_garrisons();
+        assert_eq!(b.shelter_cargo_count(1), 0);
+        assert_eq!(b.mission_house(1), Some(3));
+        for id in [3, 4] {
+            let actor = b.index_of(id).unwrap();
+            assert_eq!(b.agents[actor].order, Order::Idle);
+            assert_eq!(b.hostile_contact(actor, b.index_of(1).unwrap()), !allied);
+        }
+        assert_eq!(b.order_force_attack(&[3], 1, false), 1);
+    }
+}
+
+#[test]
 fn script_garrison_rejects_enemy_house_building_for_player_side_mismatch() {
     let mut b = open_battle(vec![
         Unit {

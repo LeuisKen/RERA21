@@ -1,6 +1,7 @@
 //! Surface-relative VTOL movement. Orders survive the vertical phase and
 //! occupancy changes only when the corresponding layer can be claimed.
 mod descent;
+mod destination;
 mod wreck;
 pub(super) use wreck::Wreck;
 pub use wreck::WreckPose;
@@ -323,7 +324,7 @@ impl Battle {
         // at command admission, before the next motion visit. An ordinary
         // Move already has a locomotor destination from the last visit.
         let (dx, dy) = if motion.guard_station.is_some() && has_attack_order(agent.order) {
-            self.hover_neighbor((unit.x, unit.y), false, self.tick)
+            self.hover_neighbor(ui, (unit.x, unit.y), false, self.tick)
         } else {
             self.open_hover_cell(ui)
         }?;
@@ -354,13 +355,20 @@ impl Battle {
     pub(super) fn open_hover_cell(&self, ui: usize) -> Option<(i8, i8)> {
         let unit = self.units[ui];
         self.hover_neighbor(
+            ui,
             (unit.x, unit.y),
             unit.kind == KIND_INFANTRY,
             self.tick.saturating_sub(1),
         )
     }
 
-    fn hover_neighbor(&self, origin: (i32, i32), infantry: bool, phase: u32) -> Option<(i8, i8)> {
+    fn hover_neighbor(
+        &self,
+        ui: usize,
+        origin: (i32, i32),
+        infantry: bool,
+        phase: u32,
+    ) -> Option<(i8, i8)> {
         // Enumerate top and bottom edges column by column, then the sides.
         // The frame selects among legal cells. Only the subcell draws from
         // the simulation stream, once, when the destination is assigned.
@@ -381,6 +389,7 @@ impl Battle {
             let y = origin.1 + i32::from(dy);
             if self.player_dest_playable(x, y)
                 && self.spawn_cell_open_ready(x, y, MOBILITY_FLY)
+                && (!self.needs_clear_hover(ui) || self.hover_ground_open(ui, x, y))
                 && (!infantry
                     || self
                         .occ_subs
@@ -1078,6 +1087,7 @@ impl Battle {
             self.agents[ui].motion.pace = 0;
             self.agents[ui].motion.carry = 0;
         }
+        self.prepare_hover_destination(ui);
         let starting = self.agents[ui].motion.jet_leg.turn.is_none();
         let hover_move = unit.kind == KIND_INFANTRY && self.prepare_hover_move(ui, profile);
         if self.agents[ui].mobility != MOBILITY_FLY

@@ -24,18 +24,15 @@ pub(super) struct RadarCover {
 }
 
 impl RadarCover {
-    /// Report the start of each direction change exactly once. Initial load,
-    /// restored frames and visits that merely step the sheet are silent.
+    /// A fresh panel starts closed. A restored panel already remembers its
+    /// signal, so resuming an animation does not replay its sound.
     pub fn update(&mut self, enabled: bool, len: usize, now: Instant) -> bool {
         let epoch = *self.epoch.get_or_insert(now);
         let last = len.saturating_sub(1);
         let target = if enabled { last } else { 0 };
-        let changed = self.requested.is_some_and(|old| old != enabled);
-        if self.requested != Some(enabled) {
-            // Start at the correct endpoint on initial load. Subsequent signal
-            // reversals retain both the current frame and the pending timer.
-            self.requested = Some(enabled);
-            self.moving = changed;
+        let changed = self.requested.replace(enabled).unwrap_or(false) != enabled;
+        if changed {
+            self.moving = true;
         }
         if !self.moving || last == 0 {
             self.frame = target;
@@ -270,7 +267,10 @@ mod tests {
         let now = Instant::now();
         for initial in [false, true] {
             let mut cover = RadarCover::default();
-            assert!(!cover.update(initial, 33, now));
+            assert_eq!(cover.update(initial, 33, now), initial);
+            assert_eq!(cover.frame, usize::from(initial));
+            assert_eq!(cover.transitioning(), initial);
+            assert!(!cover.live());
             assert!(cover.update(!initial, 33, now));
             assert!(!cover.update(!initial, 33, now + Duration::from_millis(64)));
             let saved = SavedIndicators::capture(&PowerMeter::default(), &cover, now);
@@ -285,7 +285,6 @@ mod tests {
     fn radar_cover_steps_on_four_ui_ticks_and_opens_at_the_last_image() {
         let now = Instant::now();
         let mut cover = RadarCover::default();
-        cover.update(false, 33, now);
         assert!(!cover.live() && !cover.transitioning());
         for open in [true, false] {
             let start = if open {

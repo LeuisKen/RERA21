@@ -832,11 +832,31 @@ fn electric_guard_supplies_the_tower_and_restores_primary_on_departure() {
     assert_eq!(b.abilities.rows[1].overpower.charger_count(), 1);
     assert!(b.is_overpowered(2));
     assert_eq!(b.select_engage_weapon(1, 2).unwrap().0, 1);
+    assert_eq!(b.ground_attack_slot(2, 4, 4), Some(1));
+    assert_eq!(b.ground_attack_reach(&[2], 4, 4), Some(true));
     b.agents[0].order = Order::Move { x: 6, y: 6 };
     b.tick_overpower();
     assert!(!b.is_overpowered(2));
     assert_eq!(b.select_engage_weapon(1, 2).unwrap().0, 0);
     assert_eq!(b.adjacent_receiver(0), None);
+}
+
+#[test]
+fn charging_a_single_weapon_receiver_keeps_its_primary_and_target_rules() {
+    let mut b = electric_pair();
+    b.agents[1].spec.as_mut().unwrap().secondary = None;
+    let before = b.select_engage_weapon(1, 2).unwrap();
+    let stats = (before.0, before.1.damage, before.1.range_256);
+    b.visit_ground_guard(0);
+    assert!(b.overpower_charge(2, 1));
+    assert!(b.is_overpowered(2));
+    let after = b.select_engage_weapon(1, 2).unwrap();
+    assert_eq!((after.0, after.1.damage, after.1.range_256), stats);
+    assert_eq!(b.ground_attack_slot(2, 4, 3), Some(0));
+    assert_eq!(b.ground_attack_reach(&[2], 4, 3), Some(true));
+    assert_eq!(b.ground_attack_reach(&[2], 9, 9), None);
+    b.agents[1].spec.as_mut().unwrap().verses.fill(0);
+    assert!(b.select_engage_weapon(1, 2).is_none());
 }
 
 #[test]

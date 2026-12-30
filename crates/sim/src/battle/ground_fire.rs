@@ -5,7 +5,34 @@ use super::{
     naval, select_slot,
 };
 
+/// These attackers cannot approach a target as part of a fire order.
+/// A weaponless structure can still inspect a hostile object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FixedFire {
+    Emplacement,
+    UnarmedBuilding,
+    Braced,
+}
+
 impl Battle {
+    pub fn fixed_fire(&self, id: u32) -> Option<FixedFire> {
+        self.fixed_fire_at(self.index_of(id)?)
+    }
+
+    fn fixed_fire_at(&self, ui: usize) -> Option<FixedFire> {
+        if self.units[ui].kind == KIND_BASE {
+            Some(if self.has_weapon(ui) {
+                FixedFire::Emplacement
+            } else {
+                FixedFire::UnarmedBuilding
+            })
+        } else if self.bunker_vehicle_link(ui).is_some() {
+            Some(FixedFire::Emplacement)
+        } else {
+            self.is_braced(ui).then_some(FixedFire::Braced)
+        }
+    }
+
     // The charge operates a span through its hut. Only this interaction
     // bypasses the hut's immunity to weapon damage.
     fn bridge_charge_allowed(&self, ui: usize, ti: usize) -> bool {
@@ -24,16 +51,12 @@ impl Battle {
         if self.damage_immune(ti) && !self.c4_pair(ui, ti) {
             return false;
         }
-        if self.infantry_holds_ground_at(ui) {
-            if !self.is_braced(ui) {
-                // Self-targeted deployments have no direct-fire slot.
-                return false;
-            }
-        } else if self.bunker_vehicle_link(ui).is_none() {
-            return true;
+        if self.fixed_fire_at(ui).is_none() {
+            // Self-targeted deployments have no direct-fire slot.
+            return !self.infantry_holds_ground_at(ui);
         }
         let (u, t) = (self.units[ui], self.units[ti]);
-        self.in_attack_range(ui, ti, super::chebyshev(u.x, u.y, t.x, t.y))
+        self.designated_weapon_reaches(ui, ti, super::chebyshev(u.x, u.y, t.x, t.y))
     }
 
     pub(super) fn object_order_allowed(&self, ui: usize, ti: usize, force: bool) -> bool {
@@ -95,7 +118,9 @@ impl Battle {
             return None;
         }
         let (slot, mut weapon) = if let Some(spec) = &a.spec {
-            let pref = if self.cell_is_water(x, y) {
+            let pref = if self.overpowered_secondary(ui, spec) {
+                naval::WeaponSlotPref::Secondary
+            } else if self.cell_is_water(x, y) {
                 naval::sea_slot(&a.naval, &naval::NavalProfile::default(), false)
             } else {
                 naval::land_slot(a.naval.land)
@@ -154,12 +179,12 @@ impl Battle {
             if terrain_only && !self.agents[ui].ballistics[usize::from(slot)].terrain_fire {
                 return None;
             }
-            let parked = self.bunker_vehicle_link(ui).is_some();
-            if ids.len() > 1 && !parked {
+            let fixed = self.fixed_fire_at(ui).is_some();
+            if ids.len() > 1 && !fixed {
                 return Some(false);
             }
             let near = self.ground_weapon_reaches(ui, x, y, slot, weapon.range_256);
-            (!parked || near).then_some(ids.len() == 1 && near)
+            (!fixed || near).then_some(ids.len() == 1 && near)
         })
     }
 

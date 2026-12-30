@@ -360,6 +360,35 @@ fn landed_profile() -> crate::battle::JumpjetProfile {
 }
 
 #[test]
+fn player_deployment_wakes_an_idle_gun_only_when_accepted() {
+    let mut b = Battle::new(
+        10,
+        7,
+        vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 4, 3),
+            u(2, SIDE_ENEMY, KIND_TANK, 8, 3),
+        ],
+        open_map(10, 7),
+    );
+    b.set_campaign(true);
+    b.set_passive_search(27, None);
+    b.scenario_sleep(&[1, 2]);
+    assert!(!b.toggle_stance(1));
+    assert!(b.agents[0].sleeping);
+    assert!(b.configure_jumpjet(1, landed_profile()));
+    ready_brace(&mut b, 1);
+    assert!(b.toggle_stance(1));
+    assert!(!b.agents[0].sleeping);
+    for _ in 0..200 {
+        b.tick();
+        if b.shots().iter().any(|s| s.from == 1 && s.to == 2) {
+            return;
+        }
+    }
+    panic!("the deployed gun never acquired the nearby enemy");
+}
+
+#[test]
 fn deployed_gun_resumes_search_before_reloading_an_ordered_shot() {
     let mut b = Battle::new(
         10,
@@ -1275,6 +1304,69 @@ fn deployed_direct_fire_refuses_an_approach_but_keeps_in_range_targets() {
     assert_eq!(b.group_pointer(&[1], 10), Some(MemberAction::Fire));
     assert_eq!(b.order_attack_now(&[1], 10), &[1]);
     assert!(b.is_deployed(1));
+}
+
+#[test]
+fn fixed_guns_decline_unreachable_cells_and_objects_without_interrupting_fire() {
+    use crate::orders::{OrderFocus, OrderKind, OrderSpec};
+
+    for kind in [KIND_BASE, KIND_INFANTRY, KIND_TANK] {
+        let mut b = Battle::new(
+            20,
+            8,
+            vec![
+                u(1, SIDE_PLAYER, kind, 3, 2),
+                u(2, SIDE_PLAYER, KIND_TANK, 4, 4),
+                u(3, SIDE_ENEMY, KIND_TANK, 5, 2),
+                u(4, SIDE_ENEMY, KIND_BASE, 15, 2),
+            ],
+            open_map(20, 8),
+        );
+        b.set_campaign(true);
+        b.agents[2].sleeping = true;
+        b.agents[3].sleeping = true;
+        if kind == KIND_BASE {
+            assert!(b.configure(
+                1,
+                UnitSpec {
+                    speed: 0,
+                    ..dual_infantry()
+                }
+            ));
+        } else {
+            if kind == KIND_TANK {
+                assert!(b.configure_jumpjet(1, landed_profile()));
+            }
+            ready_brace(&mut b, 1);
+            if kind == KIND_INFANTRY {
+                assert!(b.configure_infantry_deploy(1, foot_profile()));
+            }
+            assert!(b.toggle_stance(1));
+            for _ in 0..150 {
+                if b.is_deployed(1) {
+                    break;
+                }
+                b.tick();
+            }
+            assert!(b.is_deployed(1));
+        }
+        assert_eq!(b.order_attack_now(&[1], 3), &[1]);
+        assert_eq!(b.ground_attack_reach(&[1], 4, 2), Some(true));
+        assert_eq!(b.ground_attack_reach(&[1], 16, 2), None);
+        assert!(!b.can_player_attack(&[1], 4));
+        assert!(!b.can_force_attack(&[1], 4));
+        assert_eq!(b.order_force_attack(&[1], 4, false), 0);
+        assert_eq!(b.order_attack(&[1], 4, false), 0);
+        assert!(b.order_group_target(vec![1], 4).is_empty());
+        assert_eq!(b.order_group_target(vec![1, 2], 4), [2]);
+        let far = OrderSpec::immediate(OrderKind::ForceAttack, OrderFocus::Cell { x: 16, y: 2 });
+        assert_eq!(b.issue_player_orders(&[1, 2], far), 1);
+        assert_eq!(b.agents[0].order, Order::Attack { target: 3 });
+        assert!(matches!(
+            b.agents[1].order,
+            Order::AttackGround { x: 16, y: 2, .. }
+        ));
+    }
 }
 
 #[test]

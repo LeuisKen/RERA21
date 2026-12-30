@@ -288,7 +288,10 @@ impl Battle {
         let a = &self.agents[ui];
         match a.order {
             Order::Move { x, y } => Some((x, y)),
-            Order::Idle | Order::Guard { .. } if self.hover_patrol(ui) => {
+            order
+                if self.hover_patrol(ui)
+                    || (super::has_attack_order(order) && self.needs_clear_hover(ui)) =>
+            {
                 a.firing_goal.map(|(x, y)| (i32::from(x), i32::from(y)))
             }
             _ => None,
@@ -301,7 +304,12 @@ impl Battle {
         let a = &self.agents[ui];
         match a.order {
             Order::Move { .. } => self.hover_destination(ui).map(RotorGoal::centered),
-            Order::Idle | Order::Guard { .. } if self.hover_patrol(ui) => {
+            order
+                if self.hover_patrol(ui)
+                    || (super::has_attack_order(order)
+                        && self.needs_clear_hover(ui)
+                        && a.firing_goal.is_some()) =>
+            {
                 self.hover_destination(ui).map(RotorGoal::centered)
             }
             order
@@ -378,19 +386,25 @@ impl Battle {
 
     /// Whether another craft hovers in the cell of this one. Craft that only
     /// pass through do not hold the air.
-    fn hover_cell_held(&self, ui: usize) -> bool {
-        let unit = self.units[ui];
-        let Some(cell) = self.cell_index(unit.x, unit.y) else {
+    pub(super) fn hover_cell_held(&self, ui: usize, x: i32, y: i32) -> bool {
+        let Some(cell) = self.cell_index(x, y) else {
             return false;
         };
         let own = ui as u32 + 1;
+        let unit = self.units[ui];
+        let station = super::has_attack_order(self.agents[ui].order);
+        // Two attackers can finish braking in the same tick. Give that
+        // station to one of them in roster order, never displacing both.
+        let settled =
+            station && (x, y) == (unit.x, unit.y) && self.agents[ui].motion.jet_leg.turn.is_none();
         let hovers = |mark: u32| {
             let a = &self.agents[mark as usize - 1];
             let leg = &a.motion.jet_leg;
             mark != own
                 && a.motion.jet != 0
                 && a.motion.air_height != 0
-                && (leg.turn.is_none() || leg.velocity == 0)
+                && (leg.turn.is_none() || (!station && leg.velocity == 0))
+                && (!settled || mark < own || !super::has_attack_order(a.order))
                 && !matches!(a.order, Order::Move { .. })
         };
         self.air_occ.get(&cell).is_some_and(|&mark| hovers(mark))
@@ -405,13 +419,13 @@ impl Battle {
     /// Infantry that only stop where they are share the cell.
     fn next_hover_cell(&mut self, ui: usize, stopping: bool) -> Option<(i32, i32)> {
         let profile = self.jet_profile(ui);
+        let unit = self.units[ui];
         if !(profile.balloon_hover || profile.deploy_to_land)
-            || (stopping && self.units[ui].kind == KIND_INFANTRY)
-            || !self.hover_cell_held(ui)
+            || (stopping && unit.kind == KIND_INFANTRY)
+            || !self.hover_cell_held(ui, unit.x, unit.y)
         {
             return None;
         }
-        let unit = self.units[ui];
         let first = self.scenario_rng.range(0..=7) as usize;
         (0..8).find_map(|n| {
             let (dx, dy) = scatter_delta(first, n);
@@ -487,7 +501,8 @@ impl Battle {
             if matches!(a.order, Order::Move { .. })
                 || self.hover_patrol(ui)
                 || (turn.stopping && matches!(a.order, Order::Guard { .. }))
-                || (super::has_attack_order(a.order) && a.motion.guard_station.is_some())
+                || (super::has_attack_order(a.order)
+                    && (a.motion.guard_station.is_some() || a.firing_goal.is_some()))
                 || (profile.balloon_hover
                     && matches!(
                         a.order,

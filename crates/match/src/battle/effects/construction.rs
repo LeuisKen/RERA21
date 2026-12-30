@@ -139,8 +139,9 @@ fn update_base_plans(live: &mut LiveBattle<'_>, houses: &mut MissionHouses<'_>, 
             {
                 continue;
             }
-            let (w, h) = factory::techno_foundation(techno);
-            if plan.credits < techno.cost || !live.battle.can_build(node.x, node.y, w, h) {
+            // A site can clear during production. Check the footprint in
+            // create_building when the factory is ready to place the product.
+            if plan.credits < techno.cost {
                 break;
             }
             if let Some(site) = find_product_producer_free(

@@ -37,6 +37,7 @@ mod gates;
 mod ground_fire;
 mod group;
 mod hover;
+pub use ground_fire::FixedFire;
 pub use group::MemberAction;
 mod bridge_path;
 mod gattling;
@@ -5065,6 +5066,12 @@ impl Battle {
             .then_some(candidate)
     }
 
+    /// Charge can supply power to a building independently of whether its
+    /// loadout includes a stronger weapon.
+    fn overpowered_secondary(&self, ui: usize, spec: &UnitSpec) -> bool {
+        spec.secondary.is_some() && self.abilities.rows[ui].overpower.is_overpowered()
+    }
+
     fn candidate_weapon(&self, ai: usize, ti: usize) -> Option<(u8, WeaponRef<'_>, bool)> {
         let spec = self.agents.get(ai)?.spec.as_ref()?;
         if ti >= self.units.len() {
@@ -5072,9 +5079,7 @@ impl Battle {
         }
         let air = self.air_target(ti) && !self.holding_magnet(self.units[ai].id, self.units[ti].id);
         let armor = self.agents[ti].spec.map(|s| s.armor).unwrap_or(0);
-        let pref = if self.can_supply_charge(ai, ti)
-            || self.abilities.rows[ai].overpower.is_overpowered()
-        {
+        let pref = if self.can_supply_charge(ai, ti) || self.overpowered_secondary(ai, spec) {
             naval::WeaponSlotPref::Secondary
         } else if self.abilities.rows[ai].electric_charger {
             naval::WeaponSlotPref::Primary

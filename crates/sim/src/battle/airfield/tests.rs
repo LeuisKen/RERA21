@@ -109,8 +109,16 @@ fn production_rejects_occupied_pads_and_respects_inbound_flights() {
 #[test]
 fn fixed_wing_salvo_uses_one_round_of_ammo_and_one_reload_draw() {
     use crate::battle::Ballistics;
-    for burst in [1, 2, 5] {
+    for (single, burst, rounds) in [
+        (false, 1, 1),
+        (false, 2, 2),
+        (false, 5, 5),
+        (true, 1, 1),
+        (true, 2, 1),
+        (true, 4, 1),
+    ] {
         let mut b = battle(6);
+        b.set_aircraft_single_round(single);
         b.seed_scenario(166);
         let i = b.index_of(2).unwrap();
         let craft = b.airfield.aircraft.get_mut(&2).unwrap();
@@ -127,7 +135,7 @@ fn fixed_wing_salvo_uses_one_round_of_ammo_and_one_reload_draw() {
         let reload = 10 + expected.range(0..=2) as u16;
         b.collect_weapon_shot(i, 0, 3, 15, 10);
         b.fire_collected_shots(0);
-        assert_eq!(b.shots().len(), usize::from(burst));
+        assert_eq!(b.shots().len(), rounds);
         assert_eq!(b.aircraft_sight().len(), 1);
         assert_eq!(b.aircraft_sight()[0].viewer, SIDE_PLAYER);
         assert_eq!(b.scenario_rng, expected);

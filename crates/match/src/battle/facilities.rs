@@ -79,12 +79,18 @@ struct Well {
     side: u8,
     cooldown: u32,
     rules: CashRules,
-    /// Positive startup waiting to grant after a neutral→owner transition.
-    pending_startup: u32,
-    /// After neutral capture, skip one periodic pass so amount waits a full delay.
-    hold_periodic: bool,
+    /// Distinct campaign owners may share a tactical side.
+    house: Option<u32>,
+    /// A transfer always starts a fresh period, including a zero grant.
+    capture_grant: Option<u32>,
     /// Last `sync_wells` epoch that observed this well (stale → retain drop).
     epoch: u32,
+}
+
+impl Well {
+    fn passive(&self, battle: &Battle) -> bool {
+        self.side == SIDE_NEUTRAL || self.house.is_some_and(|slot| battle.passive_house(slot))
+    }
 }
 
 /// Copy view returned from cache resolve (storage keeps a separate type key).
@@ -194,8 +200,9 @@ impl Facilities {
             state.word(id);
             state.word(u32::from(well.side));
             state.word(well.cooldown);
-            state.word(well.pending_startup);
-            state.word(u32::from(well.hold_periodic));
+            state.word(well.capture_grant.unwrap_or_default());
+            state.word(u32::from(well.capture_grant.is_some()));
+            state.word(well.house.unwrap_or(u32::MAX));
         }
     }
 
@@ -757,7 +764,7 @@ impl Facilities {
 
         // Single roster pass: living buildings resolve + sync wells; non-buildings only
         // bump cache epoch (no type compare / meta lookup) so retain drops the dead.
-        for unit in battle.units() {
+        for (index, unit) in battle.units().iter().enumerate() {
             if unit.hp <= 0 {
                 continue;
             }
@@ -782,25 +789,28 @@ impl Facilities {
                 continue;
             };
             let side = unit.side;
+            let house = battle.mission_house_at(index);
             let well = self.wells.entry(unit.id).or_insert(Well {
                 side,
+                house,
                 cooldown: rules.delay,
                 rules,
-                pending_startup: 0,
-                hold_periodic: false,
+                capture_grant: None,
                 epoch,
             });
             well.epoch = epoch;
-            if well.side != side {
-                if well.side == SIDE_NEUTRAL && battle.is_combatant(side) && rules.startup > 0 {
-                    well.pending_startup = rules.startup;
-                    well.cooldown = rules.delay;
-                    well.hold_periodic = true;
-                } else {
-                    well.pending_startup = 0;
-                    well.hold_periodic = false;
-                }
+            if well.side != side || well.house != house {
+                let was_passive = well.passive(battle);
                 well.side = side;
+                well.house = house;
+                well.cooldown = rules.delay;
+                well.capture_grant = Some(
+                    if was_passive && battle.is_combatant(side) && !well.passive(battle) {
+                        rules.startup
+                    } else {
+                        0
+                    },
+                );
             }
             well.rules = rules;
         }
@@ -812,10 +822,8 @@ impl Facilities {
 
     fn tick_wells(&mut self, battle: &mut Battle, income: &mut [u32; 256]) {
         for (&id, well) in &mut self.wells {
-            if well.hold_periodic {
-                well.hold_periodic = false;
-                let startup = std::mem::take(&mut well.pending_startup);
-                credit_side(battle, income, well.side, startup);
+            if let Some(grant) = well.capture_grant.take() {
+                credit_side(battle, income, well.side, grant);
                 continue;
             }
             let rules = well.rules;
@@ -828,6 +836,7 @@ impl Facilities {
                 well.cooldown = rules.delay;
                 if rules.amount != 0
                     && battle.is_combatant(well.side)
+                    && !well.passive(battle)
                     && battle.building_operational(id, rules.needs_engineer) == Some(true)
                 {
                     credit_side(battle, income, well.side, rules.amount);

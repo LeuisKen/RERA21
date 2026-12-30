@@ -288,8 +288,11 @@ fn preplaced_owner_requires_commissioning_and_cannot_bank_missed_income() {
     }
     assert_eq!(b.credits(), 1000);
     assert_eq!(b.building_operational(1, true), Some(false));
+    b.tick();
     assert!(!b.scenario_transfer(&[1], SIDE_ENEMY).is_empty());
     assert_eq!(b.building_operational(1, true), Some(true));
+    // The transfer step commissions the well without spending its first interval.
+    assert_eq!(fac.tick(&mut b, &meta), 0);
     for tick in 1..=3 {
         b.tick();
         let income = fac.tick(&mut b, &meta);
@@ -391,6 +394,8 @@ fn neutral_capture_pays_startup_then_amount_when_one_step_remains() {
         },
     ];
     let mut b = open_battle(units);
+    // The built-in neutral side stays passive even with a registered map owner.
+    b.assign_mission_house(2, 91);
     let mut meta = HashMap::new();
     insert_meta(&mut meta, 2, "OILX");
     let mut fac = Facilities::new(Some(&sections), &b, &meta);
@@ -410,6 +415,66 @@ fn neutral_capture_pays_startup_then_amount_when_one_step_remains() {
             assert_eq!(b.credits(), 1200, "no early payment");
         } else {
             assert_eq!(b.credits(), 1250, "amount on timer reaching one");
+        }
+    }
+}
+
+#[test]
+fn campaign_oil_uses_previous_house_for_startup_and_period() {
+    let sections = cash_sections("100", "20", "1000");
+    for (passive, same_side) in [(true, false), (false, false), (true, true)] {
+        let mut battle = open_battle(vec![
+            Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 1,
+                y: 1,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_ENEMY,
+                x: 2,
+                y: 2,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 3,
+                side: SIDE_ENEMY,
+                x: 8,
+                y: 8,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+        ]);
+        battle.configure_mission_sight(false, passive.then_some(21));
+        battle.assign_mission_house(2, 21);
+        let meta = HashMap::from([meta_entry(2, "OILX")]);
+        let mut facilities = Facilities::new(Some(&sections), &battle, &meta);
+        for _ in 0..if passive { 131 } else { 32 } {
+            battle.tick();
+            assert_eq!(facilities.tick(&mut battle, &meta), 0);
+        }
+        if !same_side {
+            assert_eq!(battle.scenario_transfer(&[2], SIDE_PLAYER), [2]);
+        }
+        battle.assign_mission_house(2, 22);
+        let mut enemy = 0;
+        let first_payment = 99;
+        for elapsed in 0..=first_payment + 99 {
+            battle.tick();
+            enemy += facilities.tick(&mut battle, &meta);
+            let grant = if passive { 1000 } else { 0 };
+            let expected = grant
+                + u32::from(elapsed >= first_payment) * 20
+                + u32::from(elapsed >= first_payment + 99) * 20;
+            if same_side {
+                assert_eq!((battle.credits(), enemy), (1000, expected));
+            } else {
+                assert_eq!((battle.credits(), enemy), (1000 + expected, 0));
+            }
         }
     }
 }
@@ -817,6 +882,12 @@ fn multi_ai_transfer_keeps_oil_for_new_combatant() {
     b_new.tick();
     fac.tick_by_side(&mut b_new, &meta, &mut income);
     assert_eq!(income[1], 0, "former owner stops receiving");
+    assert_eq!(
+        income[4], 0,
+        "a zero grant still restarts the income period"
+    );
+    b_new.tick();
+    fac.tick_by_side(&mut b_new, &meta, &mut income);
     assert_eq!(income[4], 25, "transfer keeps producing for side 4");
     assert_eq!(b_new.credits(), 1000);
 }
