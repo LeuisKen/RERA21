@@ -6,13 +6,19 @@
 
 **English** · [简体中文](README.zh-CN.md) · [Run on macOS](#run-on-macos) · [MIT license](LICENSE) · [Report an issue](https://github.com/ra2web/RERA21/issues/new) · [Submit a PR](https://github.com/ra2web/RERA21/compare)
 
-**RERA21 is an independent, open-source real-time strategy (RTS) engine written in Rust by RA2WEB.** It supports game profiles for *Command & Conquer: Red Alert 2* (RA2) and *Yuri’s Revenge* (YR). The engine code is MIT-licensed.
+**RERA21 is an independent, open-source real-time strategy (RTS) engine written in Rust by RA2WEB.** The engine code is MIT-licensed.
 
-**Can I play it today?** Both the Red Alert 2 and Yuri’s Revenge campaigns are now supported. We’re continuing to improve online multiplayer. Give them a try!
+**Both Command & Conquer: Red Alert 2 and Yuri’s Revenge are playable in the native client.** Switch between the two modes for skirmishes or the complete Allied and Soviet campaigns. The client supports **all 38 campaign missions** (24 in Red Alert 2 and 14 in Yuri’s Revenge) and two training missions. We’re continuing to improve online multiplayer.
 
-The native client also supports skirmishes. Use game files you own or have permission to use. The WebAssembly (Wasm) adapter lets platforms test match setup.
+Use game files you own or have permission to use. The WebAssembly (Wasm) adapter lets platforms test match setup.
 
-[中文简介](README.zh-CN.md) · RERA21 是用 Rust 开发的《红色警戒2》（红警2）与《尤里的复仇》开源即时战略引擎。红警2战役和尤里的复仇战役均已支持，联机功能也在逐步完善中，欢迎您的体验～
+[中文简介](README.zh-CN.md) · 《红警2》和《尤里的复仇》双模式均已实现，两版的盟军、苏军战役共 38 关已全部支持。联机功能也在逐步完善中，欢迎您的体验～
+
+## Skirmishes in the native client
+
+| Red Alert 2 · Arctic Circle | Yuri’s Revenge · A Little Piece of Dune |
+| :---: | :---: |
+| [![Soviet infantry and tanks attack an Allied base in the snow on Arctic Circle](.github/screenshots/ra2-arctic-circle.png)](.github/screenshots/ra2-arctic-circle.png) | [![Yuri’s tanks and Initiates attack a Soviet base on A Little Piece of Dune](.github/screenshots/yuri-a-little-piece-of-dune.png)](.github/screenshots/yuri-a-little-piece-of-dune.png) |
 
 ## How to test tank movement in a clean-room exercise
 

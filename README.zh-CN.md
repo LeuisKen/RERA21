@@ -6,11 +6,17 @@
 
 [English](README.md) · **简体中文** · [在 macOS 上试玩](#在-macos-上试玩) · [MIT 许可证](LICENSE) · [提交问题](https://github.com/ra2web/RERA21/issues/new) · [发起 PR](https://github.com/ra2web/RERA21/compare)
 
-**RERA21 是 RA2WEB 团队用 Rust 独立开发的开源即时战略（RTS）游戏引擎。** 引擎采用 MIT 许可证，支持《命令与征服：红色警戒2》（红警2，RA2）与《尤里的复仇》（Yuri’s Revenge，YR）两套游戏配置。
+**RERA21 是 RA2WEB 团队用 Rust 独立开发的开源即时战略（RTS）游戏引擎。** 引擎代码采用 MIT 许可证。
 
-**现在能玩吗？** 红警2战役和尤里的复仇战役均已支持，联机功能也在逐步完善中，欢迎您的体验～
+**《命令与征服：红色警戒2》（红警2）和《尤里的复仇》双模式均已实现。** 原生客户端可在两种模式间切换，两版都支持遭遇战。**盟军和苏军的全部 38 关战役均已支持**，其中《红警2》24 关，《尤里的复仇》14 关，另有 2 关训练任务。联机功能也在逐步完善中，欢迎您的体验～
 
-原生客户端也支持遭遇战。请使用你拥有或获准使用的游戏文件。WebAssembly（Wasm）接口目前供对战平台测试开局参数和接入流程。
+请使用你拥有或获准使用的游戏文件。WebAssembly（Wasm）接口目前供对战平台测试开局参数和接入流程。
+
+## 遭遇战实机截图
+
+| 红警2 · 北极圈 | 尤里的复仇 · 沙丘一角 |
+| :---: | :---: |
+| [![北极圈的雪地上，苏军步兵和坦克进攻盟军基地](.github/screenshots/ra2-arctic-circle.png)](.github/screenshots/ra2-arctic-circle.png) | [![沙丘一角，尤里新兵与坦克进攻苏军基地](.github/screenshots/yuri-a-little-piece-of-dune.png)](.github/screenshots/yuri-a-little-piece-of-dune.png) |
 
 ## 洁净室开发示例（clean-room） · 逐帧对比坦克上坡
 
