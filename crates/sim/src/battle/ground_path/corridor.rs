@@ -755,7 +755,10 @@ mod adjacency_tests {
                 assert!(b.ground_path.routes.contains_key(&1));
                 assert_eq!(b.order_move(&[1], goal.0, goal.1, false), 1);
                 assert!(!b.agents[0].way.group_walk);
-                assert!(!b.ground_path.routes.contains_key(&1), "old formation route");
+                assert!(
+                    !b.ground_path.routes.contains_key(&1),
+                    "old formation route"
+                );
                 assert!(b.ground_step(start, goal, 1).is_some());
             }
         }
