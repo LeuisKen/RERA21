@@ -977,6 +977,76 @@ fn loopback_signed_catalog_from_first_run() {
 }
 
 #[test]
+#[ignore = "run with tools/test-resource-catalog.py"]
+fn loopback_signed_catalog_custom_download() {
+    use ProfileId::Ra2;
+
+    fn center(p: &Page, action: Action) -> (i32, i32) {
+        let (x, y, w, h) = p.buttons().iter().find(|b| b.id == action).unwrap().rect;
+        (x + w / 2, y + h / 2)
+    }
+    fn press(p: &mut Page, action: Action) {
+        let (x, y) = center(p, action);
+        click(p, x, y);
+    }
+
+    let origin = std::env::var("RERA21_TEST_HTTPS").unwrap();
+    let default_url = format!("{origin}/ra2-corrupt.zip");
+    let custom_url = format!("{origin}/custom.zip");
+    let dir = tempdir().unwrap();
+    let base = dir.path().join("settings");
+    let mut p = page(&base);
+    p.guide.first_run = true;
+    p.open_guide();
+    press(&mut p, Action::GetFiles);
+    wait_for_scan(&mut p);
+    press(&mut p, Action::PickDownload(Ra2));
+    assert_eq!(p.guide.download_url(Ra2), default_url);
+    assert!(
+        p.buttons()
+            .iter()
+            .any(|b| b.id == Action::PasteDownload(Ra2))
+    );
+    let (x, y) = center(&p, Action::Download);
+
+    press(&mut p, Action::DownloadField(Ra2));
+    assert!(p.text_area().is_some());
+    p.key("Ctrl+KeyA");
+    p.input("http://invalid/");
+    p.key("Backspace");
+    assert_eq!(p.guide.download_url(Ra2), "http://invalid");
+    p.key("Escape");
+    assert!(p.text_area().is_none());
+    p.input("unfocused");
+    assert_eq!(p.guide.download_url(Ra2), "http://invalid");
+    click(&mut p, x, y);
+    assert!(p.job.is_none() && !base.exists());
+
+    press(&mut p, Action::ResetDownload(Ra2));
+    assert_eq!(p.guide.download_url(Ra2), default_url);
+    press(&mut p, Action::DownloadField(Ra2));
+    p.key("Ctrl+KeyA");
+    // Exercise the same text input path as paste without accessing the system clipboard.
+    p.input(&custom_url);
+    assert_eq!(p.guide.download_url(Ra2), custom_url);
+    assert!(p.job.is_none());
+    press(&mut p, Action::Download);
+    assert!(
+        matches!(wait(&mut p), Some(Outcome::Start(Ra2, _, _))),
+        "{:?}",
+        p.status
+    );
+    let (_, paths) = store::saved_in(&base, Some("ra2")).unwrap();
+    assert!(paths[0].join("maps01.mix").is_file());
+    assert_eq!(store::entries(&base).unwrap().len(), 1);
+    assert!(
+        !fs::read_to_string(base.join("sources.json"))
+            .unwrap()
+            .contains(&custom_url)
+    );
+}
+
+#[test]
 fn complete_install_wins_and_optional_expansion_can_be_skipped() {
     use ProfileId::*;
     let tmp = tempdir().unwrap();

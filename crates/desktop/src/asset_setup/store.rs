@@ -572,7 +572,7 @@ fn fetch(agent: &ureq::Agent, url: &str, progress: &Progress) -> Result<NamedTem
     let mut target = url.to_owned();
     for _ in 0..6 {
         progress.add(0)?;
-        let mut response = agent
+        let response = agent
             .get(&target)
             .call()
             .map_err(|_| "Download failed. Check the HTTPS link and connection.")?;
@@ -591,20 +591,23 @@ fn fetch(agent: &ureq::Agent, url: &str, progress: &Progress) -> Result<NamedTem
         if response.status() != 200 {
             return Err("The server did not return a ZIP file".into());
         }
-        if response.body().content_length().is_some_and(|n| n > LIMIT) {
-            return Err("ZIP exceeds 1 GiB".into());
-        }
-        let mut temp = NamedTempFile::new()?;
-        install::stream(
-            response.body_mut().as_reader(),
-            temp.as_file_mut(),
-            LIMIT,
-            |n| progress.add(n),
-        )
-        .map_err(|_| "Download failed or exceeded 1 GiB")?;
-        return Ok(temp);
+        return save_download(response.into_body(), progress);
     }
     Err("Too many redirects".into())
+}
+
+pub(super) fn save_download(mut body: ureq::Body, progress: &Progress) -> Result<NamedTempFile> {
+    progress.add(0)?;
+    if body.content_length().is_some_and(|n| n > LIMIT) {
+        return Err("ZIP exceeds 1 GiB".into());
+    }
+    let mut temp = tempfile::Builder::new().suffix(".zip").tempfile()?;
+    install::stream(body.as_reader(), temp.as_file_mut(), LIMIT, |n| {
+        progress.add(n)
+    })
+    .map_err(|_| "Download failed or exceeded 1 GiB")?;
+    progress.add(0)?;
+    Ok(temp)
 }
 
 /// Local TLS fixture served by tools/test-asset-https.py. The generated

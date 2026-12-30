@@ -28,6 +28,36 @@ impl Page {
         }
     }
 
+    fn link_field(y: i32) -> Rect {
+        (152, y + 42, 682, 68)
+    }
+
+    pub(in crate::asset_setup) fn download_input_rect(&self, id: ProfileId) -> Option<Rect> {
+        let Discovery::Online(data, Some(profile)) = &self.discovery else {
+            return None;
+        };
+        self.review_rows(data, *profile)
+            .find(|(row, _)| *row == id)
+            .map(|(_, y)| Self::link_field(y))
+    }
+
+    fn review_rows(
+        &self,
+        data: &catalog::Catalog,
+        profile: ProfileId,
+    ) -> impl Iterator<Item = (ProfileId, i32)> {
+        let single = profile == Ra2 || self.guide.bundled_base(data, profile);
+        [(Ra2, 294), (Yuri, 474)]
+            .into_iter()
+            .filter_map(move |(id, y)| {
+                if single {
+                    (id == profile).then_some((id, 340))
+                } else {
+                    Some((id, y))
+                }
+            })
+    }
+
     pub(super) fn guide_controls(&self, add: &mut impl FnMut(Action, Rect, &str, bool)) {
         use Action::*;
         let back = (108, 832, 228, 70);
@@ -101,7 +131,24 @@ impl Page {
                 add(Cancel, back, self.t("重新选择", "Choose again"), false);
             }
             Discovery::Online(catalog, selected) => {
-                if selected.is_some() {
+                if let Some(profile) = selected {
+                    for (id, y) in self.review_rows(catalog, *profile) {
+                        if self.guide.download_needed(catalog, *profile, id) {
+                            add(DownloadField(id), Self::link_field(y), "", false);
+                            add(
+                                PasteDownload(id),
+                                (848, y + 42, 112, 68),
+                                self.t("粘贴", "Paste"),
+                                false,
+                            );
+                            add(
+                                ResetDownload(id),
+                                (974, y + 42, 148, 68),
+                                self.t("恢复默认", "Reset"),
+                                false,
+                            );
+                        }
+                    }
                     add(
                         Download,
                         primary,
@@ -357,66 +404,114 @@ impl Page {
                 }
             }
             Discovery::Online(data, Some(profile)) => {
-                let bundled = self.guide.bundled_base(data, *profile);
                 let mut bytes = 0;
-                let mut y = 306;
-                for id in [Ra2, Yuri] {
-                    if id == Yuri && *profile == Ra2 {
+                let mut custom = false;
+                for (id, y) in self.review_rows(data, *profile) {
+                    let game = self.profile_name(id);
+                    if let Some(choice) = self.guide.selected(id) {
+                        let local = self.t("使用本地文件", "Using local files");
+                        label(
+                            c,
+                            &format!("{game}   ·   {local}"),
+                            152,
+                            y,
+                            970,
+                            26,
+                            false,
+                            GOLD,
+                        );
+                        label_wrap(
+                            c,
+                            &choice.path.to_string_lossy(),
+                            152,
+                            y + 45,
+                            970,
+                            90,
+                            22,
+                            TEXT,
+                        );
                         continue;
                     }
-                    let local = self.guide.selected(id);
-                    let (name, info) = if let Some(choice) = local {
-                        (
-                            format!(
-                                "{}   ·   {}",
-                                self.profile_name(id),
-                                self.t("使用本地文件", "Using local files")
-                            ),
-                            choice.path.display().to_string(),
-                        )
-                    } else if id == Ra2 && bundled {
-                        (
-                            self.profile_name(id).to_owned(),
-                            self.t("已包含在《尤里的复仇》下载包中，无需单独下载。", "Included in the Yuri’s Revenge package. No separate download needed.").to_owned(),
-                        )
-                    } else if let Some(pkg) = data.package(id) {
-                        bytes += pkg.bytes;
-                        (
-                            format!("{}   ·   {}", self.profile_name(id), pkg.name),
-                            format!(
-                                "{}     {}{}",
-                                pkg.host(),
-                                download_size(pkg.bytes),
-                                if pkg.has_fallback() {
-                                    self.t("   ·   含备用镜像", "   ·   Backup mirrors available")
-                                } else {
-                                    ""
-                                }
-                            ),
-                        )
-                    } else {
+                    let Some(pkg) = data.package(id) else {
                         continue;
                     };
+                    let url = self.guide.download_url(id);
+                    let changed = pkg.is_custom(url);
+                    let (name, info) = if changed {
+                        custom = true;
+                        (
+                            self.t("自定义地址", "Custom link"),
+                            self.t(
+                                "自定义地址不使用资源清单校验，请确认来源可信。",
+                                "Custom links skip catalog verification. Use a trusted source.",
+                            )
+                            .to_owned(),
+                        )
+                    } else {
+                        bytes += pkg.bytes;
+                        let source = if url.trim() == pkg.default_url() {
+                            pkg.host()
+                        } else {
+                            self.t("清单内镜像", "Catalog mirror")
+                        };
+                        let mirrors = if pkg.has_fallback() {
+                            self.t("   ·   含备用镜像", "   ·   Backup mirrors available")
+                        } else {
+                            ""
+                        };
+                        (
+                            pkg.name.as_str(),
+                            format!("{source}   ·   {}{mirrors}", download_size(pkg.bytes)),
+                        )
+                    };
+                    let heading = format!("{game}   ·   {name}");
                     label(
                         c,
-                        &name,
+                        &heading,
                         152,
                         y,
-                        960,
-                        fitted_size(&name, 960, 26),
+                        970,
+                        fitted_size(&heading, 970, 26),
                         false,
                         GOLD,
                     );
-                    label_wrap(c, &info, 152, y + 45, 960, 76, 22, TEXT);
-                    y += 140;
+                    label(
+                        c,
+                        &info,
+                        152,
+                        y + 123,
+                        970,
+                        22,
+                        false,
+                        if changed { ALERT } else { TEXT },
+                    );
+                    if id == Yuri && self.guide.bundled_base(data, *profile) {
+                        let note = if changed {
+                            self.t(
+                                "此 ZIP 必须包含《红色警戒 2》基础游戏文件。",
+                                "This ZIP must also contain the Red Alert 2 base files.",
+                            )
+                        } else {
+                            self.t(
+                                "已包含《红色警戒 2》基础游戏文件，无需单独下载。",
+                                "Includes Red Alert 2. No separate download needed.",
+                            )
+                        };
+                        label(c, note, 152, y + 164, 970, 22, false, LIGHT);
+                    }
                 }
-                c.rect(152, 590, 960, 1, RULE);
-                let total = format!(
-                    "{}   {}",
-                    self.t("本次下载", "Download size"),
-                    download_size(bytes)
-                );
-                label(c, &total, 152, 626, 950, 26, false, GOLD);
+                c.rect(152, 640, 970, 1, RULE);
+                let total = if custom {
+                    self.t("本次下载大小未知", "Total download size unknown")
+                        .to_owned()
+                } else {
+                    format!(
+                        "{}   {}",
+                        self.t("本次下载", "Download size"),
+                        download_size(bytes)
+                    )
+                };
+                label(c, &total, 152, 667, 970, 26, false, GOLD);
             }
             _ => {}
         }

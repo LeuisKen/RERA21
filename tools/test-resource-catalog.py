@@ -59,6 +59,8 @@ def populate(files, origin):
     expansion = ["langmd", "ra2md", "multimd"]
     ra2 = package("ra2", "Red Alert 2", base)
     yuri = package("yuri", "Yuri's Revenge", expansion)
+    # An unsigned, user-entered source with a distinct digest and a detectable extra MIX.
+    package("custom", "Red Alert 2", base + ["maps01"])
     bundled = package("bundled", "Yuri's Revenge", base + expansion)
     bundled["mirrors"] = [origin + "/bundled.zip"]
     now = int(time.time())

@@ -122,6 +122,30 @@ fn only_a_signed_expansion_bundle_can_supply_its_own_base() {
 }
 
 #[test]
+fn signed_mirrors_keep_their_trust_policy_after_editing() {
+    let (cfg, signer, mut data) = setup();
+    let default = "https://server.invalid/game.zip?download=1";
+    let backup = "https://other.invalid/game.zip";
+    data["ra2"]["mirrors"] = json!([default, backup]);
+    let catalog = cfg.verify(&signed(&signer, &data), 120).unwrap();
+    let package = catalog.package(ProfileId::Ra2).unwrap();
+    assert_eq!(package.default_url(), default);
+    for url in [default, backup] {
+        assert!(!package.is_custom(&format!("  {url}\n")));
+    }
+    assert!(package.is_custom("https://server.invalid/game.zip?download=2"));
+    assert!(package.is_custom("https://other.invalid/Game.zip"));
+    for url in [
+        "",
+        "http://example.invalid",
+        "https://u:p@example.invalid/game.zip",
+        "https://example.invalid/#ignored",
+    ] {
+        assert!(!https(url));
+    }
+}
+
+#[test]
 fn streaming_checks_both_size_and_digest_and_respects_cancellation() {
     let (cfg, signer, data) = setup();
     let catalog = cfg.verify(&signed(&signer, &data), 120).unwrap();
@@ -151,6 +175,68 @@ fn streaming_checks_both_size_and_digest_and_respects_cancellation() {
 
 #[test]
 #[ignore = "uses the signed loopback HTTPS fixture"]
+fn loopback_signed_catalog_custom_zip_uses_its_actual_contents() {
+    use ProfileId::{Ra2, Yuri};
+    let server = env::var("RERA21_TEST_HTTPS").unwrap();
+    let key = env::var("RERA21_RESOURCE_PUBLIC_KEY").unwrap();
+    let agent = client(10);
+    let fetch = |suffix: &str| {
+        let url = format!("{server}/catalog{suffix}");
+        Config::new(&url, &key, "stable")
+            .unwrap()
+            .fetch(&agent, &Progress::default())
+            .unwrap()
+    };
+    let split = fetch("");
+    let full = fetch("-bundled");
+    let ra = split.package(Ra2).unwrap();
+    let md = split.package(Yuri).unwrap();
+    let bundled = full.package(Yuri).unwrap();
+    for (package, name, base) in [
+        (ra, "bundled", true),
+        (md, "bundled", true),
+        (bundled, "yuri", false),
+    ] {
+        let url = format!("  {server}/{name}.zip  ");
+        assert!(package.is_custom(&url));
+        let progress = Progress::default();
+        let (zip, includes_base) = package.download_from(&url, &progress).unwrap();
+        assert_eq!(includes_base, base);
+        assert_eq!(
+            progress.bytes.load(Relaxed),
+            zip.as_file().metadata().unwrap().len()
+        );
+        assert!(!progress.downloading.load(Relaxed));
+    }
+    let progress = Progress::default();
+    for (package, path) in [
+        (ra, "yuri.zip"),
+        (md, "ra2.zip"),
+        (ra, "redirect"),
+        (ra, "catalog"),
+    ] {
+        let url = format!("{server}/{path}");
+        assert!(package.is_custom(&url));
+        assert!(package.download_from(&url, &progress).is_err());
+        assert_eq!(progress.bytes.load(Relaxed), 0);
+        assert!(!progress.downloading.load(Relaxed));
+    }
+    // A valid ZIP at a signed backup address must still match its declared bytes.
+    let wrong = fetch("-wrong-size");
+    let signed = wrong.package(Ra2).unwrap();
+    let backup = format!("  {server}/ra2.zip  ");
+    assert!(!signed.is_custom(&backup));
+    assert!(signed.download_from(&backup, &progress).is_err());
+    progress.cancel.store(true, Relaxed);
+    assert!(
+        md.download_from(&format!("{server}/bundled.zip"), &progress)
+            .is_err()
+    );
+    assert_eq!(progress.bytes.load(Relaxed), 0);
+}
+
+#[test]
+#[ignore = "uses the signed loopback HTTPS fixture"]
 fn loopback_signed_catalog_bundle_preserves_local_base_and_supports_retry() {
     use super::super::{
         Action, Discovery, Outcome,
@@ -167,11 +253,10 @@ fn loopback_signed_catalog_bundle_preserves_local_base_and_supports_retry() {
             .unwrap()
     };
     let mislabeled = fetch("mislabeled");
+    let wrong = mislabeled.package(Yuri).unwrap();
     assert!(
-        mislabeled
-            .package(Yuri)
-            .unwrap()
-            .download(&Progress::default())
+        wrong
+            .download_from(wrong.default_url(), &Progress::default())
             .is_err()
     );
     let catalog = fetch("bundled");
@@ -245,7 +330,11 @@ fn loopback_signed_catalog() {
     ] {
         let catalog = load_fixture(suffix).unwrap();
         let pack = catalog.package(ProfileId::Ra2).unwrap();
-        assert!(pack.download_with(&agent, &progress).is_err(), "{suffix}");
+        assert!(
+            pack.download_with(&agent, pack.default_url(), &progress)
+                .is_err(),
+            "{suffix}"
+        );
         assert_eq!(progress.bytes.load(Relaxed), 0);
     }
 
@@ -256,7 +345,10 @@ fn loopback_signed_catalog() {
     let mut expected = 0;
     for profile in [ProfileId::Ra2, ProfileId::Yuri] {
         let package = catalog.package(profile).unwrap();
-        let file = package.download_with(&agent, &progress).unwrap();
+        let (file, has_base) = package
+            .download_with(&agent, package.default_url(), &progress)
+            .unwrap();
+        assert_eq!(has_base, profile == ProfileId::Ra2);
         expected += package.bytes;
         assert_eq!(progress.bytes.load(Relaxed), expected);
         assert!(!progress.downloading.load(Relaxed));

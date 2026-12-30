@@ -4,7 +4,8 @@ Extract the entire folder first. On macOS copy both apps from the disk
 image to the same writable folder. Open RERA21-RA2 or RERA21-Yuri.
 On macOS the app names use a space. On first launch, search this
 computer or drop your game folder or ZIP into the window. When available,
-choose Get game files, select a game and confirm Download and play.
+choose Get game files and select a game. Use the prefilled link, type or paste
+a trusted direct HTTPS ZIP link, or restore the default. Choose Download and play.
 A combined Yuri package supplies both games in one download. Check the locations
 and choose a game to play. More options opens storage and MOD management.
 Reopen Game data from the main menu or with --manage-assets.
@@ -17,7 +18,8 @@ macOS apps are ad-hoc signed and not notarized.
 请先解压整个目录。macOS 请将磁盘映像里的两个应用复制到同一个可写目录。
 选择 RA2 或 Yuri 入口启动。首次运行可点击「自动查找本机游戏」，
 也可直接拖入游戏目录或 ZIP。尤里的复仇需要红色警戒 2 和资料片两套文件，
-可以分别添加。若有「获取游戏文件」入口，可选择版本并点击「确认下载并启动」。
+可以分别添加。若有「获取游戏文件」入口，选择版本后可直接使用预填地址，
+也可输入或粘贴可信的 HTTPS ZIP 直链，或恢复默认。最后点击「确认下载并启动」。
 尤里整合包一次下载即可配置两款游戏。核对位置后选择要玩的游戏。「更多选项」中可管理资源和 MOD。
 在主菜单打开「游戏资源」或使用 --manage-assets 可重新打开资源设置。
 也可以把资源放在启动程序旁边的

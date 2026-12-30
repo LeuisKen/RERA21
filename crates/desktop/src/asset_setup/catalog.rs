@@ -1,5 +1,5 @@
-//! Optional release channel. Only a verified, unexpired catalog may supply
-//! download locations. The game data registry only receives local ZIP paths.
+//! A signed catalog supplies download defaults. Player-provided URLs are
+//! separate from signed mirrors. The registry only receives local ZIP paths.
 #[cfg(test)]
 mod tests;
 
@@ -27,7 +27,7 @@ struct Config<'a> {
     channel: &'a str,
 }
 
-fn https(url: &str) -> bool {
+pub(super) fn https(url: &str) -> bool {
     !url.contains(['#', '\\']) && store::valid_url(url)
 }
 
@@ -239,13 +239,64 @@ impl Package {
         self.mirrors.len() > 1
     }
 
-    pub(super) fn download(&self, progress: &Progress) -> Result<NamedTempFile> {
-        self.download_with(&client(1800), progress)
+    pub(super) fn default_url(&self) -> &str {
+        &self.mirrors[0]
     }
 
-    fn download_with(&self, agent: &Agent, progress: &Progress) -> Result<NamedTempFile> {
+    pub(super) fn is_custom(&self, url: &str) -> bool {
+        let url = url.trim();
+        !self.mirrors.iter().any(|mirror| mirror == url)
+    }
+
+    /// The flag reports whether this ZIP actually contains a complete base game.
+    pub(super) fn download_from(
+        &self,
+        url: &str,
+        progress: &Progress,
+    ) -> Result<(NamedTempFile, bool)> {
+        self.download_with(&client(1800), url.trim(), progress)
+    }
+
+    fn download_with(
+        &self,
+        agent: &Agent,
+        preferred: &str,
+        progress: &Progress,
+    ) -> Result<(NamedTempFile, bool)> {
         let start = progress.bytes.load(Relaxed);
-        for url in &self.mirrors {
+        // Choose the trust path before making any request. A signed mirror
+        // failure must never retry the same bytes as a custom download.
+        if self.is_custom(preferred) {
+            if !https(preferred) {
+                return Err("Use a direct HTTPS ZIP link without credentials".into());
+            }
+            progress.add(0)?;
+            progress.downloading.store(true, Relaxed);
+            let result =
+                get(agent, preferred).and_then(|body| store::save_download(body, progress));
+            progress.downloading.store(false, Relaxed);
+            let result = result.and_then(|file| {
+                let (ra2, yuri) = store::detect(file.path(), progress)?;
+                let supported = match self.profile {
+                    ProfileId::Ra2 => ra2,
+                    ProfileId::Yuri => yuri,
+                };
+                if !supported {
+                    return Err("ZIP does not match the requested game".into());
+                }
+                Ok((file, ra2))
+            });
+            if result.is_err() {
+                progress.bytes.store(start, Relaxed);
+            }
+            return result;
+        }
+        let fallbacks = self
+            .mirrors
+            .iter()
+            .map(String::as_str)
+            .filter(|&url| url != preferred);
+        for url in std::iter::once(preferred).chain(fallbacks) {
             progress.add(0)?;
             if self.expires <= Utc::now().timestamp() {
                 return Err("Resource catalog expired".into());
@@ -259,10 +310,11 @@ impl Package {
                     self.profile == ProfileId::Ra2 || self.includes_ra2,
                     self.profile == ProfileId::Yuri,
                 );
-                if store::detect(file.path(), progress)? != wanted {
+                let contents = store::detect(file.path(), progress)?;
+                if contents != wanted {
                     return Err("ZIP does not match the requested game".into());
                 }
-                return Ok(file);
+                return Ok((file, contents.0));
             }
             progress.bytes.store(start, Relaxed);
         }

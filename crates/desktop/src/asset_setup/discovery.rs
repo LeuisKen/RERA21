@@ -65,6 +65,7 @@ pub(super) struct Guide {
     pub from_manager: bool,
     pub focus: Option<Action>,
     sources: [Vec<Choice>; 2],
+    download_urls: [String; 2],
     queued: VecDeque<PathBuf>,
 }
 
@@ -126,6 +127,23 @@ impl Guide {
             && catalog.package(Yuri).is_some_and(|p| p.includes_ra2)
     }
 
+    pub fn download_needed(&self, catalog: &Catalog, profile: ProfileId, id: ProfileId) -> bool {
+        self.selected(id).is_none()
+            && catalog.package(id).is_some()
+            && match id {
+                Ra2 => !self.bundled_base(catalog, profile),
+                Yuri => profile == Yuri,
+            }
+    }
+
+    pub fn download_url(&self, id: ProfileId) -> &str {
+        &self.download_urls[usize::from(id == Yuri)]
+    }
+
+    pub fn download_url_mut(&mut self, id: ProfileId) -> &mut String {
+        &mut self.download_urls[usize::from(id == Yuri)]
+    }
+
     pub fn can_offer(&self, catalog: &Catalog, profile: ProfileId) -> bool {
         let base = self.selected(Ra2).is_some();
         let expansion = self.selected(Yuri).is_some();
@@ -163,6 +181,9 @@ impl Page {
     }
 
     fn transition(&mut self, state: Discovery) {
+        self.editing = false;
+        self.select_all = false;
+        self.guide.download_urls = Default::default();
         self.guide.focus = None;
         self.pressed = None;
         self.status = None;
@@ -173,8 +194,6 @@ impl Page {
         self.guide.from_manager = false;
         self.guide.sources = Default::default();
         self.guide.queued.clear();
-        self.editing = false;
-        self.select_all = false;
         self.tab = Tab::Local;
         self.transition(Discovery::Prompt);
     }
@@ -208,6 +227,18 @@ impl Page {
         }
     }
 
+    pub(super) fn download_editor(&self) -> Option<ProfileId> {
+        if self.editing
+            && self.job.is_none()
+            && let Some(Action::DownloadField(id)) = self.guide.focus
+            && matches!(self.discovery, Discovery::Online(_, Some(_)))
+        {
+            Some(id)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn scan_key(&mut self, key: &str) {
         match key {
             "Escape" => self.scan_action(Action::Cancel),
@@ -229,6 +260,8 @@ impl Page {
                         }
                     });
                 self.guide.focus = Some(controls[i].id);
+                self.editing = matches!(controls[i].id, Action::DownloadField(_));
+                self.select_all = self.editing;
             }
             // Neither a stray Enter nor a key-repeat may grant consent.
             "Enter" | "NumpadEnter" | "Space" => {
@@ -250,6 +283,8 @@ impl Page {
             }
             return;
         }
+        self.editing = false;
+        self.select_all = false;
         match action {
             Action::Language => self.zh = !self.zh,
             Action::Back => self.leave = true,
@@ -257,6 +292,7 @@ impl Page {
             Action::Cancel => match &mut self.discovery {
                 Discovery::Online(_, selected) if selected.is_some() => {
                     *selected = None;
+                    self.guide.download_urls = Default::default();
                     self.guide.focus = None;
                     self.status = None;
                 }
@@ -302,14 +338,53 @@ impl Page {
                 if let Discovery::Online(catalog, selected) = &mut self.discovery
                     && self.guide.can_offer(catalog, profile)
                 {
+                    for id in [Ra2, Yuri] {
+                        if self.guide.download_needed(catalog, profile, id)
+                            && let Some(pkg) = catalog.package(id)
+                        {
+                            pkg.default_url()
+                                .clone_into(self.guide.download_url_mut(id));
+                        }
+                    }
                     *selected = Some(profile);
                     self.guide.focus = None;
+                }
+            }
+            Action::DownloadField(id) | Action::PasteDownload(id) | Action::ResetDownload(id) => {
+                if let Discovery::Online(cat, Some(profile)) = &self.discovery
+                    && self.guide.download_needed(cat, *profile, id)
+                    && let Some(pkg) = cat.package(id)
+                {
+                    self.status = None;
+                    self.guide.focus = Some(Action::DownloadField(id));
+                    if action == Action::ResetDownload(id) {
+                        pkg.default_url()
+                            .clone_into(self.guide.download_url_mut(id));
+                    } else {
+                        self.editing = true;
+                        self.select_all = true;
+                        if action == Action::PasteDownload(id) {
+                            self.paste();
+                        }
+                    }
                 }
             }
             Action::Download => {
                 if let Discovery::Online(cat, Some(profile)) = &self.discovery
                     && self.guide.can_offer(cat, *profile)
                 {
+                    for id in [Ra2, Yuri] {
+                        if self.guide.download_needed(cat, *profile, id)
+                            && !catalog::https(self.guide.download_url(id).trim())
+                        {
+                            self.scan_action(Action::DownloadField(id));
+                            self.error(self.t(
+                                "请输入有效的 HTTPS 直链，或恢复默认地址。",
+                                "Enter a direct HTTPS link or restore the default.",
+                            ));
+                            return;
+                        }
+                    }
                     self.play_selection(*profile, Some(cat.clone()));
                 }
             }
@@ -332,6 +407,7 @@ impl Page {
         }
         self.guide.focus = None;
         self.status = None;
+        let urls = self.guide.download_urls.clone();
         self.submit(Intent::Play, move |base, progress| {
             // Keep verified temporary ZIPs alive until the import transaction ends.
             let mut archives = Vec::new();
@@ -343,7 +419,13 @@ impl Page {
                     .as_ref()
                     .and_then(|c| c.package(id))
                     .ok_or("Missing download")?;
-                let file = package.download(progress)?;
+                let (file, contains_base) =
+                    package.download_from(&urls[usize::from(id == Yuri)], progress)?;
+                if bundled && !contains_base {
+                    return Err(
+                        format!("{}{}", store::MISSING_BASE, Ra2.required().join(", ")).into(),
+                    );
+                }
                 let path = file.path().to_owned();
                 archives.push(file);
                 Ok(Request::Import(path))

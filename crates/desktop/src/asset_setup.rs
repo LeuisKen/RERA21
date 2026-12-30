@@ -38,6 +38,9 @@ enum Action {
     More,
     GetFiles,
     PickDownload(ProfileId),
+    DownloadField(ProfileId),
+    PasteDownload(ProfileId),
+    ResetDownload(ProfileId),
     Download,
     Cycle(ProfileId),
     SkipExpansion,
@@ -226,14 +229,18 @@ impl Page {
     }
 
     fn text(&self) -> &str {
-        if self.tab == Tab::Web {
+        if let Some(id) = self.download_editor() {
+            self.guide.download_url(id)
+        } else if self.tab == Tab::Web {
             &self.url
         } else {
             &self.local
         }
     }
     fn text_mut(&mut self) -> &mut String {
-        if self.tab == Tab::Web {
+        if let Some(id) = self.download_editor() {
+            self.guide.download_url_mut(id)
+        } else if self.tab == Tab::Web {
             &mut self.url
         } else {
             &mut self.local
@@ -243,6 +250,9 @@ impl Page {
     pub(crate) fn text_area(&self) -> Option<Rect> {
         if self.tab == Tab::Mods {
             return self.mods.text_area();
+        }
+        if self.discovery.active() {
+            return self.download_input_rect(self.download_editor()?);
         }
         self.editing.then_some(view::FIELD)
     }
@@ -254,7 +264,10 @@ impl Page {
             }
             return;
         }
-        if !self.editing || self.job.is_some() {
+        if !self.editing
+            || self.job.is_some()
+            || (self.discovery.active() && self.download_editor().is_none())
+        {
             return;
         }
         if self.select_all {
@@ -276,7 +289,7 @@ impl Page {
             || self.tab == Tab::Storage
             || (self.tab == Tab::Mods && self.mods.text_area().is_none())
             || self.job.is_some()
-            || self.discovery.active()
+            || (self.discovery.active() && self.download_editor().is_none())
         {
             return;
         }
@@ -382,6 +395,31 @@ impl Page {
     }
 
     pub(crate) fn key(&mut self, key: &str) {
+        if self.editing && self.job.is_none() && !self.confirm && self.tab != Tab::Mods {
+            match key {
+                "Escape" => {
+                    self.editing = false;
+                    self.select_all = false;
+                    return;
+                }
+                "Ctrl+KeyA" => {
+                    self.select_all = true;
+                    return;
+                }
+                "Backspace" | "Delete" => {
+                    if self.select_all {
+                        self.text_mut().clear();
+                        self.select_all = false;
+                    } else {
+                        self.text_mut().pop();
+                    }
+                    self.status = None;
+                    return;
+                }
+                "Enter" | "NumpadEnter" | "Space" if self.discovery.active() => return,
+                _ => {}
+            }
+        }
         if self.discovery.active() {
             self.scan_key(key);
             return;
@@ -397,20 +435,7 @@ impl Page {
             return;
         }
         match key {
-            "Escape" if self.editing => {
-                self.editing = false;
-                self.select_all = false;
-            }
             "Escape" => self.activate(Action::Back),
-            "Ctrl+KeyA" if self.editing => self.select_all = true,
-            "Backspace" | "Delete" if self.editing => {
-                if self.select_all {
-                    self.text_mut().clear();
-                    self.select_all = false;
-                } else {
-                    self.text_mut().pop();
-                }
-            }
             "Enter" | "NumpadEnter" => self.activate(Action::Launch),
             "ArrowUp" | "ArrowLeft" if self.tab == Tab::Storage => self.activate(Action::Previous),
             "ArrowDown" | "ArrowRight" if self.tab == Tab::Storage => self.activate(Action::Next),
@@ -462,6 +487,9 @@ impl Page {
             | Action::SkipExpansion
             | Action::Cycle(_)
             | Action::PickDownload(_)
+            | Action::DownloadField(_)
+            | Action::PasteDownload(_)
+            | Action::ResetDownload(_)
             | Action::Download
             | Action::GetFiles
             | Action::More => {}
@@ -697,6 +725,11 @@ impl Page {
                             }
                             Err(e) => self.error(e.to_string()),
                         }
+                    }
+                    Err(error)
+                        if self.discovery.active() && error.starts_with(store::MISSING_BASE) =>
+                    {
+                        self.mount_error(error);
                     }
                     Err(error) if self.discovery.active() => {
                         self.error(if self.zh {
