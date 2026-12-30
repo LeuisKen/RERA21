@@ -375,20 +375,25 @@ impl Motion {
         // Fresh visit stamp per sync so same-tick fog list changes still prune correctly.
         self.visit_gen = self.visit_gen.wrapping_add(1);
         let visit_id = self.visit_gen;
+        let mut visited = 0;
         for unit in units.iter() {
             let step = if unit.kind == KIND_INFANTRY {
                 step(unit.id).unwrap_or_default()
             } else {
                 (0, None)
             };
-            self.sync_unit(tick, visit_id, unit, step, &mut deck);
+            visited += usize::from(self.sync_unit(tick, visit_id, unit, step, &mut deck));
         }
         for shot in shots.iter() {
             if let Some(track) = self.tracks.get_mut(&shot.from) {
                 track.idle_since = tick;
             }
         }
-        self.tracks.retain(|_, track| track.seen_gen == visit_id);
+        // Updates only add keys. Compare distinct visits with the final size so
+        // simultaneous arrivals and departures cannot hide a missing track.
+        if visited != self.tracks.len() {
+            self.tracks.retain(|_, track| track.seen_gen == visit_id);
+        }
         self.doorway_births.clear();
     }
 
@@ -620,6 +625,7 @@ impl Motion {
         Self::sync_flash(track, tick, unit);
     }
 
+    /// Apply every row, returning true only on this ID's first visit in the snapshot.
     fn sync_unit(
         &mut self,
         tick: u32,
@@ -627,11 +633,12 @@ impl Motion {
         unit: &UnitDto,
         (spot, walk): (u8, Option<(u32, u8)>),
         deck: &mut impl FnMut(u32, i32, i32) -> u8,
-    ) {
+    ) -> bool {
         let incoming = unit_type_key(unit);
         let kind = unit.kind;
         let elev = deck(unit.id, unit.x, unit.y);
         if let Some(track) = self.tracks.get_mut(&unit.id) {
+            let first_visit = track.seen_gen != visit_id;
             track.seen_gen = visit_id;
             if !track.type_id.eq_ignore_ascii_case(incoming) || track.kind != kind {
                 // Morph / recycle: snap pose; do not re-apply consumed scene facing.
@@ -642,7 +649,7 @@ impl Motion {
                 track.idle_since = tick;
                 track.seen_gen = visit_id;
                 Self::sync_actions(track, tick, unit, walk);
-                return;
+                return first_visit;
             }
             if track.cell_x == unit.x && track.cell_y == unit.y {
                 track.to_spot = spot;
@@ -662,7 +669,7 @@ impl Motion {
                     track.from_elev = elev;
                 }
                 Self::sync_actions(track, tick, unit, walk);
-                return;
+                return first_visit;
             }
             track.idle_since = tick;
             let dx = unit.x - track.cell_x;
@@ -687,7 +694,7 @@ impl Motion {
                 track.kind = kind;
                 // Same type (case-insensitive): keep stored uppercase String.
                 Self::sync_actions(track, tick, unit, walk);
-                return;
+                return first_visit;
             }
             let old_x = track.cell_x;
             let old_y = track.cell_y;
@@ -737,6 +744,7 @@ impl Motion {
             }
             track.kind = kind;
             Self::sync_actions(track, tick, unit, walk);
+            first_visit
         } else {
             // First Track: optional barracks door seed when birth cell was skipped.
             let type_id = normalize_type_id(incoming);
@@ -774,6 +782,7 @@ impl Motion {
             track.seen_gen = visit_id;
             Self::sync_actions(&mut track, tick, unit, walk);
             self.tracks.insert(unit.id, track);
+            true
         }
     }
 }
