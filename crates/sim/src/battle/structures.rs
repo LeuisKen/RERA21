@@ -470,7 +470,12 @@ impl Battle {
     /// An existing map site may straddle rocks and water. Keep all surface
     /// masks intact so removal exposes the original terrain.
     pub fn reserve_starting_site(&mut self, id: u32, w: i32, h: i32) -> bool {
-        self.tick == 0 && self.reserve_footprint(id, w, h, false, SiteUse::Authored)
+        self.reserve_starting_site_with_bib(id, w, h, false)
+    }
+
+    /// Authored sites can also share their bib with a ground unit at map load.
+    pub fn reserve_starting_site_with_bib(&mut self, id: u32, w: i32, h: i32, bib: bool) -> bool {
+        self.tick == 0 && self.reserve_footprint(id, w, h, bib && w > 1, SiteUse::Authored)
     }
 
     /// A scenario can start with a mobile on an existing producer's bib.
@@ -499,10 +504,10 @@ impl Battle {
         let place_ok = if bib {
             !water
                 && self.rect_extent_ok(unit.x, unit.y, w, h)
-                && self.can_place_map_ignoring(unit.x, unit.y, w - 1, h, Some(id))
+                && self.can_place_rect((unit.x, unit.y, w - 1, h), Some(id), false, usage)
                 && (unit.y..unit.y + h).all(|y| {
                     let x = unit.x + w - 1;
-                    self.foundation_cell(x, y, false, SiteUse::MapObject)
+                    self.foundation_cell(x, y, false, usage)
                         && !self.cell_held_where(x, y, |u| u.id != id && u.kind == KIND_BASE)
                 })
         } else {
@@ -1421,18 +1426,6 @@ impl Battle {
         ignore_id: Option<u32>,
     ) -> bool {
         self.can_place_rect((x, y, w, h), ignore_id, true, SiteUse::Movement)
-    }
-
-    /// Full-map placement for initial / reserved footprints (no playable gate).
-    fn can_place_map_ignoring(
-        &self,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        ignore_id: Option<u32>,
-    ) -> bool {
-        self.can_place_rect((x, y, w, h), ignore_id, false, SiteUse::MapObject)
     }
 
     fn can_place_rect(

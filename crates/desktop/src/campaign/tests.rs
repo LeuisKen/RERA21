@@ -207,6 +207,44 @@ fn scenario_keeps_the_authored_factory_door_occupied_in_either_house_order() {
 }
 
 #[test]
+fn refinery_bib_keeps_authored_traffic_but_not_overlaps_on_the_solid_foundation() {
+    for (owner, mission, bib, refinery, x, shared) in [
+        ("Greece", "Guard", "yes", "yes", 7, true),
+        ("Greece", "Harvest", "yes", "yes", 7, true),
+        ("Russians", "Guard", "yes", "yes", 7, true),
+        ("Greece", "Guard", "no", "yes", 7, false),
+        ("Greece", "Guard", "yes", "no", 7, false),
+        ("Greece", "Guard", "yes", "yes", 6, false),
+    ] {
+        let map = ini(&format!(
+            "[Basic]\nPlayer=Greece\n[Structures]\n\
+                0={owner},MILL,256,4,4,0,None,0,0,0,0,0,0,0,0,0,0\n\
+                [Units]\n0=Greece,MTNK,256,{x},5,64,{mission},None,0,-1,0,-1,1,0\n"
+        ));
+        let mut rules = tiny_rules();
+        rules
+            .get_mut("BuildingTypes")
+            .unwrap()
+            .push(("2".into(), "MILL".into()));
+        rules.insert(
+            "MILL".into(),
+            vec![
+                ("Foundation".into(), "4x3".into()),
+                ("Refinery".into(), refinery.into()),
+                ("Bib".into(), bib.into()),
+            ],
+        );
+        let mut req = base_req(rules);
+        populate_core(&mut req, &map, 16, 16, |_, _| SURFACE_LAND).unwrap();
+        let mill = req.units.iter().find(|u| u.kind == KIND_BASE).unwrap();
+        let vehicle = req.units.iter().find(|u| u.kind == KIND_TANK).unwrap();
+        assert_eq!((mill.x, mill.y), (4, 4));
+        assert_eq!((vehicle.x, vehicle.y) == (x, 5), shared);
+        assert_eq!(req.harvesting.contains(&vehicle.id), mission == "Harvest");
+    }
+}
+
+#[test]
 fn populate_sides_owners_tags_sleep_and_foundations() {
     let map = ini(r#"
 [Basic]

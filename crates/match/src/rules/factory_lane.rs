@@ -123,8 +123,8 @@ fn ground_factory(factory: &str, weapons_factory: Option<&str>, naval: bool) -> 
     eq_key(factory, "UnitType") && parse_bool(weapons_factory.unwrap_or(""), false) && !naval
 }
 
-/// Scenario placement runs before the indexed rules exist. Only a ground
-/// weapons producer with a bib can share its outer column with a map unit.
+/// Scenario placement runs before the indexed rules exist. A refinery or
+/// ground weapons producer with a bib shares its outer column with traffic.
 pub fn has_factory_bib(entries: &[(String, String)]) -> bool {
     let field = |key: &str| {
         entries
@@ -134,11 +134,12 @@ pub fn has_factory_bib(entries: &[(String, String)]) -> bool {
             .map(|(_, v)| v.as_str())
     };
     parse_bool(field("Bib").unwrap_or(""), false)
-        && ground_factory(
-            field("Factory").unwrap_or(""),
-            field("WeaponsFactory"),
-            parse_bool(field("Naval").unwrap_or(""), false),
-        )
+        && (parse_bool(field("Refinery").unwrap_or(""), false)
+            || ground_factory(
+                field("Factory").unwrap_or(""),
+                field("WeaponsFactory"),
+                parse_bool(field("Naval").unwrap_or(""), false),
+            ))
 }
 
 /// Factory=UnitType + WeaponsFactory=yes + Naval not true → ground war-factory lane.

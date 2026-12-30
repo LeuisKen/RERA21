@@ -279,6 +279,48 @@ impl DockBook {
             .map(|i| self.owners[i].1)
     }
 
+    /// Check the actual cell at the end of the mission. An old reservation
+    /// is not evidence that the refinery still exists under this worker.
+    pub(super) fn unloading_at(
+        &self,
+        rules: &Rules,
+        meta: &HashMap<u32, UnitMeta>,
+        cell: (i32, i32),
+        side: u8,
+        worker: u32,
+    ) -> Option<u32> {
+        let allowed = miner_dock_allow(rules, meta, worker);
+        let owner = self.owner(worker);
+        self.ready
+            .iter()
+            .find(|p| {
+                p.exact
+                    && p.side == side
+                    && p.house == owner
+                    && allowed.is_none_or(|types| types.contains(&p.techno_index))
+                    && docking_tile(Foundation {
+                        x: p.x,
+                        y: p.y,
+                        w: p.w,
+                        h: p.h,
+                    }) == cell
+            })
+            .map(|p| p.id)
+    }
+
+    pub(super) fn next_to_refinery(&self, b: &Battle, id: u32) -> bool {
+        let Some(unit) = super::super::unit_by_sorted_id(b.units(), id) else {
+            return false;
+        };
+        let owner = b.mission_house(id);
+        self.ready.iter().any(|p| {
+            p.side == unit.side
+                && p.house == owner
+                && dist_to_rect(unit.x, unit.y, p.x, p.y, p.w, p.h) <= 1
+                && b.has_refinery_dock(p.id)
+        })
+    }
+
     /// Cached nearest ready pad.
     pub(super) fn find_pad(
         &self,
@@ -417,16 +459,13 @@ pub(super) fn docking_tile(pad: Foundation) -> (i32, i32) {
 
 /// True when another living unit occupies the docking cell.
 pub(super) fn docking_tile_blocked(b: &Battle, dock_x: i32, dock_y: i32, miner_id: u32) -> bool {
-    // can_place is false when any ground occupant is present; exempt self by
-    // checking the miner is the only occupant at the dock cell via id scan of
-    // at most the units currently claiming that cell — use roster binary only
-    // when can_place fails.
-    if b.can_place(dock_x, dock_y, 1, 1) {
-        return false;
-    }
-    b.units().iter().any(|u| {
-        u.hp > 0 && u.x == dock_x && u.y == dock_y && u.id != miner_id && u.kind != KIND_BASE
-    })
+    docking_blocker(b, dock_x, dock_y, miner_id).is_some()
+}
+
+pub(super) fn docking_blocker(b: &Battle, x: i32, y: i32, miner: u32) -> Option<u32> {
+    b.mineral_ground_unit(x, y)
+        .filter(|u| u.id != miner && u.kind != KIND_BASE)
+        .map(|u| u.id)
 }
 
 /// Queue ring around the pad (ReturnOreTask radial fallback without art.queueingCell).

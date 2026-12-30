@@ -742,7 +742,6 @@ impl Houses {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn ore_is_short(&self, slot: u32) -> bool {
         self.by_slot[slot as usize].is_some_and(|index| self.rows[index].ore_short)
     }

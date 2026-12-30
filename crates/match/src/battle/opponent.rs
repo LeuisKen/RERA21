@@ -211,6 +211,10 @@ impl Opponent {
         rules.general.ai_virtual_purifiers[difficulty_row(self.level)]
     }
 
+    pub(super) fn ore_is_short(&self) -> bool {
+        self.ore_short
+    }
+
     pub(super) fn side(&self) -> u8 {
         self.side
     }

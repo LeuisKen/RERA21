@@ -212,7 +212,7 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
     // Keep mineral identity separate from prices, which map rules may override.
     // Generic JSON StartRequest::ore stays the traditional credit-amount ABI elsewhere.
     let prices = resolve_ore_unit_prices(req.rules.as_ref());
-    let (ore, gems, variants) = collect_ore_list(&land.map, width, height, &prices);
+    let (ore, gems, variants) = collect_ore_list(&mut land.map, width, height, &prices, profile);
 
     let (blocked_bits, water_bits, void_bits, has_water, has_void) =
         encode_surface_masks(width, height, &land);
@@ -1220,6 +1220,9 @@ fn merge_section_entries(target: &mut Vec<(String, String)>, overlay: &[(String,
         index.insert(key.to_ascii_lowercase(), i);
     }
     for (key, value) in overlay {
+        if rera21_match::rules::MineralGlobals::inherits_scan(key, value) {
+            continue;
+        }
         // An empty read keeps the previous animation or building reference.
         if value.trim().is_empty()
             && (key.eq_ignore_ascii_case("DamageFireTypes")
@@ -2026,37 +2029,62 @@ fn resolve_ore_unit_prices(rules: Option<&Sections>) -> [Option<u32>; 256] {
 
 type MapMinerals = (Vec<[i32; 4]>, Vec<[i32; 2]>, Vec<(i32, i32, u8)>);
 
-/// Bounded, deduped, y-then-x ore cells as `[rx, ry, raw data, unit price]`.
-///
-/// Includes `data == 0` cells (raw frame is the live stock; zero is still a cell).
+/// Resolve opening ore stages before either the field or the renderer reads them.
+/// A zero stage is still a mineral cell. Later growth and cuts own their own stages.
 fn collect_ore_list(
-    map: &Map,
+    map: &mut Map,
     width: i32,
     height: i32,
     prices: &[Option<u32>; 256],
+    profile: &str,
 ) -> MapMinerals {
     let mut gems = Vec::new();
     let mut variants = Vec::new();
-    // Dedup by cell (first overlay wins); order later by y then x.
-    let mut by_cell: HashMap<(i32, i32), [i32; 4]> = HashMap::new();
-
-    for Overlay { rx, ry, id, data } in &map.overlays {
-        if *rx < 0 || *ry < 0 || *rx >= width || *ry >= height {
+    // Keep the first overlay per cell. Variants of one mineral share a base,
+    // including slopes, even when two different minerals have the same price.
+    let mut by_cell = HashMap::new();
+    for (index, overlay) in map.overlays.iter().enumerate() {
+        let (x, y, id) = (overlay.rx, overlay.ry, overlay.id);
+        if x < 0 || y < 0 || x >= width || y >= height {
             continue;
         }
-        let Some(unit_price) = prices[usize::from(*id)] else {
+        let Some(price) = prices[usize::from(id)] else {
             continue;
         };
-        by_cell.entry((*rx, *ry)).or_insert_with(|| {
-            variants.push((*rx, *ry, *id));
-            if rera21_match::battle::mineral_base_for_id(*id) == Some(27) {
-                gems.push([*rx, *ry]);
+        let Some(base) = rera21_match::battle::mineral_base_for_id(id) else {
+            continue;
+        };
+        by_cell.entry((x, y)).or_insert_with(|| {
+            variants.push((x, y, id));
+            if base == 27 {
+                gems.push([x, y]);
             }
-            [*rx, *ry, i32::from(*data), unit_price as i32]
+            (index, base, price)
         });
     }
 
-    let mut ore: Vec<[i32; 4]> = by_cell.into_values().collect();
+    let mut ore = Vec::with_capacity(by_cell.len());
+    for (&(x, y), &(index, base, price)) in &by_cell {
+        let data = &mut map.overlays[index].data;
+        if profile == "ra2" {
+            // Classic maps derive the stage from the fraction of eight neighbors
+            // of the same species, rounded to the nearest of twelve stages.
+            let mut neighbors = 0;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    if (dx != 0 || dy != 0)
+                        && by_cell
+                            .get(&(x + dx, y + dy))
+                            .is_some_and(|&(_, b, _)| b == base)
+                    {
+                        neighbors += 1;
+                    }
+                }
+            }
+            *data = (neighbors * 11 + 4) / 8;
+        }
+        ore.push([x, y, i32::from(*data), price as i32]);
+    }
     ore.sort_unstable_by_key(|cell| (cell[1], cell[0]));
     (ore, gems, variants)
 }

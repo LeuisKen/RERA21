@@ -476,19 +476,19 @@ fn placed_miner_keeps_the_guard_deadline_until_a_dock_is_found() {
     b.set_worker(2, true);
     let mut expected = b.scenario_rng.clone();
     let due = 1 + 26 + expected.range(0..=2);
-    assert!(!b.prepare_placed_miner_guard(2, |_| false));
+    assert!(!b.prepare_placed_miner_guard(2, |_, _| false));
     b.tick = 1;
     b.update_maneuvers(&|_, _, _| true);
     assert_eq!(b.agents[1].scan.visit, due);
     assert_eq!(b.scenario_rng, expected);
     // A newly placed dock does not wake an outstanding Guard early.
     b.tick = due - 2;
-    assert!(!b.prepare_placed_miner_guard(2, |_| panic!("premature dock check")));
+    assert!(!b.prepare_placed_miner_guard(2, |_, _| panic!("premature dock check")));
     b.tick += 1;
     b.update_maneuvers(&|_, _, _| true);
     assert_eq!(b.scenario_rng, expected);
     // Harvest supersedes the next Guard visit, with no Guard rearm.
-    assert!(b.prepare_placed_miner_guard(2, |_| true));
+    assert!(b.prepare_placed_miner_guard(2, |_, _| true));
     b.tick += 1;
     b.update_maneuvers(&|_, _, _| true);
     assert_eq!(b.scenario_rng, expected);
@@ -508,9 +508,9 @@ fn placed_miner_keeps_guard_during_evasion_and_weapon_reload() {
     let mut expected = b.scenario_rng.clone();
     let route = Order::Move { x: 3, y: 1 };
     b.agents[1].order = route;
-    assert!(!b.prepare_placed_miner_guard(2, |_| panic!("player route")));
+    assert!(!b.prepare_placed_miner_guard(2, |_, _| panic!("player route")));
     b.agents[1].maneuver = Maneuver::GuardMove;
-    assert!(!b.prepare_placed_miner_guard(2, |_| false));
+    assert!(!b.prepare_placed_miner_guard(2, |_, _| false));
     b.tick += 1;
     b.update_maneuvers(&|_, _, _| true);
     let due = b.tick + 26 + expected.range(0..=2);
@@ -521,7 +521,7 @@ fn placed_miner_keeps_guard_during_evasion_and_weapon_reload() {
     b.agents[1].order = Order::Guard { target: 1 };
     b.agents[1].cooldown = 11;
     b.tick = due - 1;
-    assert!(!b.prepare_placed_miner_guard(2, |_| false));
+    assert!(!b.prepare_placed_miner_guard(2, |_, _| false));
     b.tick = due;
     b.update_maneuvers(&|_, _, _| true);
     assert_eq!(b.agents[1].scan.visit, due + 11);

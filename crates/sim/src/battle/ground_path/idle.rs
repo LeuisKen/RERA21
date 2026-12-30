@@ -75,13 +75,32 @@ impl Battle {
         target: (i32, i32),
         speed: crate::map::terrain::SpeedClass,
     ) -> Option<(i32, i32)> {
+        let mut mover = self.ground_mover_at(0, MOBILITY_LAND, None);
+        mover.speed = speed;
+        self.connected_vacancy(ui, target, &mover, 0)
+    }
+
+    pub(in crate::battle) fn vacant_ground_for_vehicle(
+        &mut self,
+        ui: usize,
+        target: (i32, i32),
+    ) -> Option<(i32, i32)> {
+        let mover = self.ground_mover_facts(self.units[ui].id, self.agents[ui].mobility);
+        self.connected_vacancy(ui, target, &mover, 1)
+    }
+
+    fn connected_vacancy(
+        &mut self,
+        ui: usize,
+        target: (i32, i32),
+        mover: &super::MoverFacts,
+        first_ring: i32,
+    ) -> Option<(i32, i32)> {
         let u = self.units[ui];
         let origin = self.island_id(u.x, u.y, false, u.id);
         self.ensure_occupancy();
-        let mut mover = self.ground_mover_at(0, MOBILITY_LAND, None);
-        mover.speed = speed;
         let frame = self.tick.saturating_sub(1);
-        self.nearby_ground_for(target, &mover, None, 0, frame, |cell, x, y| {
+        self.nearby_ground_for(target, mover, None, first_ring, frame, |cell, x, y| {
             let connected = || {
                 let (Some(zone), Some(grid)) = (origin, self.terrain_grid()) else {
                     return true;

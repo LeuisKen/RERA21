@@ -4259,8 +4259,20 @@ impl BattleSession {
                 battle.set_control_power(powered);
                 self.harvest.advance_minerals(battle);
                 if let Some(rules) = &self.rules {
-                    self.harvest
-                        .dispatch_harvest_routes(battle, rules, &self.unit_meta);
+                    self.harvest.dispatch_harvest_routes(
+                        battle,
+                        rules,
+                        &self.unit_meta,
+                        |owner, side| {
+                            if let Some((mission, slot)) = self.mission.as_ref().zip(owner) {
+                                mission.houses.ore_is_short(slot)
+                            } else {
+                                self.opponents
+                                    .iter()
+                                    .any(|seat| seat.side() == side && seat.ore_is_short())
+                            }
+                        },
+                    );
                 }
                 let rules = self.rules.as_ref();
                 if let Some(rules) = rules {
@@ -9031,15 +9043,17 @@ fn reserve_starting_structures(
         area_b.cmp(&area_a).then_with(|| a.0.cmp(&b.0))
     });
     for (id, w, h, site) in reserves {
-        let bib = rules.is_some_and(|rules| {
-            techno_for(unit_meta, rules, id)
-                .and_then(|t| rules.factory_lane(t.index))
-                .is_some_and(|lane| lane.apron)
-        });
-        if bib && w > 1 {
+        let bib = w > 1
+            && rules.is_some_and(|rules| {
+                techno_for(unit_meta, rules, id).is_some_and(|t| {
+                    rules.refinery_apron(t.index)
+                        || rules.factory_lane(t.index).is_some_and(|lane| lane.apron)
+                })
+            });
+        if site {
+            battle.reserve_starting_site_with_bib(id, w, h, bib);
+        } else if bib {
             battle.reserve_starting_factory(id, w, h);
-        } else if site {
-            battle.reserve_starting_site(id, w, h);
         } else {
             battle.reserve_structure(id, w, h);
         }

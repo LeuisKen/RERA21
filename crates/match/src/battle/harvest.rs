@@ -101,10 +101,15 @@ enum WorkClock {
     StartUnload(u32),
     Dumping(u32),
     Restart(u32),
+    /// Revisit an unsuccessful Harvest before giving up the unloading cell.
+    Exhausted(u32),
+    /// A guard destination, separate from a player's Move mission.
+    Yielding,
 }
 
 /// Throttle full ore / refinery rescans while a miner is waiting.
 const SCAN_PERIOD: u32 = 30;
+const EMPTY_HARVEST_REVISIT: u32 = 7 * rera21_sim::battle::TICKS_PER_SECOND;
 /// Default harvester `Storage` when rules do not expose a capacity field.
 const DEFAULT_CAPACITY: u32 = 28;
 /// Ore units collected per harvest tick while standing on a stocked cell.
@@ -314,6 +319,14 @@ impl Miner {
         self.driving_at_visit = false;
         self.prefer_return = false;
         self.explicit_gather = false;
+    }
+
+    fn guard_after_harvest(&mut self, b: &mut Battle, id: u32, rate: u32) {
+        self.release_job(b.tick_count());
+        self.phase = Phase::Stationed;
+        self.clock = WorkClock::PlacedGuard;
+        self.last_scan_tick = None;
+        b.start_worker_guard(id, rate);
     }
 
     fn resume_due(&self, tick: u32) -> bool {
@@ -709,6 +722,7 @@ impl Harvest {
         b: &mut Battle,
         rules: &Rules,
         meta: &HashMap<u32, UnitMeta>,
+        ore_short: impl Fn(Option<u32>, u8) -> bool,
     ) {
         let tick = b.tick_count().saturating_add(1);
         self.scratch_ids.clear();
@@ -718,8 +732,15 @@ impl Harvest {
                     return None;
                 }
                 if m.phase == Phase::Stationed && m.clock == WorkClock::PlacedGuard {
-                    if b.prepare_placed_miner_guard(id, |world| {
-                        self.docks.owns_mining_dock(world, rules, meta, id, m.side)
+                    if b.prepare_placed_miner_guard(id, |world, computer| {
+                        if computer {
+                            !ore_short(world.mission_house(id), m.side)
+                                && self.docks.owns_mining_dock(world, rules, meta, id, m.side)
+                        } else {
+                            m.profile.is_some_and(|p| p.teleporter)
+                                && (self.docks.next_to_refinery(world, id)
+                                    || (m.is_full() && world.worker_in_transit(id)))
+                        }
                     }) {
                         // Guard queues Harvest. Search starts on its next turn.
                         m.phase = Phase::Idle;
@@ -1498,6 +1519,30 @@ impl Harvest {
         if let Some(miner) = self.miners.get_mut(&step.id) {
             miner.visit_return(b, rules, step.tick);
             match miner.clock {
+                WorkClock::Exhausted(due) => {
+                    if step.tick < due {
+                        return false;
+                    }
+                    if let Some(pad) = self
+                        .docks
+                        .unloading_at(rules, meta, step.pos, step.side, step.id)
+                        && b.yield_refinery_cell(
+                            step.id,
+                            rera21_sim::battle::BerthRelease::Exhausted(pad),
+                        )
+                    {
+                        miner.clock = WorkClock::Yielding;
+                    } else {
+                        miner.guard_after_harvest(b, step.id, rules.general.guard_ground_ticks);
+                    }
+                    return false;
+                }
+                WorkClock::Yielding => {
+                    if !b.worker_order_active(step.id) {
+                        miner.guard_after_harvest(b, step.id, rules.general.guard_ground_ticks);
+                    }
+                    return false;
+                }
                 WorkClock::LeavingPatch(_) | WorkClock::SeekingBerth(_) => return false,
                 WorkClock::Restart(due) | WorkClock::Returning(due) if step.tick < due => {
                     return false;
@@ -1548,31 +1593,36 @@ impl Harvest {
             self.vain_searches.push((step.id, step.side));
         }
 
-        // Releasing the reservation still leaves the empty truck on the
-        // unloading cell when there is no ore left to seek. Yield only to a
-        // loaded peer returning to this dock, without interrupting orders.
-        if b.skirmish_configured()
+        if let Some(miner) = self.miners.get_mut(&step.id)
+            && miner.profile.is_some()
             && !b.worker_order_active(step.id)
-            && let Some((rx, ry)) = self
+            && self
                 .docks
-                .find_pad(rules, meta, step.pos, step.side, step.id, None)
-            && self.docks.exact_dock((rx, ry))
+                .owns_mining_dock(b, rules, meta, step.id, step.side)
         {
-            let berth = self
-                .docks
-                .footprint_at(rules, meta, (rx, ry), step.side, step.id);
-            if step.pos == docking_tile(berth)
-                && self.miners.values().any(|other| {
-                    other.side == step.side
-                        && !other.is_empty()
-                        && other.target_ref == Some((rx, ry))
-                })
-                && let Some((x, y)) = find_queue_cell(b, berth, step.pos)
-            {
-                self.maybe_move(b, step.id, step.tick, x, y);
-            }
+            miner.clock = WorkClock::Exhausted(step.tick.saturating_add(EMPTY_HARVEST_REVISIT));
         }
         false
+    }
+
+    fn request_berth(&mut self, b: &mut Battle, id: u32, requester: u32, tick: u32) {
+        let worker = self.miners.get_mut(&id);
+        if worker.as_ref().is_some_and(|m| {
+            !m.is_empty()
+                || !matches!(m.phase, Phase::Idle | Phase::Stationed)
+                || m.clock == WorkClock::Yielding
+                || self.docks.forced_pad(id).is_some()
+        }) {
+            return;
+        }
+        if b.yield_refinery_cell(id, rera21_sim::battle::BerthRelease::Requested(requester))
+            && let Some(miner) = worker
+        {
+            miner.release_job(tick);
+            miner.phase = Phase::Idle;
+            miner.last_scan_tick = None;
+            miner.clock = WorkClock::Yielding;
+        }
     }
 
     fn select_patch(&mut self, b: &mut Battle, step: MinerStep, radius: u16) -> Option<(i32, i32)> {
@@ -2117,8 +2167,20 @@ impl Harvest {
                 .docks
                 .pad_id(anchor, step.side)
                 .is_none_or(|pad| !b.refinery_in_range(step.id, pad, limit));
-        let tile_blocked = docking_tile_blocked(b, dock_x, dock_y, step.id);
+        let blocker = dock::docking_blocker(b, dock_x, dock_y, step.id);
         let held_other = self.docks.held_by_other(anchor, step.id);
+        if let Some(id) = blocker
+            && !held_other
+            && !too_far
+            && !empty
+        {
+            if self.miners[&step.id].profile.is_some_and(|p| p.teleporter) {
+                b.clear_berth_approach(step.id, id);
+            } else {
+                self.request_berth(b, id, step.id, step.tick);
+            }
+        }
+        let tile_blocked = blocker.is_some();
         let congested = held_other || tile_blocked || too_far;
 
         if congested {

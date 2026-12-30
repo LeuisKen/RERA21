@@ -39,6 +39,13 @@ impl Battle {
     }
 
     pub(in crate::battle) fn guard_can_displace(&self, i: usize) -> bool {
+        let a = &self.agents[i];
+        a.motion.kind != LocomotorKind::Chrono as u8
+            && (!a.worker || a.ground_guard.is_some())
+            && self.idle_vehicle_can_move(i)
+    }
+
+    pub(in crate::battle) fn idle_vehicle_can_move(&self, i: usize) -> bool {
         let u = self.units[i];
         let a = &self.agents[i];
         u.kind == KIND_TANK
@@ -48,7 +55,6 @@ impl Battle {
             && a.order == Order::Idle
             && a.maneuver == Maneuver::None
             && a.mobility != MOBILITY_FLY
-            && a.motion.kind != LocomotorKind::Chrono as u8
             && a.move_cooldown == 0
             && !a.ground_handoff
             && !self.guard_unavailable(i)
@@ -60,7 +66,6 @@ impl Battle {
             && !self.facility_contact(u.id)
             && self.boarding_destination(u.id).is_none()
             && self.unit_order_depth(u.id) == 0
-            && (!a.worker || a.ground_guard.is_some())
     }
 
     /// Give an idle vehicle a nearby destination without replacing its
@@ -75,6 +80,10 @@ impl Battle {
         else {
             return false;
         };
+        self.guard_move_to(i, x, y)
+    }
+
+    pub(in crate::battle) fn guard_move_to(&mut self, i: usize, x: i32, y: i32) -> bool {
         let a = &mut self.agents[i];
         a.order = Order::Move { x, y };
         a.maneuver = Maneuver::GuardMove;
