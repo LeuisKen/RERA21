@@ -908,6 +908,83 @@ fn guard_and_forced_attack_without_pair_never_plant_neutral() {
 }
 
 #[test]
+fn forced_sabotage_applies_only_to_the_designated_building_and_planter() {
+    use crate::battle::{MemberAction, OrderTarget};
+
+    for owner in [SIDE_PLAYER, SIDE_ALLY, SIDE_NEUTRAL, SIDE_ENEMY] {
+        let mut b = Battle::new(
+            8,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, owner, KIND_BASE, 2, 1),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 2, 2),
+                u(4, SIDE_PLAYER, KIND_BASE, 3, 1),
+            ],
+            open_map(8, 4),
+        );
+        b.set_campaign(true);
+        if owner == SIDE_NEUTRAL {
+            b.set_common_ally(2);
+        }
+        assert!(b.configure_c4(1, Some(4), false));
+        assert!(b.configure_c4(2, None, true));
+        assert!(b.configure_c4(4, None, true));
+        assert!(!b.can_demolish(1, 2));
+        assert_eq!(b.can_player_attack(&[1], 2), owner == SIDE_ENEMY);
+        assert_eq!(b.c4_pair(0, 1), owner == SIDE_ENEMY);
+        assert!(b.can_force_attack(&[1], 2));
+        assert_eq!(b.attack_pointer(&[1], 2), Some(MemberAction::Sabotage));
+        assert_eq!(b.attack_pointer(&[3], 2), Some(MemberAction::Fire));
+        assert_eq!(b.order_force_attack(&[1, 3], 2, false), 2);
+        assert_eq!(
+            b.player_order_target(1),
+            Some(OrderTarget::Approach { target: 2 })
+        );
+        assert_eq!(
+            b.player_order_target(3),
+            Some(OrderTarget::Attack { target: 2 })
+        );
+        assert!(!b.c4_pair(0, 3));
+        b.tick();
+        assert!(b.charged(2));
+        assert_eq!(b.agents[1].charge_attacker, Some(1));
+        assert!(!b.charged(4));
+    }
+}
+
+#[test]
+fn forced_sabotage_respects_cancellation_owner_change_and_site_immunity() {
+    use crate::battle::MemberAction;
+    let mut b = Battle::new(
+        6,
+        4,
+        vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+            u(2, SIDE_ALLY, KIND_BASE, 2, 1),
+        ],
+        open_map(6, 4),
+    );
+    b.set_campaign(true);
+    assert!(b.configure_c4(1, Some(4), false));
+    assert!(b.configure_c4(2, None, true));
+    assert_eq!(b.order_force_attack(&[1], 2, false), 1);
+    assert!(b.c4_pair(0, 1));
+    assert_eq!(b.order_stop(&[1]), 1);
+    assert!(!b.c4_pair(0, 1));
+    assert_eq!(b.order_force_attack(&[1], 2, false), 1);
+    b.units[1].side = SIDE_PLAYER;
+    assert!(!b.c4_pair(0, 1));
+    b.tick();
+    assert!(!b.charged(2));
+    assert!(b.configure_c4(2, None, false));
+    assert_eq!(b.attack_pointer(&[1], 2), Some(MemberAction::Fire));
+    assert_eq!(b.order_force_attack(&[1], 2, false), 1);
+    b.tick();
+    assert!(!b.charged(2));
+}
+
+#[test]
 fn skirmish_c4_pair_hostile_side_four_not_teammate() {
     let mut b = Battle::new(
         8,

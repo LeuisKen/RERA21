@@ -1,4 +1,5 @@
 mod recycle;
+mod site_blast;
 
 use super::*;
 use rera21_sim::battle::NavalProfile;

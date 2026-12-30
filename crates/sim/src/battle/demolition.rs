@@ -107,12 +107,12 @@ impl Battle {
         true
     }
 
-    /// Living hostile C4 infantry → C4-vulnerable building (0/2↔1), or player →
-    /// empty SIDE_NEUTRAL structure outside the player's alliances.
+    /// A forced attack names one building and its current side. Ordinary
+    /// targeting and automatic orders keep their normal diplomacy checks.
     pub(super) fn c4_pair(&self, ui: usize, ti: usize) -> bool {
         let forced = ui < self.units.len()
             && ti < self.units.len()
-            && self.is_bridge_hut(ti)
+            && self.agents[ti].can_c4
             && self.forced_designation(ui, ti);
         self.c4_target(ui, ti, forced)
     }
@@ -126,14 +126,18 @@ impl Battle {
         if u.hp <= 0 || t.hp <= 0 {
             return false;
         }
-        if u.kind != KIND_INFANTRY || t.kind != KIND_BASE {
+        if u.kind != KIND_INFANTRY
+            || t.kind != KIND_BASE
+            || !self.agents[ti].can_c4
+            || self.demolition_delay(ui).is_none()
+        {
             return false;
         }
         if self.is_bridge_hut(ti) {
-            return self.demolition_delay(ui).is_some()
-                && self.agents[ti].can_c4
-                && (force || !self.declared_ally(ui, ti))
-                && self.can_sabotage_span(t.x, t.y);
+            return (force || !self.declared_ally(ui, ti)) && self.can_sabotage_span(t.x, t.y);
+        }
+        if force {
+            return true;
         }
         let sides_ok = if self.skirmish_configured() {
             self.hostile(u.side, t.side)
@@ -147,13 +151,7 @@ impl Battle {
         let neutral_ok = u.side == SIDE_PLAYER
             && self.civilian_contact(ui, ti)
             && self.shelter_cargo_count(t.id) == 0;
-        if !sides_ok && !neutral_ok {
-            return false;
-        }
-        if self.demolition_delay(ui).is_none() {
-            return false;
-        }
-        self.agents[ti].can_c4
+        sides_ok || neutral_ok
     }
 
     fn demolish_planter_ok(&self, ui: usize) -> bool {
