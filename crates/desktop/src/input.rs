@@ -559,10 +559,9 @@ impl Input {
         cell.map(|(x, y)| Request::AttackMove { ids, x, y })
     }
 
-    /// Order for a point of the small map, which already names the unit and the
-    /// cell. The small map does not select, deploy, unload, build, repair or
-    /// sell, and it does not aim powers that need an exact spot.
-    pub(crate) fn order_on_map(
+    /// Resolve a unit order from an on-screen radar contact. Power targeting
+    /// uses the resolved cell and never changes the selection.
+    pub(crate) fn unit_order_on_map(
         &mut self,
         unit: Option<u32>,
         cell: Option<(i32, i32)>,
@@ -574,7 +573,6 @@ impl Input {
             cargo,
             deployed,
             catalog,
-            support,
             ..
         } = state
         else {
@@ -584,21 +582,6 @@ impl Input {
             .and_then(|id| units.binary_search_by_key(&id, |u| u.id).ok())
             .map(|i| &units[i]);
         match &self.mode {
-            Mode::Support(key) => {
-                let kind = support
-                    .iter()
-                    .flat_map(|list| list.iter())
-                    .find(|power| power.key == *key)
-                    .map(|power| power.kind)?;
-                if matches!(kind, "chrono" | "iron" | "shield" | "mutate") {
-                    return None;
-                }
-                cell.map(|(x, y)| Request::Support {
-                    key: key.clone(),
-                    x,
-                    y,
-                })
-            }
             Mode::AttackMove => {
                 self.prune_selection(units, cargo.as_deref());
                 self.attack_move(target, cell)
@@ -620,7 +603,11 @@ impl Input {
                 self.handle_click(target, shift, ctrl, &world, cell)
                     .filter(small_map_gives)
             }
-            Mode::Place(_) | Mode::ChronoTarget { .. } | Mode::Repair | Mode::Sell => None,
+            Mode::Place(_)
+            | Mode::Support(_)
+            | Mode::ChronoTarget { .. }
+            | Mode::Repair
+            | Mode::Sell => None,
         }
     }
 

@@ -7158,7 +7158,7 @@ fn reconnaissance_accepts_shroud_without_reporting_unrevealed_units() {
 }
 
 #[test]
-fn support_rejects_no_session_lock_end_bounds_fog_grant_and_cooldown() {
+fn support_rejects_no_session_lock_end_bounds_grant_and_cooldown() {
     // No live fight → dedicated no_session (not bounds-on-zero-map).
     assert_eq!(
         handle(
@@ -7279,32 +7279,47 @@ fn support_rejects_no_session_lock_end_bounds_fog_grant_and_cooldown() {
         ),
         BattleResponse::error("invalid_support")
     );
+}
 
-    // Shroud: ready power still cannot land on an unexplored cell.
-    let mut fog = BattleSession::new();
-    let mut fog_body = para_support_start("0");
-    fog_body["shroud"] = json!(true);
-    fog_body["units"] = json!([
-        {"id": 1, "side": 0, "kind": 2, "x": 0, "y": 0, "hp": 800, "sight": 1},
-        {"id": 2, "side": 1, "kind": 0, "x": 10, "y": 10, "hp": 100}
-    ]);
-    assert!(matches!(
-        handle(&mut fog, &fog_body),
-        BattleResponse::State { .. }
-    ));
-    handle(&mut fog, &json!({"op": "step", "ticks": 1}));
-    let fog_ready = handle(&mut fog, &json!({"op": "state"}));
-    let BattleResponse::State { support, .. } = &fog_ready else {
-        panic!("expected state");
-    };
-    assert!(support.as_ref().is_some_and(|s| s[0].ready));
-    assert_eq!(
-        handle(
-            &mut fog,
-            &json!({"op": "support", "key": "ParaDrop", "x": 10, "y": 10})
-        ),
-        BattleResponse::error("invalid_support")
-    );
+#[test]
+fn paradrops_target_unexplored_ground_without_revealing_its_occupants() {
+    for profile in ["ra2", "yuri"] {
+        for kind in ["ParaDrop", "AmerParaDrop"] {
+            let mut game = BattleSession::new();
+            let mut start = para_support_start("0");
+            start["profileId"] = json!(profile);
+            start["rules"]["ParaDrop"][0][1] = json!(kind);
+            start["shroud"] = json!(true);
+            assert!(matches!(
+                handle(&mut game, &start),
+                BattleResponse::State { .. }
+            ));
+            handle(&mut game, &json!({"op":"step","ticks":1}));
+            assert!(!game.explored_cell(10, 10));
+
+            let mut order = json!({"op":"support","key":"ParaDrop","x":12,"y":10});
+            assert_eq!(
+                handle(&mut game, &order),
+                BattleResponse::error("invalid_support")
+            );
+            order["x"] = json!(10);
+            let BattleResponse::State {
+                units,
+                support: Some(powers),
+                ..
+            } = handle(&mut game, &order)
+            else {
+                panic!("{profile} {kind} refused playable ground under shroud");
+            };
+            assert!(!powers[0].ready);
+            assert_eq!(units.iter().filter(|u| u.sortie).count(), 1);
+            assert!(!units.iter().any(|u| u.id == 2));
+            assert_eq!(
+                handle(&mut game, &order),
+                BattleResponse::error("invalid_support")
+            );
+        }
+    }
 }
 
 #[test]

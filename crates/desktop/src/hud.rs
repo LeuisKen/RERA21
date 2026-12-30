@@ -28,8 +28,8 @@ use cameo::{
     support_display_name,
 };
 use indicators::{PowerMeter, RadarCover, power_title};
-pub(crate) use radar::camera_over;
 use radar::{RadarScreen, RadarSources, VisionSnap};
+pub(crate) use radar::{Spot as RadarSpot, camera_over};
 use radar_events::{CUE_RADAR_EVENT, RadarEventState};
 
 use rera21_assets::ini::Ini;

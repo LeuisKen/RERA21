@@ -460,6 +460,48 @@ fn place_success_exits_mode_reject_keeps_it() {
 }
 
 #[test]
+fn radar_power_actions_and_cursors_follow_the_active_profile() {
+    use crate::cursor::Icon;
+    use ProfileId::{Ra2, Yuri};
+    for (kind, icon) in [
+        ("paradrop", Icon::Support),
+        ("storm", Icon::Storm),
+        ("nuke", Icon::Nuke),
+    ] {
+        assert_eq!(radar_power_icon(Ra2, kind), Some(icon));
+        assert_eq!(radar_power_icon(Yuri, kind), Some(icon.small()));
+    }
+    assert_eq!(radar_power_icon(Ra2, "iron"), Some(Icon::Curtain));
+    assert_eq!(radar_power_icon(Yuri, "iron"), None);
+    for (kind, icon) in [
+        ("dominator", Icon::Dominator),
+        ("spyplane", Icon::SpyPlane),
+        ("reveal", Icon::Reveal),
+    ] {
+        assert_eq!(radar_power_icon(Ra2, kind), None);
+        assert_eq!(radar_power_icon(Yuri, kind), Some(icon.small()));
+    }
+    for kind in ["shield", "mutate", "chrono", "unknown"] {
+        assert_eq!(radar_power_icon(Ra2, kind), None);
+        assert_eq!(radar_power_icon(Yuri, kind), None);
+    }
+}
+
+#[test]
+fn radar_release_accepts_only_the_pressed_power_and_uses_the_release_cell() {
+    let target = || RadarPower {
+        key: "LocalPower",
+        cell: (7, 8),
+        icon: crate::cursor::Icon::Support,
+    };
+    assert!(target().confirm("PreviousPower".into()).is_none());
+    assert!(matches!(
+        target().confirm("LocalPower".into()),
+        Some(Request::Support { key, x: 7, y: 8 }) if key == "LocalPower"
+    ));
+}
+
+#[test]
 fn support_outcome_and_stale_key_reset() {
     use rera21_match::battle::support::SupportView;
 

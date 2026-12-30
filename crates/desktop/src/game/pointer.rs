@@ -13,6 +13,8 @@ pub(super) enum Capture {
     Hud(crate::hud::PressedControl),
     /// Press on the small map that gives an order when it is released there.
     Radar,
+    /// Losing the armed power during the press must not turn it into a unit order.
+    RadarPower(String),
     Bar(Point),
     Right(RightDrag),
 }
