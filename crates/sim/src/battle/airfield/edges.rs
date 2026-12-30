@@ -53,9 +53,9 @@ impl Airspace {
         }
     }
 
-    /// A strike wing chooses one exterior seed for the formation. Elevated
+    /// Aircraft approach the playfield from a cell just outside it. Elevated
     /// terrain can move the actual boundary away from the local rectangle.
-    fn strike_edge(self, b: &mut Battle, edge: AirEdge) -> Option<(i32, i32)> {
+    pub fn exterior_cell(self, b: &mut Battle, edge: AirEdge) -> Option<(i32, i32)> {
         if self.span <= 0 || self.rows <= 0 {
             return None;
         }
@@ -124,11 +124,38 @@ impl Airspace {
 #[derive(Default)]
 pub(super) struct Routes {
     map: Option<Airspace>,
+    open_water: Option<alloc::vec::Vec<u8>>,
     by_side: BTreeMap<u8, AirEdge>,
     by_house: BTreeMap<u32, AirEdge>,
 }
 
 impl Battle {
+    /// Row-major, low bit first. Shore tiles and cliffs can differ from
+    /// the navigable water mask, which remains the default for plain maps.
+    pub fn set_open_water_tiles(&mut self, bits: alloc::vec::Vec<u8>) {
+        self.airfield.routes.open_water = Some(bits);
+    }
+
+    fn open_water_tile(&self, (x, y): (i32, i32)) -> bool {
+        let Some(bits) = &self.airfield.routes.open_water else {
+            return self.cell_is_water(x, y);
+        };
+        self.cell_index(x, y)
+            .is_some_and(|i| bits.get(i / 8).is_some_and(|b| b & (1 << (i % 8)) != 0))
+    }
+
+    /// Only open water redirects the flight. Leave the original designation
+    /// intact when the search has no valid replacement.
+    pub fn paradrop_destination(&mut self, target: (i32, i32)) -> (i32, i32) {
+        if !self.open_water_tile(target) {
+            return target;
+        }
+        self.ensure_occupancy();
+        self.nearby_foot_cell(target, self.tick)
+            .filter(|&near| near != (0, 0) && !self.open_water_tile(near))
+            .unwrap_or(target)
+    }
+
     pub fn set_airspace(&mut self, map: Option<Airspace>) {
         self.airfield.routes.map = map;
     }
@@ -156,7 +183,7 @@ impl Battle {
     pub fn airstrike_edge(&mut self, id: u32) -> Option<(i32, i32)> {
         let i = self.index_of(id)?;
         let map = self.airfield.routes.map?;
-        map.strike_edge(self, self.withdrawal_edge(i))
+        map.exterior_cell(self, self.withdrawal_edge(i))
     }
 
     /// Find a playable flight column near the exterior edge seed.
@@ -177,6 +204,28 @@ mod tests {
     use super::*;
     use crate::battle::{KIND_TANK, Unit};
     use alloc::vec;
+
+    #[test]
+    fn paradrop_redirects_only_open_water_and_uses_the_current_step() {
+        // The first dry ring runs across the north bank.
+        let mut b = Battle::new(12, 12, vec![], vec![false; 144]);
+        b.set_campaign(true);
+        b.set_surfaces((0..144).map(|i| i / 12 >= 4).collect(), vec![false; 144]);
+        let water = (6, 6);
+        for n in 0..7 {
+            assert_eq!(b.paradrop_destination(water), (3 + n, 3));
+            b.tick();
+        }
+        let mut water_set = vec![0; 18];
+        let i = 6 * 12 + 6;
+        water_set[i / 8] |= 1 << (i % 8);
+        b.set_open_water_tiles(water_set);
+        assert_eq!(b.paradrop_destination((7, 6)), (7, 6));
+        assert_eq!(b.paradrop_destination(water), (3, 3));
+        assert_eq!(b.paradrop_destination((4, 2)), (4, 2));
+        b.set_surfaces(vec![true; 144], vec![false; 144]);
+        assert_eq!(b.paradrop_destination(water), water);
+    }
 
     #[test]
     fn airstrike_shares_a_playable_column_on_the_callers_own_edge() {

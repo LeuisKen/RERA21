@@ -112,53 +112,53 @@ fn launch_rejects_all_illegal_infantry_without_plane() {
 }
 
 #[test]
-fn launch_rejects_fully_blocked_drop_zone_without_plane() {
+fn an_unusable_drop_zone_allows_launch_but_the_transport_returns_with_its_load() {
     let rules = paradrop_rules();
-    let mut battle = Battle::new(
-        16,
-        16,
-        vec![
-            Unit {
-                id: 1,
-                side: 0,
-                x: 2,
-                y: 2,
-                hp: 800,
-                kind: 2,
-            },
-            Unit {
-                id: 2,
-                side: 1,
-                x: 14,
-                y: 14,
-                hp: 200,
-                kind: 1,
-            },
-        ],
-        vec![true; 256],
-    );
-    battle.set_campaign(true);
-    let mut meta = HashMap::new();
-    meta.insert(
-        1,
-        UnitMeta {
-            type_id: Some("GACNST".into()),
-            max_hp: Some(800),
-            sight: Some(8),
-        },
-    );
-    let mut next_id = 3;
-    let before = battle.units().len();
+    let (mut b, mut meta, mut next) = battle_host();
+    b.set_surfaces(vec![true; 256], vec![false; 256]);
     let mut flights = Flights::default();
-    assert!(!flights.launch(
+    assert!(flights.launch(
         1,
         (8, 8),
-        &["E1".into()],
-        &mut LiveBattle::new(&mut battle, &rules, &mut meta, &mut next_id),
+        &[team(6)],
+        &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next)
     ));
+    let plane = flights.active[0].plane;
+    assert_eq!(flights.active[0].target, (8, 8));
+    let mut passes = 0;
+    for _ in 0..2500 {
+        let last = b.airlift_stage(plane);
+        b.tick();
+        flights.tick(&mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next));
+        if last == Some(AirliftStage::Inbound)
+            && b.airlift_stage(plane) == Some(AirliftStage::Releasing)
+        {
+            passes += 1;
+        }
+        assert!(flights.descents.is_empty());
+        if flights.active.is_empty() {
+            break;
+        }
+        assert_eq!(flights.active[0].cargo.count, 6);
+    }
+    assert_eq!(passes, 5);
     assert!(flights.active.is_empty());
-    assert_eq!(battle.units().len(), before);
-    assert!(!meta.contains_key(&3));
+    assert!(!meta.contains_key(&plane));
+}
+
+#[test]
+fn water_approach_and_door_checks_use_the_same_shore_target() {
+    let rules = paradrop_rules();
+    let (mut b, mut meta, mut next) = battle_host();
+    b.set_surfaces((0..256).map(|i| i / 16 >= 6).collect(), vec![false; 256]);
+    let mut flights = Flights::default();
+    assert!(flights.launch(
+        1,
+        (8, 8),
+        &[team(6)],
+        &mut LiveBattle::new(&mut b, &rules, &mut meta, &mut next)
+    ));
+    assert_eq!(flights.active[0].target, (5, 5));
 }
 
 #[test]
@@ -228,6 +228,7 @@ fn blocked_outlet_keeps_the_passenger_and_retries_the_same_door() {
     assert_eq!(flights.active[0].cargo.count, 2);
     assert!(!flights.active[0].right);
     assert_eq!(flights.active[0].visit, blocked_tick + DROP_INTERVAL);
+    assert_eq!(flights.active[0].passes_left, DROP_PASSES - 1);
     assert!(b.remove_structure(next));
     next += 1;
     for _ in 1..DROP_INTERVAL {
@@ -247,6 +248,9 @@ fn blocked_outlet_keeps_the_passenger_and_retries_the_same_door() {
     assert_eq!((d.x, d.y), (d.from_x, d.from_y));
     assert!(flights.active[0].right);
     assert_eq!(flights.active[0].cargo.count, 1);
+    assert_eq!(flights.active[0].passes_left, DROP_PASSES);
+    assert!(b.airlift_outlet_open(d.x, d.y, 0, KIND_INFANTRY));
+    assert!(!b.airlift_outlet_open(d.x, d.y, 0, rera21_sim::battle::KIND_TANK));
 }
 
 #[test]
@@ -255,7 +259,7 @@ fn filter_cargo_preserves_groups_and_skips_non_infantry() {
     let mut ids = vec![CargoGroup::from("E1"); 40];
     ids[0].count = 500_000;
     ids.push("PDPLANE".into());
-    let cargo = filter_cargo(&rules, &ids);
+    let cargo: Vec<_> = filter_cargo(&rules, &ids).collect();
     assert_eq!(cargo.len(), 40);
     assert_eq!(cargo[0].count, 500_000);
     assert!(cargo.iter().all(|group| group.infantry == "E1"));

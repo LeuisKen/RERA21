@@ -561,6 +561,13 @@ pub struct StartRequest {
     /// Optional navigable water mask; same encoding as `blockedBits`.
     #[serde(default, rename = "waterBits")]
     pub water_bits: String,
+    /// Theater open-water tiles when distinct from navigable water.
+    #[serde(
+        default,
+        rename = "openWaterBits",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub open_water_bits: String,
     /// Optional out-of-map / void mask; same encoding as `blockedBits`.
     #[serde(default, rename = "voidBits")]
     pub void_bits: String,
@@ -713,6 +720,7 @@ impl Default for StartRequest {
             blocked: Vec::new(),
             blocked_bits: String::new(),
             water_bits: String::new(),
+            open_water_bits: String::new(),
             void_bits: String::new(),
             units: Vec::new(),
             campaign: false,
@@ -8621,6 +8629,11 @@ fn prepare_battle(
         .ok_or("invalid_size")?;
     let blocked = resolve_blocked(cells, &req.blocked, &req.blocked_bits)?;
     let water = resolve_optional_bits(cells, &req.water_bits)?;
+    let open_water = if req.open_water_bits.is_empty() {
+        None
+    } else {
+        Some(packed_bits(cells, &req.open_water_bits)?)
+    };
     let voids = resolve_optional_bits(cells, &req.void_bits)?;
     // Surfaces bound when either optional mask is present (matches Battle::set_surfaces).
     let has_surfaces = water.is_some() || voids.is_some();
@@ -8915,6 +8928,9 @@ fn prepare_battle(
             water.unwrap_or_else(|| vec![false; cells]),
             voids.unwrap_or_else(|| vec![false; cells]),
         );
+    }
+    if let Some(bits) = open_water {
+        battle.set_open_water_tiles(bits);
     }
     Ok(battle)
 }
@@ -9893,7 +9909,7 @@ fn resolve_optional_bits(cells: usize, bits: &str) -> Result<Option<Vec<bool>>, 
 /// STANDARD base64 of exactly `ceil(cells/8)` bytes.
 /// Cell `i = y * width + x` maps to bit `i % 8` (LSB-first) of byte `i / 8`.
 /// Unused high bits in the final byte must be zero.
-fn bits_from_base64(cells: usize, bits: &str) -> Result<Vec<bool>, &'static str> {
+fn packed_bits(cells: usize, bits: &str) -> Result<Vec<u8>, &'static str> {
     let expected_bytes = cells.div_ceil(8);
     let raw = base64::engine::general_purpose::STANDARD
         .decode(bits.as_bytes())
@@ -9908,6 +9924,11 @@ fn bits_from_base64(cells: usize, bits: &str) -> Result<Vec<bool>, &'static str>
             return Err("invalid_layout");
         }
     }
+    Ok(raw)
+}
+
+fn bits_from_base64(cells: usize, bits: &str) -> Result<Vec<bool>, &'static str> {
+    let raw = packed_bits(cells, bits)?;
     let mut out = vec![false; cells];
     for (i, cell) in out.iter_mut().enumerate() {
         *cell = (raw[i / 8] >> (i % 8)) & 1 != 0;
