@@ -176,6 +176,7 @@ struct BattleView {
 
 #[derive(Default)]
 struct BattleViews {
+    list: scene::DrawList,
     ready: Option<BattleView>,
     displayed: Option<BattleView>,
     // An intermediate draw can be newer than the image on the surface.
@@ -194,8 +195,14 @@ impl BattleViews {
         if (ready.tick, ready.camera, ready.pointer) == (tick, camera, pointer) {
             Some(ready)
         } else {
-            self.intermediate = Some(ready);
+            self.retire_prepared(ready);
             None
+        }
+    }
+
+    fn retire_prepared(&mut self, view: BattleView) {
+        if let Some(older) = self.intermediate.replace(view) {
+            self.list.samples.poses = older.poses;
         }
     }
 
@@ -213,8 +220,11 @@ impl BattleViews {
 
     fn publish(&mut self) -> bool {
         if let Some(scene) = self.ready.take() {
-            self.displayed = Some(scene);
-            self.intermediate = None;
+            // Only release a picking snapshot after the replacement was shown.
+            let retired = self.displayed.replace(scene);
+            if let Some(old) = retired.or(self.intermediate.take()) {
+                self.list.samples.poses = old.poses;
+            }
             true
         } else {
             false
@@ -2767,7 +2777,7 @@ impl Game {
 
     pub(crate) fn discard_prepared_view(&mut self) {
         if let Some(view) = self.views.ready.take() {
-            self.views.intermediate = Some(view);
+            self.views.retire_prepared(view);
         }
     }
 
@@ -2819,6 +2829,10 @@ impl Game {
         self.viewport.restore(buffer);
     }
 
+    pub(crate) fn render_profile(&mut self) -> Option<&mut scene::Profile> {
+        self.views.list.profile.as_deref_mut()
+    }
+
     fn paint_world(&mut self, c: &mut Canvas, cam: (i32, i32)) -> Option<BattleView> {
         if self.state.is_none() || self.land.is_none() || self.art.is_none() || self.decor.is_none()
         {
@@ -2826,22 +2840,32 @@ impl Game {
             return None;
         }
         let alpha = self.clock.alpha();
-        let poses = {
-            let state = self.state.as_ref().unwrap();
-            let land = self.land.as_ref().unwrap();
-            match self.session.as_ref() {
-                Some(session) => self
-                    .motion
-                    .poses_with_session(state, land, cam, alpha, session),
-                None => self.motion.poses(state, land, cam, alpha),
-            }
-        };
+        let mut list = std::mem::take(&mut self.views.list);
+        let start = self.cfg.frames.map(|_| Instant::now());
+        self.motion.sample_frame(
+            self.state.as_ref().unwrap(),
+            self.land.as_ref().unwrap(),
+            cam,
+            alpha,
+            self.session.as_ref(),
+            (&mut list.samples, Some(c.field_width())),
+        );
+        let poses = std::mem::take(&mut list.samples.poses);
+        if let Some(start) = start {
+            let p = list.profile.get_or_insert_with(Default::default);
+            p.poses += start.elapsed();
+            p.paints += 1;
+            p.sampled += poses.len() as u64;
+            p.candidates += list.samples.candidates.len() as u64;
+        }
         let decor = self.decor.as_mut().unwrap();
         let land = self.land.as_ref().unwrap();
-        decor.prepare_lights(land, self.state.as_ref().unwrap());
-        decor.animation_speed = self.clock.speed();
-        self.ground
-            .paint(c, land, cam, decor.frame_light(self.session.as_ref()));
+        scene::Profile::timed(list.profile.as_mut().map(|p| &mut p.ground), || {
+            decor.prepare_lights(land, self.state.as_ref().unwrap());
+            decor.animation_speed = self.clock.speed();
+            self.ground
+                .paint(c, land, cam, decor.frame_light(self.session.as_ref()));
+        });
         self.art
             .as_mut()
             .unwrap()
@@ -2868,7 +2892,9 @@ impl Game {
             },
             self.range_clock
                 .frame(self.hud.ui_now(), self.show_action_lines),
+            &mut list,
         );
+        self.views.list = list;
         Some(BattleView {
             tick: self.tick(),
             pointer: self.input.hover,
@@ -2979,7 +3005,8 @@ impl Game {
             self.chrono.apply(c, chrono_phase);
             (view, hovered, new_move)
         };
-        self.viewport.finish(buffer, c);
+        let scale = self.views.list.profile.as_mut().map(|p| &mut p.scale);
+        scene::Profile::timed(scale, || self.viewport.finish(buffer, c));
 
         // Bottom bar above the scene, under the menu overlay drawn by Hud.
         if let Some(bar) = self.bar.as_ref() {

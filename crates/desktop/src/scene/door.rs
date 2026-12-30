@@ -71,7 +71,7 @@ pub(super) fn delivery_product_present<'a>(
     poses: &[Pose],
     vehicle_id: u32,
 ) -> Option<(&'a UnitDto, i32, i32)> {
-    let pose = poses.iter().find(|p| p.id == vehicle_id)?;
+    let pose = crate::input::pose_by_id(poses, vehicle_id)?;
     let unit = unit_by_id(units, vehicle_id)?;
     if unit.kind != KIND_VEHICLE || unit.hp <= 0 {
         return None;
@@ -250,7 +250,7 @@ pub(super) fn blit_factory_door_sandwich(
     walls.register(under, at, lift);
 
     if ctx.plan.paint_vehicle
-        && let Some(vpose) = ctx.poses.iter().find(|p| p.id == ctx.plan.vehicle_id)
+        && let Some(vpose) = crate::input::pose_by_id(ctx.poses, ctx.plan.vehicle_id)
         && let Some(vehicle) = unit_by_id(ctx.units, ctx.plan.vehicle_id)
     {
         let vtype = unit_type_id_ref(vehicle);

@@ -6,6 +6,11 @@ mod beams;
 mod door;
 mod groups;
 mod magnetic;
+mod order;
+mod profile;
+pub(crate) use order::DrawList;
+use order::{Order, Roster};
+pub(crate) use profile::Profile;
 mod ranges;
 mod sonic;
 mod waves;
@@ -238,6 +243,7 @@ pub(crate) fn draw(
     fog: &mut Fog,
     scene: &Scene<'_>,
     range_frame: ranges::Frame<'_>,
+    list: &mut DrawList,
 ) -> Option<u32> {
     let &Scene {
         land,
@@ -250,16 +256,25 @@ pub(crate) fn draw(
         ..
     } = scene;
     art.reset_effect_report();
-    fog.prepare_projected(
-        land,
-        cam,
-        state,
-        session.and_then(BattleSession::projected_shroud),
-    );
+    Profile::timed(list.profile.as_mut().map(|p| &mut p.fog), || {
+        fog.prepare_projected(
+            land,
+            cam,
+            state,
+            session.and_then(BattleSession::projected_shroud),
+        );
+    });
     let view = &scene.view();
     art.paint_ground_marks(c, lib, view);
     art.paint_rubble(c, lib, view);
+    let scenery = list
+        .profile
+        .as_mut()
+        .map(|p| (&mut p.scenery, std::time::Instant::now()));
     let mut decks = decor.paint_items(c, view, state, Some(scene.surface), fog.visible_rows());
+    if let Some((total, start)) = scenery {
+        *total += start.elapsed();
+    }
 
     let Some(snap) = Snapshot::from(state) else {
         art.beams.clear();
@@ -300,10 +315,10 @@ pub(crate) fn draw(
     if let Some(session) = session {
         // Designation lines need both visible poses.
         for (from, to) in session.designated_targets() {
-            let Some(source) = poses.iter().find(|p| p.id == from) else {
+            let Some(source) = crate::input::pose_by_id(poses, from) else {
                 continue;
             };
-            let Some(target) = poses.iter().find(|p| p.id == to) else {
+            let Some(target) = crate::input::pose_by_id(poses, to) else {
                 continue;
             };
             let shade = ((snap.tick.wrapping_mul(37) ^ from) & 63) as u8;
@@ -320,12 +335,17 @@ pub(crate) fn draw(
             );
         }
     }
+    let bodies = list.profile.as_ref().map(|_| std::time::Instant::now());
     let shrouded = shrouded_structures(view, art, fog.visible_rows(), c.field_size());
     let scene = &Scene {
         shrouded: &shrouded,
         ..*scene
     };
-    let markers = draw_units(c, lib, art, fog, scene, view, &mut decks);
+    let markers = draw_units(c, lib, art, fog, scene, view, &mut decks, list);
+    if let (Some(p), Some(start)) = (&mut list.profile, bodies) {
+        p.bodies += start.elapsed();
+        p.drawn += markers.order.indices.len() as u64;
+    }
     // Alpha sprites composite after the objects that receive their light.
     decor.draw_alpha_layer(c, view);
     if let Some(session) = session {
@@ -358,8 +378,8 @@ pub(crate) fn draw(
     if let Some(s) = session {
         hazards::draw_charges(c, lib, art, &snap, poses, s);
     }
-    art.paint_hidden(c, lib, snap.tick, &markers.order, &decor.cover);
-    fog.apply(c);
+    art.paint_hidden(c, lib, snap.tick, markers.order.iter(), &decor.cover);
+    Profile::timed(list.profile.as_mut().map(|p| &mut p.fog), || fog.apply(c));
     if let Some(s) = session {
         beams::draw_control_arcs(c, art, cam, poses, s, &markers.selected, snap.tick);
     }
@@ -396,6 +416,9 @@ pub(crate) fn draw(
     }
     draw_cursors(c, land, state, input, cam, snap.units, session);
     draw_marquee(c, input.drag);
+    list.recycle(markers.order);
+    list.status = markers.status;
+    list.groups = markers.groups;
     markers.hover
 }
 
@@ -429,51 +452,6 @@ impl<'a> Snapshot<'a> {
 /// Height above the ground at which an object leaves the ground layer: two
 /// levels. Magnetic fields cover everything below it.
 const AIR_LAYER: u32 = 2 * 104;
-
-/// Pair poses with this snapshot before sorting. The motion sampler normally
-/// emits units in snapshot order, but may omit dead or missing tracks.
-fn visible_order<'a>(
-    poses: &'a [Pose],
-    units: &'a [UnitDto],
-    shrouded: &'a [(Pose, UnitDto)],
-    art: &Art,
-    size: (i32, i32),
-    on_deck: impl Fn(&UnitDto) -> bool,
-) -> (Vec<(&'a Pose, &'a UnitDto)>, usize) {
-    let mut order = Vec::with_capacity(poses.len());
-    let mut above = Vec::new();
-    for (i, pose) in poses.iter().enumerate() {
-        let Some(unit) = units
-            .get(i)
-            .filter(|u| u.id == pose.id)
-            .or_else(|| unit_by_id(units, pose.id))
-        else {
-            continue;
-        };
-        if unit.hp > 0 && unit_in_view(unit, pose.x, pose.y, art, size) {
-            if unit.air_height != 0 || on_deck(unit) {
-                above.push((pose, unit));
-            } else {
-                order.push((pose, unit));
-            }
-        }
-    }
-    order.extend(shrouded.iter().map(|(pose, unit)| (pose, unit)));
-    // Deck and aircraft pivots are lifted on screen. Sort within each surface,
-    // keeping the deck between a vehicle below and one crossing above it.
-    order.sort_by_key(|(pose, unit)| depth_key(pose, unit.sortie));
-    let first_above = order.len();
-    above.sort_by_key(|(pose, unit)| {
-        let flying = unit.air_height > 0;
-        (
-            flying,
-            unit.air_height >= AIR_LAYER,
-            depth_key(pose, !flying && unit.sortie),
-        )
-    });
-    order.extend(above);
-    (order, first_above)
-}
 
 /// Structures whose cells are all unexplored. The shroud painted later covers
 /// the cells, but the body and the shadow can reach explored ground. Leave out
@@ -546,7 +524,7 @@ enum StatusMark {
 
 struct UnitMarkers<'a> {
     status: Vec<StatusMark>,
-    order: Vec<(&'a Pose, &'a UnitDto)>,
+    order: Order<'a>,
     selected: Cow<'a, [u32]>,
     groups: Vec<Option<u8>>,
     inspected: Option<u32>,
@@ -562,6 +540,7 @@ impl UnitMarkers<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_units<'a>(
     c: &mut Canvas,
     lib: &Library,
@@ -570,6 +549,7 @@ fn draw_units<'a>(
     scene: &Scene<'a>,
     view: &View<'_>,
     decks: &mut Decks<'_>,
+    list: &mut DrawList,
 ) -> UnitMarkers<'a> {
     let &Scene {
         decor,
@@ -587,18 +567,26 @@ fn draw_units<'a>(
         light,
     } = *view;
     let units = Snapshot::from(scene.state).map_or(&[][..], |snap| snap.units);
-    let (order, first_above) = visible_order(poses, units, shrouded, art, c.field_size(), |unit| {
-        !decks.is_empty() && session.is_some_and(|s| s.deck_elevation(unit.id, unit.x, unit.y) != 0)
-    });
-    // The pointer and the status marks above the shroud ignore these.
-    let is_shrouded = |id| shrouded.iter().any(|(_, hidden)| hidden.id == id);
+    let (order, first_above) = list.sort(
+        Roster {
+            poses,
+            units,
+            shrouded,
+        },
+        art,
+        c.field_size(),
+        |unit| {
+            !decks.is_empty()
+                && session.is_some_and(|s| s.deck_elevation(unit.id, unit.x, unit.y) != 0)
+        },
+    );
 
     // Pass 0: BibShape under every body — infantry / vehicles always above pads.
     // Not used for hover, selection, HP pips, or hit tests. Delivery keeps pads.
     // Same building walk probes sparse factory deliveries for door sandwich plans.
     let mut door_plans = HashMap::new();
     let mut door_skip = HashSet::new();
-    for &(pose, unit) in &order {
+    for (index, (pose, unit)) in order.iter().enumerate() {
         if unit.kind != KIND_BASE {
             continue;
         }
@@ -625,7 +613,7 @@ fn draw_units<'a>(
                 255,
             );
         }
-        if let Some(session) = session.filter(|_| !is_shrouded(unit.id)) {
+        if let Some(session) = session.filter(|_| !order.indices[index].shrouded()) {
             door::plan_factory_door(
                 lib,
                 art,
@@ -660,12 +648,12 @@ fn draw_units<'a>(
                 |(p, _)| (p[2] * HALF_H + 52).div_euclid(104),
             )
     };
-    let casts = order.iter().enumerate().filter(|&(index, &(pose, unit))| {
+    let casts = order.iter().enumerate().filter(|&(index, (pose, unit))| {
         // The deck under a hovercraft is still to be painted. That shadow
         // waits for its owner.
         unit.air_height != 0 || (pose.shadow_drop > 0 && index < first_above)
     });
-    for (_, &(pose, unit)) in casts {
+    for (_, (pose, unit)) in casts {
         if (unit.kind == KIND_INFANTRY || unit.side == SIDE_PLAYER)
             && session.is_some_and(|s| s.parachuting(unit.id))
         {
@@ -678,15 +666,17 @@ fn draw_units<'a>(
     // Rear selection edges belong behind the building. The same predicate
     // also drives the visible front edges and the health strip in pass 2.
     let selected = selection_index(&input.selected);
+    list.status.clear();
+    groups::fill_selected_slots(&selected, &input.groups, &mut list.groups);
     let mut markers = UnitMarkers {
-        status: Vec::new(),
+        status: std::mem::take(&mut list.status),
         order,
-        groups: groups::selected_slots(&selected, &input.groups),
+        groups: std::mem::take(&mut list.groups),
         selected,
         inspected: input.inspected,
         hover: None,
     };
-    let order = markers.order.as_slice();
+    let order = &markers.order;
     // Non-interactive bodies share ground/deck depth. At equal depth the
     // living occupant covers a collapsing body at the same subcell.
     enum SurfaceBody<'a> {
@@ -736,7 +726,7 @@ fn draw_units<'a>(
         }
     };
     let mut fields_pending = true;
-    for (index, &(pose, unit)) in order.iter().enumerate() {
+    for (index, (pose, unit)) in order.iter().enumerate() {
         let key = (index >= first_above, pose.y, pose.x);
         while let Some(((upper, y, x), form)) =
             terrain.next_if(|(k, _)| unit.air_height != 0 || *k <= key)
@@ -880,7 +870,7 @@ fn draw_units<'a>(
             if let Some((img, ox, oy)) = unit_sprite(lib, art, view, poses, unit, pose, uniform) {
                 let (left, top) = (pose.x + ox, pose.y + oy);
                 let (w, h) = (img.w as i32, img.h as i32);
-                if is_shrouded(unit.id)
+                if order.indices[index].shrouded()
                     && crate::decor::shrouded(fog.visible_rows(), left, top, w, h, c.field_width())
                 {
                     continue;
@@ -920,7 +910,7 @@ fn draw_units<'a>(
                         ground_depth_lift(unit.kind, lift)
                     });
                 }
-                if !is_shrouded(unit.id) {
+                if !order.indices[index].shrouded() {
                     // A ground sprite may extend far outside its selectable cells.
                     // Flying objects also have a body above the surface, which
                     // the pointer finds behind a structure as well.
@@ -999,7 +989,7 @@ fn draw_units<'a>(
             && unit_buildup(session, unit).is_none()
         {
             art.paint_damage_fires(c, lib, unit, game, (pose.x, pose.y));
-            if game.repairing_structure(unit.id) && !is_shrouded(unit.id) {
+            if game.repairing_structure(unit.id) && !order.indices[index].shrouded() {
                 // The marker belongs to the north corner of the anchor cell.
                 markers.status.push(StatusMark::Wrench {
                     center: (pose.x, pose.y - crate::art::BUILDING_TOP_DY),
@@ -1130,7 +1120,7 @@ fn finish_world(
         return;
     }
     let mut badges = groups::Badges::default();
-    for &(pose, unit) in &markers.order {
+    for (pose, unit) in markers.order.iter() {
         let (selected, slot) = markers.selection(unit.id);
         if !should_show_pips(selected, markers.hover, unit.id) {
             continue;
@@ -1182,6 +1172,13 @@ fn unit_in_view(unit: &UnitDto, x: i32, y: i32, art: &Art, size: (i32, i32)) -> 
     }
     let (fw, fh, height) = art.building_shape(unit_type_id_ref(unit));
     near_view_with_pad(x, y, building_view_pad(fw, fh, height), size)
+}
+
+/// Exclude only directions that late vertical corrections cannot bring
+/// into view. The exact test follows corrections to the floor and shadow.
+pub(crate) fn may_draw_mobile(x: i32, y: i32, height: u32, width: i32) -> bool {
+    (-UNIT_VIEW_PAD..=width + UNIT_VIEW_PAD).contains(&x)
+        && (y >= -UNIT_VIEW_PAD || (height > 0 && y + air_lift(height) >= -UNIT_VIEW_PAD))
 }
 
 pub(crate) fn unit_near_view(x: i32, y: i32, size: (i32, i32)) -> bool {
@@ -1257,12 +1254,12 @@ impl HoverPick {
     fn ground_from(
         &mut self,
         index: usize,
-        order: &[(&Pose, &UnitDto)],
+        order: &Order<'_>,
         size: (i32, i32),
         anchor: (i32, i32),
     ) {
         let Some((x, y)) = self.point else { return };
-        let pose = order[index].0;
+        let pose = order.at(index).0;
         let Some(score) = crate::input::ground_hit_from(pose, anchor, x, y, size, self.surface)
         else {
             return;
@@ -1270,13 +1267,13 @@ impl HoverPick {
         self.rank_ground(index, order, score);
     }
 
-    fn rank_ground(&mut self, index: usize, order: &[(&Pose, &UnitDto)], score: u32) {
-        let unit = order[index].1;
+    fn rank_ground(&mut self, index: usize, order: &Order<'_>, score: u32) {
+        let unit = order.at(index).1;
         if !hoverable_body(unit) {
             return;
         }
         if let (Some(last), Some(prior)) = (self.front, self.score) {
-            let other = order[last].1;
+            let other = order.at(last).1;
             if unit.air_height == 0
                 && other.air_height == 0
                 && (prior, other.id) <= (score, unit.id)
@@ -1306,7 +1303,7 @@ impl HoverPick {
     /// best ordinary hit, in the original front-to-back picking order.
     fn resolve(
         self,
-        order: &[(&Pose, &UnitDto)],
+        order: &Order<'_>,
         door_plans: &HashMap<u32, door::DoorPlan>,
         door_skip: &HashSet<u32>,
         mut door_hit: impl FnMut(&Pose, &UnitDto, (i32, i32)) -> bool,
@@ -1314,7 +1311,8 @@ impl HoverPick {
         let point = self.point?;
         if !door_plans.is_empty() {
             let first = self.front.map_or(0, |i| i + 1);
-            for &(pose, unit) in order[first..].iter().rev() {
+            for index in (first..order.indices.len()).rev() {
+                let (pose, unit) = order.at(index);
                 let product = door_skip.contains(&unit.id);
                 if !(product || door_plans.contains_key(&unit.id)) || !hoverable_body(unit) {
                     continue;
@@ -1328,7 +1326,7 @@ impl HoverPick {
                 }
             }
         }
-        self.front.map(|i| order[i].1.id)
+        self.front.map(|i| order.at(i).1.id)
     }
 }
 

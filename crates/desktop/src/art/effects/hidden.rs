@@ -73,18 +73,18 @@ impl Art {
         self.effects.hidden.enabled = enabled;
     }
 
-    pub(crate) fn paint_hidden(
+    pub(crate) fn paint_hidden<'a>(
         &mut self,
         canvas: &mut Canvas,
         lib: &Library,
         tick: u32,
-        order: &[(&Pose, &UnitDto)],
+        order: impl Iterator<Item = (&'a Pose, &'a UnitDto)> + Clone,
         scenery: &Cover,
     ) {
         if !self.effects.hidden.enabled {
             return;
         }
-        let structures = || order.iter().map(|&(_, u)| u).filter(|u| u.kind == 2);
+        let structures = || order.clone().map(|(_, u)| u).filter(|u| u.kind == 2);
         let state = &self.effects.hidden;
         if !state
             .buildings
@@ -117,7 +117,7 @@ impl Art {
         let Some(Some(clip)) = &state.clip else {
             return;
         };
-        for &(pose, u) in order {
+        for (pose, u) in order {
             if u.kind >= 2 || u.air_height != 0 {
                 continue;
             }
