@@ -92,7 +92,7 @@ pub(super) struct MoverFacts {
 }
 
 /// N,E,S,W then NE,SE,SW,NW. The one-based rank is the direction bias.
-const NEIGH8: [(i32, i32); 8] = [
+pub(super) const NEIGH8: [(i32, i32); 8] = [
     (0, -1),
     (1, 0),
     (0, 1),

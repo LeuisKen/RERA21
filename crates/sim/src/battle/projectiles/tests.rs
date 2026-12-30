@@ -5947,3 +5947,47 @@ fn fire_stream_blocks_other_slot_without_consuming_it_or_erasing_live_drops() {
     assert_eq!(b.fire_particles().count(), live);
     assert!(!b.stream_blocks_weapon(0, 1));
 }
+
+#[test]
+fn downhill_shot_clears_the_same_wall_during_aim_and_impact() {
+    use crate::map::terrain::Grid;
+    for (height, can_hit) in [(0, false), (1, false), (2, true)] {
+        let mut b = Battle::new(
+            5,
+            2,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 4, 1),
+                u(2, SIDE_ENEMY, KIND_BASE, 0, 0),
+            ],
+            open_map(5, 2),
+        );
+        let mut grid = Grid::default();
+        grid.resize(5, 2);
+        grid.cells_mut()[9].z = height;
+        grid.cells_mut()[0].z = 1;
+        assert!(grid.set_wall(1, 0, 80));
+        assert!(b.bind_terrain(grid));
+        let mut weapon = gunner(60, 45);
+        weapon.verses[0] = 500;
+        assert!(b.configure(1, weapon));
+        assert!(b.configure(2, unarmed()));
+        let gun = Ballistics {
+            subject_to_walls: true,
+            ..instant_burst(1, [0; 7], [0; 16])
+        };
+        assert!(b.configure_ballistics(1, gun, Ballistics::default()));
+        assert_eq!(b.has_clear_shot(0, 1, gun), can_hit);
+        assert_eq!(
+            b.first_wall_on_path(4, 1, 0, 0),
+            (!can_hit).then_some((1, 0))
+        );
+        assert_eq!(b.first_wall_on_path(4, 1, 1, 0), Some((1, 0)));
+        if can_hit {
+            let hp = b.units[1].hp;
+            b.attack(&[1], 2);
+            b.tick();
+            assert_eq!(b.units[1].hp, hp - 30);
+            assert_eq!(b.terrain_grid().unwrap().get(1, 0).unwrap().wall_hp, 80);
+        }
+    }
+}

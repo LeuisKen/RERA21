@@ -3640,30 +3640,6 @@ impl Battle {
         }
     }
 
-    /// First living wall cell on the inclusive line from `(fx,fy)` toward `(tx,ty)`.
-    /// Skips the firer's own cell. Returns `None` when the path is clear.
-    fn first_wall_on_path(&self, fx: i32, fy: i32, tx: i32, ty: i32) -> Option<(i32, i32)> {
-        let grid = self.terrain_grid()?;
-        let steps = (tx - fx).unsigned_abs().max((ty - fy).unsigned_abs());
-        if steps == 0 {
-            return None;
-        }
-        let steps_i = i32::try_from(steps).unwrap_or(i32::MAX);
-        let mut i = 1;
-        while i <= steps_i {
-            let x = fx + ((tx - fx).saturating_mul(i)) / steps_i;
-            let y = fy + ((ty - fy).saturating_mul(i)) / steps_i;
-            if let Some(cell) = grid.get(x, y)
-                && cell.wall
-                && cell.wall_hp > 0
-            {
-                return Some((x, y));
-            }
-            i = i.saturating_add(1);
-        }
-        None
-    }
-
     /// A disabled match rule suppresses projectile damage, including absolute
     /// wall destruction. Scripted demolition remains a separate operation.
     pub fn configure_bridge_damage(&mut self, enabled: bool, strength: u16) {

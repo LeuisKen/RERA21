@@ -2198,3 +2198,30 @@ fn truck_scripts_retype_team_vehicles_in_place_then_continue_moving() {
         }
     }
 }
+
+#[test]
+fn campaign_unfold_reports_the_house_only_after_placement() {
+    use rera21_sim::battle::CampaignEvent;
+    let mut session = mobile_yard(0);
+    let b = session.battle.as_mut().unwrap();
+    b.set_campaign(true);
+    b.assign_mission_house(1, 3);
+    assert_eq!(session.apply_deploy_unit(1), Ok(false));
+    session.step(3, &[]);
+    let b = session.battle.as_mut().unwrap();
+    b.stop(&[1]);
+    assert!(b.campaign_events().is_empty());
+    assert_eq!(session.apply_deploy_unit(1), Ok(false));
+    for _ in 0..4 {
+        assert!(matches!(session.step(8, &[]), BattleResponse::State { .. }));
+    }
+    let b = session.battle.as_ref().unwrap();
+    assert_eq!(b.structure_size(1), Some((4, 4)));
+    assert_eq!(
+        b.campaign_events(),
+        &[CampaignEvent::Unfolded {
+            id: 1,
+            house: Some(3)
+        }]
+    );
+}

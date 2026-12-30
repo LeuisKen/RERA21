@@ -1,6 +1,30 @@
 //! Resolve the line of fire before committing a shot. Range and pursuit
 //! share this decision, so a blocked weapon can seek a clear firing cell.
 use super::{Ballistics, Battle};
+use crate::map::terrain::{Cell, Grid};
+
+fn walls_obstruct(origin: &Cell, target: Option<&Cell>) -> bool {
+    target.is_some_and(|cell| cell.z >= origin.z)
+}
+
+// Both pursuit and impact sample the same ray between cell centres.
+// Rounding each step towards the firing cell misses walls on shallow diagonals.
+fn intermediate_cells(ax: i32, ay: i32, tx: i32, ty: i32) -> impl Iterator<Item = (i32, i32)> {
+    let steps = (tx - ax).abs().max((ty - ay).abs()).max(1);
+    let dx = (tx - ax) * 256 / steps;
+    let dy = (ty - ay) * 256 / steps;
+    (1..steps).map(move |i| {
+        (
+            ax + (128 + i * dx).div_euclid(256),
+            ay + (128 + i * dy).div_euclid(256),
+        )
+    })
+}
+
+fn living_wall(grid: &Grid, x: i32, y: i32) -> bool {
+    grid.get(x, y)
+        .is_some_and(|cell| cell.wall && cell.wall_hp > 0)
+}
 
 impl Battle {
     pub(in crate::battle) fn has_clear_shot(&self, ai: usize, ti: usize, gun: Ballistics) -> bool {
@@ -144,6 +168,28 @@ impl Battle {
         self.clear_to_layer(ax, ay, deck, (tx, ty, true), gun)
     }
 
+    /// A downhill shot clears intervening walls. The destination itself
+    /// can still be a wall selected by a ground attack.
+    pub(super) fn first_wall_on_path(
+        &self,
+        ax: i32,
+        ay: i32,
+        tx: i32,
+        ty: i32,
+    ) -> Option<(i32, i32)> {
+        let grid = self.terrain_grid()?;
+        if (ax, ay) == (tx, ty) {
+            return None;
+        }
+        if walls_obstruct(grid.get(ax, ay)?, grid.get(tx, ty))
+            && let Some(hit) =
+                intermediate_cells(ax, ay, tx, ty).find(|&(x, y)| living_wall(grid, x, y))
+        {
+            return Some(hit);
+        }
+        living_wall(grid, tx, ty).then_some((tx, ty))
+    }
+
     fn clear_to_layer(
         &self,
         ax: i32,
@@ -168,20 +214,10 @@ impl Battle {
         {
             return false;
         }
-        let steps = (tx - ax).abs().max((ty - ay).abs());
-        if steps < 2 {
-            return true;
-        }
         let source = origin.height(deck);
-        let walls = gun.subject_to_walls && grid.get(tx, ty).is_some_and(|cell| cell.z >= origin.z);
+        let walls = gun.subject_to_walls && walls_obstruct(origin, grid.get(tx, ty));
         let mut last = source;
-        // Walk centre to centre in integer subcell coordinates. Truncating
-        // after each *cell* instead would bias diagonal rays toward the firer.
-        let dx = (tx - ax) * 256 / steps;
-        let dy = (ty - ay) * 256 / steps;
-        for i in 1..steps {
-            let x = ax + (128 + i * dx).div_euclid(256);
-            let y = ay + (128 + i * dy).div_euclid(256);
+        for (x, y) in intermediate_cells(ax, ay, tx, ty) {
             let Some(cell) = grid.get(x, y) else { continue };
             if gun.subject_to_cliffs {
                 let anchor = cell.is_high_bridge()

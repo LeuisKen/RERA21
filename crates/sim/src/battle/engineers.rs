@@ -10,7 +10,7 @@
 
 use super::{
     Battle, KIND_BASE, KIND_INFANTRY, MOBILITY_FLY, Order, SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL,
-    SIDE_PLAYER, chebyshev, entry::BuildingPulse, maneuvers::Maneuver, neighbors4,
+    SIDE_PLAYER, chebyshev, entry::BuildingPulse, ground_path::NEIGH8, maneuvers::Maneuver,
 };
 
 /// Chebyshev distance to the footprint beyond which Attack-style approach (C4)
@@ -781,7 +781,7 @@ impl Battle {
     }
 
     /// First *reachable* empty terrain-passable cell on the footprint outer ring by
-    /// 4-neighbour BFS distance from the engineer (FIFO + stable N,E,S,W ties).
+    /// stride count, using the same directions as the subsequent movement order.
     /// Stops at the first hit — no full-map flood, no building interior, no water/walls.
     /// Order / re-path only; not a per-tick hot path when the edge Move stays valid.
     pub(super) fn capture_approach_cell(&mut self, ui: usize, ti: usize) -> Option<(i32, i32)> {
@@ -793,6 +793,13 @@ impl Battle {
         let mode = self.agents[ui].mobility;
         let (bx, by, w, h) = self.capture_footprint(ti);
         let start = self.cell_index(eng.x, eng.y)?;
+        // At a fenced entrance the only legal crossing may be diagonal.
+        // The coarse movement backend only visits the four cardinal neighbours.
+        let directions = if self.uses_ground_edges(ui, eng.x, eng.y) {
+            &NEIGH8[..]
+        } else {
+            &NEIGH8[..4]
+        };
 
         self.bfs_stamp = self.bfs_stamp.wrapping_add(1);
         if self.bfs_stamp == 0 {
@@ -812,7 +819,8 @@ impl Battle {
             {
                 return Some((cx, cy));
             }
-            for (nx, ny) in neighbors4(cx, cy) {
+            for &(dx, dy) in directions {
+                let (nx, ny) = (cx + dx, cy + dy);
                 if cell_in_rect(nx, ny, bx, by, w, h) {
                     continue;
                 }

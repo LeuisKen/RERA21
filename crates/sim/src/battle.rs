@@ -1057,6 +1057,8 @@ const fn kind_stats(kind: u8) -> KindStats {
 /// Recorded only while [`Battle::set_campaign`] is enabled; observer clears explicitly.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CampaignEvent {
+    /// A vehicle successfully unfolded into a building for this house.
+    Unfolded { id: u32, house: Option<u32> },
     /// Successful air-to-surface arrival. The horizontal cell need not change.
     Touchdown { id: u32, x: i32, y: i32 },
     /// Unit entered a building / object (`target` = building, `actor` = entrant).
@@ -1086,7 +1088,7 @@ impl CampaignEvent {
     /// the tag of the cell.
     pub fn subject(self) -> Option<u32> {
         match self {
-            Self::Touchdown { .. } => None,
+            Self::Touchdown { .. } | Self::Unfolded { .. } => None,
             Self::Enter { target, .. } | Self::Controlled { target, .. } => Some(target),
             Self::Consumed { id }
             | Self::OwnerChanged { id }
