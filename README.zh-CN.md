@@ -144,6 +144,12 @@ cargo fetch --locked
 
 ## 开发工具与对战平台接入
 
+### 如何确认正在运行的版本？
+
+日常构建在主菜单和 `rera21-desktop --version` 中显示 Git 提交号的前八位。直接执行 `cargo build --release` 或手动运行 Actions 也遵循这条规则。源码没有 Git 信息时，主菜单留空。
+
+只有推送与工作区版本一致的 `vX.Y.Z` 标签时，Desktop packages 工作流才会注入 `RERA21_RELEASE_VERSION`。两个游戏模式、命令行和压缩包名称使用同一标签。本地验证发布包时，构建和打包命令都要传入这个变量。启动客户端时再设置变量不会改变标识。
+
 ### 怎样快速检查 Rust 代码？
 
 第一条命令只扫描 Rust 源码，不触发编译。遇到较长的数字常量等需人工复核的写法时，脚本会以非零状态退出。第二条命令运行 Clippy，可能需要编译依赖。完整检查用 `./tools/check.sh`，需要 Node.js 22 或更新版本。在 Linux 上编译桌面客户端需要安装 `libasound2-dev` 和 `pkg-config`，另外有一项测试需要中文字体，请安装 `fonts-wqy-microhei` 或 `fonts-noto-cjk`，或者把环境变量 `RERA21_FONT` 设为中文字体文件的路径。客户端不会查找系统里安装的其他字体。只运行部分检查时，把阶段名作为参数传入，例如 `./tools/check.sh test compare-match`。

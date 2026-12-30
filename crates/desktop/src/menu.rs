@@ -498,8 +498,8 @@ impl Menu {
 
         // Gallery list: main backdrop + rail only (no left status / filename table).
 
-        if self.page == "main" && rail_nav.show_title {
-            Skin::version(&mut self.logic);
+        if self.page == "main" && rail_nav.show_title && !crate::BUILD_LABEL.is_empty() {
+            Skin::build_label(&mut self.logic);
         }
         present_logic(&self.logic, c);
         std::mem::swap(&mut self.logic.labels, &mut c.labels);

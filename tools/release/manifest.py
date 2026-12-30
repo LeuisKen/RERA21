@@ -8,6 +8,8 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+from package import build_id
+
 TARGETS = ("windows-x64.zip", "macos-arm64.dmg", "macos-x64.dmg", "linux-x64.tar.gz")
 
 
@@ -35,9 +37,10 @@ def record(path):
     path.with_name(path.name + ".json").write_text(json.dumps(receipt(path)), encoding="utf-8")
 
 
-def assemble(version):
-    tag = "v" + version
-    prefix = "RERA21-" + tag
+def assemble():
+    label = build_id()
+    tag = label if label.startswith("v") else None
+    prefix = "RERA21-" + label
     commit = os.environ["GITHUB_SHA"]
     run_id = os.environ["GITHUB_RUN_ID"]
     repo = os.environ["GITHUB_REPOSITORY"]
@@ -76,7 +79,11 @@ def assemble(version):
         lines = [f"{row[algorithm]}  {row['name']}\n" for row in records + [digest(info)]]
         (dist / (algorithm.upper() + "SUMS")).write_text("".join(lines), encoding="utf-8")
 
-    notes = Path("tools/release/NOTES.md").read_text(encoding="utf-8")
+    if tag:
+        notes = Path("tools/release/NOTES.md").read_text(encoding="utf-8")
+    else:
+        notes = f"RERA21 development build `{label}`\n\n"
+        notes += "| File | Packaged (UTC) | MD5 |\n| --- | --- | --- |\n"
     rows = [f"| `{p['name']}` | {p['packaged_utc']} | `{p['md5']}` |" for p in records]
     notes += "\n".join(rows) + "\n\n"
     notes += f"[Source commit](https://github.com/{repo}/commit/{commit}) · [Build log]({run})\n"
@@ -84,10 +91,9 @@ def assemble(version):
 
 
 if __name__ == "__main__":
-    action, argument = sys.argv[1:]
-    if action == "record":
-        record(Path(argument))
-    elif action == "assemble":
-        assemble(argument)
+    if len(sys.argv) == 3 and sys.argv[1] == "record":
+        record(Path(sys.argv[2]))
+    elif sys.argv[1:] == ["assemble"]:
+        assemble()
     else:
         raise SystemExit("Expected record or assemble")

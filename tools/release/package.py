@@ -62,6 +62,20 @@ def version():
     return versions.pop()
 
 
+def build_id():
+    release = os.environ.get("RERA21_RELEASE_VERSION")
+    if release:
+        expected = "v" + version()
+        if release != expected:
+            raise ValueError(f"Release tag must match {expected}")
+        return release
+    commit = os.environ.get("GITHUB_SHA") or subprocess.check_output(
+        ["git", "rev-parse", "--verify", "HEAD"], cwd=ROOT, text=True).strip()
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
+        raise ValueError("Expected a full Git commit ID")
+    return commit[:8]
+
+
 def mac_icon(work):
     icons = work / "AppIcon.iconset"
     icons.mkdir()
@@ -82,7 +96,7 @@ def launcher(folder, profile):
     return folder / name
 
 
-def stage(work, folder, binary, number):
+def stage(work, folder, binary, label):
     folder.mkdir()
     shutil.copyfile(ROOT / "LICENSE", folder / "LICENSE.txt")
     shutil.copyfile(ROOT / "tools/release/PLAY.txt", folder / "PLAY.txt")
@@ -101,10 +115,11 @@ def stage(work, folder, binary, number):
                 "CFBundleExecutable": exe.name,
                 "CFBundlePackageType": "APPL",
                 "CFBundleIconFile": icon.name,
-                "CFBundleVersion": number,
-                "CFBundleShortVersionString": number,
+                "CFBundleVersion": os.environ.get("GITHUB_RUN_NUMBER", "1"),
                 "NSHighResolutionCapable": True,
             }
+            if label.startswith("v"):
+                info["CFBundleVersion"] = info["CFBundleShortVersionString"] = label[1:]
             (contents / "Info.plist").write_bytes(plistlib.dumps(info))
             command("codesign", "--force", "--sign", "-", contents.parent)
 
@@ -130,10 +145,10 @@ def archive(folder, dest, extracted):
     return package
 
 
-def smoke(folder, work, number):
+def smoke(folder, work, label):
     # Exercise each launcher with only its required archives and no saved roots.
     env = dict(os.environ, RERA21_AUDIO="silent")
-    for key in ("RERA21_PROFILE", "RERA21_ASSETS"):
+    for key in ("RERA21_PROFILE", "RERA21_ASSETS", "RERA21_RELEASE_VERSION", "GITHUB_SHA"):
         env.pop(key, None)
     for profile, packs in PROFILES.items():
         env["RERA21_CONFIG_DIR"] = str(work / "config" / profile)
@@ -141,8 +156,8 @@ def smoke(folder, work, number):
         if SYSTEM == "macos":
             command("codesign", "--verify", "--strict", "--deep", exe.parents[2])
         out = command(exe, "--version", cwd=work, env=env, stdout=subprocess.PIPE, timeout=30)
-        if out.stdout.decode().strip() != f"RERA21 v{number}":
-            raise ValueError("Executable version does not match workspace")
+        if out.stdout.decode().strip() != f"RERA21 {label}":
+            raise ValueError(f"Executable does not match expected build {label}")
         assets = folder / "game"
         assets.mkdir()
         for pack in packs:
@@ -154,16 +169,19 @@ def smoke(folder, work, number):
         if not png.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"):
             raise ValueError("Invalid snapshot")
         shutil.rmtree(assets)
-        print(f"{profile} v{number} offscreen launch passed")
+        print(f"{profile} {label} offscreen launch passed")
 
 
 def main():
     if sys.argv[1:] == ["--check-catalog"]:
         check_catalog()
         return
-    number = version()
     if sys.argv[1:] == ["--version"]:
-        print(number)
+        print(version())
+        return
+    label = build_id()
+    if sys.argv[1:] == ["--build-id"]:
+        print(label)
         return
     arch = {"amd64": "x64", "x86_64": "x64", "arm64": "arm64"}[platform.machine().lower()]
     target = f"{SYSTEM}-{arch}"
@@ -175,11 +193,11 @@ def main():
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp).resolve()
         folder = work / "RERA21"
-        stage(work, folder, binary, number)
+        stage(work, folder, binary, label)
         extracted = work / "unpacked" / folder.name
         extracted.parent.mkdir()
-        package = archive(folder, dist / f"RERA21-v{number}-{target}", extracted)
-        smoke(extracted, work, number)
+        package = archive(folder, dist / f"RERA21-{label}-{target}", extracted)
+        smoke(extracted, work, label)
         print(package)
 
 
