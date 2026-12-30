@@ -350,6 +350,54 @@ fn branch_loop_and_lost_member_conserve_the_team_slot() {
 }
 
 #[test]
+fn route_ranks_only_units_with_a_world_position() {
+    let rules = rules();
+    let programs = &rules.ai_plan.as_ref().unwrap().programs;
+    let team = programs.team("Hit").unwrap();
+    let (b, mut meta) = arena();
+    let mut units = b.units().to_vec();
+    // A launched parasite remains alive until the host or the effect releases it.
+    let mut absent = units[4];
+    absent.x = i32::MIN;
+    absent.y = i32::MIN;
+    assert!(absent.in_parasite_limbo());
+    units[4] = absent;
+    units.push(Unit {
+        id: 9,
+        side: 0,
+        ..absent
+    });
+    let mut b = Battle::new(24, 10, units, vec![false; 240]);
+    assert!(b.set_skirmish_seats([(0, 0, false), (1, 1, false), (4, 1, true)]));
+    let mut share = StrategyShare::default();
+    share.ensure(&b, b.tick_count());
+    let mut context = ScriptContext {
+        refresh_missions: true,
+        b: &mut b,
+        rules: &rules,
+        programs,
+        meta: &mut meta,
+        powers: &mut crate::battle::support::Support::default(),
+        side: 4,
+        enemy: Some(0),
+        share: &share,
+    };
+    assert_eq!(context.objective(team, (2, 4), 0, 5), None);
+    assert!(!context.b.ai_team_target(4, 9));
+    assert_eq!(share.bases.cell(4), Some((2, 4)));
+    assert_eq!(
+        crate::battle::opponent::threat::base_center(context.b, 4),
+        share.bases.cell(4)
+    );
+    assert_eq!(share.roster.for_side(4).len(), 4);
+    let mut engine = TriggerEngine::default();
+    engine.launch(programs, team, None, false, &mut vec![(5, 0), (6, 0)]);
+    engine.run_scripts(&mut context);
+    engine.run_scripts(&mut context);
+    assert!(context.b.ai_team_attacking(4, 6, 2));
+}
+
+#[test]
 fn route_house_filter_distinguishes_the_rival_from_other_opponents() {
     let rules = rules();
     let programs = &rules.ai_plan.as_ref().unwrap().programs;

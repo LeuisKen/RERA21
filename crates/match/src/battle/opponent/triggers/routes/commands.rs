@@ -100,7 +100,7 @@ impl ScriptContext<'_> {
         // ownership, alliance and detection changes since the last plan.
         let mut best = None;
         let mut consider = |u: &rera21_sim::battle::Unit| {
-            if u.hp <= 0 {
+            if !u.has_combat_position() {
                 return;
             }
             let key = match policy {
@@ -306,7 +306,11 @@ impl Route {
         let arg = action.param;
         match action.kind {
             0 | 46 | 47 | 53 | 54 | 58 => {
-                let Some(leader) = ids.iter().find_map(|&id| live_unit(c.b, id)) else {
+                let Some(leader) = ids
+                    .iter()
+                    .filter_map(|&id| live_unit(c.b, id))
+                    .find(|u| u.has_combat_position())
+                else {
                     return false;
                 };
                 let anchor = (leader.x, leader.y);

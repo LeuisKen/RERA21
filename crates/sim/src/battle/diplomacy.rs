@@ -761,7 +761,7 @@ impl Battle {
         };
         let u = self.units[ti];
         self.ai_team_active(side)
-            && u.hp > 0
+            && u.has_combat_position()
             && self.is_combatant(u.side)
             && !self.allied(side, u.side)
             && (!self.is_cloaked(target) || self.cloak_detected_by(side, ti))

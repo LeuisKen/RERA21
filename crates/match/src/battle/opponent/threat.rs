@@ -206,7 +206,8 @@ impl SideRoster {
             }
             let side = usize::from(u.side);
             let key = base_key(u);
-            if best[side].is_none_or(|previous| key < previous) {
+            // Keep launched actors in the roster, but never use them as a base cell.
+            if best[side].is_none_or(|previous| key < previous) && !u.in_parasite_limbo() {
                 best[side] = Some(key);
                 bases.slots[side] = Some((u.x, u.y));
             }
@@ -592,7 +593,7 @@ pub(super) fn base_center(b: &Battle, side: u8) -> Option<(i32, i32)> {
         return None;
     }
     b.units_on_side(side)
-        .filter(|(_, unit)| unit.hp > 0)
+        .filter(|(_, unit)| unit.has_combat_position())
         .min_by_key(|(_, unit)| base_key(unit))
         .map(|(_, unit)| (unit.x, unit.y))
 }
