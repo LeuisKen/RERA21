@@ -4,6 +4,8 @@
 
 [![Join WannaFire on Discord](https://img.shields.io/badge/Discord-WannaFire-5865F2?logo=discord&logoColor=white)](https://discord.gg/FXsCHWu8x8)
 
+**QQ player group** · Search for **王二火大** in WeChat and follow the official account for the latest instructions on joining the QQ group.
+
 **English** · [简体中文](README.zh-CN.md) · [Run on macOS](#run-on-macos) · [MIT license](LICENSE) · [Report an issue](https://github.com/ra2web/RERA21/issues/new) · [Submit a PR](https://github.com/ra2web/RERA21/compare)
 
 **RERA21 is an independent, open-source real-time strategy (RTS) engine written in Rust by RA2WEB.** It supports game profiles for *Command & Conquer: Red Alert 2* (RA2) and *Yuri’s Revenge* (YR). The engine code is MIT-licensed.
