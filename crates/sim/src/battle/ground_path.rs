@@ -1429,6 +1429,14 @@ impl Battle {
             return Some(first);
         }
 
+        if best_effort
+            && !start_bridge
+            && let Some(lane) = corridor
+            && let Some(step) = self.direct_walk(start, goal, mover, lane)
+        {
+            return Some(step);
+        }
+
         // Tiny sealed pockets: prove unreachable before A* on medium+ maps.
         if self.ground_goal_sealed(start_i, start_bridge, goal_i, mover, dual) {
             if !best_effort {
