@@ -295,13 +295,7 @@ impl Battle {
         if self.index_of(unit.id).is_some() || self.is_carried(unit.id) {
             return false;
         }
-        let max_id = self
-            .units
-            .iter()
-            .map(|u| u.id)
-            .chain(self.passengers().map(|(_, u)| u.id))
-            .max()
-            .unwrap_or(0);
+        let max_id = self.max_roster_or_passenger_id();
         if unit.id <= max_id {
             return false;
         }

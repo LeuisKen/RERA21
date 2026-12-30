@@ -23,6 +23,7 @@ mod voxel_layers;
 mod voxel_light;
 use voxel_light::{VoxelPages, VoxelPalette};
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::f32::consts::PI;
@@ -616,8 +617,8 @@ impl Art {
         if raw.is_empty() || is_synthetic(raw) {
             return (1, 1, 0);
         }
-        let key = normalize_id(raw);
-        if let Some(hit) = self.shapes.borrow().get(&key).copied() {
+        let key = type_cache_key(raw);
+        if let Some(hit) = self.shapes.borrow().get(key.as_ref()).copied() {
             return hit;
         }
         let shape = resolve_building_shape(&self.rules, &self.art_ini, raw);
@@ -626,14 +627,14 @@ impl Art {
             if shapes.len() >= SHAPE_CACHE_LIMIT {
                 let victim = shapes
                     .keys()
-                    .find(|k| !PRIORITY_TYPES.iter().any(|p| normalize_id(p) == **k))
+                    .find(|k| !PRIORITY_TYPES.contains(&k.as_str()))
                     .cloned()
                     .or_else(|| shapes.keys().next().cloned());
                 if let Some(v) = victim {
                     shapes.remove(&v);
                 }
             }
-            shapes.insert(key, shape);
+            shapes.insert(key.into_owned(), shape);
         }
         shape
     }
@@ -995,17 +996,19 @@ impl Art {
         kind_hint: u8,
         model: u16,
     ) -> Option<&TypeArt> {
-        let mut key = normalize_id(type_id);
-        append_mount_key(&mut key, model);
-        if self.types.contains_key(&key) {
-            return self.types.get(&key).and_then(|v| v.as_ref());
+        let mut key = type_cache_key(type_id);
+        if model != 0 {
+            append_mount_key(key.to_mut(), model);
+        }
+        if self.types.contains_key(key.as_ref()) {
+            return self.types.get(key.as_ref()).and_then(|v| v.as_ref());
         }
         if self.types.len() >= TYPE_CACHE_LIMIT {
             // Drop a non-priority entry first.
             let victim = self
                 .types
                 .keys()
-                .find(|k| !PRIORITY_TYPES.iter().any(|p| normalize_id(p) == **k))
+                .find(|k| !PRIORITY_TYPES.contains(&k.as_str()))
                 .cloned()
                 .or_else(|| self.types.keys().next().cloned());
             if let Some(v) = victim {
@@ -1013,8 +1016,11 @@ impl Art {
             }
         }
         let resolved = self.load_type(lib, type_id, kind_hint);
-        self.types.insert(key.clone(), resolved);
-        self.types.get(&key).and_then(|v| v.as_ref())
+        self.types
+            .entry(key.into_owned())
+            .insert_entry(resolved)
+            .into_mut()
+            .as_ref()
     }
 
     fn load_type(&mut self, lib: &Library, type_id: &str, kind_hint: u8) -> Option<TypeArt> {
@@ -2607,8 +2613,7 @@ fn idle_cycle_plays(unit_id: u32, cycle: u32) -> bool {
     unit_id
         .wrapping_mul(2654435761)
         .wrapping_add(cycle.wrapping_mul(1597334677))
-        % 2
-        == 0
+        .is_multiple_of(2)
 }
 
 fn idle_cooldown_ticks(unit_id: u32, period_full: u32) -> u32 {
@@ -3387,8 +3392,23 @@ fn normalize_id(id: &str) -> String {
     id.trim().to_ascii_uppercase()
 }
 
+/// Regular snapshot identifiers are already in cache spelling. Own a key
+/// only for alternate spelling, a mounted variant, or a cold insertion.
+fn type_cache_key(id: &str) -> Cow<'_, str> {
+    let id = id.trim();
+    if id.bytes().any(|b| b.is_ascii_lowercase()) {
+        Cow::Owned(id.to_ascii_uppercase())
+    } else {
+        Cow::Borrowed(id)
+    }
+}
+
 fn is_synthetic(id: &str) -> bool {
-    matches!(normalize_id(id).as_str(), "" | "BASE" | "TANK" | "INFANTRY")
+    let id = id.trim();
+    id.is_empty()
+        || id.eq_ignore_ascii_case("BASE")
+        || id.eq_ignore_ascii_case("TANK")
+        || id.eq_ignore_ascii_case("INFANTRY")
 }
 
 /// Normalize an authored delay in whole game steps. Short

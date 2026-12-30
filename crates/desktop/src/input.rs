@@ -203,6 +203,8 @@ impl PointerOverride {
 pub struct Input {
     pub(crate) field: crate::game::Field,
     pub selected: Vec<u32>,
+    /// Empty between queries; only capacity survives a change of snapshot.
+    passenger_scratch: Vec<u32>,
     /// Previously selected actors temporarily travelling as projectiles.
     returning: Vec<u32>,
     /// Sorted uppercase type names whose new selections are prepended.
@@ -1195,17 +1197,15 @@ impl Input {
     ) -> bool {
         let xs = x0.min(x1)..=x0.max(x1);
         let ys = y0.min(y1)..=y0.max(y1);
-        let passengers = passenger_id_set(world.cargo);
+        let passengers =
+            PassengerLookup::new(world.cargo, world.units.len(), &mut self.passenger_scratch);
         let mut caught = false;
         let start = if additive { self.selected.len() } else { 0 };
         let mut prior = None;
         // The two snapshots are in id order. Walk them once even for a full-screen band.
         let mut poses = world.poses.iter().peekable();
         for unit in world.units {
-            if unit.hp <= 0
-                || unit.sortie
-                || passengers.as_ref().is_some_and(|p| p.contains(&unit.id))
-            {
+            if unit.hp <= 0 || unit.sortie || passengers.contains(unit.id) {
                 continue;
             }
             while poses.peek().is_some_and(|p| p.id < unit.id) {
@@ -1244,6 +1244,7 @@ impl Input {
                 self.selected.push(unit.id);
             }
         }
+        self.passenger_scratch.clear();
         if caught && world.session.is_some() {
             self.selected[start..].sort_by_cached_key(|id| {
                 unit_by_sorted_id(world.units, *id)
@@ -1407,7 +1408,7 @@ impl Input {
     /// No-op when nothing is selected (no retain / no extra allocation). Only
     /// clears [`Self::last_select`] when the retained set actually changes.
     pub fn sync_live_selection(&mut self, units: &[UnitDto], cargo: Option<&[CargoDto]>) {
-        self.filter_selection(units, cargo, |_| false);
+        self.filter_selection(units, cargo, false, |_| false);
     }
 
     pub(crate) fn sync_launch_selection(
@@ -1416,10 +1417,28 @@ impl Input {
         cargo: Option<&[CargoDto]>,
         launched: impl Fn(u32) -> bool,
     ) {
-        if !self.returning.is_empty() {
+        self.filter_selection(units, cargo, true, launched);
+    }
+
+    fn filter_selection(
+        &mut self,
+        units: &[UnitDto],
+        cargo: Option<&[CargoDto]>,
+        restore: bool,
+        launched: impl Fn(u32) -> bool,
+    ) {
+        let probes = self.selected.len()
+            + usize::from(self.inspected.is_some())
+            + if restore { self.returning.len() } else { 0 };
+        if probes == 0 {
+            return;
+        }
+        let mut scratch = std::mem::take(&mut self.passenger_scratch);
+        let passengers = PassengerLookup::new(cargo, probes, &mut scratch);
+        if restore && !self.returning.is_empty() {
             let start = self.selected.len();
             self.returning.retain(|&id| {
-                if !unit_is_controllable(units, cargo, id) {
+                if !unit_is_controllable(units, &passengers, id) {
                     return launched(id);
                 }
                 self.selected.push(id);
@@ -1427,27 +1446,28 @@ impl Input {
             });
             self.order_additions(units, start);
         }
-        self.filter_selection(units, cargo, launched);
+        self.filter_selection_indexed(units, &passengers, launched);
+        scratch.clear();
+        self.passenger_scratch = scratch;
     }
 
-    fn filter_selection(
+    fn filter_selection_indexed(
         &mut self,
         units: &[UnitDto],
-        cargo: Option<&[CargoDto]>,
+        passengers: &PassengerLookup<'_>,
         launched: impl Fn(u32) -> bool,
     ) {
         self.inspected = self.inspected.filter(|&id| {
             self.selected.is_empty()
-                && unit_by_sorted_id(units, id).is_some_and(|u| {
-                    !u.player_commands() && u.hp > 0 && !unit_is_passenger(cargo, id)
-                })
+                && unit_by_sorted_id(units, id)
+                    .is_some_and(|u| !u.player_commands() && u.hp > 0 && !passengers.contains(id))
         });
         if self.selected.is_empty() {
             return;
         }
         let mut changed = false;
         self.selected.retain(|&id| {
-            let keep = unit_is_controllable(units, cargo, id);
+            let keep = unit_is_controllable(units, passengers, id);
             if !keep {
                 if launched(id) {
                     self.returning.push(id);
@@ -1468,11 +1488,20 @@ impl Input {
     }
 
     fn prune_selection(&mut self, units: &[UnitDto], cargo: Option<&[CargoDto]>) {
+        let probes = self.selected.len() + self.groups.iter().map(Vec::len).sum::<usize>();
+        let passengers = PassengerLookup::new(cargo, probes, &mut self.passenger_scratch);
         self.selected
-            .retain(|id| unit_is_controllable(units, cargo, *id));
-        for group in &mut self.groups {
-            group.retain(|id| unit_is_controllable(units, cargo, *id));
+            .retain(|id| unit_is_controllable(units, &passengers, *id));
+        if self
+            .last_select
+            .is_some_and(|id| !self.selected.contains(&id))
+        {
+            self.last_select = None;
         }
+        for group in &mut self.groups {
+            group.retain(|id| unit_is_controllable(units, &passengers, *id));
+        }
+        self.passenger_scratch.clear();
     }
 
     pub(crate) fn extend_by_type(&mut self, units: &[UnitDto], eligible: &[u32]) {
@@ -1577,14 +1606,46 @@ pub(crate) fn unit_by_sorted_id(units: &[UnitDto], id: u32) -> Option<&UnitDto> 
     Some(&units[i])
 }
 
-fn unit_is_controllable(units: &[UnitDto], cargo: Option<&[CargoDto]>, id: u32) -> bool {
+/// Ordering in the cargo snapshot is significant for boarding. Sort only
+/// scratch ids for membership, without retaining a second copy of the roster.
+enum PassengerLookup<'a> {
+    Direct(Option<&'a [CargoDto]>),
+    Sorted(&'a [u32]),
+}
+
+impl<'a> PassengerLookup<'a> {
+    fn new(cargo: Option<&'a [CargoDto]>, probes: usize, scratch: &'a mut Vec<u32>) -> Self {
+        let Some(entries) = cargo.filter(|rows| !rows.is_empty()) else {
+            return Self::Direct(None);
+        };
+        if probes <= 1 {
+            return Self::Direct(cargo);
+        }
+        scratch.clear();
+        for entry in entries {
+            scratch.extend_from_slice(&entry.passengers);
+        }
+        scratch.sort_unstable();
+        Self::Sorted(scratch)
+    }
+
+    fn contains(&self, id: u32) -> bool {
+        match self {
+            Self::Direct(cargo) => unit_is_passenger(*cargo, id),
+            Self::Sorted(ids) => ids.binary_search(&id).is_ok(),
+        }
+    }
+}
+
+fn unit_is_controllable(units: &[UnitDto], passengers: &PassengerLookup<'_>, id: u32) -> bool {
     let Some(u) = unit_by_sorted_id(units, id) else {
         return false;
     };
-    u.player_commands() && u.hp > 0 && !u.sortie && !unit_is_passenger(cargo, id)
+    u.player_commands() && u.hp > 0 && !u.sortie && !passengers.contains(id)
 }
 
 /// One-shot passenger id set when cargo is non-empty; `None` skips membership tests.
+/// Built per call from the live cargo snapshot — never retained across frames.
 pub(crate) fn passenger_id_set(cargo: Option<&[CargoDto]>) -> Option<HashSet<u32>> {
     let entries = cargo?;
     if entries.is_empty() {
@@ -1848,10 +1909,11 @@ fn unit_is_passenger(cargo: Option<&[CargoDto]>, id: u32) -> bool {
 }
 
 fn carrier_has_cargo(cargo: Option<&[CargoDto]>, id: u32) -> bool {
+    // The visible manifest contains at most one group per carrier, in ID order.
     cargo.is_some_and(|entries| {
         entries
-            .iter()
-            .any(|c| c.carrier == id && !c.passengers.is_empty())
+            .binary_search_by_key(&id, |c| c.carrier)
+            .is_ok_and(|i| !entries[i].passengers.is_empty())
     })
 }
 

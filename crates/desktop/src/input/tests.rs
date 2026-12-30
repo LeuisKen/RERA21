@@ -2800,3 +2800,47 @@ fn forced_control_of_an_enemy_keeps_cursor_command_and_feedback_together() {
         );
     }
 }
+
+#[test]
+fn boarding_swaps_reuse_scratch_without_reusing_membership() {
+    let units = [
+        unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+        unit(2, SIDE_PLAYER, KIND_INFANTRY, 1, 0),
+        unit(3, SIDE_PLAYER, KIND_VEHICLE, 2, 0),
+    ];
+    let mut input = Input::default();
+    let mut cargo = [CargoDto {
+        carrier: 3,
+        passengers: vec![1],
+        used: 1,
+    }];
+    for (boarded, free) in [(1, 2), (2, 1), (1, 2)] {
+        cargo[0].passengers[0] = boarded;
+        for _ in 0..2 {
+            input.selected = vec![boarded, free];
+            input.groups[1] = vec![free, boarded];
+            input.last_select = Some(boarded);
+            input.prune_selection(&units, Some(&cargo));
+            assert_eq!(input.selected, [free]);
+            assert_eq!(input.groups[1], [free]);
+            assert_eq!(input.last_select, None);
+            assert!(input.passenger_scratch.is_empty());
+        }
+        input.selected = vec![1, 2];
+        input.filter_selection(&units, None, false, |_| false);
+        assert_eq!(input.selected, [1, 2]);
+    }
+}
+
+#[test]
+fn unload_checks_visible_carrier_ids_and_skips_empty_seats() {
+    let entries = [2, 8, 99].map(|carrier| CargoDto {
+        carrier,
+        passengers: if carrier == 8 { vec![] } else { vec![7] },
+        used: 1,
+    });
+    for id in 0..=100 {
+        assert_eq!(carrier_has_cargo(Some(&entries), id), matches!(id, 2 | 99));
+    }
+    assert!(!carrier_has_cargo(None, 2));
+}

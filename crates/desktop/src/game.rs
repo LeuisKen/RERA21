@@ -109,6 +109,7 @@ pub struct Game {
     land: Option<Terrain>,
     ground: crate::terrain::GroundFrame,
     state: Option<BattleResponse>,
+    step_selection: Vec<u32>,
     art: Option<Art>,
     /// Map overlays / terrain objects; cleared on leave / reopen.
     decor: Option<Decor>,
@@ -175,6 +176,7 @@ struct BattleView {
 
 #[derive(Default)]
 struct BattleViews {
+    list: scene::DrawList,
     ready: Option<BattleView>,
     displayed: Option<BattleView>,
     // An intermediate draw can be newer than the image on the surface.
@@ -193,8 +195,14 @@ impl BattleViews {
         if (ready.tick, ready.camera, ready.pointer) == (tick, camera, pointer) {
             Some(ready)
         } else {
-            self.intermediate = Some(ready);
+            self.retire_prepared(ready);
             None
+        }
+    }
+
+    fn retire_prepared(&mut self, view: BattleView) {
+        if let Some(older) = self.intermediate.replace(view) {
+            self.list.samples.poses = older.poses;
         }
     }
 
@@ -212,8 +220,11 @@ impl BattleViews {
 
     fn publish(&mut self) -> bool {
         if let Some(scene) = self.ready.take() {
-            self.displayed = Some(scene);
-            self.intermediate = None;
+            // Only release a picking snapshot after the replacement was shown.
+            let retired = self.displayed.replace(scene);
+            if let Some(old) = retired.or(self.intermediate.take()) {
+                self.list.samples.poses = old.poses;
+            }
             true
         } else {
             false
@@ -349,6 +360,7 @@ impl Game {
             land: None,
             ground: Default::default(),
             state: None,
+            step_selection: Vec::new(),
             art: None,
             decor: None,
             fog: Fog::default(),
@@ -2183,7 +2195,8 @@ impl Game {
             if self.hud.paused || self.hud.menu || self.session.is_none() {
                 break;
             }
-            let selected = self.input.selected.clone();
+            let mut selected = std::mem::take(&mut self.step_selection);
+            selected.clone_from(&self.input.selected);
             self.dispatch(Request::Step { ticks: n, selected });
         }
     }
@@ -2267,7 +2280,7 @@ impl Game {
             _ => false,
         };
         self.target_lines.on_dispatch(&request, tick);
-        let clear_trail_ids = match &request {
+        let clear_trail = match &request {
             Request::Stop { ids }
             | Request::GroupTarget { ids, .. }
             | Request::Garrison { ids, .. }
@@ -2283,23 +2296,36 @@ impl Game {
             | Request::ForceAttack { ids, .. }
             | Request::AttackGround { ids, .. }
             | Request::AttackTerrain { ids, .. }
-            | Request::AttackMove { ids, .. } => Some(ids.clone()),
+            | Request::AttackMove { ids, .. } => Some(ids.as_slice()),
             Request::Demolish { id, .. }
             | Request::Capture { id, .. }
             | Request::PlantCharge { id, .. }
             | Request::Infiltrate { id, .. }
-            | Request::EngineerRepair { id, .. } => Some(vec![*id]),
+            | Request::EngineerRepair { id, .. } => Some(std::slice::from_ref(id)),
             _ => None,
         };
         let Some(session) = self.session.as_mut() else {
             return;
+        };
+        let clear_trail = if let Some(ids) = clear_trail {
+            self.target_lines.stage_clear(ids);
+            true
+        } else {
+            false
         };
         let sound = self.audio.receipt(&request, self.state.as_ref(), session);
         self.saves
             .record(tick, &request, self.cfg.campaign, session);
         let announced = debrief::announced(session);
         let cue = OrderCue::from_request(&request, session);
-        let resp = session.dispatch(request);
+        let resp = match request {
+            Request::Step { ticks, selected } => {
+                let response = session.step_while(ticks, &selected, || true);
+                self.step_selection = selected;
+                response
+            }
+            other => session.dispatch(other),
+        };
         if let BattleResponse::State { tick: now, .. } = &resp {
             self.saves.checkpoint(tick, *now, session);
         }
@@ -2481,10 +2507,13 @@ impl Game {
                 ) {
                     self.match_time.sample(self.hud.ui_now(), false);
                 }
-                self.state = Some(resp);
+                // Audio, motion and effects above compare both generations.
+                if let Some(previous) = self.state.replace(resp) {
+                    session.recycle_response(previous);
+                }
                 self.message = None;
-                if let Some(ids) = clear_trail_ids {
-                    self.target_lines.clear_confirmed(&ids);
+                if clear_trail {
+                    self.target_lines.commit_clear();
                 }
                 if attacking {
                     self.pending_order_tick = Some(tick);
@@ -2748,7 +2777,7 @@ impl Game {
 
     pub(crate) fn discard_prepared_view(&mut self) {
         if let Some(view) = self.views.ready.take() {
-            self.views.intermediate = Some(view);
+            self.views.retire_prepared(view);
         }
     }
 
@@ -2800,6 +2829,10 @@ impl Game {
         self.viewport.restore(buffer);
     }
 
+    pub(crate) fn render_profile(&mut self) -> Option<&mut scene::Profile> {
+        self.views.list.profile.as_deref_mut()
+    }
+
     fn paint_world(&mut self, c: &mut Canvas, cam: (i32, i32)) -> Option<BattleView> {
         if self.state.is_none() || self.land.is_none() || self.art.is_none() || self.decor.is_none()
         {
@@ -2807,22 +2840,32 @@ impl Game {
             return None;
         }
         let alpha = self.clock.alpha();
-        let poses = {
-            let state = self.state.as_ref().unwrap();
-            let land = self.land.as_ref().unwrap();
-            match self.session.as_ref() {
-                Some(session) => self
-                    .motion
-                    .poses_with_session(state, land, cam, alpha, session),
-                None => self.motion.poses(state, land, cam, alpha),
-            }
-        };
+        let mut list = std::mem::take(&mut self.views.list);
+        let start = self.cfg.frames.map(|_| Instant::now());
+        self.motion.sample_frame(
+            self.state.as_ref().unwrap(),
+            self.land.as_ref().unwrap(),
+            cam,
+            alpha,
+            self.session.as_ref(),
+            (&mut list.samples, Some(c.field_width())),
+        );
+        let poses = std::mem::take(&mut list.samples.poses);
+        if let Some(start) = start {
+            let p = list.profile.get_or_insert_with(Default::default);
+            p.poses += start.elapsed();
+            p.paints += 1;
+            p.sampled += poses.len() as u64;
+            p.candidates += list.samples.candidates.len() as u64;
+        }
         let decor = self.decor.as_mut().unwrap();
         let land = self.land.as_ref().unwrap();
-        decor.prepare_lights(land, self.state.as_ref().unwrap());
-        decor.animation_speed = self.clock.speed();
-        self.ground
-            .paint(c, land, cam, decor.frame_light(self.session.as_ref()));
+        scene::Profile::timed(list.profile.as_mut().map(|p| &mut p.ground), || {
+            decor.prepare_lights(land, self.state.as_ref().unwrap());
+            decor.animation_speed = self.clock.speed();
+            self.ground
+                .paint(c, land, cam, decor.frame_light(self.session.as_ref()));
+        });
         self.art
             .as_mut()
             .unwrap()
@@ -2849,7 +2892,9 @@ impl Game {
             },
             self.range_clock
                 .frame(self.hud.ui_now(), self.show_action_lines),
+            &mut list,
         );
+        self.views.list = list;
         Some(BattleView {
             tick: self.tick(),
             pointer: self.input.hover,
@@ -2960,7 +3005,8 @@ impl Game {
             self.chrono.apply(c, chrono_phase);
             (view, hovered, new_move)
         };
-        self.viewport.finish(buffer, c);
+        let scale = self.views.list.profile.as_mut().map(|p| &mut p.scale);
+        scene::Profile::timed(scale, || self.viewport.finish(buffer, c));
 
         // Bottom bar above the scene, under the menu overlay drawn by Hud.
         if let Some(bar) = self.bar.as_ref() {

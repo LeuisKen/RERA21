@@ -34,6 +34,7 @@
 
 mod corridor;
 mod detour;
+mod direct;
 mod edit;
 pub use edit::{CellEdit, TerrainEdit};
 mod idle;
@@ -1410,6 +1411,32 @@ impl Battle {
             return None;
         }
 
+        let span = if corridor.is_none() {
+            self.span_corridor(start_i, goal_i, mover, start_bridge)
+        } else {
+            None
+        };
+        if dual
+            && best_effort
+            && !start_bridge
+            && corridor.is_none()
+            && span.is_none()
+            && let Some((first, second)) = self.direct_drive(start, goal, mover)
+        {
+            self.ground_path.route = Some((0, 0));
+            self.ground_path.last_arrive_bridge = false;
+            self.ground_path.next_floor = Some(second);
+            return Some(first);
+        }
+
+        if best_effort
+            && !start_bridge
+            && let Some(lane) = corridor
+            && let Some(step) = self.direct_walk(start, goal, mover, lane)
+        {
+            return Some(step);
+        }
+
         // Tiny sealed pockets: prove unreachable before A* on medium+ maps.
         if self.ground_goal_sealed(start_i, start_bridge, goal_i, mover, dual) {
             if !best_effort {
@@ -1420,11 +1447,6 @@ impl Battle {
             return Some(step);
         }
 
-        let span = if corridor.is_none() {
-            self.span_corridor(start_i, goal_i, mover, start_bridge)
-        } else {
-            None
-        };
         self.expand_ground_route(start, goal, mover, best_effort, corridor, span)
     }
 
@@ -1485,6 +1507,14 @@ impl Battle {
             .heap
             .push(Open::new(h0, 0, start_node as u32));
 
+        // A flat corridor certifies every admitted floor cell, including
+        // extensions around obstacles. An unrestricted search still needs
+        // to validate the incoming edge and both bridge layers.
+        let flat_floor = corridor.is_some()
+            && !start_bridge
+            && self.terrain_grid().is_some_and(|grid| {
+                i32::from(grid.width()) == self.width && i32::from(grid.height()) == self.height
+            });
         let mut best_node = start_node;
         let mut best_h = h0;
         let mut found = false;
@@ -1519,19 +1549,62 @@ impl Battle {
                 let Some(ni) = self.cell_index(nx, ny) else {
                     continue;
                 };
+                let bias = direction as u32 + 1;
                 if let Some(lane) = corridor {
-                    // A corridor claims each cell on first discovery. The
-                    // unrestricted terrain search below may relax edges.
+                    // Corridor membership and occupancy are fixed within
+                    // this search. Rejected cells may be approached from
+                    // several directions, but only need one neighbourhood
+                    // probe. The fallback search takes a new visit stamp.
+                    let node = pack_deck(ni, false);
                     let visited = if dual {
-                        self.ground_path.seen[pack_deck(ni, false)] == stamp
+                        self.ground_path.seen[node] == stamp
                     } else {
                         self.bfs_seen[ni] == stamp
                     };
-                    if visited || !self.in_corridor(lane, (nx, ny), ni, mover) {
+                    if visited {
+                        continue;
+                    }
+                    if !self.in_corridor(lane, (nx, ny), ni, mover) {
+                        if flat_floor {
+                            self.ground_path.seen[node] = stamp;
+                        }
+                        continue;
+                    }
+                    if flat_floor {
+                        debug_assert!(
+                            !cur_bridge
+                                && matches!(
+                                    self.terrain_grid().unwrap().edge_ok(
+                                        (cx, cy),
+                                        false,
+                                        (nx, ny),
+                                        false
+                                    ),
+                                    EdgeLink::Open { .. }
+                                )
+                        );
+                        let (open, speed) = self.ground_fact_get_at(ni, (nx, ny), false, mover);
+                        if !open {
+                            self.ground_path.seen[node] = stamp;
+                            continue;
+                        }
+                        let cost = self.traffic_cost(ni, (nx, ny), false, terrain_cost(speed));
+                        if let Some(ng) = g.checked_add(cost + bias) {
+                            self.ground_astar_push(
+                                cur,
+                                node,
+                                ng,
+                                stamp,
+                                true,
+                                (nx, ny),
+                                goal,
+                                &mut best_h,
+                                &mut best_node,
+                            );
+                        }
                         continue;
                     }
                 }
-                let bias = direction as u32 + 1;
                 if dual {
                     let has_bridge = self
                         .ground_path

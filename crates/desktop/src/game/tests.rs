@@ -31,6 +31,12 @@ fn preparing_and_invalidating_a_turn_does_not_move_the_shown_hit() {
     assert!(!views.publish());
     assert_eq!(views.drawn_feet().poses[0].id, 20);
     assert_eq!(views.displayed.as_ref().unwrap().tick, 19);
+    let retired = views.intermediate.as_ref().unwrap().poses.as_ptr();
+    views.retire_prepared(view(20, 590));
+    assert_eq!(views.list.samples.poses.as_ptr(), retired);
+    assert_eq!(views.drawn_feet().poses[0].x, 590);
+    assert_eq!(views.displayed.as_ref().unwrap().poses[0].x, 450);
+    assert!(!views.publish());
     views.ready = Some(view(21, 630));
     assert!(views.take_current(22, (630, 25), (10, 20)).is_none());
     views.ready = Some(view(22, 700));

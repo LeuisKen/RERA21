@@ -45,6 +45,8 @@ impl Sectors {
 pub(super) struct SectorChain {
     outer: Vec<Point>,
     inner: Vec<Point>,
+    /// Cell-level refinement for one walk. Reuse across movers and failed attempts.
+    walk: Vec<Point>,
 }
 
 fn connect(points: &mut Vec<Point>, to: Point) {
@@ -86,7 +88,7 @@ impl SectorChain {
         let coarse = Sectors::new(start, end, 8);
         self.inner.clear();
         self.inner.extend((0..=coarse.length).map(|i| coarse.at(i)));
-        refine(
+        let refined = refine(
             &self.inner,
             &mut self.outer,
             (start.0 / 4, start.1 / 4),
@@ -96,21 +98,59 @@ impl SectorChain {
             &mut self.inner,
             (start.0 / 2, start.1 / 2),
             (end.0 / 2, end.1 / 2),
-        )
+        );
+        if !refined {
+            return false;
+        }
+        // A monotone route advances by one or two Manhattan ranks per
+        // stride. Reuse the parent scratch space for direct membership
+        // queries. The missing rank on a diagonal is not part of the lane.
+        self.outer.clear();
+        for &point in &self.inner {
+            let rank = self.rank(point);
+            if rank < self.outer.len() {
+                return false;
+            }
+            // A diagonal fills the gap with the following point. It has a
+            // different rank, so an exact comparison can never match there.
+            self.outer.resize(rank + 1, point);
+        }
+        true
+    }
+
+    fn rank(&self, p: Point) -> usize {
+        let from = self.inner[0];
+        (from.0.abs_diff(p.0) + from.1.abs_diff(p.1)) as usize
     }
 
     fn contains(&self, p: Point) -> bool {
-        let from = self.inner[0];
-        let rank = |q: Point| from.0.abs_diff(q.0) + from.1.abs_diff(q.1);
-        self.inner
-            .binary_search_by_key(&rank(p), |&q| rank(q))
-            .is_ok_and(|i| self.inner[i] == p)
+        self.outer.get(self.rank(p)) == Some(&p)
     }
 }
 
 #[cfg(test)]
 mod chain_tests {
     use super::SectorChain;
+
+    #[test]
+    fn sector_membership_matches_the_refined_chain_across_replans() {
+        let mut chain = SectorChain::default();
+        // This crossing leaves its parent chain. Reuse the same scratch on success.
+        assert!(!chain.plan((-8, 0), (0, 8)));
+        let endpoints = [0, 15, 31, 16, 7, 8, 23, 24];
+        for x in endpoints {
+            for y in endpoints {
+                assert!(chain.plan((15, 15), (x, y)));
+                // Include diagonal gaps, equal-distance neighbours and one outer ring.
+                for sx in -1..=16 {
+                    for sy in -1..=16 {
+                        let p = (sx, sy);
+                        assert_eq!(chain.contains(p), chain.inner.contains(&p), "{x} {y} {p:?}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn child_route_obeys_the_corner_between_parents_in_every_orientation() {
@@ -346,6 +386,95 @@ impl Battle {
             && a.engineer_target.is_none()
     }
 
+    /// Try the finest sector chain itself before searching around live units.
+    /// Keep only monotone, minimum-stride walks entirely on the certified floor.
+    pub(super) fn direct_walk(
+        &mut self,
+        start: Point,
+        goal: Point,
+        mover: &MoverFacts,
+        lane: Corridor,
+    ) -> Option<Point> {
+        mover.walker?;
+        if mover.mode != crate::battle::MOBILITY_LAND
+            || mover.speed != super::SpeedClass::Foot
+            || mover.facility != 0
+            || mover.deck_goal
+            || mover.lone
+            || mover.breach != 0
+            || mover.through != 0
+            || mover.limit != u32::MAX
+            || self.column_probe.is_some()
+        {
+            return None;
+        }
+        let ui = self.index_of(mover.id)?;
+        let agent = &self.agents[ui];
+        if agent.maneuver != crate::battle::maneuvers::Maneuver::WalkMove
+            || agent.body.is_some_and(|body| body.scripted)
+            || !agent.way.group_walk
+            || !self.follows_order(ui)
+            || agent.way.goal != Some(goal)
+            || (self.units[ui].x, self.units[ui].y) != start
+        {
+            return None;
+        }
+        let grid = self.terrain_grid()?;
+        if i32::from(grid.width()) != self.width || i32::from(grid.height()) != self.height {
+            return None;
+        }
+        let (dx, dy) = (goal.0 - start.0, goal.1 - start.1);
+        if dx == 0 || dy == 0 || dx.abs() == dy.abs() {
+            return None;
+        }
+        let sectors = &mut self.ground_path.sectors;
+        if !refine(&sectors.inner, &mut sectors.walk, start, goal)
+            || sectors.walk.len() != 1 + dx.abs().max(dy.abs()) as usize
+        {
+            return None;
+        }
+
+        // Check the same edges, occupation and infantry spots as the search.
+        // A planned gate crossing can require waiting; leave it to the search.
+        let mut from = self.cell_index(start.0, start.1)?;
+        let mut prev = start;
+        for i in 1..self.ground_path.sectors.walk.len() {
+            let at = self.ground_path.sectors.walk[i];
+            if (at.0 - prev.0) * dx < 0 || (at.1 - prev.1) * dy < 0 {
+                return None;
+            }
+            let cell = self.cell_index(at.0, at.1)?;
+            let mark = self.deck_mark(cell, false);
+            if (mark != 0 && !self.mark_is_living_infantry(mark))
+                || self.ground_edge_with_speed(from, cell, at, false, mover)
+                    != Some((false, lane.speed))
+            {
+                return None;
+            }
+            from = cell;
+            prev = at;
+        }
+        // Publish only the complete path. Each reservation rechecks its next edge.
+        let cells = self
+            .ground_path
+            .sectors
+            .walk
+            .iter()
+            .rev()
+            .map(|&(x, y)| (y * self.width + x) as u32)
+            .collect();
+        self.ground_path.discard_detour(mover.id);
+        self.ground_path.routes.insert(
+            mover.id,
+            RetainedRoute {
+                cells,
+                lane_assist: false,
+                traffic: false,
+            },
+        );
+        self.retained_ground_step(start, goal, mover)
+    }
+
     /// Walk the parent chain once. Store the destination first so a
     /// successful reservation consumes one cell without shifting the tail.
     pub(super) fn retain_ground_route(
@@ -543,6 +672,97 @@ mod adjacency_tests {
     use crate::battle::motion::loco::LocomotorKind;
     use crate::battle::{KIND_INFANTRY, MOBILITY_LAND, SIDE_PLAYER, Unit, UnitSpec};
     use alloc::vec;
+
+    #[test]
+    fn minimum_walk_rechecks_occupied_edges_and_keeps_the_search_fallback() {
+        use crate::battle::KIND_TANK;
+        use crate::map::terrain::Grid;
+
+        let start = (2, 2);
+        let goal = (12, 10);
+        let walker = Unit {
+            id: 1,
+            side: SIDE_PLAYER,
+            kind: KIND_INFANTRY,
+            hp: 100,
+            x: start.0,
+            y: start.1,
+        };
+        for blocked in [false, true] {
+            let mut units = vec![walker, Unit { id: 2, ..walker }];
+            if blocked {
+                units.push(Unit {
+                    id: 3,
+                    x: 7,
+                    y: 7,
+                    kind: KIND_TANK,
+                    ..walker
+                });
+            }
+            let mut b = Battle::new(16, 16, units, vec![false; 256]);
+            b.set_campaign(true);
+            b.set_ground_move_ticks(14);
+            let mut grid = Grid::default();
+            grid.resize(16, 16);
+            assert!(b.bind_terrain(grid));
+            for id in [1, 2] {
+                assert!(b.configure(
+                    id,
+                    UnitSpec {
+                        max_hp: 100,
+                        targets: 0,
+                        range_256: 0,
+                        damage: 0,
+                        rof: 1,
+                        speed: 4,
+                        armor: 0,
+                        verses: [1000; 11],
+                        secondary: None,
+                    }
+                ));
+                assert!(b.configure_locomotor(id, LocomotorKind::Foot));
+                assert!(b.configure_motion(id, 65));
+            }
+            b.seed_infantry_spots(&[(1, 2), (2, 3)]);
+            if blocked {
+                assert_eq!(b.order_move(&[3, 1, 2], goal.0, goal.1, false), 3);
+                assert!(!b.agents[0].way.group_walk);
+                assert!(!b.agents[1].way.group_walk);
+            }
+            assert_eq!(b.order_move(&[1, 1], goal.0, goal.1, false), 1);
+            assert!(!b.agents[0].way.group_walk);
+            assert_eq!(b.order_move(&[1, 2], goal.0, goal.1, false), 2);
+            assert!(b.agents[0].way.group_walk);
+            assert!(b.agents[1].way.group_walk);
+            b.ensure_occupancy();
+            let mover = b.ground_mover_facts(1, MOBILITY_LAND);
+            let lane = b.flat_corridor(start, goal, &mover).unwrap();
+            b.ground_path.begin_facts(b.cell_count(), true);
+            let stamp = b.sync_stamp();
+            let step = b.direct_walk(start, goal, &mover, lane);
+            assert_eq!(b.sync_stamp(), stamp);
+            if blocked {
+                assert_eq!(step, None);
+                assert!(!b.ground_path.routes.contains_key(&1));
+                assert!(b.ground_step(start, goal, 1).is_some());
+            } else {
+                assert_eq!(step, Some((3, 3)));
+                let route = &b.ground_path.routes[&1].cells;
+                assert_eq!(route.len(), 11);
+                assert_eq!(b.cell_xy(route[0] as usize), goal);
+                assert_eq!(b.ground_step(start, goal, 1), step);
+                // A new solo order can have exactly the same destination.
+                assert!(b.ground_path.routes.contains_key(&1));
+                assert_eq!(b.order_move(&[1], goal.0, goal.1, false), 1);
+                assert!(!b.agents[0].way.group_walk);
+                assert!(
+                    !b.ground_path.routes.contains_key(&1),
+                    "old formation route"
+                );
+                assert!(b.ground_step(start, goal, 1).is_some());
+            }
+        }
+    }
 
     #[test]
     fn walkers_open_the_neighbours_of_their_last_landing_until_the_stride_finishes() {

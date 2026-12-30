@@ -56,8 +56,9 @@ pub fn stretch_ticks(ticks: u16, permille: u16) -> u16 {
     if ticks == 0 || permille == 0 || permille == 1000 {
         return ticks;
     }
-    let stretched =
-        (u32::from(ticks).saturating_mul(1000) + u32::from(permille) - 1) / u32::from(permille);
+    let stretched = u32::from(ticks)
+        .saturating_mul(1000)
+        .div_ceil(u32::from(permille));
     stretched.min(u32::from(u16::MAX)) as u16
 }
 

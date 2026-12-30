@@ -260,7 +260,7 @@ fn rounded_progress(raw: u64) -> u64 {
     let unit = 1_u64 << discard;
     let integral = raw >> discard;
     let residue = raw % unit;
-    let up = residue > unit / 2 || (residue == unit / 2 && integral % 2 != 0);
+    let up = residue > unit / 2 || (residue == unit / 2 && !integral.is_multiple_of(2));
     (integral + u64::from(up)) << discard
 }
 

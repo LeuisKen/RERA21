@@ -202,35 +202,80 @@ impl Viewport {
     pub(super) fn finish(&mut self, src: Option<Canvas>, out: &mut Canvas) {
         let Some(c) = src else { return };
         let (w, h) = self.field.raster;
-        let width = self.field.width as usize;
-        if self.columns.is_empty() {
-            self.columns
-                .extend((0..width).map(|x| tap(x, w as usize, width)));
-        }
-        let base = as_pixels(&c.pixels);
-        for (y, line) in as_pixels_mut(&mut out.pixels)
-            .chunks_exact_mut(out.w)
-            .take(BAR_Y0 as usize)
-            .enumerate()
+        scale_field(
+            &c,
+            out,
+            (w as usize, h as usize),
+            (self.field.width as usize, BAR_Y0 as usize),
+            &mut self.columns,
+        );
+        self.scratch = Some(c);
+    }
+}
+
+fn scale_field(
+    c: &Canvas,
+    out: &mut Canvas,
+    (w, h): (usize, usize),
+    (width, height): (usize, usize),
+    columns: &mut Vec<Tap>,
+) {
+    // When both axes shrink exactly by two, tap() always gives 128 on
+    // each axis. Sum all four samples before rounding, including RGB
+    // under transparent pixels. Row strides still include the sidebar.
+    if (w, h) == (width * 2, height * 2) {
+        let rows = as_pixels(&c.pixels).chunks_exact(c.w * 2);
+        for (src, dst) in rows
+            .zip(as_pixels_mut(&mut out.pixels).chunks_exact_mut(out.w))
+            .take(height)
         {
-            let sy = tap(y, h as usize, BAR_Y0 as usize);
-            let a = &base[sy.a * c.w..][..w as usize];
-            let b = &base[sy.b * c.w..][..w as usize];
-            for (dst, sx) in line.iter_mut().zip(&self.columns) {
-                if sx.a == sx.b && sy.a == sy.b {
-                    *dst = a[sx.a];
-                    continue;
-                }
-                let mix = |v: u8, w: u8| u32::from(v) * (256 - sx.t) + u32::from(w) * sx.t;
-                for k in 0..3 {
-                    let u = mix(a[sx.a][k], a[sx.b][k]);
-                    let v = mix(b[sx.a][k], b[sx.b][k]);
-                    dst[k] = ((u * (256 - sy.t) + v * sy.t + 32768) >> 16) as u8;
-                }
-                dst[3] = 255;
+            let (a, b) = src.split_at(c.w);
+            let pairs = a[..w]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(b[..w].as_chunks::<2>().0);
+            for (pixel, ([nw, ne], [sw, se])) in dst.iter_mut().zip(pairs) {
+                // Four eight-bit channels need ten bits per sum. Red and
+                // blue are sixteen bits apart, so they can share one add
+                // without carrying into one another. Green is independent.
+                let [nw, ne, sw, se] = [*nw, *ne, *sw, *se].map(u32::from_le_bytes);
+                let mean = |mask: u32, rounding: u32| {
+                    let sum = (nw & mask) + (ne & mask) + (sw & mask) + (se & mask);
+                    ((sum + rounding) >> 2) & mask
+                };
+                let rb = mean(0x00ff_00ff, 0x0002_0002);
+                let g = mean(0x0000_ff00, 0x0000_0200);
+                *pixel = (rb | g | 0xff00_0000).to_le_bytes();
             }
         }
-        self.scratch = Some(c);
+        return;
+    }
+    if columns.is_empty() {
+        columns.extend((0..width).map(|x| tap(x, w, width)));
+    }
+    let base = as_pixels(&c.pixels);
+    for (y, line) in as_pixels_mut(&mut out.pixels)
+        .chunks_exact_mut(out.w)
+        .take(height)
+        .enumerate()
+    {
+        let sy = tap(y, h, height);
+        let a = &base[sy.a * c.w..][..w];
+        let b = &base[sy.b * c.w..][..w];
+        for (dst, sx) in line.iter_mut().zip(columns.as_slice()) {
+            if sx.a == sx.b && sy.a == sy.b {
+                *dst = a[sx.a];
+                continue;
+            }
+            let mix = |v: u8, w: u8| u32::from(v) * (256 - sx.t) + u32::from(w) * sx.t;
+            for k in 0..3 {
+                let u = mix(a[sx.a][k], a[sx.b][k]);
+                let v = mix(b[sx.a][k], b[sx.b][k]);
+                dst[k] = ((u * (256 - sy.t) + v * sy.t + 32768) >> 16) as u8;
+            }
+            dst[3] = 255;
+        }
     }
 }
 
@@ -405,6 +450,61 @@ mod tests {
         assert_eq!(restored.camera, camera);
         let moved = to.anchor_to(from, p, (950, 910), Some(clamped), ((0, 0), (2000, 2000)));
         assert_ne!(moved.camera, camera);
+    }
+
+    #[test]
+    fn half_scale_matches_filter_on_moving_pixels_and_uneven_row_strides() {
+        for (width, height) in [(1, 1), (3, 5), (14, 7), (37, 19), (64, 33)] {
+            for (dw, dh) in [(0, 0), (-1, 0), (0, 1), (1, -1)] {
+                let w = (width as i32 * 2 + dw) as usize;
+                let h = (height as i32 * 2 + dh) as usize;
+                let mut src = Canvas::new();
+                let mut dst = Canvas::new();
+                src.resize(w + 3, h + 2);
+                dst.resize(width + 5, height + 1);
+                let mut columns = Vec::new();
+                for shift in [0, 1, 2, 31, 255] {
+                    for (i, pixel) in as_pixels_mut(&mut src.pixels).iter_mut().enumerate() {
+                        let x = i % src.w;
+                        let y = i / src.w;
+                        let level = (x + shift + 17 * y) as u8;
+                        *pixel = if x >= w || y >= h {
+                            [17, 201, 239, 0]
+                        } else {
+                            [level, 255, if level & 3 == 0 { 0 } else { 255 }, level]
+                        };
+                    }
+                    let sentinel = [7, 9, 19, 33];
+                    dst.clear(sentinel);
+                    scale_field(&src, &mut dst, (w, h), (width, height), &mut columns);
+                    assert_eq!(columns.is_empty(), (dw, dh) == (0, 0));
+                    let source = as_pixels(&src.pixels);
+                    for (i, pixel) in as_pixels(&dst.pixels).iter().enumerate() {
+                        let (x, y) = (i % dst.w, i / dst.w);
+                        if x >= width || y >= height {
+                            assert_eq!(*pixel, sentinel);
+                            continue;
+                        }
+                        let tx = tap(x, w, width);
+                        let ty = tap(y, h, height);
+                        let mut expected = source[ty.a * src.w + tx.a];
+                        if tx.a != tx.b || ty.a != ty.b {
+                            expected[3] = 255;
+                            for (k, channel) in expected[..3].iter_mut().enumerate() {
+                                let mut sum = 32768;
+                                for (u, wx) in [(tx.a, 256 - tx.t), (tx.b, tx.t)] {
+                                    for (v, wy) in [(ty.a, 256 - ty.t), (ty.b, ty.t)] {
+                                        sum += u32::from(source[v * src.w + u][k]) * wx * wy;
+                                    }
+                                }
+                                *channel = (sum >> 16) as u8;
+                            }
+                        }
+                        assert_eq!(*pixel, expected, "at ({x}, {y}) in {w}×{h}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

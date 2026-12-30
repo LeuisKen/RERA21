@@ -240,9 +240,9 @@ impl FactionHits {
         }
         // Inclusive prefix → exclusive ends in offsets[1..=SIDE_SLOTS].
         let mut end = 0u32;
-        for i in 0..SIDE_SLOTS {
-            end = end.saturating_add(counts[i]);
-            self.offsets[i + 1] = end;
+        for (offset, &count) in self.offsets[1..].iter_mut().zip(&counts) {
+            end = end.saturating_add(count);
+            *offset = end;
         }
         debug_assert_eq!(self.offsets[SIDE_SLOTS], total);
         self.packets.resize(total as usize, HitPacket::default());
@@ -336,9 +336,9 @@ impl SideRoster {
             return;
         }
         let mut end = 0u32;
-        for i in 0..SIDE_SLOTS {
-            end = end.saturating_add(counts[i]);
-            self.offsets[i + 1] = end;
+        for (offset, &count) in self.offsets[1..].iter_mut().zip(&counts) {
+            end = end.saturating_add(count);
+            *offset = end;
         }
         self.entries.resize(total as usize, RosterEntry::default());
         let mut cursor = [0u32; SIDE_SLOTS];
@@ -557,7 +557,7 @@ impl ThreatState {
 
     /// Age anger nodes (House Update before the independent strategy check).
     pub(super) fn age_anger(&mut self, tick: u32) {
-        if tick % 100 != 0 {
+        if !tick.is_multiple_of(100) {
             return;
         }
         for score in self.anger.iter_mut() {

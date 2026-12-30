@@ -629,7 +629,7 @@ fn enemy_at_door_blocks_without_yield() {
         0,
         None
     ));
-    while b.tick.wrapping_add(1) % 6 != 0 {
+    while !b.tick.wrapping_add(1).is_multiple_of(6) {
         b.tick = b.tick.wrapping_add(1);
     }
     assert!(!b.spawn_factory_vehicle(

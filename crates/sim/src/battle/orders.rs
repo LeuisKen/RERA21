@@ -182,6 +182,28 @@ impl Battle {
         self.order_bank.cheer_cooldown = Some(ticks);
     }
 
+    /// Filter the request in place for script and boarding interruptions.
+    /// Keep the original selection order for feedback and formation ties.
+    /// The admission is valid only for this immediate command.
+    pub fn issue_immediate_move(
+        &mut self,
+        ids: &mut Vec<u32>,
+        kind: OrderKind,
+        x: i32,
+        y: i32,
+    ) -> u32 {
+        if !matches!(kind, OrderKind::Move | OrderKind::AttackMove) || !self.in_bounds(x, y) {
+            return 0;
+        }
+        ids.retain(|&id| !self.infantry_holds_ground(id));
+        self.retain_units_with_a_way(ids, (x, y));
+        self.issue_to_selection(
+            ids,
+            OrderSpec::immediate(kind, OrderFocus::Cell { x, y }),
+            true,
+        )
+    }
+
     /// Issue one order kind to many units. Returns how many units accepted work.
     ///
     /// Non-queued: clears that unit's queue and executes immediately
@@ -191,6 +213,10 @@ impl Battle {
     /// GuardArea / Gather run as one batch so formation / group-center length is
     /// computed once — never per-unit full-team rescans.
     pub fn issue_player_orders(&mut self, ids: &[u32], spec: OrderSpec) -> u32 {
+        self.issue_to_selection(ids, spec, false)
+    }
+
+    fn issue_to_selection(&mut self, ids: &[u32], spec: OrderSpec, move_checked: bool) -> u32 {
         if self.winner.is_some() || ids.is_empty() {
             return 0;
         }
@@ -230,7 +256,9 @@ impl Battle {
         {
             // Recheck every recipient before replacing waypoints, even when
             // the pointer represented a different member of the selection.
-            selected.retain(|&id| !self.infantry_holds_ground(id));
+            if !move_checked {
+                selected.retain(|&id| !self.infantry_holds_ground(id));
+            }
         } else if spec.kind == OrderKind::GuardArea {
             selected.retain(|&id| self.can_post_guard(id, spec.focus));
         } else if spec.kind == OrderKind::Stop {
@@ -254,7 +282,10 @@ impl Battle {
                 })
             });
         }
-        if !spec.queued
+        // A different first eligible mover can change the nearby cell
+        // chosen for a disconnected class. Recheck that smaller selection.
+        if (!move_checked || selected.len() != ids.len())
+            && !spec.queued
             && matches!(
                 spec.kind,
                 OrderKind::Move
@@ -264,7 +295,7 @@ impl Battle {
             )
             && let OrderFocus::Cell { x, y } = spec.focus
         {
-            selected = self.units_with_a_way(&selected, (x, y));
+            self.retain_units_with_a_way(&mut selected, (x, y));
         }
         if !(spec.queued && matches!(spec.kind, OrderKind::Move | OrderKind::GuardArea)) {
             selected.sort_unstable();
@@ -1324,6 +1355,7 @@ impl Battle {
                 self.agents[i].maneuver = Maneuver::None;
             }
             let a = &mut self.agents[i];
+            a.way.group_walk = false;
             let post = match a.order {
                 Order::Move { x, y } => {
                     a.maneuver = Maneuver::GuardMove;

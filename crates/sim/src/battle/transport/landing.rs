@@ -1,6 +1,6 @@
 //! A landed or parked transport owns its unload mission. Scripts and repeated orders
 //! only observe the hold, so they cannot accelerate the next passenger's exit.
-use super::{Admission, Battle, KIND_INFANTRY, MOBILITY_FLY, Order, Unit};
+use super::{Battle, KIND_INFANTRY, MOBILITY_FLY, Order, Unit};
 use crate::battle::{
     MOBILITY_LAND,
     infantry_scatter::{scatter_delta, scatter_octant},
@@ -268,16 +268,10 @@ impl Battle {
     }
 
     fn release_landed_passenger(&mut self, host: Unit) {
-        let Some(entry) = self
-            .transport
-            .cargo
-            .iter()
-            .rfind(|e| e.carrier_id == host.id && e.admission != Admission::Depot)
-        else {
+        let Some((rider, agent)) = self.next_passenger(host.id) else {
             return;
         };
-        let rider = entry.unit;
-        let mode = entry.agent.mobility;
+        let mode = agent.mobility;
         let rear = (scatter_octant(self.body_yaw32(host.id).unwrap_or(0)) + 4) % 8;
         // Prefer an exit with room for the first outward stride. The second
         // sweep starts one octant past the door and admits an adjacent stop.

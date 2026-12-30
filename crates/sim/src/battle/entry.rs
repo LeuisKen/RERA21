@@ -1386,9 +1386,9 @@ impl Battle {
         if self.is_shelter(carrier) {
             return self.release_sold_garrison(carrier);
         }
-        if self.passengers().any(|(c, _)| c == carrier) {
+        if self.passengers_of(carrier).next().is_some() {
             self.ensure_occupancy();
-            while self.passengers().any(|(c, _)| c == carrier) {
+            while self.passengers_of(carrier).next().is_some() {
                 let Some(ti) = self.index_of(carrier) else {
                     break;
                 };

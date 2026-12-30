@@ -237,22 +237,26 @@ impl TargetLines {
         accepted
     }
 
-    /// Drop remembered Move cells (Stop / Guard / Attack / AttackMove / replace).
-    pub(super) fn clear_confirmed(&mut self, ids: &[u32]) {
-        match ids {
+    /// Stage ids while the request still owns them. A rejected order must
+    /// leave every remembered destination in place.
+    pub(super) fn stage_clear(&mut self, ids: &[u32]) {
+        self.id_scratch.clear();
+        if !self.confirmed.is_empty() {
+            self.id_scratch.extend_from_slice(ids);
+        }
+    }
+
+    pub(super) fn commit_clear(&mut self) {
+        match self.id_scratch.as_slice() {
             [] => {}
             [id] => remove_confirmed(&mut self.confirmed, *id),
             _ => {
-                // One retain pass: avoid N× remove shifts on a sorted confirmed vec.
-                let mut kill = std::mem::take(&mut self.id_scratch);
-                kill.clear();
-                kill.extend_from_slice(ids);
-                kill.sort_unstable();
+                self.id_scratch.sort_unstable();
                 self.confirmed
-                    .retain(|m| kill.binary_search(&m.id).is_err());
-                self.id_scratch = kill;
+                    .retain(|m| self.id_scratch.binary_search(&m.id).is_err());
             }
         }
+        self.id_scratch.clear();
     }
 
     fn begin_frame(&mut self, tick: u32, match_over: bool) -> bool {

@@ -1,5 +1,5 @@
 //! Tile occupancy: ordered multi-id ground stacks and infantry sub-cell slots.
-//! Continuous storage; insert/remove preserve relative order (no swap-remove).
+//! Stack insert/remove preserve relative order (no swap-remove). Map stacks are sparse.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -77,6 +77,9 @@ impl SubCellList {
 /// Unique entity IDs in entry order for one occupied tile.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Occupants(Vec<u32>);
+
+/// Shared empty stack for in-bounds sparse misses (never mutated).
+static EMPTY_OCCUPANTS: Occupants = Occupants(Vec::new());
 
 impl Occupants {
     /// Insert `id` if absent. Returns `true` only when membership changes.
@@ -265,7 +268,8 @@ pub enum Layer {
     Air = 1,
 }
 
-/// Dense ground marks + sparse air + per-cell infantry sub-slots.
+/// Dense ground / air / bridge marks + per-cell infantry sub-slots.
+/// Multi-id ground stacks are sparse and ordered by cell index.
 ///
 /// High-bridge decks use [`TileMap::bridge`] so a unit on the span does not
 /// seal the ground under the same cell (lower layer / 下层).
@@ -281,8 +285,8 @@ pub struct TileMap {
     air: Vec<u32>,
     /// Infantry sub-cell slots per ground cell.
     sub: Vec<SubCellSlots>,
-    /// Multi-id ground stacks when several static props share a tile.
-    stacks: Vec<Occupants>,
+    /// Sparse multi-id ground stacks `(cell_index, occupants)`, ordered by cell.
+    stacks: Vec<(usize, Occupants)>,
 }
 
 impl TileMap {
@@ -294,8 +298,7 @@ impl TileMap {
         self.bridge = vec![0; n];
         self.air = vec![0; n];
         self.sub = vec![SubCellSlots::default(); n];
-        self.stacks = Vec::with_capacity(n);
-        self.stacks.resize_with(n, Occupants::default);
+        self.stacks.clear();
     }
 
     #[inline]
@@ -396,12 +399,24 @@ impl TileMap {
     }
 
     pub fn stack(&self, x: i32, y: i32) -> Option<&Occupants> {
-        self.index(x, y).map(|i| &self.stacks[i])
+        let i = self.index(x, y)?;
+        Some(
+            match self.stacks.binary_search_by_key(&i, |(cell, _)| *cell) {
+                Ok(pos) => &self.stacks[pos].1,
+                Err(_) => &EMPTY_OCCUPANTS,
+            },
+        )
     }
 
     pub fn stack_mut(&mut self, x: i32, y: i32) -> Option<&mut Occupants> {
         let i = self.index(x, y)?;
-        Some(&mut self.stacks[i])
+        match self.stacks.binary_search_by_key(&i, |(cell, _)| *cell) {
+            Ok(pos) => Some(&mut self.stacks[pos].1),
+            Err(pos) => {
+                self.stacks.insert(pos, (i, Occupants::default()));
+                Some(&mut self.stacks[pos].1)
+            }
+        }
     }
 
     /// Clear all marks / slots / stacks (keeps capacity).
@@ -410,9 +425,7 @@ impl TileMap {
         self.bridge.fill(0);
         self.air.fill(0);
         self.sub.fill(SubCellSlots::default());
-        for stack in &mut self.stacks {
-            stack.clear();
-        }
+        self.stacks.clear();
     }
 }
 
@@ -466,5 +479,49 @@ mod tests {
         map.collect_sub_ids(0, 0, &mut out);
         out.sort_unstable();
         assert_eq!(out, [7, 8, 9]);
+    }
+
+    #[test]
+    fn sparse_stacks_bounds_empty_reads_and_order() {
+        let mut map = TileMap::default();
+        map.resize(4, 3);
+        assert!(map.stack(-1, 0).is_none());
+        assert!(map.stack(4, 0).is_none());
+        assert!(map.stack_mut(0, 3).is_none());
+        assert!(map.stack(1, 1).unwrap().is_empty());
+        assert!(map.stacks.is_empty(), "empty reads must not allocate rows");
+
+        assert!(map.stack_mut(3, 2).unwrap().insert(30));
+        assert!(map.stack_mut(0, 0).unwrap().insert(1));
+        assert!(map.stack_mut(2, 1).unwrap().insert(10));
+        assert!(map.stack_mut(2, 1).unwrap().insert(20));
+        assert!(!map.stack_mut(2, 1).unwrap().insert(10));
+        assert_eq!(map.stack(2, 1).unwrap().ids(), &[10, 20]);
+        assert!(map.stack_mut(2, 1).unwrap().remove(10));
+        assert_eq!(map.stack(2, 1).unwrap().ids(), &[20]);
+
+        let cells: Vec<_> = map.stacks.iter().map(|(c, _)| *c).collect();
+        assert_eq!(cells, [0, 4 + 2, 2 * 4 + 3]);
+        assert!(map.stack(1, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sparse_stacks_clear_and_layers_untouched() {
+        let mut map = TileMap::default();
+        map.resize(2, 2);
+        assert!(map.set_mark(Layer::Ground, 0, 0, 7));
+        assert!(map.set_mark(Layer::Air, 1, 1, 9));
+        assert!(map.set_bridge_mark(0, 1, 5));
+        assert!(map.stack_mut(1, 0).unwrap().insert(3));
+        map.clear_dynamic();
+        assert!(map.stacks.is_empty());
+        assert!(map.stack(1, 0).unwrap().is_empty());
+        assert_eq!(map.mark(Layer::Ground, 0, 0), 0);
+        assert_eq!(map.mark(Layer::Air, 1, 1), 0);
+        assert_eq!(map.bridge_mark(0, 1), 0);
+        assert!(map.set_mark(Layer::Ground, 0, 0, 1));
+        assert!(map.set_mark(Layer::Air, 0, 0, 2));
+        assert!(map.layer_blocked(Layer::Ground, 0, 0, 99));
+        assert!(!map.layer_blocked(Layer::Air, 0, 0, 2));
     }
 }

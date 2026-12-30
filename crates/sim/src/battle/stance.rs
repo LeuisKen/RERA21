@@ -466,15 +466,21 @@ impl Battle {
 
     /// Whether unit `id` is currently braced or area-deployed.
     pub fn is_deployed(&self, id: u32) -> bool {
-        if self.is_rad_deployed_unit(id) {
-            return true;
-        }
-        match self.index_of(id) {
-            Some(ui) => {
-                self.timed_area_deployed(ui) || self.is_braced(ui) != self.changing_deployment(ui)
-            }
-            None => false,
-        }
+        self.is_rad_deployed_unit(id)
+            || self
+                .index_of(id)
+                .is_some_and(|ui| self.deployed_stance_at(ui))
+    }
+
+    /// Same deployment state for callers already walking the current roster.
+    pub fn is_deployed_at(&self, ui: usize) -> bool {
+        self.units
+            .get(ui)
+            .is_some_and(|unit| self.is_rad_deployed_unit(unit.id) || self.deployed_stance_at(ui))
+    }
+
+    fn deployed_stance_at(&self, ui: usize) -> bool {
+        self.timed_area_deployed(ui) || self.is_braced(ui) != self.changing_deployment(ui)
     }
 
     /// Landing animation direction and age on the simulation clock. The last

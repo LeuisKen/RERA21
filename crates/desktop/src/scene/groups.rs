@@ -3,11 +3,23 @@
 
 use crate::canvas::{Canvas, Image};
 
-pub(super) fn selected_slots(ids: &[u32], groups: &[Vec<u32>; 10]) -> Vec<Option<u8>> {
+#[cfg(test)]
+fn selected_slots(ids: &[u32], groups: &[Vec<u32>; 10]) -> Vec<Option<u8>> {
+    let mut slots = Vec::new();
+    fill_selected_slots(ids, groups, &mut slots);
+    slots
+}
+
+pub(super) fn fill_selected_slots(
+    ids: &[u32],
+    groups: &[Vec<u32>; 10],
+    slots: &mut Vec<Option<u8>>,
+) {
+    slots.clear();
     if ids.is_empty() || groups.iter().all(Vec::is_empty) {
-        return Vec::new();
+        return;
     }
-    let mut slots = vec![None; ids.len()];
+    slots.resize(ids.len(), None);
     for (number, group) in groups.iter().enumerate() {
         for id in group {
             if let Ok(index) = ids.binary_search(id) {
@@ -15,7 +27,6 @@ pub(super) fn selected_slots(ids: &[u32], groups: &[Vec<u32>; 10]) -> Vec<Option
             }
         }
     }
-    slots
 }
 
 /// Draw a number once for a same-colour group even when the whole group

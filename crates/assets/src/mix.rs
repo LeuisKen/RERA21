@@ -227,7 +227,7 @@ fn decrypt_blowfish_key(encrypted: &[u8]) -> Result<[u8; 56], String> {
 }
 
 fn blowfish_decrypt(key: &[u8; 56], buf: &mut [u8]) -> Result<(), String> {
-    if buf.len() % 8 != 0 {
+    if !buf.len().is_multiple_of(8) {
         return Err("mix cipher buffer not 8-aligned".into());
     }
     if buf.len() > MAX_INDEX_BYTES {

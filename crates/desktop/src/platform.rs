@@ -291,6 +291,9 @@ impl App {
         {
             self.fatal = Some(err);
         }
+        if let Some(profile) = self.game.render_profile() {
+            profile.report(self.offscreen.is_some());
+        }
         if self.offscreen.is_some() {
             for (frame, (elapsed, tick)) in self.submissions.iter().enumerate() {
                 println!(
@@ -754,6 +757,14 @@ impl App {
         }
 
         let submitted = submit.map(|_| Instant::now());
+        if after_submit.is_some()
+            && let Some(profile) = self.game.render_profile()
+        {
+            profile.submit += submitted
+                .unwrap_or_else(Instant::now)
+                .duration_since(submitting);
+            profile.presented += 1;
+        }
         self.game.presented();
         if std::mem::take(&mut self.game.capture_requested)
             && let Err(e) = self.save_screenshot()

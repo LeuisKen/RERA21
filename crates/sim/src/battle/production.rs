@@ -161,14 +161,7 @@ fn agent_with_mobility(mode: u8) -> Agent {
 impl Battle {
     /// Enable production/economy for this battle. `stock` selects stock-resources income rules.
     pub fn enable_production(&mut self, stock: bool) {
-        let next_id = self
-            .units
-            .iter()
-            .map(|u| u.id)
-            .chain(self.passengers().map(|(_, u)| u.id))
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
+        let next_id = self.max_roster_or_passenger_id().saturating_add(1);
         self.production = Some(Production::new(stock, next_id));
     }
 
@@ -524,8 +517,7 @@ impl Battle {
             || unit.hp <= 0
             || unit.kind != KIND_INFANTRY
             || !matches!(mode, super::MOBILITY_LAND | super::MOBILITY_AMPHIBIOUS)
-            || self.units.last().is_some_and(|last| last.id >= id)
-            || self.passengers().any(|(_, u)| u.id >= id)
+            || self.max_roster_or_passenger_id() >= id
         {
             return false;
         }

@@ -1417,3 +1417,38 @@ fn map_to_screen_deck_matches_world_z_scale() {
     assert_eq!(lerp_elev_u8(0, 4, 0.5), 2);
     assert_eq!(lerp_elev_u8(4, 0, 0.25), 3);
 }
+
+#[test]
+fn prune_distinct_tracks_on_same_tick_replacements_and_visit_wrap() {
+    let unit = |id, kind| UnitDto {
+        kind,
+        ..infantry(id, 1, 1)
+    };
+    let state = |rows| state_with(7, rows);
+    let mut motion = Motion {
+        visit_gen: u32::MAX - 2,
+        ..Motion::default()
+    };
+    let a = unit(1, KIND_INFANTRY);
+    motion.update(&state(vec![a.clone()]));
+    motion.note_doorway_births([(4, 0, 1)]);
+    motion.update(&state(vec![a.clone(), unit(2, KIND_INFANTRY)]));
+    assert!(motion.doorway_births.is_empty());
+
+    // Three rows, three keys after insertion, but only two IDs were listed.
+    let mut dead = unit(3, KIND_VEHICLE);
+    dead.hp = 0;
+    motion.update(&state(vec![a, unit(1, KIND_VEHICLE), dead]));
+    assert_eq!(motion.visit_gen, 0);
+    assert_eq!(motion.tracks.len(), 2);
+    assert_eq!(motion.tracks[&1].kind, KIND_VEHICLE);
+    assert!(motion.tracks.contains_key(&3));
+
+    // Repeated visits to a newly added ID also count only once.
+    let d = unit(4, KIND_INFANTRY);
+    motion.update(&state(vec![d.clone(), d.clone(), d]));
+    assert_eq!(motion.tracks.len(), 1);
+    assert!(motion.tracks.contains_key(&4));
+    motion.update(&state(Vec::new()));
+    assert!(motion.tracks.is_empty());
+}

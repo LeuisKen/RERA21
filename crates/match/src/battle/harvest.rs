@@ -947,8 +947,13 @@ impl Harvest {
     }
 
     /// Cells fully drained this session, sorted by (x, y).
-    pub(super) fn depleted(&self) -> Vec<[i32; 2]> {
-        self.field.depleted_list()
+    pub(super) fn depleted_cells(&self) -> impl ExactSizeIterator<Item = [i32; 2]> + '_ {
+        self.field.depleted.iter().map(|&(x, y)| [x, y])
+    }
+
+    #[cfg(test)]
+    fn depleted(&self) -> Vec<[i32; 2]> {
+        self.depleted_cells().collect()
     }
 
     pub(super) fn replace_map_ore(&mut self, battle: &mut Battle, cells: &[[i32; 4]]) {

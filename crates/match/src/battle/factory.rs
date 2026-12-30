@@ -379,11 +379,17 @@ impl Factory {
         true
     }
 
+    pub(super) fn catalog_type(&self, index: usize) -> Option<&str> {
+        self.catalog.get(index).map(|card| card.type_id.as_str())
+    }
+
+    #[cfg(test)]
     pub(super) fn view(&self) -> (Vec<Card>, Option<Current>, Power) {
         let current = project_current(&self.tabs).map(|(_, job)| job_to_current(job));
         (self.catalog.clone(), current, self.power.clone())
     }
 
+    #[cfg(test)]
     pub(super) fn queues(&self) -> Vec<QueueView> {
         let mut out = Vec::new();
         // Land before naval before aircraft; land+naval share HUD vehicles tab.
@@ -399,6 +405,123 @@ impl Factory {
             });
         }
         out
+    }
+
+    /// Project the current production state into a
+    /// retired snapshot so its strings and vectors keep their allocations.
+    /// The previous contents are never trusted: every field is compared or rewritten.
+    pub(super) fn project_into(
+        &self,
+        catalog: &mut Vec<Card>,
+        current: &mut Option<Box<Current>>,
+        queues: &mut Option<Box<[QueueView]>>,
+    ) -> Power {
+        // Exhaustive patterns make a new DTO field a compile error here.
+        fn write_card(out: &mut Card, card: &Card) {
+            let Card {
+                type_id,
+                kind,
+                tab,
+                cost,
+                ticks,
+                w,
+                h,
+                unlocked,
+                enabled,
+                water_bound,
+                adjacent,
+            } = out;
+            type_id.clone_from(&card.type_id);
+            *kind = card.kind;
+            *tab = card.tab;
+            *cost = card.cost;
+            *ticks = card.ticks;
+            *w = card.w;
+            *h = card.h;
+            *unlocked = card.unlocked;
+            *enabled = card.enabled;
+            *water_bound = card.water_bound;
+            *adjacent = card.adjacent;
+        }
+
+        fn write_current(out: &mut Current, job: &Job) {
+            let Current {
+                type_id,
+                remaining,
+                total,
+                ready,
+                w,
+                h,
+                water_bound,
+                adjacent,
+            } = out;
+            type_id.clone_from(&job.type_id);
+            *remaining = job.remaining;
+            *total = job.total;
+            *ready = job.ready;
+            *w = job.w;
+            *h = job.h;
+            *water_bound = job.water_bound;
+            *adjacent = job.adjacent;
+        }
+
+        catalog.truncate(self.catalog.len());
+        for (out, card) in catalog.iter_mut().zip(&self.catalog) {
+            if out != card {
+                write_card(out, card);
+            }
+        }
+        let kept = catalog.len();
+        catalog.extend_from_slice(&self.catalog[kept..]);
+
+        match project_current(&self.tabs) {
+            Some((_, job)) => match current {
+                Some(out) => write_current(out, job),
+                None => *current = Some(Box::new(job_to_current(job))),
+            },
+            None => *current = None,
+        }
+
+        // Box -> Vec -> Box keeps the buffer while the number of rows is unchanged.
+        let active = self.tabs.iter().filter(|queue| !queue.is_empty()).count();
+        let mut rows: Vec<QueueView> = queues.take().map(Vec::from).unwrap_or_default();
+        rows.truncate(active);
+        rows.reserve_exact(active - rows.len());
+        let mut row = 0;
+        // FIFO order, as in `queues`: land and naval stay separate rows of one tab.
+        for (qi, queue) in self.tabs.iter().enumerate() {
+            let Some(head) = queue.head() else {
+                continue;
+            };
+            if let Some(out) = rows.get_mut(row) {
+                let QueueView {
+                    tab,
+                    head: out_head,
+                    paused,
+                    items,
+                } = out;
+                *tab = hud_tab(qi);
+                write_current(out_head, head);
+                *paused = queue.paused;
+                items.truncate(queue.len());
+                for (item, job) in items.iter_mut().zip(&queue.items) {
+                    item.clone_from(&job.type_id);
+                }
+                let kept = items.len();
+                items.extend(queue.items.iter().skip(kept).map(|j| j.type_id.clone()));
+            } else {
+                rows.push(QueueView {
+                    tab: hud_tab(qi),
+                    head: job_to_current(head),
+                    paused: queue.paused,
+                    items: queue.items.iter().map(|j| j.type_id.clone()).collect(),
+                });
+            }
+            row += 1;
+        }
+        *queues = (!rows.is_empty()).then(|| rows.into_boxed_slice());
+
+        self.power.clone()
     }
 
     /// True when grid power covers drain (`output >= drain`).

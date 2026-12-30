@@ -3963,7 +3963,7 @@ fn dual_column_last_odd_card_pages_into_view() {
     let (root, lib) = test_lib();
     let land = empty_land(&lib);
     let slots = test_lib_cameo_slots();
-    assert!(slots >= 4 && slots % 2 == 0);
+    assert!(slots >= 4 && slots.is_multiple_of(2));
     let total = slots + 1;
     let catalog: Vec<Card> = (0..total)
         .map(|i| vehicle_card(&format!("V{i:03}"), true))

@@ -703,7 +703,7 @@ impl Battle {
                 && self.controlling_house(i) != Some(slot)
                 && !self.is_controlled(id)
                 // Full preloads have no prior claim.
-                && !self.passengers().any(|(carrier, _)| carrier == id)
+                && self.passengers_of(id).next().is_none()
             {
                 self.transfer_owner(i, SIDE_NEUTRAL, Some((slot, SIDE_NEUTRAL)));
                 self.set_auto_repair(id, false);
@@ -1229,9 +1229,9 @@ impl Battle {
 
     /// First living passenger side for `carrier`, if any.
     fn shelter_first_side(&self, carrier: u32) -> Option<u8> {
-        self.passengers()
-            .find(|(c, u)| *c == carrier && u.hp > 0)
-            .map(|(_, u)| u.side)
+        self.passengers_of(carrier)
+            .find(|u| u.hp > 0)
+            .map(|u| u.side)
     }
 
     /// Empty shelter accepts any legal owner; occupied requires matching first occupant.
@@ -1295,13 +1295,7 @@ impl Battle {
     }
 
     pub(super) fn shelter_cargo_count(&self, carrier: u32) -> u32 {
-        let mut n = 0u32;
-        for (c, _) in self.passengers() {
-            if c == carrier {
-                n = n.saturating_add(1);
-            }
-        }
-        n
+        self.passenger_count(carrier)
     }
 
     fn shelter_reserved_excluding(&self, target: u32, skip: &[u32]) -> u32 {

@@ -23,6 +23,7 @@ const ORIGIN_X: i32 = 556;
 const ORIGIN_Y: i32 = 480;
 const KIND_INFANTRY: u8 = 0;
 const KIND_VEHICLE: u8 = 1;
+type DrivePair = ([(i16, i16); 2], Option<[i32; 2]>);
 /// Matches terrain isometric half-height so deck elev shares the cell `z` scale.
 const TILE_HALF_H: i32 = 15;
 const FACINGS: u8 = 8;
@@ -70,6 +71,35 @@ pub(crate) fn air_lift(height: u32) -> i32 {
         return 0;
     }
     -crate::art::beam_world3_to_iso(0.0, f64::from(height), 0.0).1
+}
+
+/// A draw candidate pairs one interpolated foot with its exact snapshot row.
+/// Fog-only structures are appended to the ground list after sampling.
+#[derive(Clone, Copy)]
+pub(crate) struct PoseIndex {
+    pub pose: usize,
+    pub unit: usize,
+}
+
+impl PoseIndex {
+    pub(crate) fn hidden(pose: usize) -> Self {
+        Self {
+            pose,
+            unit: usize::MAX,
+        }
+    }
+
+    pub(crate) fn shrouded(self) -> bool {
+        self.unit == usize::MAX
+    }
+}
+
+/// Keep the complete ID-ordered geometry for picking, cross-screen orders,
+/// control beams, and door products. Only the body pass needs a draw list.
+#[derive(Default)]
+pub(crate) struct PoseBatch {
+    pub poses: Vec<Pose>,
+    pub candidates: Vec<PoseIndex>,
 }
 
 /// Screen footpoint pose for one living unit.
@@ -276,14 +306,37 @@ impl Motion {
         alpha: f64,
         session: &BattleSession,
     ) -> Vec<Pose> {
-        let mut poses = self.sample_poses(
+        let mut batch = PoseBatch::default();
+        self.sample_frame(state, land, cam, alpha, Some(session), (&mut batch, None));
+        batch.poses
+    }
+
+    pub(crate) fn sample_frame(
+        &self,
+        state: &BattleResponse,
+        land: &Terrain,
+        cam: (i32, i32),
+        alpha: f64,
+        session: Option<&BattleSession>,
+        (batch, width): (&mut PoseBatch, Option<i32>),
+    ) {
+        self.sample_into(
             state,
             land,
             cam,
             alpha,
-            |id, x, y| session.deck_elevation(id, x, y),
-            |id| session.drive_samples(id).map(|s| (s.offsets, s.heights)),
+            (
+                |id, x, y| session.map_or(0, |s| s.deck_elevation(id, x, y)),
+                |id| {
+                    session
+                        .and_then(|s| s.drive_samples(id))
+                        .map(|s| (s.offsets, s.heights))
+                },
+            ),
+            (batch, width),
         );
+        let Some(session) = session else { return };
+        let poses = &mut batch.poses;
         for id in session.visible_charge_flashes() {
             if let Ok(i) = poses.binary_search_by_key(&id, |p| p.id) {
                 poses[i].flash_q8 = FLASH_Q8_ON;
@@ -304,7 +357,6 @@ impl Motion {
                 poses[i].y -= (height as i32 * TILE_HALF_H + 52) / 104;
             }
         }
-        poses
     }
 
     fn sync_snapshot(
@@ -323,20 +375,25 @@ impl Motion {
         // Fresh visit stamp per sync so same-tick fog list changes still prune correctly.
         self.visit_gen = self.visit_gen.wrapping_add(1);
         let visit_id = self.visit_gen;
+        let mut visited = 0;
         for unit in units.iter() {
             let step = if unit.kind == KIND_INFANTRY {
                 step(unit.id).unwrap_or_default()
             } else {
                 (0, None)
             };
-            self.sync_unit(tick, visit_id, unit, step, &mut deck);
+            visited += usize::from(self.sync_unit(tick, visit_id, unit, step, &mut deck));
         }
         for shot in shots.iter() {
             if let Some(track) = self.tracks.get_mut(&shot.from) {
                 track.idle_since = tick;
             }
         }
-        self.tracks.retain(|_, track| track.seen_gen == visit_id);
+        // Updates only add keys. Compare distinct visits with the final size so
+        // simultaneous arrivals and departures cannot hide a missing track.
+        if visited != self.tracks.len() {
+            self.tracks.retain(|_, track| track.seen_gen == visit_id);
+        }
         self.doorway_births.clear();
     }
 
@@ -346,19 +403,42 @@ impl Motion {
         land: &Terrain,
         cam: (i32, i32),
         alpha: f64,
-        mut deck: impl FnMut(u32, i32, i32) -> u8,
-        mut drive: impl FnMut(u32) -> Option<([(i16, i16); 2], Option<[i32; 2]>)>,
+        deck: impl FnMut(u32, i32, i32) -> u8,
+        drive: impl FnMut(u32) -> Option<DrivePair>,
     ) -> Vec<Pose> {
+        let mut batch = PoseBatch::default();
+        self.sample_into(state, land, cam, alpha, (deck, drive), (&mut batch, None));
+        batch.poses
+    }
+
+    fn sample_into(
+        &self,
+        state: &BattleResponse,
+        land: &Terrain,
+        cam: (i32, i32),
+        alpha: f64,
+        (mut deck, mut drive): (
+            impl FnMut(u32, i32, i32) -> u8,
+            impl FnMut(u32) -> Option<DrivePair>,
+        ),
+        (batch, width): (&mut PoseBatch, Option<i32>),
+    ) {
+        let PoseBatch {
+            poses: out,
+            candidates,
+        } = batch;
+        out.clear();
+        candidates.clear();
         let BattleResponse::State {
             tick, units, cargo, ..
         } = state
         else {
-            return Vec::new();
+            return;
         };
         let tick = *tick;
         let frac = clamp01(alpha);
-        let mut out = Vec::with_capacity(units.len());
-        for unit in units.iter() {
+        out.reserve(units.len());
+        for (row, unit) in units.iter().enumerate() {
             if unit.hp <= 0 {
                 continue;
             }
@@ -424,6 +504,17 @@ impl Motion {
             };
             let x = sx + spot_offset.0;
             let y = sy + spot_offset.1;
+            // Hover and deck collapse can still raise a body. Neither changes
+            // its x coordinate. Keep all building anchors until the foundation
+            // is known, and all aircraft whose shadow can still be seen.
+            if let Some(width) = width
+                && (unit.kind == 2 || crate::scene::may_draw_mobile(x, y, unit.air_height, width))
+            {
+                candidates.push(PoseIndex {
+                    pose: out.len(),
+                    unit: row,
+                });
+            }
             let mut surface = (unit.air_height == 0).then_some(crate::terrain::SurfaceCell {
                 xy: (unit.x, unit.y),
                 lift: elev as u8,
@@ -485,7 +576,6 @@ impl Motion {
                     }),
             });
         }
-        out
     }
 
     /// Order acknowledgements and repairs share the object flash clock.
@@ -535,6 +625,7 @@ impl Motion {
         Self::sync_flash(track, tick, unit);
     }
 
+    /// Apply every row, returning true only on this ID's first visit in the snapshot.
     fn sync_unit(
         &mut self,
         tick: u32,
@@ -542,11 +633,12 @@ impl Motion {
         unit: &UnitDto,
         (spot, walk): (u8, Option<(u32, u8)>),
         deck: &mut impl FnMut(u32, i32, i32) -> u8,
-    ) {
+    ) -> bool {
         let incoming = unit_type_key(unit);
         let kind = unit.kind;
         let elev = deck(unit.id, unit.x, unit.y);
         if let Some(track) = self.tracks.get_mut(&unit.id) {
+            let first_visit = track.seen_gen != visit_id;
             track.seen_gen = visit_id;
             if !track.type_id.eq_ignore_ascii_case(incoming) || track.kind != kind {
                 // Morph / recycle: snap pose; do not re-apply consumed scene facing.
@@ -557,7 +649,7 @@ impl Motion {
                 track.idle_since = tick;
                 track.seen_gen = visit_id;
                 Self::sync_actions(track, tick, unit, walk);
-                return;
+                return first_visit;
             }
             if track.cell_x == unit.x && track.cell_y == unit.y {
                 track.to_spot = spot;
@@ -577,7 +669,7 @@ impl Motion {
                     track.from_elev = elev;
                 }
                 Self::sync_actions(track, tick, unit, walk);
-                return;
+                return first_visit;
             }
             track.idle_since = tick;
             let dx = unit.x - track.cell_x;
@@ -602,7 +694,7 @@ impl Motion {
                 track.kind = kind;
                 // Same type (case-insensitive): keep stored uppercase String.
                 Self::sync_actions(track, tick, unit, walk);
-                return;
+                return first_visit;
             }
             let old_x = track.cell_x;
             let old_y = track.cell_y;
@@ -652,6 +744,7 @@ impl Motion {
             }
             track.kind = kind;
             Self::sync_actions(track, tick, unit, walk);
+            first_visit
         } else {
             // First Track: optional barracks door seed when birth cell was skipped.
             let type_id = normalize_type_id(incoming);
@@ -689,6 +782,7 @@ impl Motion {
             track.seen_gen = visit_id;
             Self::sync_actions(&mut track, tick, unit, walk);
             self.tracks.insert(unit.id, track);
+            true
         }
     }
 }
@@ -785,17 +879,16 @@ fn flash_q8_at(start: u32, tick: u32) -> u8 {
 }
 
 fn sample_track(track: &Track, tick: u32, frac: f64, unit: &UnitDto) -> (f64, f64, f64, u8, u32) {
-    let dur = if track.stride_dur > 0 {
-        track.stride_dur
-    } else {
-        1
-    };
-    let active = track.moving || track.stride_dur > 0;
-    let t = if active {
-        stride_progress(tick, track.start_tick, dur, frac)
-    } else {
-        1.0
-    };
+    if !track.moving && track.stride_dur == 0 {
+        return (
+            f64::from(track.cell_x),
+            f64::from(track.cell_y),
+            f64::from(track.to_elev),
+            track.facing,
+            track.walk_tick,
+        );
+    }
+    let t = stride_progress(tick, track.start_tick, track.stride_dur, frac);
     let (mx, my) = stride_map_point(
         track.from_x,
         track.from_y,
@@ -880,6 +973,24 @@ fn project_map_frac(world: impl Fn(i32, i32) -> (i32, i32), rx: f64, ry: f64) ->
     let fx = clamp01(rx - f64::from(x0));
     let fy = clamp01(ry - f64::from(y0));
     let p00 = world(x0, y0);
+    // A centred foot needs only its own cell. Integer interpolation on
+    // either axis also needs just one row or column of terrain samples.
+    let along = |a: (i32, i32), b: (i32, i32), t| {
+        (
+            lerp(f64::from(a.0), f64::from(b.0), t),
+            lerp(f64::from(a.1), f64::from(b.1), t),
+        )
+    };
+    if fx == 0.0 {
+        return if fy == 0.0 {
+            (f64::from(p00.0), f64::from(p00.1))
+        } else {
+            along(p00, world(x0, y0 + 1), fy)
+        };
+    }
+    if fy == 0.0 {
+        return along(p00, world(x0 + 1, y0), fx);
+    }
     let p10 = world(x0 + 1, y0);
     let p01 = world(x0, y0 + 1);
     let p11 = world(x0 + 1, y0 + 1);

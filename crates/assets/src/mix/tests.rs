@@ -119,7 +119,7 @@ fn encrypted_index_roundtrip() {
     let file_count = 1u16;
     let index_byte_length = 6 + ENTRY_SIZE;
     let mut enc_u32 = index_byte_length.div_ceil(4);
-    if enc_u32 % 2 != 0 {
+    if !enc_u32.is_multiple_of(2) {
         enc_u32 += 1;
     }
     let enc_bytes = enc_u32 * 4;

@@ -1,6 +1,10 @@
+mod projection;
+mod regression;
+
 use super::*;
 use crate::canvas::as_pixels;
 use crate::motion::Pose;
+use crate::motion::PoseIndex;
 use rera21_match::battle::Power;
 
 const SIDE_ENEMY: u8 = 1;
@@ -683,6 +687,53 @@ fn place_terrain_requires_playable_before_surface() {
     assert!(!gated(true, SURFACE_WATER, false));
 }
 
+// Hand-authored picking fixtures may contain dead, missing, or shuffled
+// rows. Live frames record the pair while sampling instead.
+fn visible_order<'a>(
+    poses: &'a [Pose],
+    units: &'a [UnitDto],
+    shrouded: &'a [(Pose, UnitDto)],
+    art: &Art,
+    size: (i32, i32),
+    on_deck: impl Fn(&UnitDto) -> bool,
+) -> (Order<'a>, usize) {
+    let mut list = DrawList::default();
+    for (i, p) in poses.iter().enumerate() {
+        if let Ok(row) = units.binary_search_by_key(&p.id, |u| u.id)
+            && units[row].hp > 0
+            && (units[row].kind == KIND_BASE
+                || may_draw_mobile(p.x, p.y, units[row].air_height, size.0))
+        {
+            list.samples
+                .candidates
+                .push(PoseIndex { pose: i, unit: row });
+        }
+    }
+    list.sort(
+        Roster {
+            poses,
+            units,
+            shrouded,
+        },
+        art,
+        size,
+        on_deck,
+    )
+}
+
+fn fixture_order<'a>(poses: &'a [Pose], units: &'a [UnitDto]) -> Order<'a> {
+    Order {
+        roster: Roster {
+            poses,
+            units,
+            shrouded: &[],
+        },
+        indices: (0..poses.len())
+            .map(|i| PoseIndex { pose: i, unit: i })
+            .collect(),
+    }
+}
+
 fn pick_pose(id: u32, x: i32, y: i32) -> Pose {
     Pose {
         id,
@@ -851,8 +902,8 @@ fn camouflage_keeps_the_owners_rank_without_revealing_the_opponent() {
         assert_eq!(session.camouflage(1).unwrap().terrain, appearance);
         assert_eq!(session.terrain_images().count(), 1);
         let (order, _) = visible_order(&poses, snap.units, &[], &art, (VIEW_W, VIEW_H), |_| false);
-        assert_eq!(order.len(), 1);
-        let (pose, unit) = order[0];
+        assert_eq!(order.indices.len(), 1);
+        let (pose, unit) = order.at(0);
         let (mark, age) = UnitMark::from_visible(&session, unit, pose).unwrap();
         assert_eq!((mark.rank, mark.at, age), (1, (100, 120), None));
     }
@@ -939,16 +990,18 @@ fn overlapping_ground_hits_follow_distance_across_draw_orders() {
         unit(2, 3, KIND_INFANTRY, 1, 1, "I"),
     ];
     let poses = [pick_pose(1, 200, 199), pick_pose(2, 200, 229)];
-    let order = [(&poses[0], &units[0]), (&poses[1], &units[1])];
-    for visible in [order, [order[1], order[0]]] {
+    let order = fixture_order(&poses, &units);
+    let mut reverse = fixture_order(&poses, &units);
+    reverse.indices.reverse();
+    for visible in [&order, &reverse] {
         for x in [192, 200, 208] {
             for y in 210..=218 {
                 let mut input = Input::default();
                 input.hover = (x, y);
                 let mut hover = HoverPick::new(&input, (VIEW_W, VIEW_H));
-                hover.ground_from(0, &visible, (1, 1), (visible[0].0.x, visible[0].0.y));
-                hover.ground_from(1, &visible, (1, 1), (visible[1].0.x, visible[1].0.y));
-                let id = visible[hover.front.unwrap()].1.id;
+                hover.ground_from(0, visible, (1, 1), (visible.at(0).0.x, visible.at(0).0.y));
+                hover.ground_from(1, visible, (1, 1), (visible.at(1).0.x, visible.at(1).0.y));
+                let id = visible.at(hover.front.unwrap()).1.id;
                 assert_eq!(id, if y < 215 { 1 } else { 2 }, "at {x},{y}");
             }
         }
@@ -959,10 +1012,10 @@ fn overlapping_ground_hits_follow_distance_across_draw_orders() {
         front: None,
         score: None,
     };
-    hover.ground_from(0, &order, (1, 1), (order[0].0.x, order[0].0.y));
+    hover.ground_from(0, &order, (1, 1), (poses[0].x, poses[0].y));
     assert_eq!(hover.front, Some(0));
     hover.front = None; // opaque deck between the candidates
-    hover.ground_from(1, &order, (1, 1), (order[1].0.x, order[1].0.y));
+    hover.ground_from(1, &order, (1, 1), (poses[1].x, poses[1].y));
     assert_eq!(hover.front, Some(1));
 }
 
@@ -979,10 +1032,10 @@ fn painted_alpha_picks_frontmost_body_and_resets_between_frames() {
         },
     ];
     let poses = [1, 2, 3].map(|id| pick_pose(id, 21, 22));
-    let order: Vec<_> = poses.iter().zip(&units).collect();
+    let order = fixture_order(&poses, &units);
     let pick = |input: &Input, alpha| {
         let mut hover = HoverPick::new(input, (VIEW_W, VIEW_H));
-        for (i, &(pose, unit)) in order.iter().enumerate() {
+        for (i, (pose, unit)) in order.iter().enumerate() {
             let a = if i == 1 { alpha } else { 255 };
             let img = Image::new(1, 1, vec![0, 0, 0, a]);
             hover.body(i, pose, unit, (&img, -1, -2));
@@ -1010,7 +1063,7 @@ fn door_pick_uses_product_depth_and_preserves_pose() {
         unit(3, SIDE_PLAYER, KIND_VEHICLE, 0, 0, "C"),
     ];
     let poses = [1, 2, 3].map(|id| pick_pose(id, 20, 20));
-    let order: Vec<_> = poses.iter().zip(&units).collect();
+    let order = fixture_order(&poses, &units);
     let plan = door::DoorPlan {
         vehicle_id: 3,
         elapsed: 2,

@@ -281,7 +281,7 @@ fn expand_diamond(
             step.checked_mul(block_height - 1 - y)
                 .ok_or_else(|| "tmp row width overflow".to_string())?
         };
-        if row_w > block_width || (block_width - row_w) % 2 != 0 {
+        if row_w > block_width || !(block_width - row_w).is_multiple_of(2) {
             return Err("tmp diamond row invalid".into());
         }
         let start_x = (block_width - row_w) / 2;

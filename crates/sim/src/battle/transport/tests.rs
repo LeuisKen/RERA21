@@ -2663,3 +2663,158 @@ fn mission_control_checks_rider_and_carrier_independently() {
     assert_eq!(b.units[i].side, SIDE_ALLY);
     assert_eq!(b.controlling_house(i), Some(1));
 }
+
+#[test]
+fn preloaded_cargo_tracks_stored_ids_separately_from_living_patients() {
+    use super::super::MOBILITY_LAND;
+    let mut battle = Battle::new(6, 4, vec![], open_map(6, 4));
+    battle.set_campaign(true);
+    let members = [3, 7, 11, 12, 53, 60, 95].map(|id| {
+        let kind = if id == 3 { KIND_TANK } else { KIND_INFANTRY };
+        (u(id, SIDE_PLAYER, kind, 2, 2), MOBILITY_LAND)
+    });
+    assert!(battle.reinforce_loaded_team(&members, Some(0), |_, _| {}));
+    assert_eq!(battle.cargo_count(3), 6);
+    assert!(!battle.can_append_unit_id(95));
+    assert!(battle.can_append_unit_id(96));
+    assert_eq!(battle.max_roster_or_passenger_id(), 95);
+
+    // A stored row remains reserved until it is removed. Inactive patients
+    // must not fire, receive treatment or count toward the living total.
+    battle.transport.cargo[5].unit.hp = 0;
+    assert!(battle.is_carried(95));
+    assert!(!battle.carrier_holds(3, 95));
+    assert!(!battle.can_append_unit_id(95));
+    assert_eq!(battle.cargo_count(3), 5);
+    assert_eq!(battle.transport.firing_occupant(3, 5), None);
+    assert!(!battle.treat_carried_patient(95, 1));
+    assert!(!battle.heal_carried(95, 1));
+
+    // Compact interleaved rows once, leaving the same living and inactive
+    // passengers accessible in their original order.
+    assert_eq!(
+        battle.scenario_cargo(&[95, 53, 7, 12, 53, 4], None),
+        [7, 12, 53]
+    );
+    assert_eq!(battle.cargo_count(3), 2);
+    assert_eq!(battle.carried_count(), 3);
+    assert_eq!(battle.transport.firing_occupant(3, 0), Some(0));
+    assert_eq!(battle.transport.firing_occupant(3, 1), Some(1));
+    assert_eq!(battle.transport.firing_occupant(3, 2), None);
+    assert_eq!(battle.transport.cargo[0].unit.id, 11);
+    assert_eq!(battle.transport.cargo[1].unit.id, 60);
+    assert_eq!(battle.transport.cargo[2].unit.id, 95);
+    assert_eq!(battle.passenger_count(3), 3);
+    battle.transfer_living_passengers(SIDE_PLAYER, SIDE_ENEMY);
+    assert_eq!(battle.passenger(60).unwrap().side, SIDE_ENEMY);
+    assert_eq!(battle.passenger(95).unwrap().side, SIDE_PLAYER);
+    battle.transport.cargo[1].unit.hp -= 2;
+    assert!(battle.heal_carried(60, 1));
+    let patient = battle.cargo_repair_view(60).unwrap();
+    assert_eq!(patient.hp, patient.max_hp - 1);
+    assert!(battle.treat_carried_patient(60, 1));
+    assert_eq!(battle.cargo_repair_view(60).unwrap().hp, patient.max_hp);
+    assert!(!battle.heal_carried(53, 1));
+    assert!(battle.cargo_repair_view(53).is_none());
+}
+
+#[test]
+fn simultaneous_air_losses_keep_first_boarded_host_order_and_reverse_seat_order() {
+    use super::super::CampaignEvent;
+    for before_cull in [true, false] {
+        let mut b = Battle::new(
+            8,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 5, 1),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 2, 1),
+                u(4, SIDE_PLAYER, KIND_INFANTRY, 6, 1),
+                u(10, SIDE_PLAYER, KIND_TANK, 5, 2),
+                u(20, SIDE_PLAYER, KIND_TANK, 1, 2),
+                u(30, SIDE_ENEMY, KIND_INFANTRY, 7, 3),
+            ],
+            open_map(8, 4),
+        );
+        b.set_campaign(true);
+        for carrier in [10, 20] {
+            assert!(b.set_mobility(carrier, MOBILITY_FLY));
+        }
+        for (passenger, carrier) in [(1, 20), (2, 10), (3, 20), (4, 10)] {
+            assert!(b.scenario_board_one(SIDE_PLAYER, passenger, 1, carrier, 4, 1));
+        }
+        b.tick_boarding();
+        assert_eq!(b.carried_count(), 4);
+        b.clear_campaign_events();
+        for id in [10, 20] {
+            b.record_campaign_event(CampaignEvent::Destroyed { id, attacker: 30 });
+            let slot = b.index_of(id).unwrap();
+            b.units[slot].hp = 0;
+        }
+        if before_cull {
+            b.tick_boarding();
+        }
+        b.cull_dead();
+        b.cull_passengers();
+        assert_eq!(b.carried_count(), 0);
+        assert_eq!(
+            b.campaign_events(),
+            [10, 20, 3, 1, 4, 2].map(|id| CampaignEvent::Destroyed { id, attacker: 30 })
+        );
+    }
+}
+
+#[test]
+fn open_topped_fire_sorts_by_host_then_shooter_and_preserves_seat_order() {
+    let mut b = Battle::new(
+        8,
+        5,
+        vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 2, 1),
+            u(2, SIDE_PLAYER, KIND_INFANTRY, 6, 1),
+            u(3, SIDE_PLAYER, KIND_INFANTRY, 5, 1),
+            u(4, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+            u(10, SIDE_PLAYER, KIND_TANK, 5, 2),
+            u(20, SIDE_PLAYER, KIND_TANK, 1, 2),
+            u(30, SIDE_ENEMY, KIND_TANK, 3, 3),
+        ],
+        open_map(8, 5),
+    );
+    b.set_campaign(true);
+    for carrier in [20, 10] {
+        assert!(b.configure_open_topped(carrier, true));
+    }
+    for (rider, carrier) in [(4, 20), (3, 10), (1, 20), (2, 10)] {
+        assert!(b.configure(
+            rider,
+            UnitSpec {
+                max_hp: 100,
+                targets: super::super::TARGETS_ALL,
+                range_256: 4 * 256,
+                damage: 1,
+                rof: 5,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            }
+        ));
+        assert!(b.configure_rider(rider, 0, 0, true, false));
+        assert!(b.board(&[(rider, 1)], carrier, 4, 1));
+    }
+    for carrier in [20, 10] {
+        let ui = b.index_of(carrier).unwrap();
+        b.agents[ui].order = Order::Attack { target: 30 };
+    }
+    fire_riders(&mut b);
+    let shots: Vec<_> = b.shots().iter().map(|shot| shot.from).collect();
+    assert_eq!(shots, [2, 3, 1, 4]);
+    for (carrier, first, last) in [(20, 4, 1), (10, 3, 2)] {
+        let seats: Vec<_> = b.passengers_of(carrier).map(|u| u.id).collect();
+        assert_eq!(seats, [first, last]);
+        let front = b.transport.firing_occupant(carrier, 0).unwrap();
+        assert_eq!(b.transport.cargo[front].unit.id, first);
+        assert_eq!(b.cargo_head(carrier).unwrap().id, last);
+        assert_eq!(b.passenger(first).unwrap().id, first);
+    }
+}

@@ -7752,3 +7752,48 @@ fn aircraft_orders_use_house_capacity_but_wait_for_a_compatible_dock_before_bill
         assert!(!f.pads.is_taken(20, 0));
     }
 }
+
+#[test]
+fn recycled_factory_rows_follow_their_live_fifo_after_a_land_cancellation() {
+    let rules = naval_speed_rules();
+    let (mut b, mut meta, mut next_id) = naval_battle();
+    seed_naval_producers(&mut b, &rules, &mut meta, &mut next_id);
+    let mut factory = Factory::new(0);
+    factory.refresh(&b, &rules, &meta);
+    let (mut catalog, mut current, mut rows) = (Vec::new(), None, None);
+    let mut check = |factory: &Factory| {
+        let power = factory.project_into(&mut catalog, &mut current, &mut rows);
+        let (cards, head, expected_power) = factory.view();
+        assert_eq!(catalog, cards);
+        assert_eq!(current.as_deref(), head.as_ref());
+        assert_eq!(power, expected_power);
+        let expected = factory.queues();
+        assert_eq!(
+            rows.as_deref(),
+            (!expected.is_empty()).then_some(expected.as_slice())
+        );
+        rows.as_deref()
+            .and_then(|q| q.first())
+            .map(|q| (q.head.type_id.as_ptr(), q.items[0].as_ptr()))
+    };
+    assert!(check(&factory).is_none());
+    factory.build(&mut b, "MTNK").unwrap();
+    factory.build(&mut b, "DEST").unwrap();
+    let buffers = check(&factory).unwrap();
+    factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+    assert_eq!(check(&factory), Some(buffers));
+    factory.pause_build("MTNK").unwrap();
+    assert_eq!(check(&factory), Some(buffers));
+    factory.cancel_type(&mut b, "MTNK").unwrap();
+    assert_eq!(check(&factory), Some(buffers));
+    assert_eq!(factory.queues()[0].head.type_id, "DEST");
+    factory.cancel_type(&mut b, "DEST").unwrap();
+    assert!(check(&factory).is_none());
+    let mut old = core::mem::take(&mut factory.catalog);
+    check(&factory);
+    old.reverse();
+    factory.catalog = old;
+    check(&factory);
+    factory.catalog[0].enabled = !factory.catalog[0].enabled;
+    check(&factory);
+}

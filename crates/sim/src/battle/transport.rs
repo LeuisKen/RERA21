@@ -4,6 +4,7 @@
 //! first actively boarded passenger's IFV mode. Parent owns `Battle::transport`, tick wiring, and
 //! Techno defaults (`configure_lift` / match bind).
 
+mod cargo;
 mod depot;
 mod landing;
 mod manifest;
@@ -20,7 +21,7 @@ use super::{
 /// Compact limbo cargo + pending board queue for one battle.
 pub(super) struct Transport {
     /// Boarded passengers (Unit + Agent), sparse-compact by append / ordered remove.
-    cargo: Vec<CargoEntry>,
+    cargo: cargo::Cargo,
     /// Active depots only. Capture the killer's house before culling the
     /// shooter, so simultaneous losses resolve in either roster order.
     depots: BTreeMap<u32, (u8, Option<u32>)>,
@@ -52,24 +53,23 @@ pub(super) struct Transport {
 
 impl Transport {
     pub(super) fn open_rider(&self, id: u32) -> Option<(usize, u32, u8)> {
-        let (slot, entry) = self
-            .cargo
-            .iter()
-            .enumerate()
-            .find(|(_, e)| e.unit.id == id && e.unit.hp > 0)?;
+        let slot = self.cargo.slot(id)?;
+        let entry = &self.cargo[slot];
+        if entry.unit.hp <= 0 {
+            return None;
+        }
         self.open_topped.binary_search(&entry.carrier_id).ok()?;
         Some((slot, entry.carrier_id, entry.unit.side))
     }
 
     pub(super) fn firing_occupant(&self, carrier: u32, port: u8) -> Option<usize> {
         self.cargo
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| {
-                e.carrier_id == carrier && e.unit.hp > 0 && e.admission != Admission::Depot
+            .slots(carrier)
+            .filter(|&i| {
+                let e = &self.cargo[i];
+                e.unit.hp > 0 && e.admission != Admission::Depot
             })
             .nth(usize::from(port))
-            .map(|(slot, _)| slot)
     }
 
     pub(super) fn rider_side(&self, slot: usize) -> u8 {
@@ -90,7 +90,7 @@ impl Transport {
 impl Default for Transport {
     fn default() -> Self {
         Self {
-            cargo: Vec::new(),
+            cargo: cargo::Cargo::default(),
             depots: BTreeMap::new(),
             ready: Vec::new(),
             exits: Vec::new(),
@@ -283,16 +283,12 @@ impl Battle {
         let Some(ports) = self.transport.ports.get(&row.type_key) else {
             return;
         };
-        for (index, rider) in self
-            .transport
-            .cargo
-            .iter_mut()
-            .rev()
-            .filter(|r| r.carrier_id == carrier && r.unit.hp > 0)
-            .enumerate()
-        {
-            rider.port = ports.get(index).copied().unwrap_or_default();
-        }
+        let mut positions = ports.iter();
+        self.transport.cargo.visit_reverse_mut(carrier, |rider| {
+            if rider.unit.hp > 0 {
+                rider.port = positions.next().copied().unwrap_or_default();
+            }
+        });
     }
 
     pub fn open_transporter(&self, id: u32) -> Option<u32> {
@@ -472,12 +468,7 @@ impl Battle {
             self.agents[i].rider = bind;
             return true;
         }
-        let Some(entry) = self
-            .transport
-            .cargo
-            .iter_mut()
-            .find(|e| e.unit.id == id && e.unit.hp > 0)
-        else {
+        let Some(entry) = self.transport.cargo.rider_mut(id).filter(|e| e.unit.hp > 0) else {
             return false;
         };
         entry.agent.rider = bind;
@@ -519,15 +510,15 @@ impl Battle {
 
     /// Living cargo headcount for `carrier` (limbo only).
     pub fn cargo_count(&self, carrier: u32) -> usize {
-        self.transport
-            .cargo
-            .iter()
-            .filter(|e| e.carrier_id == carrier && e.unit.hp > 0)
+        let cargo = &self.transport.cargo;
+        cargo
+            .slots(carrier)
+            .filter(|&i| cargo[i].unit.hp > 0)
             .count()
     }
 
     pub(super) fn assign_cargo_house(&mut self, id: u32, slot: u32) {
-        if let Some(entry) = self.transport.cargo.iter_mut().find(|e| e.unit.id == id) {
+        if let Some(entry) = self.transport.cargo.rider_mut(id) {
             entry.agent.house = Some((slot, entry.unit.side));
         }
     }
@@ -759,12 +750,7 @@ impl Battle {
         if !permitted || carrier.hp <= 0 || carrier.kind != KIND_TANK {
             return false;
         }
-        if !self
-            .transport
-            .cargo
-            .iter()
-            .any(|e| e.carrier_id == target && e.admission != Admission::Depot)
-        {
+        if self.transport.cargo.last_passenger(target).is_none() {
             return false;
         }
 
@@ -784,12 +770,7 @@ impl Battle {
         let cy = carrier.y;
         // Carriers without a drive let everyone out at once.
         // LIFO exit (last boarded first), matching evacuate pop-from-end.
-        while let Some(ci) = self
-            .transport
-            .cargo
-            .iter()
-            .rposition(|e| e.carrier_id == target && e.admission != Admission::Depot)
-        {
+        while let Some(ci) = self.transport.cargo.last_passenger(target) {
             if keep_last && self.cargo_count(target) <= 1 {
                 break;
             }
@@ -826,13 +807,49 @@ impl Battle {
         }
     }
 
-    /// Living limbo passengers as `(carrier_id, unit)`.
+    /// All non-depot passengers in boarding order. Check HP separately
+    /// when a caller requires a living occupant.
     pub fn passengers(&self) -> impl Iterator<Item = (u32, &Unit)> + '_ {
         self.transport
             .cargo
             .iter()
             .filter(|e| e.admission != Admission::Depot)
             .map(|e| (e.carrier_id, &e.unit))
+    }
+
+    /// Visit occupied holds in ascending carrier ID order. Each group yields
+    /// the same passengers in boarding order as `passengers_of`, regardless
+    /// of HP. A hold containing only depot workers yields an empty group.
+    pub fn passenger_groups(&self) -> impl Iterator<Item = (u32, impl Iterator<Item = &Unit>)> {
+        self.transport.cargo.passenger_groups()
+    }
+
+    /// The same members and order as `passengers` for a single host.
+    pub fn passengers_of(&self, carrier: u32) -> impl Iterator<Item = &Unit> + '_ {
+        let cargo = &self.transport.cargo;
+        cargo.slots(carrier).filter_map(|i| {
+            let e = &cargo[i];
+            (e.admission != Admission::Depot).then_some(&e.unit)
+        })
+    }
+
+    /// Look up one passenger, with the same depot exclusion as `passengers`.
+    pub fn passenger(&self, id: u32) -> Option<&Unit> {
+        let e = self.transport.cargo.rider(id)?;
+        (e.admission != Admission::Depot).then_some(&e.unit)
+    }
+
+    pub(super) fn passenger_count(&self, carrier: u32) -> u32 {
+        u32::try_from(self.passengers_of(carrier).count()).unwrap_or(u32::MAX)
+    }
+
+    /// Production's roster/passenger upper bound excludes depot workers.
+    /// Full ID reservation checks use `can_append_unit_id` or `is_carried`.
+    pub(super) fn max_roster_or_passenger_id(&self) -> u32 {
+        self.units
+            .last()
+            .map_or(0, |u| u.id)
+            .max(self.transport.cargo.max_passenger_id().unwrap_or(0))
     }
 
     pub fn vehicle_between_walls(&self, unit: u32) -> bool {
@@ -886,27 +903,27 @@ impl Battle {
 
     /// Whether `id` is stored in transport cargo (not on the active roster).
     pub fn is_carried(&self, id: u32) -> bool {
-        self.transport.cargo.iter().any(|e| e.unit.id == id)
+        self.transport.cargo.slot(id).is_some()
     }
 
     /// Roster rows are sorted. Detached cargo and stored workers keep their ids.
     pub(super) fn can_append_unit_id(&self, id: u32) -> bool {
         self.units.last().is_none_or(|tail| tail.id < id)
-            && self.transport.cargo.iter().all(|e| e.unit.id < id)
+            && self.transport.cargo.max_id().is_none_or(|max| max < id)
     }
 
     /// Living limbo passenger still aboard `carrier` (hospital / prune gate).
     pub(super) fn carrier_holds(&self, carrier: u32, passenger: u32) -> bool {
         self.transport
             .cargo
-            .iter()
-            .any(|e| e.carrier_id == carrier && e.unit.id == passenger && e.unit.hp > 0)
+            .rider(passenger)
+            .is_some_and(|e| e.carrier_id == carrier && e.unit.hp > 0)
     }
 
     /// One cargo pass: append `(carrier_id, passenger_id)` for dock-repairable riders
     /// (non-infantry, non-fly). Callers filter by pad — avoids re-scanning cargo per dock.
     pub(super) fn append_dock_repair_cargo(&self, out: &mut Vec<(u32, u32)>) {
-        for e in &self.transport.cargo {
+        for e in self.transport.cargo.iter() {
             if e.unit.hp <= 0 || e.unit.kind == KIND_INFANTRY {
                 continue;
             }
@@ -919,7 +936,7 @@ impl Battle {
 
     /// Limbo repair snapshot (side / hp / max / purchase) for a carried unit.
     pub(super) fn cargo_repair_view(&self, id: u32) -> Option<CargoRepairView> {
-        let e = self.transport.cargo.iter().find(|e| e.unit.id == id)?;
+        let e = self.transport.cargo.rider(id)?;
         Some(CargoRepairView {
             side: e.unit.side,
             hp: e.unit.hp,
@@ -934,7 +951,7 @@ impl Battle {
         if amount <= 0 {
             return false;
         }
-        let Some(e) = self.transport.cargo.iter_mut().find(|e| e.unit.id == id) else {
+        let Some(e) = self.transport.cargo.rider_mut(id) else {
             return false;
         };
         if e.unit.hp <= 0 {
@@ -955,7 +972,7 @@ impl Battle {
 
     /// Apply one treatment step and report whether the patient can leave.
     pub(super) fn treat_carried_patient(&mut self, id: u32, amount: u16) -> bool {
-        let Some(e) = self.transport.cargo.iter_mut().find(|e| e.unit.id == id) else {
+        let Some(e) = self.transport.cargo.rider_mut(id) else {
             return false;
         };
         if e.unit.hp <= 0 {
@@ -972,9 +989,17 @@ impl Battle {
         if self.transport.cargo.is_empty() {
             return;
         }
-        for e in &mut self.transport.cargo {
+        for e in self.transport.cargo.iter_mut() {
             if e.unit.hp > 0 && e.unit.side == side {
                 e.unit.side = SIDE_NEUTRAL;
+            }
+        }
+    }
+
+    pub(super) fn transfer_living_passengers(&mut self, from: u8, to: u8) {
+        for e in self.transport.cargo.iter_mut() {
+            if e.admission != Admission::Depot && e.unit.hp > 0 && e.unit.side == from {
+                e.unit.side = to;
             }
         }
     }
@@ -992,39 +1017,33 @@ impl Battle {
             return Vec::new();
         }
         let mut hit = Vec::new();
-        match side {
-            Some(s) => {
-                for e in &mut self.transport.cargo {
-                    if e.unit.hp > 0 && ids.contains(&e.unit.id) {
-                        e.unit.side = s;
-                        hit.push(e.unit.id);
-                    }
+        for &id in ids {
+            if let Some(entry) = self.transport.cargo.rider_mut(id)
+                && entry.unit.hp > 0
+            {
+                if let Some(side) = side {
+                    entry.unit.side = side;
                 }
-            }
-            None => {
-                let mut carriers: Vec<u32> = Vec::new();
-                let mut i = 0;
-                while i < self.transport.cargo.len() {
-                    let id = self.transport.cargo[i].unit.id;
-                    let alive = self.transport.cargo[i].unit.hp > 0;
-                    if alive && ids.contains(&id) {
-                        let carrier = self.transport.cargo[i].carrier_id;
-                        hit.push(id);
-                        self.transport.cargo.remove(i);
-                        if !carriers.contains(&carrier) {
-                            carriers.push(carrier);
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-                for carrier in carriers {
-                    self.refresh_gunner(carrier);
-                }
+                hit.push(id);
             }
         }
         hit.sort_unstable();
         hit.dedup();
+        if side.is_none() {
+            match hit.as_slice() {
+                [] => {}
+                [id] => {
+                    let slot = self.transport.cargo.slot(*id).expect("listed rider");
+                    let carrier = self.transport.cargo.remove(slot).carrier_id;
+                    self.refresh_gunner(carrier);
+                }
+                ids => {
+                    for carrier in self.transport.cargo.discard(ids) {
+                        self.refresh_gunner(carrier);
+                    }
+                }
+            }
+        }
         hit
     }
 
@@ -1131,8 +1150,11 @@ impl Battle {
     /// Script reservations keep following a moving host. Also checks dying-carrier escape
     /// (before [`Battle::cull_dead`] removes the hull). O(1) when idle.
     pub(super) fn tick_boarding(&mut self) {
-        self.refresh_cargo_positions();
-        self.eject_dying_carriers();
+        let dying = self
+            .transport
+            .cargo
+            .refresh_positions(&self.units, &self.agents);
+        self.release_carriers(dying, &[]);
         self.tick_landed_unloads();
         if self.transport.pending.is_empty() {
             return;
@@ -1204,42 +1226,23 @@ impl Battle {
         if self.transport.cargo.is_empty() && self.transport.pending.is_empty() {
             return;
         }
-        // Group missing carriers and attempt escape from the cached cell.
-        let mut missing: Vec<(u32, i32, i32, u8)> = Vec::new();
-        for e in &self.transport.cargo {
-            let alive = self
-                .index_of(e.carrier_id)
-                .is_some_and(|ti| self.units[ti].hp > 0);
-            if alive {
-                continue;
-            }
-            if missing.iter().any(|(id, _, _, _)| *id == e.carrier_id) {
-                continue;
-            }
-            missing.push((e.carrier_id, e.last_x, e.last_y, e.last_mobility));
-        }
-        for (carrier, cx, cy, mobility) in missing {
-            self.release_dying_cargo(
-                carrier,
-                cx,
-                cy,
-                mobility,
-                forced.binary_search(&carrier).is_ok(),
-            );
-        }
-        // Any leftover (cap / still missing) dies with the vehicle.
-        let mut c = 0;
-        while c < self.transport.cargo.len() {
-            let carrier = self.transport.cargo[c].carrier_id;
-            let alive = self
-                .index_of(carrier)
-                .is_some_and(|ti| self.units[ti].hp > 0);
-            if alive {
-                c += 1;
-            } else {
-                let entry = self.transport.cargo.remove(c);
-                if entry.unit.hp > 0 {
-                    self.record_passenger_carrier_loss(entry.unit.id, carrier);
+        let missing = self.transport.cargo.missing_hosts(&self.units);
+        if !missing.is_empty() {
+            self.release_carriers(missing, forced);
+            // Any leftover (cap / still missing) dies with the vehicle.
+            let mut c = 0;
+            while c < self.transport.cargo.len() {
+                let carrier = self.transport.cargo[c].carrier_id;
+                let alive = self
+                    .index_of(carrier)
+                    .is_some_and(|ti| self.units[ti].hp > 0);
+                if alive {
+                    c += 1;
+                } else {
+                    let entry = self.transport.cargo.remove(c);
+                    if entry.unit.hp > 0 {
+                        self.record_passenger_carrier_loss(entry.unit.id, carrier);
+                    }
                 }
             }
         }
@@ -1279,36 +1282,19 @@ impl Battle {
         }
     }
 
-    /// Escape / liquidate limbo riders when their carrier is dying (hp≤0) but still
-    /// on the roster — runs before [`Battle::cull_dead`].
-    ///
-    /// Air carriers: passengers die with the hull (baseline TransportTrait).
-    /// Ground: try restore on the carrier cell, then adjacent ring; blocked → die.
-    /// Ally and enemy riders use the same passability gates (side kept on restore).
-    fn eject_dying_carriers(&mut self) {
-        if self.transport.cargo.is_empty() {
-            return;
-        }
-        let mut dying: Vec<(u32, i32, i32, u8)> = Vec::new();
-        for e in &self.transport.cargo {
-            if dying.iter().any(|(id, _, _, _)| *id == e.carrier_id) {
-                continue;
-            }
-            let Some(ti) = self.index_of(e.carrier_id) else {
-                continue;
-            };
-            if self.units[ti].hp > 0 {
-                continue;
-            }
-            dying.push((
-                e.carrier_id,
-                self.units[ti].x,
-                self.units[ti].y,
-                self.agents[ti].mobility,
-            ));
-        }
-        for (carrier, cx, cy, mobility) in dying {
-            self.release_dying_cargo(carrier, cx, cy, mobility, false);
+    /// Resolve simultaneous losses in original boarding order. Earlier
+    /// escapes can occupy a cell needed by a later carrier.
+    fn release_carriers(&mut self, mut losses: Vec<cargo::Loss>, forced: &[u32]) {
+        losses.sort_unstable_by_key(|loss| loss.first_slot);
+        for loss in losses {
+            let (x, y, mobility) = loss.cell;
+            self.release_dying_cargo(
+                loss.carrier,
+                x,
+                y,
+                mobility,
+                forced.binary_search(&loss.carrier).is_ok(),
+            );
         }
     }
 
@@ -1322,21 +1308,15 @@ impl Battle {
             && let Some((w, h)) = self
                 .transport
                 .cargo
-                .iter()
-                .find(|e| e.carrier_id == carrier)
-                .and_then(|e| e.shelter_size)
+                .first(carrier)
+                .and_then(|entry| entry.shelter_size)
         {
             self.walk_out_garrison(carrier, (cx, cy, w, h), true);
             // A destroyed shelter cannot retry or eject through its rubble.
             kill_all = true;
         }
         self.ensure_occupancy();
-        while let Some(ci) = self
-            .transport
-            .cargo
-            .iter()
-            .rposition(|e| e.carrier_id == carrier)
-        {
+        while let Some(ci) = self.transport.cargo.last_slot(carrier) {
             let entry = self.transport.cargo.remove(ci);
             let pid = entry.unit.id;
             if entry.unit.hp <= 0 {
@@ -1596,17 +1576,12 @@ impl Battle {
     }
 
     fn transport_is_active_carrier(&self, id: u32) -> bool {
-        self.transport.cargo.iter().any(|e| e.carrier_id == id)
+        self.transport.cargo.last_slot(id).is_some()
             || self.transport.pending.iter().any(|p| p.carrier_id == id)
     }
 
     pub(super) fn transport_occupied_size(&self, carrier: u32) -> u32 {
-        let mut total: u32 = 0;
-        for e in &self.transport.cargo {
-            if e.carrier_id == carrier {
-                total = total.saturating_add(u32::from(e.size));
-            }
-        }
+        let mut total = self.transport.cargo.occupied_size(carrier);
         for p in &self.transport.pending {
             if p.carrier_id == carrier {
                 total = total.saturating_add(u32::from(p.size));
@@ -1616,12 +1591,7 @@ impl Battle {
     }
 
     fn transport_occupied_size_excluding_pending(&self, carrier: u32, skip: usize) -> u32 {
-        let mut total: u32 = 0;
-        for e in &self.transport.cargo {
-            if e.carrier_id == carrier {
-                total = total.saturating_add(u32::from(e.size));
-            }
-        }
+        let mut total = self.transport.cargo.occupied_size(carrier);
         for (i, p) in self.transport.pending.iter().enumerate() {
             if i == skip {
                 continue;
@@ -1653,14 +1623,13 @@ impl Battle {
                 self.release_pending_at(i);
             }
         }
-        for entry in &mut self.transport.cargo {
-            if entry.carrier_id != id || entry.admission == Admission::Depot {
-                continue;
+        self.transport.cargo.visit_reverse_mut(id, |entry| {
+            if entry.admission != Admission::Depot {
+                entry.agent.order = Order::Idle;
+                entry.agent.retaliate = false;
+                entry.agent.scan.visit = self.tick;
             }
-            entry.agent.order = Order::Idle;
-            entry.agent.retaliate = false;
-            entry.agent.scan.visit = self.tick;
-        }
+        });
     }
 
     /// Free a reservation seat; stop only the follow Move started for that seat.
@@ -1856,12 +1825,7 @@ impl Battle {
     /// Boarding prevents loaded transports from boarding another transport.
     pub(super) fn recycle_cargo(&mut self, carrier: u32) -> u32 {
         let mut sum = 0u32;
-        while let Some(i) = self
-            .transport
-            .cargo
-            .iter()
-            .rposition(|e| e.carrier_id == carrier && e.admission != Admission::Depot)
-        {
+        while let Some(i) = self.transport.cargo.last_passenger(carrier) {
             let e = self.transport.cargo.remove(i);
             if e.unit.hp <= 0 {
                 continue;
@@ -1878,11 +1842,9 @@ impl Battle {
     }
 
     pub(super) fn next_passenger(&self, carrier: u32) -> Option<(Unit, &Agent)> {
-        self.transport
-            .cargo
-            .iter()
-            .rfind(|e| e.admission != Admission::Depot && e.carrier_id == carrier)
-            .map(|e| (e.unit, &e.agent))
+        let cargo = &self.transport.cargo;
+        let entry = &cargo[cargo.last_passenger(carrier)?];
+        Some((entry.unit, &entry.agent))
     }
 
     pub(super) fn exit_passenger_at(
@@ -1892,12 +1854,7 @@ impl Battle {
         y: i32,
         sub: Option<u8>,
     ) -> bool {
-        let Some(ci) = self
-            .transport
-            .cargo
-            .iter()
-            .rposition(|e| e.carrier_id == carrier)
-        else {
+        let Some(ci) = self.transport.cargo.last_slot(carrier) else {
             return false;
         };
         let entry = self.transport.cargo.remove(ci);
@@ -2050,26 +2007,10 @@ impl Battle {
     /// Run before arrivals. Each passenger spends its clock either aboard
     /// or on foot, never both in the same simulation step.
     pub(super) fn tick_cargo_cooldowns(&mut self) {
-        for e in &mut self.transport.cargo {
+        for e in self.transport.cargo.iter_mut() {
             if e.agent.cooldown > 0 {
                 e.agent.cooldown -= 1;
             }
-        }
-    }
-
-    fn refresh_cargo_positions(&mut self) {
-        // Snapshot living carrier cells so same-tick combat kills can still eject.
-        let mut i = 0;
-        while i < self.transport.cargo.len() {
-            let carrier = self.transport.cargo[i].carrier_id;
-            if let Some(ti) = self.index_of(carrier)
-                && self.units[ti].hp > 0
-            {
-                self.transport.cargo[i].last_x = self.units[ti].x;
-                self.transport.cargo[i].last_y = self.units[ti].y;
-                self.transport.cargo[i].last_mobility = self.agents[ti].mobility;
-            }
-            i += 1;
         }
     }
 
@@ -2083,11 +2024,11 @@ impl Battle {
         if self.units[i].hp <= 0 || self.agents[i].gunner.is_none() {
             return;
         }
-        let mode = self
-            .transport
-            .cargo
-            .iter()
-            .find(|e| e.carrier_id == carrier && e.unit.hp > 0 && e.admission == Admission::Boarded)
+        let cargo = &self.transport.cargo;
+        let mode = cargo
+            .slots(carrier)
+            .map(|i| &cargo[i])
+            .find(|e| e.unit.hp > 0 && e.admission == Admission::Boarded)
             .map_or(0, |entry| entry.agent.rider.ifv_mode);
         let elite = self
             .abilities
@@ -2421,5 +2362,7 @@ impl Agent {
     }
 }
 
+#[cfg(test)]
+mod regression;
 #[cfg(test)]
 mod tests;

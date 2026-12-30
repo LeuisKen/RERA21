@@ -2289,7 +2289,11 @@ impl Battle {
                     (u32::from(side) << 8) | u32::from(facing),
                     u32::from(scripted),
                 ],
-                Order::Move { x, y } => [2 | (u32::from(a.way.road) << 8), x as u32, y as u32],
+                Order::Move { x, y } => [
+                    2 | (u32::from(a.way.road) << 8) | (u32::from(a.way.group_walk) << 9),
+                    x as u32,
+                    y as u32,
+                ],
                 Order::AttackGround { x, y, scenery } => {
                     let kind = if scenery { 8 } else { 3 };
                     [
@@ -2356,6 +2360,9 @@ impl Battle {
         if !self.player_dest_playable(x, y) {
             return false;
         }
+        // A mixed formation needs traffic-aware search even after it spreads
+        // out. Derive this once from the commanded units, before slot assignment.
+        let mut walkers_only = selection.is_some();
         self.order_ids.clear();
         for &id in ids {
             if let Some(i) = self.index_of(id)
@@ -2365,6 +2372,7 @@ impl Battle {
                 && !self.deployment_blocks_move(i)
                 && !self.infantry_holds_ground_at(i)
             {
+                walkers_only = walkers_only && self.is_walking_infantry(i);
                 self.order_ids.push(id);
             }
         }
@@ -2377,20 +2385,21 @@ impl Battle {
         if self.order_ids.is_empty() {
             return false;
         }
+        let group_walk = walkers_only && self.order_ids.len() > 1;
         for &id in &self.order_ids {
             self.projectiles.release_fire_link(id);
         }
         self.cancel_boarding_for_orders();
         self.cancel_engineer_for_orders();
         if goals.is_empty() {
-            self.send_group((x, y), (x, y), selection);
+            self.send_group((x, y), (x, y), selection, group_walk);
             return true;
         }
         let admitted = core::mem::take(&mut self.order_ids);
         for part in goals.chunk_by(|a, b| a.0 == b.0) {
             self.order_ids.clear();
             self.order_ids.extend(part.iter().map(|&(_, id)| id));
-            self.send_group(part[0].0, (x, y), selection);
+            self.send_group(part[0].0, (x, y), selection, group_walk);
         }
         self.order_ids = admitted;
         true
@@ -2401,25 +2410,44 @@ impl Battle {
     fn group_goals(&mut self, goal: (i32, i32), surface_order: bool) -> Vec<((i32, i32), u32)> {
         let mut ids = core::mem::take(&mut self.order_ids);
         let mut search = ground_path::GoalSearch::default();
-        let mut goals = Vec::with_capacity(ids.len());
+        let count = ids.len();
+        let mut goals = Vec::new();
         ids.retain(|&id| {
-            let found = self
+            let Some(cell) = self
                 .index_of(id)
-                .and_then(|i| self.reachable_goal(i, goal, &mut search, surface_order));
-            goals.extend(found.map(|cell| (cell, id)));
-            found.is_some()
+                .and_then(|i| self.reachable_goal(i, goal, &mut search, surface_order))
+            else {
+                return false;
+            };
+            // The common case needs just the admitted IDs. Start recording
+            // the suffix at the first unit diverted to a different cell.
+            if goals.is_empty() {
+                if cell == goal {
+                    return true;
+                }
+                goals.reserve(count);
+            }
+            goals.push((cell, id));
+            true
         });
-        self.order_ids = ids;
-        if goals.iter().all(|&(cell, _)| cell == goal) {
-            goals.clear();
+        if !goals.is_empty() {
+            let prefix = ids.len() - goals.len();
+            goals.extend(ids[..prefix].iter().map(|&id| (goal, id)));
+            goals.sort_unstable();
         }
-        goals.sort_unstable();
+        self.order_ids = ids;
         goals
     }
 
     /// Give slots around one goal to the units in `order_ids` and start them.
     /// The player has named the cell `ordered`.
-    fn send_group(&mut self, (x, y): (i32, i32), ordered: (i32, i32), selection: Option<&[u32]>) {
+    fn send_group(
+        &mut self,
+        (x, y): (i32, i32),
+        ordered: (i32, i32),
+        selection: Option<&[u32]>,
+        group_walk: bool,
+    ) {
         // The visible road is the target even when the unit starts at the
         // height of the underpass. Ground-only formation rays have no layer.
         let bridge_order = selection.is_some()
@@ -2443,6 +2471,8 @@ impl Battle {
                 self.agents[i].path_outside = false;
                 self.start_move_maneuver(i, selection.is_some());
                 self.mark_way(i, ordered);
+                self.agents[i].way.group_walk =
+                    group_walk && self.agents[i].maneuver == maneuvers::Maneuver::WalkMove;
                 self.agents[i].way.road = bridge_order
                     && self.agents[i].mobility == MOBILITY_LAND
                     && self
@@ -2565,10 +2595,17 @@ impl Battle {
             self.cancel_unloading(&ids);
         }
         for &id in &ids {
-            if self.has_traffic_route(id) || self.has_passing_detour(id) {
+            // A replacement order can change the formation without changing
+            // the destination. Retained group paths belong to the old order.
+            let index = self.index_of(id);
+            if index.is_some_and(|i| self.agents[i].way.group_walk)
+                || self.has_traffic_route(id)
+                || self.has_passing_detour(id)
+            {
                 self.ground_path.discard_route(id);
             }
-            if let Some(i) = self.index_of(id) {
+            if let Some(i) = index {
+                self.agents[i].way.group_walk = false;
                 self.agents[i].garrison_target = None;
                 self.agents[i].ingress_visit = 0;
                 // Stop cancels navigation. An idle sleeper has no navigation

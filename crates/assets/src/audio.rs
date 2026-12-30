@@ -293,14 +293,14 @@ fn adpcm_samples_per_block(
 }
 
 fn decode_raw_pcm(bytes: &[u8], channels: usize) -> Result<Vec<i16>, String> {
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return Err("audio pcm truncated sample".into());
     }
     let samples = bytes.len() / 2;
     if samples > MAX_SAMPLES {
         return Err("audio pcm output too large".into());
     }
-    if channels == 2 && samples % 2 != 0 {
+    if channels == 2 && !samples.is_multiple_of(2) {
         return Err("audio pcm truncated frame".into());
     }
     let mut out = Vec::with_capacity(samples);
