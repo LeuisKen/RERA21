@@ -2,9 +2,7 @@
 
 <img width="536" alt="RERA21 · Open-source real-time strategy engine" src="https://github.com/user-attachments/assets/c200bcb8-9281-4db8-915a-97fcc2419bee">
 
-[![Join WannaFire on Discord](https://img.shields.io/badge/Discord-WannaFire-5865F2?logo=discord&logoColor=white)](https://discord.gg/FXsCHWu8x8)
-
-**QQ player group** · Search for **王二火大** in WeChat and follow the official account for the latest instructions on joining the QQ group.
+[![Join WannaFire on Discord](https://img.shields.io/badge/Discord-WannaFire-5865F2?logo=discord&logoColor=white)](https://discord.gg/FXsCHWu8x8) ![QQ Group 300804960](https://img.shields.io/badge/QQ%20Group-300804960-007ACC?logo=qq&logoColor=white)
 
 **English** · [简体中文](README.zh-CN.md) · [Run on macOS](#run-on-macos) · [MIT license](LICENSE) · [Report an issue](https://github.com/ra2web/RERA21/issues/new) · [Submit a PR](https://github.com/ra2web/RERA21/compare)
 

@@ -2,9 +2,7 @@
 
 <img width="536" alt="RERA21 开源即时战略游戏引擎" src="https://github.com/user-attachments/assets/c200bcb8-9281-4db8-915a-97fcc2419bee">
 
-[![加入 WannaFire Discord 社区](https://img.shields.io/badge/Discord-WannaFire-5865F2?logo=discord&logoColor=white)](https://discord.gg/FXsCHWu8x8)
-
-**加入玩家 QQ 群** · 在微信中搜索并关注公众号「王二火大」，获取最新的 QQ 群加入方式。
+[![加入 WannaFire Discord 社区](https://img.shields.io/badge/Discord-WannaFire-5865F2?logo=discord&logoColor=white)](https://discord.gg/FXsCHWu8x8) ![QQ群 300804960](https://img.shields.io/badge/QQ%E7%BE%A4-300804960-007ACC?logo=qq&logoColor=white)
 
 [English](README.md) · **简体中文** · [在 macOS 上试玩](#在-macos-上试玩) · [MIT 许可证](LICENSE) · [提交问题](https://github.com/ra2web/RERA21/issues/new) · [发起 PR](https://github.com/ra2web/RERA21/compare)
 
