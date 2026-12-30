@@ -62,7 +62,10 @@ impl Layout {
 
     pub fn row(self, rect: Rect, scrolling: bool, xy: (i32, i32)) -> Option<usize> {
         let rows = self.rows(rect, scrolling);
-        contains(xy, rows).then(|| ((xy.1 - rows.1) / ROW_H) as usize)
+        if !contains(xy, rows) {
+            return None;
+        }
+        Some(((xy.1 - rows.1) / ROW_H) as usize)
     }
 
     pub fn frame(self, c: &mut Canvas, (x, y, w, h): Rect) {
@@ -457,7 +460,11 @@ mod tests {
         };
         for h in [14, 42, 89] {
             let image = art.thumb(h).unwrap();
-            for (i, row) in image.pixels.chunks_exact(18 * 4).enumerate() {
+            let (pixels, trailing_bytes) = image.pixels.as_chunks::<4>();
+            let (rows, trailing_pixels) = pixels.as_chunks::<18>();
+            assert!(trailing_bytes.is_empty() && trailing_pixels.is_empty());
+            assert_eq!(rows.len(), image.h);
+            for (i, row) in rows.iter().enumerate() {
                 let expected = if i < 2 {
                     1
                 } else if i >= image.h - 2 {
@@ -465,10 +472,7 @@ mod tests {
                 } else {
                     2
                 };
-                assert!(
-                    row.chunks_exact(4)
-                        .all(|pixel| pixel == [expected, 0, 0, 255])
-                );
+                assert_eq!(row, &[[expected, 0, 0, 255]; 18]);
             }
         }
     }
