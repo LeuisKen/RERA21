@@ -467,6 +467,26 @@ fn radar_tracks_owner_loss_and_culls_dead_providers() {
 }
 
 #[test]
+fn radar_works_during_construction_but_not_during_sale_or_warp() {
+    let mut b = Battle::new(8, 2, vec![u(1, SIDE_PLAYER, KIND_BASE, 0, 0)], open(8, 2));
+    assert!(b.configure_quarters(1, Default::default()));
+    assert!(b.begin_buildup_for(1, 20));
+    assert!(b.configure_radar(1, true, false));
+    assert!(b.radar_enabled(SIDE_PLAYER));
+    assert!(!b.radar_enabled_with_power(SIDE_PLAYER, false));
+    b.drain_radar_pulses();
+    b.set_garrison_sale_pending(1, true);
+    assert!(!b.radar_enabled(SIDE_PLAYER));
+    b.tick_radar_blackouts();
+    assert_eq!(b.drain_radar_pulses()[0].kind, RadarEventKind::RadarOff);
+    b.set_garrison_sale_pending(1, false);
+    b.tick_radar_blackouts();
+    assert_eq!(b.drain_radar_pulses()[0].kind, RadarEventKind::RadarOn);
+    assert!(b.configure_radar(1, true, true));
+    assert!(!b.radar_enabled(SIDE_PLAYER));
+}
+
+#[test]
 fn radar_needs_powered_building_unless_free() {
     let mut b = Battle::new(8, 2, vec![u(1, SIDE_PLAYER, KIND_BASE, 0, 0)], open(8, 2));
     assert!(b.configure_radar(1, true, false));

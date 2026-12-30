@@ -72,8 +72,13 @@ impl Battle {
     /// and an old house binding may be invalid on the receiving side.
     pub(super) fn transfer_owner(&mut self, ui: usize, side: u8, house: Option<(u32, u8)>) {
         let u = self.units[ui];
-        let transfer = u.kind == KIND_BASE
-            && (side != u.side || self.controlling_house(ui) != self.owner_slot(side, house));
+        let changed = side != u.side || self.controlling_house(ui) != self.owner_slot(side, house);
+        // A new owner ends existing designations, even for observers still
+        // hostile to that owner. Initial mission bindings are not transfers.
+        if changed && (side != u.side || self.agents[ui].house.is_some()) {
+            self.expire_tracked_target(u.id);
+        }
+        let transfer = u.kind == KIND_BASE && changed;
         if transfer {
             self.dirty_grid(ui);
             // Initial placement only binds a house. Later changes of owner can

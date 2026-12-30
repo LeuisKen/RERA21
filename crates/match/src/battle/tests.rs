@@ -10458,7 +10458,7 @@ fn sale_loss_before_completion_cancels_the_refund_and_announcement() {
 }
 
 #[test]
-fn local_radar_build_waits_for_completion_and_sell_cuts_it_immediately() {
+fn local_radar_opens_on_placement_and_sell_cuts_it_immediately() {
     let mut session = BattleSession::new();
     let mut body = delivery_place_start();
     body["rules"]["General"] = json!([["BuildupTime", "0.01"]]);
@@ -10490,7 +10490,7 @@ fn local_radar_build_waits_for_completion_and_sell_cuts_it_immediately() {
         if session.buildup(3).is_none() {
             break;
         }
-        assert_eq!(session.local_radar_online(), Some(false));
+        assert_eq!(session.local_radar_online(), Some(true));
         handle(&mut session, &json!({"op":"step", "ticks":1}));
     }
     assert!(session.buildup(3).is_none());

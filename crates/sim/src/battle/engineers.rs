@@ -958,6 +958,18 @@ impl Battle {
         self.record_campaign_event(super::CampaignEvent::Consumed { id: eng_id });
         if prior_side != new_side || prior_house != self.controlling_house(building_ui) {
             self.record_campaign_event(super::CampaignEvent::OwnerChanged { id: building_id });
+            if !self.passive_owner(building_ui) {
+                let building = &self.units[building_ui];
+                self.facility_cues.push(super::FacilityCue::Captured {
+                    tick: self.tick,
+                    building: building_id,
+                    source: self.agents[building_ui].catalog_index,
+                    prior_side,
+                    side: new_side,
+                    x: building.x,
+                    y: building.y,
+                });
+            }
             if !parked.is_empty() {
                 self.detach_scenario_control(&parked);
                 for id in parked {

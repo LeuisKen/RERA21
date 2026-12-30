@@ -282,8 +282,8 @@ impl Pips {
             canvas,
             left,
             (0..capacity).map(|_| match occupants.next() {
-                Some(Some(id)) => self.mobile.style(id).occupant,
-                Some(None) => PERSON_GREEN,
+                Some(Some(id)) if self.layout.occupant_colors => self.mobile.style(id).occupant,
+                Some(_) => PERSON_GREEN,
                 None => VACANT,
             }),
         );

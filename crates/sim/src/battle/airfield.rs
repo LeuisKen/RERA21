@@ -258,6 +258,7 @@ struct Aircraft {
 
 #[derive(Default)]
 pub(super) struct AirTraffic {
+    pub(super) single_round: bool,
     routes: edges::Routes,
     pose_dir: u8,
     aircraft: BTreeMap<u32, Aircraft>,
@@ -635,9 +636,14 @@ impl Battle {
             })
     }
 
-    /// A strike or pad sortie releases one complete salvo per pass.
+    /// Configure the ammunition unit for an airport or strike pass.
+    pub fn set_aircraft_single_round(&mut self, enabled: bool) {
+        self.airfield.single_round = enabled;
+    }
+
+    /// A strike or pad sortie releases one round or a salvo per pass.
     /// Deck aircraft strafe and have a separate magazine and release cadence.
-    pub(super) fn fixed_wing_salvo(&self, id: u32) -> bool {
+    pub(super) fn fixed_wing_release(&self, id: u32) -> bool {
         self.airfield.aircraft.get(&id).is_some_and(|craft| {
             matches!(
                 craft.state.leg,

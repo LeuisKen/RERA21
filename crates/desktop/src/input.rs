@@ -16,7 +16,9 @@ use std::collections::HashSet;
 use crate::commands::{Command, Team};
 use crate::motion::Pose;
 use crate::terrain::{SurfaceCell, Terrain};
-use rera21_match::battle::{BattleResponse, BattleSession, Card, CargoDto, Request, UnitDto};
+use rera21_match::battle::{
+    BattleResponse, BattleSession, Card, CargoDto, FixedFire, Request, UnitDto,
+};
 
 /// A rendered empty pixel is a definite miss. Only a pointer position not
 /// covered by the last frame needs a fresh geometric pick.
@@ -792,9 +794,17 @@ impl Input {
             }
             if let [id] = ids
                 && self.is_hostile(t.side)
-                && session.in_tank_berth(*id)
             {
-                return TargetAction::Blocked(crate::cursor::Icon::Arrow);
+                match session.fixed_fire(*id) {
+                    Some(FixedFire::Emplacement) => {
+                        return TargetAction::Blocked(crate::cursor::Icon::Arrow);
+                    }
+                    Some(FixedFire::Braced) => {
+                        return TargetAction::Blocked(crate::cursor::Icon::Blocked);
+                    }
+                    Some(FixedFire::UnarmedBuilding) => return TargetAction::Inspect,
+                    None => {}
+                }
             }
             if self.is_hostile(t.side) && session.repair_only_selection(ids) {
                 return TargetAction::Blocked(crate::cursor::Icon::Blocked);
@@ -907,12 +917,14 @@ impl Input {
                     };
                     return Some(Fire(t.id, icon));
                 }
-                // A parked gun cannot drive to close the gap. An own object
-                // outside its reach still takes the ordinary selection path.
-                if let [id] = ids.as_slice()
-                    && session.in_tank_berth(*id)
-                {
-                    return (!t.player_commands()).then_some(NoAction);
+                if let [id] = ids.as_slice() {
+                    match session.fixed_fire(*id) {
+                        Some(FixedFire::Emplacement) => {
+                            return (!t.player_commands()).then_some(NoAction);
+                        }
+                        Some(FixedFire::UnarmedBuilding) if self.is_hostile(t.side) => return None,
+                        _ => {}
+                    }
                 }
                 return Some(Blocked);
             }
@@ -932,8 +944,16 @@ impl Input {
             return Some(match session.ground_attack_reach(ids, x, y) {
                 Some(near) => Ground(x, y, near),
                 None if session.can_gather(ids, x, y) => Gather(x, y),
-                None if matches!(ids.as_slice(), [id] if session.in_tank_berth(*id)) => NoAction,
-                None => Blocked,
+                None => match ids.as_slice() {
+                    [id] if matches!(
+                        session.fixed_fire(*id),
+                        Some(FixedFire::Emplacement | FixedFire::UnarmedBuilding)
+                    ) =>
+                    {
+                        NoAction
+                    }
+                    _ => Blocked,
+                },
             });
         }
         if let [id] = ids.as_slice()
@@ -1002,7 +1022,9 @@ impl Input {
                     && (self.is_hostile(t.side)
                         || t.side == SIDE_NEUTRAL
                         || (t.side == SIDE_PLAYER && t.kind == KIND_BASE));
-                if (!shift && !ctrl) || directed {
+                // A weaponless building has no Ctrl override over an enemy.
+                // Use the same inspection action as the ordinary pointer.
+                if (!shift && (!ctrl || self.is_hostile(t.side))) || directed {
                     match self.target_action(t, session, world.cargo) {
                         TargetAction::Command(req) => return Some(req),
                         TargetAction::Rescue => return session.sonic_rescue(&self.selected, t.id),

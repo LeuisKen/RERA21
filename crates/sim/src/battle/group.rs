@@ -180,17 +180,20 @@ impl Battle {
             // inspects the object.
             return None;
         }
+        // A deployed vehicle may move on a separate command, but a
+        // refused shot must not implicitly pack it and issue that move.
+        let can_approach = || !self.is_braced(ui) && self.unit_mobile(ui);
         if neutral && self.declared_ally(ui, ti) {
-            return self.unit_mobile(ui).then_some(Approach);
+            return can_approach().then_some(Approach);
         }
         if self.hostile_contact(ui, ti) || neutral {
             if self.damage_immune(ti) && !self.c4_pair(ui, ti) {
-                return (self.armed(ui) && self.unit_mobile(ui)).then_some(Approach);
+                return (self.armed(ui) && can_approach()).then_some(Approach);
             }
             if self.accepts_player_attack(ui, ti) {
                 return Some(self.weapon_action(ui, ti));
             }
-            let mobile = self.unit_mobile(ui);
+            let mobile = can_approach();
             // An armed unit that cannot fire on the structure still gets a
             // move order, including when its warhead cannot affect this armor.
             if mobile

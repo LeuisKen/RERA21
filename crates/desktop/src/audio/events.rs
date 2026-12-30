@@ -270,6 +270,7 @@ pub(super) struct Cues {
     pub side: usize,
     observer: bool,
     building_drop_on_unfold: bool,
+    classic_tech_capture: bool,
     units: HashMap<String, Arc<UnitSounds>>,
     silent: Arc<UnitSounds>,
     condition_red: f64,
@@ -330,6 +331,7 @@ impl Cues {
     pub fn new(c: &Catalog, lib: &Library) -> Self {
         let mut me = Self {
             building_drop_on_unfold: lib.uses_building_drop_for_unfold(),
+            classic_tech_capture: lib.profile() == crate::library::ProfileId::Ra2,
             animation_section: lib.profile().animation_section(),
             ..Default::default()
         };
@@ -592,6 +594,9 @@ impl Cues {
                 .is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("none"));
             found |= sounds.harvester || sounds.insignificant || sounds.undeploys;
             sounds.needs_engineer = enabled("NeedsEngineer");
+            if sounds.needs_engineer && self.classic_tech_capture {
+                sounds.capture_eva = get(&c.eva, "eva_techbuildingcaptured").copied();
+            }
             sounds.spawned = enabled("Spawned");
             found |= sounds.needs_engineer || sounds.spawned;
             if enabled("IsGattling") {
@@ -1895,6 +1900,29 @@ impl Audio {
     ) {
         use rera21_match::battle::FacilityCue;
         let cue = match cue {
+            FacilityCue::Captured { .. } if observer => return,
+            FacilityCue::Captured {
+                tick,
+                building,
+                side,
+                x,
+                y,
+                ..
+            } => {
+                let sounds = source
+                    .and_then(|name| get(&self.cues.units, name))
+                    .or_else(|| self.cues.actors.get(&building).map(|a| &a.sounds));
+                if let Some(sounds) = sounds.filter(|s| s.needs_engineer) {
+                    if side != 0 {
+                        self.eva("eva_techbuildinglost");
+                    } else if let Some(id) = sounds.capture_eva.and_then(|v| v[self.cues.side]) {
+                        self.send(Command::Play(Play::ui(id)));
+                    }
+                } else if hud.battle_alert(BattleAlert::BuildingCaptured, x, y, tick) {
+                    self.eva("eva_buildingcaptured");
+                }
+                return;
+            }
             FacilityCue::Recycled {
                 building,
                 actor,
@@ -2042,7 +2070,6 @@ impl Audio {
 
     pub fn updates(
         &mut self,
-        hud: &mut Hud,
         state: &BattleResponse,
         old: Option<&BattleResponse>,
         session: &rera21_match::battle::BattleSession,
@@ -2263,25 +2290,6 @@ impl Audio {
                         if let Some(p) = play {
                             self.send(Command::Play(p));
                         }
-                    }
-                }
-            }
-            if let Some(p) = old {
-                // A garrison has its own first-entry report. Civilian ownership
-                // follows its occupants and does not represent a capture.
-                if u.side == 0
-                    && p.side != 0
-                    && u.kind == 2
-                    && !self.cues.observer
-                    && !session.occupied_shelter(u.id)
-                {
-                    let s = self.cues.sounds(u);
-                    if s.needs_engineer {
-                        if let Some(id) = s.capture_eva.and_then(|voices| voices[self.cues.side]) {
-                            self.send(Command::Play(Play::ui(id)));
-                        }
-                    } else if hud.battle_alert(BattleAlert::BuildingCaptured, u.x, u.y, *tick) {
-                        self.eva("eva_buildingcaptured");
                     }
                 }
             }

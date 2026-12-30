@@ -2397,6 +2397,85 @@ fn demolition_feedback_keeps_the_forced_object_command() {
 }
 
 #[test]
+fn out_of_range_and_air_only_guns_keep_selection_but_an_unarmed_building_inspects() {
+    use crate::cursor::Icon;
+    for (weapon, air_only, expected) in [
+        ("105mm", false, Icon::Arrow),
+        ("105mm", true, Icon::Arrow),
+        ("none", false, Icon::Select),
+    ] {
+        let mut body = shelter_body(400);
+        body["rules"]["GACNST"] =
+            serde_json::json!([["Strength", "1000"], ["Sight", "12"], ["Primary", weapon]]);
+        body["units"][4]["side"] = serde_json::json!(0);
+        if air_only {
+            // AG controls cell fire. The launcher rejects land objects.
+            body["rules"]["GACNST"].as_array_mut().unwrap().extend([
+                serde_json::json!(["LandTargeting", "1"]),
+                serde_json::json!(["NavalTargeting", "6"]),
+            ]);
+            body["rules"]["105mm"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!(["Projectile", "AAOnly"]));
+            body["rules"]["AAOnly"] = serde_json::json!([["AA", "yes"], ["AG", "no"]]);
+        } else {
+            body["units"][1]["x"] = serde_json::json!(5);
+        }
+        let mut session = BattleSession::new();
+        let state = session.handle(&serde_json::to_vec(&body).unwrap());
+        let BattleResponse::State { units, .. } = &state else {
+            panic!("{state:?}")
+        };
+        let target = units.iter().find(|u| u.id == 2).unwrap();
+        for ctrl in [false, true] {
+            let mut input = Input {
+                selected: vec![9],
+                ..Default::default()
+            };
+            input.set_modifiers(false, ctrl, false);
+            let cell = Some((target.x, target.y));
+            let icon = input
+                .pointer_override(Some(target), &session, units, cell)
+                .map_or_else(
+                    || input.target_action(target, &session, None).icon(),
+                    PointerOverride::icon,
+                );
+            assert_eq!(icon, expected, "{weapon} air_only={air_only} ctrl={ctrl}");
+            if ctrl {
+                assert_eq!(
+                    input
+                        .pointer_override(None, &session, units, cell)
+                        .map(PointerOverride::icon),
+                    Some(Icon::Arrow)
+                );
+            }
+            input.down(200, 200);
+            assert!(
+                input
+                    .release_with(
+                        200,
+                        200,
+                        false,
+                        ctrl,
+                        &state,
+                        &[pose(2, 200, 200)],
+                        cell,
+                        Some(&session)
+                    )
+                    .is_none()
+            );
+            if weapon == "none" {
+                assert_eq!(input.inspected, Some(2));
+            } else {
+                assert_eq!(input.selected, [9]);
+                assert_eq!(input.inspected, None);
+            }
+        }
+    }
+}
+
+#[test]
 fn modifier_feedback_and_release_share_the_live_target() {
     let (mut session, state) = session_with_neutral_shelter();
     let BattleResponse::State { units, .. } = &state else {

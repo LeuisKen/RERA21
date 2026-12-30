@@ -139,8 +139,10 @@ fn silhouettes_follow_the_foundation_and_use_only_occupied_slots() {
     let rules =
         Ini::parse(b"[Rifle]\nPip=Red\nOccupyPip=PersonGreen\n[Medic]\nOccupyPip=PersonWhite\n")
             .unwrap();
-    let pips = Pips {
+    use super::super::{PipLayout, ProfileId};
+    let mut pips = Pips {
         mobile: Mobile::load(&rules),
+        layout: PipLayout::for_profile(ProfileId::Yuri),
         sheet_w: 16,
         sheet_h: 16,
         building_sheet: (0..=12u8)
@@ -166,6 +168,11 @@ fn silhouettes_follow_the_foundation_and_use_only_occupied_slots() {
     assert_eq!((red(361, 412), red(362, 412), red(361, 413)), (6, 0, 0));
     assert_eq!((red(319, 421), red(323, 423), red(327, 425)), (7, 9, 6));
     assert_eq!(red(334, 425), 0);
+
+    pips.layout = PipLayout::for_profile(ProfileId::Ra2);
+    pips.draw_occupants(&mut canvas, (left.0, left.1 + 40), 3, loaded.into_iter());
+    let red = |x: usize, y: usize| canvas.pixels[4 * (y * canvas.w + x)];
+    assert_eq!((red(319, 421), red(323, 423), red(327, 425)), (7, 7, 6));
 }
 
 #[test]

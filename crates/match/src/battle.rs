@@ -4,7 +4,7 @@ mod actions;
 pub(crate) mod houses;
 mod plan;
 pub use plan::{PlanBlock, PlannedOrder};
-pub use rera21_sim::battle::{ControlLoad, GrapplePose, MemberAction};
+pub use rera21_sim::battle::{ControlLoad, FixedFire, GrapplePose, MemberAction};
 mod bindings;
 pub(crate) use bindings::warhead_effects;
 mod construction;
@@ -2335,6 +2335,10 @@ impl BattleSession {
             .is_some_and(|battle| battle.bunker_host(id).is_some())
     }
 
+    pub fn fixed_fire(&self, id: u32) -> Option<FixedFire> {
+        self.battle.as_ref()?.fixed_fire(id)
+    }
+
     pub fn service_arm(&self, id: u32) -> Option<(bool, u32)> {
         let battle = self.battle.as_ref()?;
         let phase = battle.service_arm(id)?;
@@ -3328,6 +3332,7 @@ impl BattleSession {
         }
         // Profile flag only — never infer from economy / filename / faction.
         prepared.set_strict_garrison(profile.module.strict_garrison);
+        prepared.set_aircraft_single_round(profile.module.aircraft_single_round);
         if let Some(rules) = &rules {
             prepared.set_aircraft_pose_dir(rules.general.audio_visual.pose_dir);
             let hover = &rules.general.hover;
@@ -4577,6 +4582,9 @@ impl BattleSession {
             .extend(battle.facility_cues().iter().copied().filter(|cue| {
                 match cue {
                     FacilityCue::Garrison(g) => g.side == SIDE_PLAYER,
+                    FacilityCue::Captured {
+                        prior_side, side, ..
+                    } => (*prior_side == SIDE_PLAYER) != (*side == SIDE_PLAYER),
                     FacilityCue::Serviced { side, .. } => *side == SIDE_PLAYER,
                     FacilityCue::Recycled { side, building, .. }
                     | FacilityCue::Repaired { side, building, .. } => {
@@ -4600,7 +4608,10 @@ impl BattleSession {
         let rules = self.rules.as_ref();
         self.facility_cues.drain(..).map(move |cue| {
             let source = match cue {
-                FacilityCue::Recycled {
+                FacilityCue::Captured {
+                    source: Some(key), ..
+                }
+                | FacilityCue::Recycled {
                     source: Some(key), ..
                 } => rules
                     .and_then(|r| r.get_by_index(key))
@@ -4614,7 +4625,8 @@ impl BattleSession {
     pub fn drain_garrison_cues(&mut self) -> impl Iterator<Item = GarrisonCue> + '_ {
         self.drain_facility_cues().filter_map(|(cue, _)| match cue {
             FacilityCue::Garrison(garrison) => Some(garrison),
-            FacilityCue::Recycled { .. }
+            FacilityCue::Captured { .. }
+            | FacilityCue::Recycled { .. }
             | FacilityCue::Repaired { .. }
             | FacilityCue::Serviced { .. } => None,
         })

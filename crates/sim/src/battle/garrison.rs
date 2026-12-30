@@ -36,6 +36,17 @@ pub struct GarrisonCue {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FacilityCue {
     Garrison(GarrisonCue),
+    /// Ownership changed on engineer entry. Preserve the building type even
+    /// if the mission replaces the building before the next display update.
+    Captured {
+        tick: u32,
+        building: u32,
+        source: Option<u16>,
+        prior_side: u8,
+        side: u8,
+        x: i32,
+        y: i32,
+    },
     Recycled {
         tick: u32,
         building: u32,
@@ -78,7 +89,8 @@ impl Battle {
         self.settled_facilities = 0;
         self.facility_cues.drain(..).filter_map(|cue| match cue {
             FacilityCue::Garrison(garrison) => Some(garrison),
-            FacilityCue::Recycled { .. }
+            FacilityCue::Captured { .. }
+            | FacilityCue::Recycled { .. }
             | FacilityCue::Repaired { .. }
             | FacilityCue::Serviced { .. } => None,
         })

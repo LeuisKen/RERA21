@@ -1109,7 +1109,7 @@ impl Battle {
 
     fn tick_radar_blackouts(&mut self) {
         let tick = self.tick;
-        // A provider can finish building, change hands, or disappear without
+        // A provider can start a sale, change hands, or disappear without
         // an intervening power event. Visit only the sparse provider list.
         let mut providers = [false; HOUSE_SLOTS];
         let mut keep = 0;
@@ -1162,7 +1162,9 @@ impl Battle {
     }
 
     fn radar_provider_ready(&self, ui: usize, row: RadarRow) -> bool {
-        !row.warped && !self.building_up(ui) && !self.is_warped(row.id)
+        // Placement supplies a signal immediately. Reverse construction uses
+        // the same animation clock but the sale withdraws the signal at once.
+        !row.warped && !self.garrison_sale_pending(ui) && !self.is_warped(row.id)
     }
 
     fn side_has_radar_building(&self, side: u8) -> bool {

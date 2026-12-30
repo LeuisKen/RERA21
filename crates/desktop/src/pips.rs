@@ -571,6 +571,7 @@ fn draw_line(c: &mut Canvas, mut x0: i32, mut y0: i32, x1: i32, y1: i32, color: 
 /// Both sheets insert a purple passenger before the edition-specific symbols.
 #[derive(Clone, Copy, Debug)]
 struct PipLayout {
+    occupant_colors: bool,
     health: [usize; 3],
     ranks: [usize; 2],
     heal: usize,
@@ -582,6 +583,7 @@ impl PipLayout {
     const fn for_profile(profile: ProfileId) -> Self {
         match profile {
             ProfileId::Ra2 => Self {
+                occupant_colors: false,
                 health: [15, 16, 17],
                 ranks: [13, 14],
                 heal: 12,
@@ -589,6 +591,7 @@ impl PipLayout {
                 round: 12,
             },
             ProfileId::Yuri => Self {
+                occupant_colors: true,
                 health: [16, 17, 18],
                 ranks: [14, 15],
                 heal: 13,

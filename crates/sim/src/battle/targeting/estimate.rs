@@ -54,6 +54,7 @@ impl Battle {
     /// Accepting a pending guard contact does not count as a new search.
     pub(super) fn acquire_contact(&mut self, ui: usize) -> Option<u32> {
         let id = self.nearest_hostile_in_weapon_range(ui)?;
+        self.watch_new_contact(ui, id);
         if let Some(ti) = self.index_of(id)
             && let Some((slot, gun)) = self.select_engage_weapon(ui, ti)
             && self.agents[ui].ballistics[usize::from(slot)].predicts_damage()

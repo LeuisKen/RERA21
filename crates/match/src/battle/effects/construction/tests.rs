@@ -875,6 +875,50 @@ fn an_action_refreshing_the_roster_does_not_discard_sampled_capacity() {
 }
 
 #[test]
+fn campaign_plan_builds_while_occupied_and_retries_placement_without_rebuilding() {
+    for profile in ["ra2", "yuri"] {
+        for still_blocked in [false, true] {
+            let mut session = production_with(
+                json!({
+                    "Remote":[["Credits","100"],["IQ","1"],["NodeCount","1"],
+                              ["000","POST,15,17"]],
+                    "Tags":[["tagstart","0,n,start"]],
+                    "Triggers":[["start","Remote,<none>,start,0,1,1,1,0"]],
+                    "Events":[["start","1,47,0,1"]],
+                    "Actions":[["start","1,3,0,1,0,0,0,0,A"]]
+                }),
+                &[(5, "POWER", KIND_BASE, 15, 17)],
+                &[],
+                |request| request["profileId"] = json!(profile),
+            );
+            let ready = 15 + 54 * 5 + 1;
+            let release = if still_blocked { ready } else { 35 };
+            let next = session.next_id;
+            assert!(session.advance_saved(release, &[]));
+            assert_eq!(session.next_id, next);
+            assert!(
+                session
+                    .mission
+                    .as_ref()
+                    .unwrap()
+                    .plans
+                    .iter()
+                    .any(|p| p.job.is_some())
+            );
+            let _ = session.battle.as_mut().unwrap().scenario_sell(&[5]);
+            let wait = if still_blocked {
+                super::RETRY_TICKS
+            } else {
+                ready - release
+            };
+            let (log, credits) = production_log(session, wait + 20);
+            assert_eq!(log, [(wait, "POST".to_string())]);
+            assert_eq!(credits, 9500);
+        }
+    }
+}
+
+#[test]
 fn campaign_power_plan_starts_on_activation_then_returns_to_house_visits() {
     for delay in [1u32, 2, 3, 5] {
         let session = production_session(json!({

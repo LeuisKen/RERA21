@@ -338,8 +338,20 @@ impl Battle {
         }
     }
 
-    /// A target leaving the map can reappear before casualty cleanup.
-    /// Drop its contacts at departure, including orders in untimed battles.
+    /// Retaliation and passive searches can acquire a new contact between
+    /// two losses in the same damage phase. Keep the observer order stable
+    /// without rebuilding the roster-wide index on each new reply.
+    pub(in crate::battle) fn watch_new_contact(&mut self, ui: usize, target: u32) {
+        if self.target_watch_ready {
+            let pair = (target, self.units[ui].id);
+            if let Err(slot) = self.target_watch.binary_search(&pair) {
+                self.target_watch.insert(slot, pair);
+            }
+        }
+    }
+
+    /// An object can leave the map or change allegiance while its id stays
+    /// valid. Drop contacts immediately, including orders in untimed battles.
     pub(in crate::battle) fn expire_tracked_target(&mut self, target: u32) {
         if !self.target_watch_ready {
             self.target_watch.clear();
@@ -351,6 +363,11 @@ impl Battle {
                 }
                 if unit.hp > 0
                     && let Some(id) = a.escorted_object()
+                {
+                    self.target_watch.push((id, unit.id));
+                }
+                if unit.hp > 0
+                    && let Some(id) = a.scan.flight.target()
                 {
                     self.target_watch.push((id, unit.id));
                 }
@@ -369,6 +386,10 @@ impl Battle {
             };
             if self.agents[i].escorted_object() == Some(target) {
                 self.agents[i].detach_escort();
+            }
+            let flight = &mut self.agents[i].scan.flight;
+            if flight.target() == Some(target) {
+                *flight = flight.lost();
             }
             let a = &self.agents[i];
             if self.units[i].hp > 0 && a.scan.tracking(a.order) == Some(target) {
@@ -607,6 +628,7 @@ impl Battle {
     /// A direct reply changes the mission immediately without rescheduling
     /// its first visit. Hold and passive contacts stay on Guard instead.
     pub(in crate::battle) fn begin_counterattack(&mut self, ui: usize, target: u32) {
+        self.watch_new_contact(ui, target);
         let drive = self.is_ground_drive(ui);
         let a = &mut self.agents[ui];
         a.scan.drive_response = drive && !a.worker && a.ground_guard.is_some();

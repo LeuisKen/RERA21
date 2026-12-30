@@ -2752,3 +2752,146 @@ fn a_grounded_hunter_only_takes_off_to_close_distance() {
         }
     }
 }
+
+fn tower_flight(kind: u8, balloon: bool, deploy: bool) -> Battle {
+    let mut b = Battle::new(
+        26,
+        16,
+        vec![
+            Unit {
+                y: 7,
+                ..unit(1, kind, 3)
+            },
+            Unit {
+                y: 6,
+                side: SIDE_PLAYER,
+                ..unit(2, KIND_BASE, 11)
+            },
+            Unit {
+                y: 7,
+                hp: 5000,
+                ..unit(3, KIND_BASE, 17)
+            },
+        ],
+        vec![false; 26 * 16],
+    );
+    b.set_campaign(true);
+    b.seed_scenario(159);
+    assert!(b.reserve_structure(2, 4, 4));
+    assert!(b.reserve_structure(3, 2, 2));
+    b.set_structure_roof(2, 17);
+    assert!(b.configure(
+        1,
+        UnitSpec {
+            max_hp: 400,
+            targets: crate::battle::TARGETS_GROUND,
+            range_256: 5 * 256,
+            damage: 10,
+            rof: 30,
+            speed: 10,
+            armor: 0,
+            verses: [1000; 11],
+            secondary: None,
+        }
+    ));
+    // Structures have no sleep mission. Explicitly disarm both buildings.
+    for i in 1..=2 {
+        assert!(b.configure(
+            b.units[i].id,
+            UnitSpec {
+                max_hp: b.units[i].hp,
+                damage: 0,
+                targets: 0,
+                speed: 0,
+                ..b.agents[0].spec.unwrap()
+            }
+        ));
+    }
+    assert!(b.configure_motion(1, 100));
+    assert!(b.configure_jumpjet(
+        1,
+        JumpjetProfile {
+            climb: 20,
+            balloon_hover: balloon,
+            deploy_to_land: deploy,
+            ..craft()
+        }
+    ));
+    assert!(b.configure_body_turn(1, craft().turn_rate * 45));
+    assert!(b.seed_body_yaw(1, 64));
+    b
+}
+
+#[test]
+fn hover_move_resolves_a_clear_station_while_airships_keep_the_roof() {
+    for (kind, balloon, deploy, expected) in [
+        (KIND_INFANTRY, true, false, 500),
+        (KIND_TANK, false, false, 0),
+        (KIND_TANK, false, true, 500),
+        (
+            KIND_TANK,
+            true,
+            false,
+            500 + 17 * super::super::LEVEL_HEIGHT,
+        ),
+    ] {
+        let mut b = tower_flight(kind, balloon, deploy);
+        b.units[2].side = SIDE_PLAYER;
+        b.move_to(&[1], 13, 7);
+        for _ in 0..500 {
+            b.tick();
+        }
+        let u = b.units[0];
+        let roof = kind == KIND_TANK && balloon;
+        assert_eq!((u.x, u.y) == (13, 7), roof, "{u:?}");
+        assert_eq!(b.hover_ground_open(0, u.x, u.y), !roof);
+        assert_eq!(b.air_height(1), expected, "{u:?}");
+    }
+}
+
+#[test]
+fn hover_attack_reaches_a_clear_station_beyond_an_occupied_range_boundary() {
+    for (kind, balloon, deploy) in [
+        (KIND_INFANTRY, true, false),
+        (KIND_TANK, false, false),
+        (KIND_TANK, false, true),
+    ] {
+        let mut b = tower_flight(kind, balloon, deploy);
+        assert_eq!(b.order_attack(&[1], 3, false), 1);
+        for _ in 0..500 {
+            b.tick();
+        }
+        let u = b.units[0];
+        assert!(b.hover_ground_open(0, u.x, u.y), "{u:?}");
+        assert_eq!(b.air_height(1), 500, "{u:?}");
+        assert!(b.units[2].hp < 5000, "{u:?}");
+        assert_eq!(b.agents[0].order, Order::Attack { target: 3 });
+    }
+}
+
+#[test]
+fn hover_station_rechecks_parked_units_trees_and_walls() {
+    use crate::map::terrain::Grid;
+    let mut b = helicopter();
+    let mut g = Grid::default();
+    g.resize(28, 24);
+    g.get_mut(16, 10).unwrap().terrain_object = true;
+    assert!(b.bind_terrain(g));
+    assert!(b.set_terrain_wall(17, 10, 100));
+    assert!(b.reinforce_exact(
+        Unit {
+            y: 10,
+            ..unit(2, KIND_TANK, 18)
+        },
+        MOBILITY_LAND
+    ));
+    for x in 16..=18 {
+        b.move_to(&[1], x, 10);
+        b.tick();
+        assert_ne!(b.agents[0].order, Order::Move { x, y: 10 });
+    }
+    assert!(b.damage_terrain_wall(17, 10, 100));
+    b.move_to(&[1], 17, 10);
+    b.tick();
+    assert_eq!(b.agents[0].order, Order::Move { x: 17, y: 10 });
+}

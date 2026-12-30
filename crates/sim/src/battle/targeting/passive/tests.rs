@@ -1052,6 +1052,55 @@ fn flight_guard_scans_before_tower_even_if_tower_has_lower_id() {
 }
 
 #[test]
+fn ownership_change_drops_contacts_without_cancelling_navigation() {
+    for flight in [
+        FlightContact::None,
+        FlightContact::Queued(2),
+        FlightContact::Approach(2),
+    ] {
+        let mut b = scene(None);
+        b.set_campaign(true);
+        b.configure_mission_houses(Some(1), []);
+        let route = Order::Move { x: 5, y: 2 };
+        b.agents[0].order = route;
+        if flight == FlightContact::None {
+            b.agents[0].scan.opportunity = 2;
+        } else {
+            b.agents[0].scan.flight = flight;
+        }
+        b.assign_mission_house(2, 2);
+        b.assign_mission_house(2, 2);
+        assert!(!b.target_watch_ready, "binding a house is not a takeover");
+        assert_eq!(
+            b.weapon_order(0) == Order::Guard { target: 2 },
+            flight == FlightContact::None
+        );
+        assert_eq!(b.agents[0].scan.flight, flight);
+        b.assign_mission_house(2, 3);
+        assert!(b.hostile_contact(0, 1));
+        assert_eq!(b.agents[0].order, route);
+        assert_eq!(b.weapon_order(0), route);
+        assert_eq!(b.agents[0].scan.flight, flight.lost());
+    }
+}
+
+#[test]
+fn second_owner_change_in_a_phase_expires_a_new_reply() {
+    let mut b = scene(None);
+    b.set_campaign(true);
+    b.configure_mission_houses(Some(1), []);
+    b.assign_mission_house(2, 2);
+    b.assign_mission_house(2, 3);
+    assert!(b.target_watch_ready && b.target_watch.is_empty());
+    // A hit after the transfer is a valid new reason to fire.
+    b.begin_counterattack(0, 2);
+    b.assign_mission_house(2, 3);
+    assert_eq!(b.agents[0].order, Order::Attack { target: 2 });
+    b.assign_mission_house(2, 4);
+    assert_eq!(b.agents[0].order, Order::Idle);
+}
+
+#[test]
 fn casualty_batch_reuses_watchers_and_an_order_rebuilds_them() {
     let mut b = scene(None);
     for (id, side) in [(3, SIDE_PLAYER), (4, SIDE_ENEMY), (5, SIDE_PLAYER)] {

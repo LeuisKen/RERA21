@@ -203,7 +203,14 @@ impl Battle {
         let Some(i) = self.index_of(id).filter(|&i| self.player_controls_at(i)) else {
             return false;
         };
-        self.toggle_stance_at(self.units[i].side, i)
+        let sleeping = self.agents[i].sleeping;
+        let changed = self.toggle_stance_at(self.units[i].side, i);
+        // An accepted player deployment replaces a map Sleep mission.
+        // Scripted stance changes keep their own mission scheduling.
+        if changed && sleeping {
+            self.scenario_wake(&[id]);
+        }
+        changed
     }
 
     /// Scenario / team-script toggle for the real owning `side`.
