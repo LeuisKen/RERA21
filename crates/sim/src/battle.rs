@@ -2289,7 +2289,11 @@ impl Battle {
                     (u32::from(side) << 8) | u32::from(facing),
                     u32::from(scripted),
                 ],
-                Order::Move { x, y } => [2 | (u32::from(a.way.road) << 8), x as u32, y as u32],
+                Order::Move { x, y } => [
+                    2 | (u32::from(a.way.road) << 8) | (u32::from(a.way.group_walk) << 9),
+                    x as u32,
+                    y as u32,
+                ],
                 Order::AttackGround { x, y, scenery } => {
                     let kind = if scenery { 8 } else { 3 };
                     [
@@ -2356,6 +2360,9 @@ impl Battle {
         if !self.player_dest_playable(x, y) {
             return false;
         }
+        // A mixed formation needs traffic-aware search even after it spreads
+        // out. Derive this once from the commanded units, before slot assignment.
+        let mut walkers_only = selection.is_some();
         self.order_ids.clear();
         for &id in ids {
             if let Some(i) = self.index_of(id)
@@ -2365,6 +2372,7 @@ impl Battle {
                 && !self.deployment_blocks_move(i)
                 && !self.infantry_holds_ground_at(i)
             {
+                walkers_only = walkers_only && self.is_walking_infantry(i);
                 self.order_ids.push(id);
             }
         }
@@ -2377,20 +2385,21 @@ impl Battle {
         if self.order_ids.is_empty() {
             return false;
         }
+        let group_walk = walkers_only && self.order_ids.len() > 1;
         for &id in &self.order_ids {
             self.projectiles.release_fire_link(id);
         }
         self.cancel_boarding_for_orders();
         self.cancel_engineer_for_orders();
         if goals.is_empty() {
-            self.send_group((x, y), (x, y), selection);
+            self.send_group((x, y), (x, y), selection, group_walk);
             return true;
         }
         let admitted = core::mem::take(&mut self.order_ids);
         for part in goals.chunk_by(|a, b| a.0 == b.0) {
             self.order_ids.clear();
             self.order_ids.extend(part.iter().map(|&(_, id)| id));
-            self.send_group(part[0].0, (x, y), selection);
+            self.send_group(part[0].0, (x, y), selection, group_walk);
         }
         self.order_ids = admitted;
         true
@@ -2432,7 +2441,13 @@ impl Battle {
 
     /// Give slots around one goal to the units in `order_ids` and start them.
     /// The player has named the cell `ordered`.
-    fn send_group(&mut self, (x, y): (i32, i32), ordered: (i32, i32), selection: Option<&[u32]>) {
+    fn send_group(
+        &mut self,
+        (x, y): (i32, i32),
+        ordered: (i32, i32),
+        selection: Option<&[u32]>,
+        group_walk: bool,
+    ) {
         // The visible road is the target even when the unit starts at the
         // height of the underpass. Ground-only formation rays have no layer.
         let bridge_order = selection.is_some()
@@ -2456,6 +2471,8 @@ impl Battle {
                 self.agents[i].path_outside = false;
                 self.start_move_maneuver(i, selection.is_some());
                 self.mark_way(i, ordered);
+                self.agents[i].way.group_walk =
+                    group_walk && self.agents[i].maneuver == maneuvers::Maneuver::WalkMove;
                 self.agents[i].way.road = bridge_order
                     && self.agents[i].mobility == MOBILITY_LAND
                     && self

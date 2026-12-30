@@ -412,6 +412,7 @@ impl Battle {
         let agent = &self.agents[ui];
         if agent.maneuver != crate::battle::maneuvers::Maneuver::WalkMove
             || agent.body.is_some_and(|body| body.scripted)
+            || !agent.way.group_walk
             || !self.follows_order(ui)
             || agent.way.goal != Some(goal)
             || (self.units[ui].x, self.units[ui].y) != start
@@ -723,7 +724,16 @@ mod adjacency_tests {
                 assert!(b.configure_motion(id, 65));
             }
             b.seed_infantry_spots(&[(1, 2), (2, 3)]);
+            if blocked {
+                assert_eq!(b.order_move(&[3, 1, 2], goal.0, goal.1, false), 3);
+                assert!(!b.agents[0].way.group_walk);
+                assert!(!b.agents[1].way.group_walk);
+            }
+            assert_eq!(b.order_move(&[1, 1], goal.0, goal.1, false), 1);
+            assert!(!b.agents[0].way.group_walk);
             assert_eq!(b.order_move(&[1, 2], goal.0, goal.1, false), 2);
+            assert!(b.agents[0].way.group_walk);
+            assert!(b.agents[1].way.group_walk);
             b.ensure_occupancy();
             let mover = b.ground_mover_facts(1, MOBILITY_LAND);
             let lane = b.flat_corridor(start, goal, &mover).unwrap();

@@ -76,6 +76,8 @@ pub(in crate::battle) struct Way {
     pub(in crate::battle) arrival_turn: Option<(i8, i8)>,
     /// The move specifies the top road of a span, not its underpass.
     pub(in crate::battle) road: bool,
+    /// Group membership at order admission, independent of later selection changes.
+    pub(in crate::battle) group_walk: bool,
     allowance: Allowance,
     /// Revision of the structures and place of the unit at the latest look at
     /// the way.
