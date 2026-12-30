@@ -1396,3 +1396,27 @@ fn campaign_exit_waits_only_for_its_voice_without_sliding_back_in() {
     }
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn map_filters_follow_profile_catalog_and_loose_metadata() {
+    let root = temp_root("mode-tags");
+    write_bytes(&root.join("mpmodesmd.ini"), b"[Battle]\n9=GUI:TeamGame,Help,Override.ini,paired,false\n1=GUI:Battle,Help,Override.ini,standard,true\n[ManBattle]\n5=Unused,Help,Other.ini,paired,true\n[FreeForAll]\n2=GUI:FreeForAll,Help,FFA.ini,standard,true\n");
+    let map = "[Map]\nSize=0,0,2,3\nLocalSize=0,0,2,3\nTheater=TEMPERATE\n[Basic]\n";
+    write_bytes(&root.join("plain.mpr"), map.as_bytes());
+    write_bytes(
+        &root.join("pair.mpr"),
+        format!("{map}GameMode=Paired,duel\n").as_bytes(),
+    );
+    let lib = open_yuri_lib(&root);
+    let mut cfg = base_cfg(&root);
+    cfg.map = "plain.mpr".into();
+    let mut catalog = maps::Catalog::new(&lib, &cfg);
+    catalog.open(&cfg, false);
+    for (mode, expected) in [(0, "plain.mpr"), (1, "plain.mpr"), (2, "pair.mpr")] {
+        catalog.press((200, 135 + mode * 19), 0);
+        assert_eq!(catalog.mode, mode as usize);
+        assert_eq!(catalog.filtered.len(), 1);
+        assert_eq!(catalog.name(true), expected);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

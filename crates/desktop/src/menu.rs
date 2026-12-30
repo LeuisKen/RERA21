@@ -404,7 +404,7 @@ impl Menu {
                     }
                 }
                 "maps" => {
-                    self.maps.draw(&mut self.logic, logic_hover);
+                    self.maps.draw(&mut self.logic, logic_hover, now);
                 }
                 _ => {}
             }
@@ -653,6 +653,9 @@ impl Menu {
 
         match action {
             "move" => {
+                if self.page == "maps" {
+                    self.maps.list.motion((lx, ly));
+                }
                 if self.page == "setup" && !self.press_rail && !in_rail(lx, ly) {
                     let players = self.maps.players(false).max(2);
                     let _ = self.panel.pointer("move", lx, ly, cfg, players);
@@ -675,7 +678,7 @@ impl Menu {
                         let players = self.maps.players(false).max(2);
                         let _ = self.panel.pointer("down", lx, ly, cfg, players);
                     } else if self.page == "maps" {
-                        self.maps.click(lx, ly);
+                        self.maps.press((lx, ly), self.ui_now_ms());
                     }
                 }
                 false
@@ -692,13 +695,14 @@ impl Menu {
                     let players = self.maps.players(false).max(2);
                     let _ = self.panel.pointer("up", lx, ly, cfg, players);
                 } else if self.page == "maps" {
-                    // Selection already applied on down; release outside rail is a no-op.
+                    self.maps.list.release((lx, ly));
                 }
                 self.press_row = None;
                 self.press_rail = false;
                 start
             }
             "right" => {
+                self.maps.list.cancel();
                 self.press_row = None;
                 self.press_rail = false;
                 self.panel.name = None;
@@ -715,6 +719,16 @@ impl Menu {
     #[cfg(test)]
     pub fn key(&mut self, key: &str, cfg: &mut Config) -> bool {
         self.key_with_display(key, cfg, &mut DisplayState::default())
+    }
+
+    pub(crate) fn map_wheel(&mut self, lines: f32) -> bool {
+        if self.page != "maps" {
+            return false;
+        }
+        if !self.transitioning() && !self.nav.load_ready {
+            self.maps.list.wheel(lines);
+        }
+        true
     }
 
     /// Keyboard (`Escape` / `Enter` / arrows…). Returns `true` when the match should start.
@@ -783,7 +797,7 @@ impl Menu {
             "Enter" | "NumpadEnter" => self.confirm_page(cfg),
             "ArrowUp" => {
                 if self.page == "maps" {
-                    self.maps.scroll(-1);
+                    self.maps.list.key(-1);
                 } else if self.page == "options" {
                     cfg.speed = cfg.speed.saturating_add(1).min(MAX_SPEED);
                 }
@@ -791,7 +805,7 @@ impl Menu {
             }
             "ArrowDown" => {
                 if self.page == "maps" {
-                    self.maps.scroll(1);
+                    self.maps.list.key(1);
                 } else if self.page == "options" {
                     cfg.speed = cfg.speed.saturating_sub(1);
                 }
@@ -1063,6 +1077,7 @@ impl Menu {
             return;
         }
         self.error = None;
+        self.maps.list.cancel();
         self.sound_press = None;
         self.assist_press = None;
         self.save_press = None;
@@ -1174,6 +1189,7 @@ impl Menu {
 
     pub(crate) fn cancel_press(&mut self) {
         self.display_page.cancel_press();
+        self.maps.list.cancel();
         self.assist_press = None;
         self.campaigns.cancel_press();
         self.campaigns.cancel_hover();

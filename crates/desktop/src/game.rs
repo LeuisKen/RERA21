@@ -675,11 +675,18 @@ impl Game {
         }
     }
 
-    fn wheel(&mut self, up: bool) {
+    fn wheel(&mut self, lines: f32) {
+        let up = lines > 0.;
         if self.is_loading() {
             return;
         }
         if self.in_shell() {
+            if self.asset_page.is_none()
+                && !self.intro_pending
+                && self.menu.as_mut().is_some_and(|menu| menu.map_wheel(lines))
+            {
+                return;
+            }
             self.shell_key(if up { "ArrowUp" } else { "ArrowDown" });
         } else if self.hud.menu {
             self.hud.panel_wheel(up);

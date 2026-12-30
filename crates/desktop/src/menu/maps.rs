@@ -4,44 +4,26 @@
 //! paths from [`Library::maps`]. Keeps small preview images with spawn markers;
 //! never retains raw map bytes or decodes the full battlefield.
 
+mod list;
+
 use crate::canvas::{Canvas, Image};
 use crate::config::{Config, default_map_for_profile};
 use crate::library::Library;
+use list::MapList;
 use rera21_assets::ini::Ini;
 use rera21_assets::map;
-use rera21_assets::pal::{Pcx, parse_csf};
+use rera21_assets::pal::parse_csf;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 type MapDialogs = HashMap<String, Vec<(String, String)>>;
-
-const LEFT_W: i32 = 632;
-const TITLE_X: i32 = 280;
-const TITLE_Y: i32 = 32;
-const MODE_HDR_X: i32 = 181;
-const MAP_HDR_X: i32 = 407;
-const HDR_Y: i32 = 98;
-
-const MODE_X0: i32 = 114;
-const MODE_X1: i32 = 312;
-const MAP_X0: i32 = 336;
-const MAP_X1: i32 = 534;
-const LIST_Y0: i32 = 125;
-const LIST_Y1: i32 = 474;
-const MAP_TEXT_X1: i32 = 514;
-const SCROLL_X0: i32 = 514;
-const SCROLL_X1: i32 = 534;
 
 const ROW_H: i32 = 19;
 const TEXT_SIZE: u32 = 15;
 const TITLE_SIZE: u32 = 18;
 
-const LINE: [u8; 4] = [140, 190, 230, 255];
-const SELECT: [u8; 4] = [180, 24, 24, 255];
+const SELECT: [u8; 4] = [255, 0, 0, 255];
 const HOVER: [u8; 4] = [120, 36, 36, 255];
 use super::YELLOW;
-const SCROLL_BG: [u8; 4] = [40, 56, 72, 255];
-const SCROLL_EDGE: [u8; 4] = [190, 190, 200, 255];
-const SCROLL_RED: [u8; 4] = [200, 24, 24, 255];
 
 /// Logical preview box (upper-right). Markers are baked at this scale.
 const PREVIEW_MAX_W: usize = 146;
@@ -54,13 +36,69 @@ const MARKER_GOLD: [u8; 4] = [255, 230, 48, 255];
 const MARKER_OUTLINE: [u8; 4] = [40, 8, 8, 255];
 const DIGIT_INK: [u8; 4] = [0, 0, 0, 255];
 
-const MODE_LABELS: [&str; 3] = ["作戰", "自由交戰", "小隊聯盟"];
-/// GameMode tags matching common MultiMaps entries (real filter strings).
-const MODE_TAGS: [&str; 3] = ["standard", "meatgrind", "unholyalliance"];
+#[derive(Debug)]
+struct MapMode {
+    label: String,
+    filter: String,
+}
 
-const SCROLL_UP_NAMES: &[&str] = &["uparrowr.pcx"];
-const SCROLL_DOWN_NAMES: &[&str] = &["dnarrowr.pcx"];
-const SCROLL_GRIP_NAMES: &[&str] = &["sbgrip.pcx", "sbgripr.pcx", "sbgrip01.pcx"];
+fn map_modes(lib: &Library, csf: &HashMap<String, String>) -> Vec<MapMode> {
+    use crate::library::ProfileId;
+    let file = match lib.profile() {
+        ProfileId::Ra2 => "mpmodes.ini",
+        ProfileId::Yuri => "mpmodesmd.ini",
+    };
+    let ini = lib.read(file).ok().and_then(|data| Ini::parse(&data).ok());
+    let mut modes = Vec::new();
+    if let Some(ini) = ini {
+        // Skirmish exposes the AI-capable battle and free-for-all lists.
+        for section in ["Battle", "FreeForAll"] {
+            for (id, spec) in ini.section(section).unwrap_or_default() {
+                let Ok(id) = id.parse::<u32>() else { continue };
+                let mut fields = spec.split(',').map(str::trim);
+                let Some(label) = fields.next().filter(|v| !v.is_empty()) else {
+                    continue;
+                };
+                let Some(filter) = fields.nth(2).filter(|v| !v.is_empty()) else {
+                    continue;
+                };
+                let label = csf
+                    .get(&label.to_ascii_lowercase())
+                    .cloned()
+                    .unwrap_or_else(|| label.trim_start_matches("GUI:").to_owned());
+                modes.push((
+                    id,
+                    MapMode {
+                        label,
+                        filter: filter.to_owned(),
+                    },
+                ));
+            }
+        }
+    }
+    if modes.is_empty() {
+        // A loose map pack may not supply a mode catalog.
+        let mut defaults = vec![
+            MapMode {
+                label: "作戰".into(),
+                filter: "standard".into(),
+            },
+            MapMode {
+                label: "自由交戰".into(),
+                filter: "standard".into(),
+            },
+        ];
+        if lib.profile() == ProfileId::Yuri {
+            defaults.push(MapMode {
+                label: "小隊聯盟".into(),
+                filter: "teamgame".into(),
+            });
+        }
+        return defaults;
+    }
+    modes.sort_by_key(|(id, _)| *id);
+    modes.into_iter().map(|(_, mode)| mode).collect()
+}
 
 /// One catalog row: logical map path, localized label, modes, seats, preview.
 #[derive(Clone, Debug)]
@@ -79,7 +117,8 @@ pub struct Catalog {
     pub campaign: bool,
     pub opened: bool,
     pub mode: usize,
-    pub scroll: i32,
+    modes: Vec<MapMode>,
+    pub(super) list: MapList,
     pub selected: usize,
     pub skirmish: Vec<Entry>,
     dialogs: MapDialogs,
@@ -96,9 +135,6 @@ pub struct Catalog {
     pub committed_preview: Option<Image>,
     /// Last committed game-mode index (nameplate / cancel rollback).
     committed_mode: usize,
-    scroll_up: Image,
-    scroll_down: Image,
-    scroll_grip: Image,
 }
 
 impl Catalog {
@@ -114,7 +150,6 @@ impl Catalog {
             .map(|entry| basename_key(&entry.name))
             .collect();
         skirmish.retain(|entry| !campaign_names.contains(&basename_key(&entry.name)));
-        let (scroll_up, scroll_down, scroll_grip) = load_scroll_chrome(lib);
 
         let captions = [
             "gui:loadingex",
@@ -157,7 +192,8 @@ impl Catalog {
             campaign: false,
             opened: false,
             mode: 0,
-            scroll: 0,
+            modes: map_modes(lib, &csf),
+            list: MapList::new(lib),
             selected: 0,
             skirmish,
             dialogs,
@@ -173,9 +209,6 @@ impl Catalog {
             committed_players: 0,
             committed_preview: None,
             committed_mode: 0,
-            scroll_up,
-            scroll_down,
-            scroll_grip,
         };
         cat.rebuild_filter();
         if cfg.campaign {
@@ -216,7 +249,6 @@ impl Catalog {
     pub fn open(&mut self, cfg: &Config, campaign: bool) {
         self.campaign = campaign;
         self.opened = true;
-        self.scroll = 0;
         if campaign {
             // Campaign UI does not rewrite skirmish mode / committed slots.
             self.mode = 0;
@@ -228,7 +260,7 @@ impl Catalog {
             };
             self.apply_name(&want, false);
         } else {
-            self.mode = self.committed_mode.min(MODE_LABELS.len().saturating_sub(1));
+            self.mode = self.committed_mode.min(self.modes.len().saturating_sub(1));
             self.rebuild_filter();
             // Prefer the skirmish committed path; never re-apply a campaign cfg.map.
             let want = if !self.committed_name.is_empty() {
@@ -242,129 +274,80 @@ impl Catalog {
         }
     }
 
-    /// Paint titles, mode list, map list, and scrollbar into the left 632.
-    pub fn draw(&mut self, c: &mut Canvas, hover: (i32, i32)) {
+    pub fn draw(&mut self, c: &mut Canvas, hover: (i32, i32), now: u128) {
         if !self.opened {
             return;
         }
-        super::font::label(
+        self.list.tick(now);
+        let layout = self.list.layout;
+        let (mx, top, w, _) = layout.maps;
+        let mode_x = layout.mode.0;
+        let label = super::font::label;
+        label(
             c,
             "選擇地圖",
-            TITLE_X,
-            TITLE_Y,
+            (mode_x + mx + w) / 2 - 100,
+            top - 93,
             200,
             TITLE_SIZE,
-            false,
+            true,
             YELLOW,
         );
-        super::font::label(
-            c,
-            "遊戲類型",
-            MODE_HDR_X,
-            HDR_Y,
-            120,
-            TEXT_SIZE,
-            false,
-            YELLOW,
-        );
-        super::font::label(
-            c,
-            "遊戲地圖",
-            MAP_HDR_X,
-            HDR_Y,
-            120,
-            TEXT_SIZE,
-            false,
-            YELLOW,
-        );
+        label(c, "遊戲類型", mode_x, top - 27, w, TEXT_SIZE, true, YELLOW);
+        label(c, "遊戲地圖", mx, top - 27, w, TEXT_SIZE, true, YELLOW);
 
-        c.outline(MODE_X0, LIST_Y0, MODE_X1 - MODE_X0, LIST_Y1 - LIST_Y0, LINE);
-        c.outline(MAP_X0, LIST_Y0, MAP_X1 - MAP_X0, LIST_Y1 - LIST_Y0, LINE);
-
-        let hover_mode = hit_mode(hover.0, hover.1);
-        for (i, label) in MODE_LABELS.iter().enumerate() {
-            let y = LIST_Y0 + i as i32 * ROW_H;
-            if i == self.mode {
-                c.rect(MODE_X0 + 1, y, MODE_X1 - MODE_X0 - 2, ROW_H, SELECT);
-            } else if hover_mode == Some(i) {
-                c.rect(MODE_X0 + 1, y, MODE_X1 - MODE_X0 - 2, ROW_H, HOVER);
+        for (rect, scrolling, first, selected, count) in [
+            (layout.mode, false, 0, self.mode, self.modes.len()),
+            (
+                layout.maps,
+                self.list.scrolling(),
+                self.list.first,
+                self.selected,
+                self.filtered.len(),
+            ),
+        ] {
+            layout.frame(c, rect);
+            let (x, y, w, _) = layout.rows(rect, scrolling);
+            let hot = layout.row(rect, scrolling, hover);
+            for idx in first..(first + layout.visible()).min(count) {
+                let row = idx - first;
+                let top = y + row as i32 * ROW_H;
+                if idx == selected {
+                    c.rect(x, top, w, ROW_H, SELECT);
+                } else if Some(row) == hot {
+                    c.rect(x, top, w, ROW_H, HOVER);
+                }
+                let text = if rect == layout.mode {
+                    self.modes[idx].label.as_str()
+                } else {
+                    self.entry_at(idx).map_or("", |e| e.label.as_str())
+                };
+                label(c, text, x + 2, top + 1, w - 4, TEXT_SIZE, false, YELLOW);
             }
-            super::font::label(
-                c,
-                label,
-                MODE_X0 + 6,
-                y + 2,
-                MODE_X1 - MODE_X0 - 12,
-                TEXT_SIZE,
-                false,
-                YELLOW,
-            );
         }
-
-        let visible = visible_rows();
-        let hover_map = hit_map_row(hover.0, hover.1, self.scroll, self.filtered.len());
-        let start = self.scroll.max(0) as usize;
-        for row in 0..visible {
-            let idx = start + row;
-            if idx >= self.filtered.len() {
-                break;
-            }
-            let y = LIST_Y0 + row as i32 * ROW_H;
-            if idx == self.selected {
-                c.rect(MAP_X0 + 1, y, MAP_TEXT_X1 - MAP_X0 - 1, ROW_H, SELECT);
-            } else if hover_map == Some(idx) {
-                c.rect(MAP_X0 + 1, y, MAP_TEXT_X1 - MAP_X0 - 1, ROW_H, HOVER);
-            }
-            let entry = self.entry_at(idx);
-            let text = entry.map(|e| e.label.as_str()).unwrap_or("");
-            super::font::label(
-                c,
-                text,
-                MAP_X0 + 6,
-                y + 2,
-                MAP_TEXT_X1 - MAP_X0 - 12,
-                TEXT_SIZE,
-                false,
-                YELLOW,
-            );
-        }
-
-        self.draw_scroll(c);
+        self.list.draw(c);
     }
 
-    /// Click mode / map / scrollbar in logical 800 coords (ignore x ≥ 632).
-    pub fn click(&mut self, x: i32, y: i32) {
-        if !self.opened || !(0..LEFT_W).contains(&x) {
+    pub fn press(&mut self, xy: (i32, i32), now: u128) {
+        if !self.opened || self.list.press(xy, now) {
             return;
         }
-        if let Some(mode) = hit_mode(x, y) {
-            if mode != self.mode {
+        let layout = self.list.layout;
+        if let Some(mode) = layout.row(layout.mode, false, xy) {
+            if mode < self.modes.len() && self.mode != mode {
                 self.mode = mode;
-                self.scroll = 0;
                 let keep = self.candidate_name.clone();
                 self.rebuild_filter();
                 if !self.apply_name(&keep, false) {
                     self.select_index(0);
                 }
             }
-            return;
+        } else if let Some(row) = layout.row(layout.maps, self.list.scrolling(), xy) {
+            let idx = self.list.first + row;
+            if idx < self.filtered.len() {
+                self.select_index(idx);
+            }
         }
-        if (SCROLL_X0..SCROLL_X1).contains(&x) && (LIST_Y0..LIST_Y1).contains(&y) {
-            self.click_scroll(y);
-            return;
-        }
-        if let Some(idx) = hit_map_row(x, y, self.scroll, self.filtered.len()) {
-            self.select_index(idx);
-        }
-    }
-
-    /// Positive `delta` moves the list downward (higher indices).
-    pub fn scroll(&mut self, delta: i32) {
-        if !self.opened || delta == 0 {
-            return;
-        }
-        let max = self.max_scroll();
-        self.scroll = (self.scroll + delta).clamp(0, max);
     }
 
     /// Apply the browsing candidate to `cfg`. Returns false when nothing to commit.
@@ -385,18 +368,14 @@ impl Catalog {
         self.committed_label = self.candidate_label.clone();
         self.committed_players = self.candidate_players;
         self.committed_preview = self.candidate_preview.clone();
-        self.committed_mode = self.mode.min(MODE_LABELS.len().saturating_sub(1));
+        self.committed_mode = self.mode.min(self.modes.len().saturating_sub(1));
         normalize_setup(cfg, self.committed_players);
         true
     }
 
-    /// Chinese name of the last applied game mode (default 作戰).
-    /// Cancel does not change this; commit updates it from the browsing selection.
+    /// Cancel keeps the last applied label.
     pub(super) fn selected_mode_label(&self) -> &str {
-        MODE_LABELS
-            .get(self.committed_mode)
-            .copied()
-            .unwrap_or("作戰")
+        &self.modes[self.committed_mode].label
     }
 
     /// `browsing == true` → candidate path; `false` → last committed path.
@@ -436,68 +415,9 @@ impl Catalog {
         }
     }
 
-    fn draw_scroll(&self, c: &mut Canvas) {
-        let track_h = LIST_Y1 - LIST_Y0;
-        let sw = SCROLL_X1 - SCROLL_X0;
-        c.rect(SCROLL_X0, LIST_Y0, sw, track_h, SCROLL_BG);
-        c.outline(SCROLL_X0, LIST_Y0, sw, track_h, LINE);
-        let total = self.filtered.len();
-        let visible = visible_rows();
-        if total <= visible {
-            return;
-        }
-        let ah = self.arrow_h();
-        blit_in_slot(c, &self.scroll_up, SCROLL_X0, LIST_Y0, sw, ah);
-        blit_in_slot(c, &self.scroll_down, SCROLL_X0, LIST_Y1 - ah, sw, ah);
-
-        let inner_y0 = LIST_Y0 + ah;
-        let inner_h = (track_h - 2 * ah).max(1);
-        let max = self.max_scroll().max(1);
-        let grip_h = self.scroll_grip.h.max(1) as i32;
-        let thumb_h = ((inner_h as usize * visible) / total)
-            .max(grip_h as usize)
-            .max(10) as i32;
-        let thumb_h = thumb_h.min(inner_h);
-        let travel = (inner_h - thumb_h).max(1);
-        let thumb_y = inner_y0 + self.scroll * travel / max;
-        blit_in_slot(c, &self.scroll_grip, SCROLL_X0, thumb_y, sw, thumb_h);
-    }
-
-    fn click_scroll(&mut self, y: i32) {
-        let max = self.max_scroll();
-        if max <= 0 {
-            self.scroll = 0;
-            return;
-        }
-        let ah = self.arrow_h();
-        if y < LIST_Y0 + ah {
-            self.scroll = (self.scroll - 1).clamp(0, max);
-            return;
-        }
-        if y >= LIST_Y1 - ah {
-            self.scroll = (self.scroll + 1).clamp(0, max);
-            return;
-        }
-        let inner_h = (LIST_Y1 - LIST_Y0 - 2 * ah).max(1);
-        let rel = (y - LIST_Y0 - ah).clamp(0, inner_h - 1);
-        self.scroll = rel * max / (inner_h - 1).max(1);
-    }
-
-    fn arrow_h(&self) -> i32 {
-        let track_h = LIST_Y1 - LIST_Y0;
-        let h = self.scroll_up.h.max(self.scroll_down.h).clamp(1, 16) as i32;
-        h.min(track_h / 4).max(10)
-    }
-
-    fn max_scroll(&self) -> i32 {
-        let visible = visible_rows() as i32;
-        let n = self.filtered.len() as i32;
-        (n - visible).max(0)
-    }
-
     fn rebuild_filter(&mut self) {
         self.filtered.clear();
-        let tag = MODE_TAGS.get(self.mode).copied().unwrap_or("standard");
+        let tag = &self.modes[self.mode].filter;
         let source = if self.campaign {
             &self.campaigns
         } else {
@@ -511,10 +431,7 @@ impl Catalog {
         if self.selected >= self.filtered.len() {
             self.selected = 0;
         }
-        let max = self.max_scroll();
-        if self.scroll > max {
-            self.scroll = max;
-        }
+        self.list.reset(self.filtered.len());
     }
 
     fn entry_at(&self, filtered_idx: usize) -> Option<&Entry> {
@@ -533,7 +450,7 @@ impl Catalog {
             return;
         }
         self.selected = filtered_idx;
-        self.ensure_selected_visible();
+        self.list.reveal(self.selected);
         let Some((name, label, players, preview)) = self.entry_at(filtered_idx).map(|entry| {
             (
                 entry.name.clone(),
@@ -549,18 +466,6 @@ impl Catalog {
         self.candidate_label = label;
         self.candidate_players = players;
         self.candidate_preview = preview;
-    }
-
-    fn ensure_selected_visible(&mut self) {
-        let visible = visible_rows();
-        let sel = self.selected as i32;
-        if sel < self.scroll {
-            self.scroll = sel;
-        } else if sel >= self.scroll + visible as i32 {
-            self.scroll = sel - visible as i32 + 1;
-        }
-        let max = self.max_scroll();
-        self.scroll = self.scroll.clamp(0, max);
     }
 
     pub(super) fn apply_name(&mut self, name: &str, commit: bool) -> bool {
@@ -636,35 +541,9 @@ impl Catalog {
     }
 }
 
-fn visible_rows() -> usize {
-    ((LIST_Y1 - LIST_Y0) / ROW_H).max(1) as usize
-}
-
-fn hit_mode(x: i32, y: i32) -> Option<usize> {
-    if !(MODE_X0..MODE_X1).contains(&x) || !(LIST_Y0..LIST_Y1).contains(&y) {
-        return None;
-    }
-    let row = ((y - LIST_Y0) / ROW_H) as usize;
-    if row < MODE_LABELS.len() {
-        Some(row)
-    } else {
-        None
-    }
-}
-
-fn hit_map_row(x: i32, y: i32, scroll: i32, len: usize) -> Option<usize> {
-    if !(MAP_X0..MAP_TEXT_X1).contains(&x) || !(LIST_Y0..LIST_Y1).contains(&y) {
-        return None;
-    }
-    let row = ((y - LIST_Y0) / ROW_H) as usize;
-    let idx = scroll.max(0) as usize + row;
-    if idx < len { Some(idx) } else { None }
-}
-
 fn mode_matches(modes: &[String], tag: &str) -> bool {
-    // Loose / unknown maps (no GameMode) appear under every UI mode.
     if modes.is_empty() {
-        return true;
+        return tag.eq_ignore_ascii_case("standard");
     }
     modes.iter().any(|m| m.eq_ignore_ascii_case(tag))
 }
@@ -750,10 +629,21 @@ fn collect_skirmish(
     order
         .into_iter()
         .filter_map(|name| {
-            let (label, modes, mut players) = meta.remove(&name)?;
-            let (preview, seats, embedded) = load_preview(lib, &name, Some(&mut *dialogs));
+            let (label, mut modes, mut players) = meta.remove(&name)?;
+            let MapPreview {
+                image: preview,
+                seats,
+                title,
+                game_mode,
+            } = load_preview(lib, &name, Some(&mut *dialogs));
             let label = if label.is_empty() {
-                loose_title(&name, embedded.as_deref(), csf)
+                // Only loose maps supply their own tags. Registered maps use
+                // the catalog even when the embedded metadata disagrees.
+                modes = parse_modes(game_mode.as_deref().unwrap_or_default());
+                if is_coop_only_modes(&modes) {
+                    return None;
+                }
+                loose_title(&name, title.as_deref(), csf)
             } else {
                 label
             };
@@ -832,13 +722,21 @@ fn collect_campaign(
     (out, incomplete)
 }
 
+#[derive(Default)]
+pub(super) struct MapPreview {
+    pub image: Option<Image>,
+    pub seats: usize,
+    pub title: Option<String>,
+    game_mode: Option<String>,
+}
+
 pub(super) fn load_preview(
     lib: &Library,
     name: &str,
     dialogs: Option<&mut MapDialogs>,
-) -> (Option<Image>, usize, Option<String>) {
+) -> MapPreview {
     let Ok(bytes) = lib.read(name) else {
-        return (None, 0, None);
+        return MapPreview::default();
     };
     if let Some(dialogs) = dialogs
         && let Some(rows) = super::setup::map_dialog(&bytes)
@@ -846,11 +744,15 @@ pub(super) fn load_preview(
         dialogs.insert(name.to_owned(), rows);
     }
     let Ok((p, title)) = map::preview_with_name(&bytes) else {
-        return (None, 0, None);
+        return MapPreview::default();
     };
     let seats = consecutive_starts(&p.waypoints);
-    let img = preview_to_image(&p);
-    (img, seats, title)
+    MapPreview {
+        image: preview_to_image(&p),
+        seats,
+        title,
+        game_mode: p.game_mode,
+    }
 }
 
 fn preview_to_image(p: &map::Preview) -> Option<Image> {
@@ -1070,20 +972,16 @@ fn digit_body_pixel_count(digit: u8) -> usize {
 ///
 /// - Seats beyond `players` are closed (`cpu = 0`).
 /// - Starts outside `1..=players` or duplicated among active seats become random.
-/// - Colors / teams that still fit the new seat count are kept; invalid ones reset.
+/// - Team numbers depend on the map capacity. Player colors do not.
 fn normalize_setup(cfg: &mut Config, players: usize) {
     let n = players.clamp(2, 8);
     for seat in &mut cfg.setup.rows[n..8] {
         seat.cpu = 0;
     }
-    let max_color = n.min(8) as u8;
     let max_team = n.min(4) as u8;
     for seat in &mut cfg.setup.rows[..n] {
         if seat.start > n as u8 {
             seat.start = 0;
-        }
-        if seat.color < 8 && seat.color >= max_color {
-            seat.color = 8;
         }
         if seat.team > max_team {
             seat.team = 0;
@@ -1503,105 +1401,6 @@ fn basename_key(name: &str) -> String {
 
 fn basename_display(name: &str) -> String {
     name.rsplit(['/', '\\']).next().unwrap_or(name).to_string()
-}
-
-fn load_scroll_chrome(lib: &Library) -> (Image, Image, Image) {
-    let up =
-        load_first_pcx(lib, SCROLL_UP_NAMES, 20, 20).unwrap_or_else(|| make_scroll_arrow(true));
-    let down =
-        load_first_pcx(lib, SCROLL_DOWN_NAMES, 20, 20).unwrap_or_else(|| make_scroll_arrow(false));
-    let grip = load_first_pcx(lib, SCROLL_GRIP_NAMES, 20, 48).unwrap_or_else(make_scroll_grip);
-    (up, down, grip)
-}
-
-fn load_first_pcx(lib: &Library, names: &[&str], max_w: usize, max_h: usize) -> Option<Image> {
-    for name in names {
-        if let Some(img) = load_pcx(lib, name)
-            && img.w > 0
-            && img.h > 0
-            && img.w <= max_w
-            && img.h <= max_h
-        {
-            return Some(img);
-        }
-    }
-    None
-}
-
-fn load_pcx(lib: &Library, name: &str) -> Option<Image> {
-    if !lib.has(name) {
-        return None;
-    }
-    let bytes = lib.read(name).ok()?;
-    let pcx = Pcx::parse(&bytes).ok()?;
-    Some(Image::new(pcx.width, pcx.height, pcx.rgba))
-}
-
-/// Thin silver-edged red up/down arrow (~16×16) for the map list scrollbar.
-fn make_scroll_arrow(up: bool) -> Image {
-    let w = 16usize;
-    let h = 16usize;
-    let mut pixels = vec![0u8; w * h * 4];
-    for y in 0..h {
-        for x in 0..w {
-            let edge = x == 0 || y == 0 || x + 1 == w || y + 1 == h;
-            let i = (y * w + x) * 4;
-            if edge {
-                pixels[i..i + 4].copy_from_slice(&SCROLL_EDGE);
-            } else {
-                pixels[i..i + 4].copy_from_slice(&[24, 24, 32, 255]);
-            }
-        }
-    }
-    let tip_y = if up { 3i32 } else { 12i32 };
-    let dir = if up { 1i32 } else { -1i32 };
-    for step in 0..5 {
-        let y = tip_y + step * dir;
-        let half = step;
-        let x0 = 8 - half;
-        let x1 = 8 + half;
-        for x in x0..=x1 {
-            put_px(&mut pixels, w, h, x, y, SCROLL_RED);
-            put_px(&mut pixels, w, h, x, y + dir, SCROLL_RED);
-        }
-    }
-    Image::new(w, h, pixels)
-}
-
-fn make_scroll_grip() -> Image {
-    let w = 14usize;
-    let h = 24usize;
-    let mut pixels = vec![0u8; w * h * 4];
-    for y in 0..h {
-        for x in 0..w {
-            let edge = x == 0 || y == 0 || x + 1 == w || y + 1 == h;
-            let i = (y * w + x) * 4;
-            if edge {
-                pixels[i..i + 4].copy_from_slice(&SCROLL_EDGE);
-            } else if y % 3 == 1 {
-                pixels[i..i + 4].copy_from_slice(&SCROLL_RED);
-            } else {
-                pixels[i..i + 4].copy_from_slice(&[48, 16, 16, 255]);
-            }
-        }
-    }
-    Image::new(w, h, pixels)
-}
-
-fn blit_in_slot(c: &mut Canvas, img: &Image, x: i32, y: i32, slot_w: i32, slot_h: i32) {
-    if img.w == 0 || img.h == 0 || slot_w <= 0 || slot_h <= 0 {
-        return;
-    }
-    let iw = img.w as i32;
-    let ih = img.h as i32;
-    let ox = x + (slot_w - iw).max(0) / 2;
-    let oy = y + (slot_h - ih).max(0) / 2;
-    if iw <= slot_w && ih <= slot_h {
-        c.blit(img, ox, oy);
-        return;
-    }
-    // Clip oversized chrome into the slot by blitting at top-left of the slot.
-    c.blit(img, x, y);
 }
 
 #[cfg(test)]

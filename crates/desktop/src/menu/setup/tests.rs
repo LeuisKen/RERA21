@@ -147,7 +147,7 @@ fn loose_map_title_is_displayed_without_changing_the_load_path() {
     let catalog = crate::menu::maps::Catalog::new(&lib, &cfg);
     assert_eq!(catalog.name(false), "pass.mpr");
     assert_eq!(catalog.display_label(false), "雪山隘口 (4)");
-    let (_, _, title) = crate::menu::maps::load_preview(&lib, &cfg.map, None);
+    let title = crate::menu::maps::load_preview(&lib, &cfg.map, None).title;
     let label =
         |cfg: &Config, name| crate::menu::battlefield_label(&lib, cfg, &Default::default(), name);
     assert_eq!(label(&cfg, title.as_deref()), "雪山隘口 (4)");
@@ -176,7 +176,96 @@ fn setup_and_battle_share_the_local_name_without_importing_asset_identity() {
 }
 
 #[test]
-fn dropdown_country_and_color_conflict_write_config() {
+fn two_seat_color_picker_reserves_only_other_fixed_picks() {
+    let root = temp_root("color-pool");
+    let mut panel = Panel::new(&open_lib(&root));
+    let x = COL_COLOR.1 - ARROW_BTN_W / 2;
+    for profile in ["ra2", "yuri"] {
+        let mut cfg = base_cfg(&root);
+        cfg.profile = profile.into();
+        let human = OpenDrop {
+            row: 0,
+            field: Field::Color,
+        };
+        let ai = OpenDrop {
+            row: 1,
+            field: Field::Color,
+        };
+        let order = [8, 3, 1, 0, 2, 4, 6, 5, 7];
+        for seats in 2..=8 {
+            assert!(human.list(&cfg, seats).items().eq(order));
+        }
+        // Every displayed swatch must write exactly the same color to the match.
+        for (index, expected) in order.into_iter().enumerate() {
+            assert!(panel.pointer("down", x, row_y(0) + 7, &mut cfg, 2));
+            let list = panel.open.unwrap().list(&cfg, 2);
+            let y = list.bounds.1 + index as i32 * list.item_h + list.item_h / 2;
+            assert_eq!(list.hit(x, y), Some(expected));
+            if index > 0 {
+                let mut canvas = logic_canvas();
+                panel.draw(&mut canvas, &cfg, 2, (x, y));
+                let off = (y as usize * canvas.w + x as usize) * 4;
+                assert_eq!(&canvas.pixels[off..off + 4], &SWATCHES[expected]);
+            }
+            assert!(panel.pointer("down", x, y, &mut cfg, 2));
+            assert!(panel.open.is_none());
+            assert_eq!(cfg.setup.rows[0].color as usize, expected);
+            let resolved = cfg.setup.resolved_colors();
+            if index > 0 {
+                assert_eq!(resolved[0], Some(expected as u8));
+            }
+            assert_ne!(resolved[0], resolved[1]);
+        }
+        assert!(ai.list(&cfg, 2).items().eq([8, 3, 1, 0, 2, 4, 6, 5]));
+        // Excluding a color in the middle must not shift the selected color id.
+        cfg.setup.rows[0].color = 0;
+        assert!(panel.pointer("down", x, row_y(1) + 7, &mut cfg, 2));
+        let list = ai.list(&cfg, 2);
+        assert!(list.items().eq([8, 3, 1, 2, 4, 6, 5, 7]));
+        assert!(panel.pointer("down", x, list.bounds.1 + 3 * list.item_h, &mut cfg, 2));
+        assert_eq!(cfg.setup.rows[1].color, 2);
+        assert_eq!(cfg.setup.rows[0].color, 0);
+        let before = cfg.setup.clone();
+        assert!(panel.pointer("down", x, row_y(0) + 7, &mut cfg, 2));
+        assert!(panel.pointer("right", x, row_y(0) + 7, &mut cfg, 2));
+        assert_eq!(cfg.setup, before);
+        // Random does not reserve a slot, and an AI's later fixed pick survives.
+        assert!(panel.pointer("down", x, row_y(0) + 7, &mut cfg, 2));
+        assert!(panel.pointer("down", x, human.list(&cfg, 2).bounds.1, &mut cfg, 2));
+        assert!(ai.list(&cfg, 2).items().eq(order));
+        assert_eq!(cfg.setup.resolved_colors()[1], Some(2));
+        cfg.setup.rows[1].cpu = 0;
+        assert!(human.list(&cfg, 2).items().eq(order));
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn full_lobby_keeps_the_current_color_and_random_available() {
+    let root = temp_root("colors-full");
+    let mut cfg = base_cfg(&root);
+    for (i, seat) in cfg.setup.rows.iter_mut().enumerate() {
+        seat.cpu = u8::from(i != 0);
+        seat.color = i as u8;
+    }
+    for row in 0..8 {
+        let list = OpenDrop {
+            row,
+            field: Field::Color,
+        }
+        .list(&cfg, 8);
+        assert!(list.items().eq([8, row]));
+        assert_eq!(
+            list.hit(COL_COLOR.0, list.bounds.1 + list.bounds.3 - 1),
+            Some(row)
+        );
+        assert_eq!(list.hit(COL_COLOR.0, list.bounds.1 + list.bounds.3), None);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn dropdown_country_and_start_conflict_write_config() {
     let root = temp_root("country-color");
     let lib = open_lib(&root);
     let mut cfg = base_cfg(&root);
@@ -194,7 +283,7 @@ fn dropdown_country_and_color_conflict_write_config() {
     let cy = row_y(0);
     assert!(panel.pointer("down", COL_COUNTRY.0 + 8, cy + 4, &mut cfg, 4));
     assert!(panel.open.is_some());
-    let country_h = dropdown_options(Field::Country, 4, "yuri") as i32 * DROP_ITEM_H;
+    let country_h = country_dropdown_len("yuri") as i32 * DROP_ITEM_H;
     let country_y0 = dropdown_y(0, country_h);
     let opt_y = country_y0 + 4 * DROP_ITEM_H + 2;
     assert!(panel.pointer("down", COL_COUNTRY.0 + 8, opt_y, &mut cfg, 4));
@@ -202,22 +291,11 @@ fn dropdown_country_and_color_conflict_write_config() {
     assert_eq!(cfg.faction, 1);
     assert!(panel.open.is_none());
 
-    // Seat1 takes color 0 while human already has 0 → human is swapped away.
-    // With 4 players the color list is 4 swatches + ???.
-    cfg.setup.rows[0].color = 0;
-    cfg.setup.rows[1].color = 8;
-    assert!(panel.pointer("down", COL_COLOR.0 + 4, row_y(1) + 4, &mut cfg, 4));
-    let color_h = dropdown_options(Field::Color, 4, "yuri") as i32 * DROP_ITEM_H;
-    let color_y0 = dropdown_y(1, color_h);
-    assert!(panel.pointer("down", COL_COLOR.0 + 4, color_y0 + 2, &mut cfg, 4));
-    assert_eq!(cfg.setup.rows[1].color, 0);
-    assert_ne!(cfg.setup.rows[0].color, 0);
-
     // Start conflict swaps (??? + 1..=4 → index 3 is start 3).
     cfg.setup.rows[0].start = 3;
     cfg.setup.rows[1].start = 0;
     assert!(panel.pointer("down", COL_START.0 + 4, row_y(1) + 4, &mut cfg, 4));
-    let start_h = dropdown_options(Field::Start, 4, "yuri") as i32 * DROP_ITEM_H;
+    let start_h = panel.open.unwrap().list(&cfg, 4).bounds.3;
     let start_y0 = dropdown_y(1, start_h);
     assert!(panel.pointer(
         "down",
@@ -229,15 +307,13 @@ fn dropdown_country_and_color_conflict_write_config() {
     assert_eq!(cfg.setup.rows[1].start, 3);
     assert_eq!(cfg.setup.rows[0].start, 0);
 
-    // Player-count caps: 2 seats → 3 color choices, 3 starts, 3 teams.
-    assert_eq!(dropdown_options(Field::Color, 2, "yuri"), 3);
-    assert_eq!(dropdown_options(Field::Start, 2, "yuri"), 3);
-    assert_eq!(dropdown_options(Field::Team, 2, "yuri"), 3);
-    assert_eq!(dropdown_options(Field::Color, 8, "yuri"), 9);
-    assert_eq!(dropdown_options(Field::Start, 8, "yuri"), 9);
-    assert_eq!(dropdown_options(Field::Team, 8, "yuri"), 5);
-    assert_eq!(dropdown_options(Field::Country, 4, "yuri"), 11);
-    assert_eq!(dropdown_options(Field::Country, 4, "ra2"), 10);
+    let choices = |field, n| OpenDrop { row: 0, field }.list(&cfg, n).items().len();
+    assert_eq!(choices(Field::Start, 2), 3);
+    assert_eq!(choices(Field::Team, 2), 3);
+    assert_eq!(choices(Field::Start, 8), 9);
+    assert_eq!(choices(Field::Team, 8), 5);
+    assert_eq!(country_dropdown_len("yuri"), 11);
+    assert_eq!(country_dropdown_len("ra2"), 10);
 
     // Grip right edge never past 480; runtime paint must fit "10000" in the value box.
     let gx = slider_grip_x(1.0, 10);
@@ -424,7 +500,7 @@ fn ai_slot_close_reopen_resets_start_after_player_takes_old_point() {
 
     // Close AI slot → player cleared.
     assert!(panel.pointer("down", COL_PLAYER.0 + 4, row_y(1) + 4, &mut cfg, 4));
-    let cpu_h = dropdown_options(Field::Cpu, 4, "yuri") as i32 * DROP_ITEM_H;
+    let cpu_h = panel.open.unwrap().list(&cfg, 4).bounds.3;
     let cpu_y0 = dropdown_y(1, cpu_h);
     assert!(panel.pointer("down", COL_PLAYER.0 + 4, cpu_y0 + 2, &mut cfg, 4));
     assert_eq!(cfg.setup.rows[1], Seat::default());
@@ -494,7 +570,7 @@ fn ai_slot_difficulty_change_keeps_other_options() {
 
     // Change easy → hard; country/color/start/team stay put.
     assert!(panel.pointer("down", COL_PLAYER.0 + 4, row_y(1) + 4, &mut cfg, 4));
-    let cpu_h = dropdown_options(Field::Cpu, 4, "yuri") as i32 * DROP_ITEM_H;
+    let cpu_h = panel.open.unwrap().list(&cfg, 4).bounds.3;
     let cpu_y0 = dropdown_y(1, cpu_h);
     assert!(panel.pointer(
         "down",
@@ -520,12 +596,12 @@ fn ra2_country_pool_hides_yuri_for_human_and_ai() {
     cfg.profile = "ra2".into();
     let mut panel = Panel::new(&lib);
 
-    assert_eq!(dropdown_options(Field::Country, 4, "ra2"), 10);
+    assert_eq!(country_dropdown_len("ra2"), 10);
     assert_eq!(COUNTRY_NAMES[9], "尤里");
     assert_eq!(COUNTRY_NAMES[10], "???");
 
     // Human: last RA2 option is random sentinel 10, never Yuri index 9.
-    let country_h = dropdown_options(Field::Country, 4, "ra2") as i32 * DROP_ITEM_H;
+    let country_h = country_dropdown_len("ra2") as i32 * DROP_ITEM_H;
     let country_y0 = dropdown_y(0, country_h);
     assert!(panel.pointer("down", COL_COUNTRY.0 + 8, row_y(0) + 4, &mut cfg, 4));
     assert!(panel.pointer(
