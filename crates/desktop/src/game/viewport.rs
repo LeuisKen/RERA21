@@ -325,7 +325,7 @@ impl Game {
         if self.display.applied().wheel == WheelMode::Always && self.can_zoom() {
             self.zoom_wheel(lines);
         } else if lines.is_finite() && lines != 0. {
-            self.wheel(lines > 0.);
+            self.wheel(lines);
         }
     }
     pub(crate) fn zoom_wheel(&mut self, lines: f32) {
@@ -333,7 +333,7 @@ impl Game {
             return;
         }
         if self.display.applied().wheel == WheelMode::Off || !self.can_zoom() {
-            self.wheel(lines > 0.);
+            self.wheel(lines);
             return;
         }
         let previous = self.viewport.zoom.unwrap_or(1.);

@@ -175,3 +175,62 @@ fn stream_matches_whole_decode_and_buses_have_independent_gain() {
         assert!(m.active.is_empty());
     }
 }
+
+#[test]
+#[ignore = "requires both profiles in RERA21_ASSETS"]
+fn mounted_campaign_emblems_replace_each_other_without_stopping_the_menu() {
+    let root = PathBuf::from(std::env::var_os("RERA21_ASSETS").unwrap());
+    for profile in ["ra2", "yuri"] {
+        let lib = Library::open(std::slice::from_ref(&root), profile).unwrap();
+        let (catalog, bank) = Catalog::load(&lib, profile);
+        let mut mixer = Mixer::new(
+            44100,
+            catalog.clone(),
+            bank,
+            Settings::default(),
+            Arc::default(),
+        );
+        let count = Arc::default();
+        let cue = |name| {
+            let id = catalog.sound(name).unwrap();
+            assert_eq!(catalog.specs[id].bus, Bus::Voice);
+            Command::CampaignEmblem(id, EmblemTicket::acquire(&count))
+        };
+        let slide = catalog.sound("MenuSlideOut").unwrap();
+        mixer.start(Play::ui(slide));
+        for name in [
+            "AlliedCampaignSelect",
+            "SovietCampaignSelect",
+            "BootCampSelect",
+        ] {
+            mixer.handle(cue(name));
+            assert_eq!(count.load(Ordering::Acquire), 1);
+            assert_eq!(mixer.active.len(), 2);
+            assert!(mixer.active.iter().any(|v| v.play.id == slide));
+            assert!(
+                mixer
+                    .active
+                    .iter()
+                    .any(|v| v.play.origin == Origin::CampaignEmblem
+                        && Some(v.play.id) == catalog.sound(name))
+            );
+        }
+        let mut out = [[0.; 2]; 512];
+        for _ in 0..300 {
+            mixer.mix(&mut out);
+        }
+        assert_eq!(count.load(Ordering::Acquire), 0);
+        mixer.handle(cue("AlliedCampaignSelect"));
+        mixer.handle(Command::StopAt(Origin::CampaignEmblem));
+        assert_eq!(count.load(Ordering::Acquire), 0);
+        mixer.handle(cue("AlliedCampaignSelect"));
+        mixer.handle(Command::Adjust(Settings {
+            voice: 0,
+            ..Settings::default()
+        }));
+        mixer.mix(&mut out);
+        assert_eq!(count.load(Ordering::Acquire), 0);
+        mixer.handle(cue("SovietCampaignSelect"));
+        assert_eq!(count.load(Ordering::Acquire), 0);
+    }
+}

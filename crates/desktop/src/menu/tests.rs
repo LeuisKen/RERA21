@@ -779,8 +779,7 @@ fn install_nav_sheets(root: &Path) {
     write_bytes(&root.join("sdtp.shp"), &raw_shp(8, 8, 2));
 }
 
-/// One phase needs row-8 delay (8) + 6 slide frames at 30fps → 14 ticks ≈ 467ms.
-const PHASE_MS: u128 = 500;
+const PHASE_MS: u128 = (NAV_TICKS as u128 * 1000).div_ceil(UI_FPS);
 
 #[test]
 fn capture_time_drives_navigation_and_rail_together() {
@@ -791,13 +790,13 @@ fn capture_time_drives_navigation_and_rail_together() {
     let mut menu = Menu::new(&lib, &cfg);
     let start = Instant::now();
     menu.set_capture_time(start);
-    assert_eq!(menu.rail_nav(&cfg).elapsed_ms, 0);
+    assert_eq!(menu.rail_nav().elapsed_ms, 0);
     assert!(!click_rail(&mut menu, &mut cfg, &lib, 0));
     for step in [0, 1, 2] {
         let ms = PHASE_MS * step;
         menu.set_capture_time(start + std::time::Duration::from_millis(ms as u64));
         menu.tick_nav();
-        assert_eq!(menu.rail_nav(&cfg).elapsed_ms, ms);
+        assert_eq!(menu.rail_nav().elapsed_ms, ms);
         assert_eq!(menu.transitioning(), step < 2);
     }
     assert_eq!(menu.page(), "single");
@@ -875,7 +874,7 @@ fn nav_anim_slot_frames_follow_delay_and_retract_range() {
     assert_eq!(slot_frame(0, 0, true, true), 5);
     assert_eq!(slot_frame(5, 0, true, true), 10);
     // Row 3 still delayed at tick 2 → expanded static.
-    assert_eq!(slot_frame(2, 3, true, true), 2);
+    assert_eq!(slot_frame(2, 3, true, true), 1);
     assert_eq!(slot_frame(3, 3, true, true), 5);
     // Empty retract 11→16 / expand 16→11.
     assert_eq!(slot_frame(0, 0, true, false), 11);
@@ -1062,7 +1061,7 @@ fn setup_start_button_plays_exit_out_then_one_shot_load_ready() {
     assert!(!cfg.campaign);
     assert_eq!(menu.page(), "setup");
     assert!(menu.transitioning());
-    assert!(!menu.take_load_ready());
+    assert!(!menu.take_load_ready(false));
 
     // Mid-exit: clicks / Enter cannot re-arm start.
     assert!(!click_rail(&mut menu, &mut cfg, &lib, 1));
@@ -1073,8 +1072,11 @@ fn setup_start_button_plays_exit_out_then_one_shot_load_ready() {
     menu.advance_ui_clock(PHASE_MS);
     assert!(!menu.transitioning());
     assert_eq!(menu.page(), "setup", "ExitOut must keep setup background");
-    assert!(menu.take_load_ready(), "ExitOut completion arms load once");
-    assert!(!menu.take_load_ready(), "load_ready is one-shot");
+    assert!(
+        menu.take_load_ready(false),
+        "ExitOut completion arms load once"
+    );
+    assert!(!menu.take_load_ready(false), "load_ready is one-shot");
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -1093,8 +1095,8 @@ fn setup_start_enter_key_uses_same_exit_out_path() {
     assert!(menu.transitioning());
     assert_eq!(menu.page(), "setup");
     menu.advance_ui_clock(PHASE_MS);
-    assert!(menu.take_load_ready());
-    assert!(!menu.take_load_ready());
+    assert!(menu.take_load_ready(false));
+    assert!(!menu.take_load_ready(false));
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -1117,7 +1119,7 @@ fn setup_start_without_nav_sheets_enters_immediately() {
     );
     assert!(!cfg.map.is_empty());
     assert!(!menu.transitioning());
-    assert!(!menu.take_load_ready());
+    assert!(!menu.take_load_ready(false));
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -1134,13 +1136,13 @@ fn load_ready_cleared_allows_start_again_after_failed_hand_off() {
 
     assert!(!click_rail(&mut menu, &mut cfg, &lib, 1));
     menu.advance_ui_clock(PHASE_MS);
-    assert!(menu.take_load_ready());
+    assert!(menu.take_load_ready(false));
     // Simulate shell failing after consume: Idle setup must accept another start.
     assert!(!menu.transitioning());
     assert!(!click_rail(&mut menu, &mut cfg, &lib, 1));
     assert!(menu.transitioning());
     menu.advance_ui_clock(PHASE_MS);
-    assert!(menu.take_load_ready());
+    assert!(menu.take_load_ready(false));
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -1323,4 +1325,98 @@ fn shell_sliders_use_menu_coordinates_and_share_game_audio_settings() {
     menu.key("Escape", &mut cfg);
     assert!(matches!(menu.take_action(), Some(MenuAction::Persist)));
     let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn slide_cues_follow_phase_starts_including_first_paint_and_keyboard_back() {
+    let root = temp_root("slide-cues");
+    install_nav_sheets(&root);
+    let lib = open_yuri_lib(&root);
+    let mut cfg = base_cfg(&root);
+    let mut menu = Menu::new(&lib, &cfg);
+    menu.set_capture_time(Instant::now());
+    menu.begin_nav_in();
+    assert_eq!(menu.cues.motion.take(), Some("guimoveinsound"));
+    assert!(!menu.rail_nav().show_title);
+    assert!(!click_rail(&mut menu, &mut cfg, &lib, 0));
+    assert!(!menu.cues.button);
+    menu.advance_ui_clock(PHASE_MS);
+    assert!(menu.cues.motion.is_none());
+    let (x, y) = phys_of_logic(RAIL_X0 + 8, RAIL_Y0 + 12);
+    menu.pointer("down", x, y, &mut cfg, &lib);
+    assert!(std::mem::take(&mut menu.cues.button));
+    assert!(menu.cues.motion.is_none());
+    menu.pointer("up", x, y, &mut cfg, &lib);
+    assert!(!menu.cues.button);
+    assert_eq!(menu.cues.motion.take(), Some("guimoveoutsound"));
+    assert!(menu.rail_nav().show_title);
+    // A pointer event can be the first observer of a page swap.
+    menu.ui_bias_ms += PHASE_MS;
+    menu.pointer("move", x, y, &mut cfg, &lib);
+    assert_eq!(menu.cues.motion.take(), Some("guimoveinsound"));
+    menu.advance_ui_clock(PHASE_MS);
+    assert!(menu.cues.motion.is_none());
+    assert!(!click_rail(&mut menu, &mut cfg, &lib, 7));
+    assert!(!menu.cues.button);
+    menu.key("Escape", &mut cfg);
+    assert_eq!(menu.cues.motion.take(), Some("guimoveoutsound"));
+    menu.advance_ui_clock(PHASE_MS);
+    assert_eq!(menu.cues.motion.take(), Some("guimoveinsound"));
+    menu.advance_ui_clock(PHASE_MS);
+    assert_eq!(menu.page(), "main");
+    assert!(menu.cues.motion.is_none());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn campaign_exit_waits_only_for_its_voice_without_sliding_back_in() {
+    let root = temp_root("emblem-exit");
+    install_nav_sheets(&root);
+    let lib = open_yuri_lib(&root);
+    let cfg = base_cfg(&root);
+    let mut menu = Menu::new(&lib, &cfg);
+    menu.set_capture_time(Instant::now());
+    menu.apply_page("campaign");
+    for stalled in [false, true] {
+        menu.briefing_pending = true;
+        menu.begin_nav_out(None);
+        assert_eq!(menu.cues.motion.take(), Some("guimoveoutsound"));
+        menu.advance_ui_clock(PHASE_MS);
+        assert!(!menu.take_load_ready(true));
+        assert!(!menu.rail_nav().show_labels);
+        assert!(menu.cues.motion.is_none());
+        if stalled {
+            menu.advance_ui_clock(2999);
+            assert!(!menu.take_load_ready(true));
+            menu.advance_ui_clock(1);
+        }
+        assert!(menu.take_load_ready(stalled));
+        assert!(!menu.take_load_ready(false));
+        assert!(menu.cues.motion.is_none());
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn map_filters_follow_profile_catalog_and_loose_metadata() {
+    let root = temp_root("mode-tags");
+    write_bytes(&root.join("mpmodesmd.ini"), b"[Battle]\n9=GUI:TeamGame,Help,Override.ini,paired,false\n1=GUI:Battle,Help,Override.ini,standard,true\n[ManBattle]\n5=Unused,Help,Other.ini,paired,true\n[FreeForAll]\n2=GUI:FreeForAll,Help,FFA.ini,standard,true\n");
+    let map = "[Map]\nSize=0,0,2,3\nLocalSize=0,0,2,3\nTheater=TEMPERATE\n[Basic]\n";
+    write_bytes(&root.join("plain.mpr"), map.as_bytes());
+    write_bytes(
+        &root.join("pair.mpr"),
+        format!("{map}GameMode=Paired,duel\n").as_bytes(),
+    );
+    let lib = open_yuri_lib(&root);
+    let mut cfg = base_cfg(&root);
+    cfg.map = "plain.mpr".into();
+    let mut catalog = maps::Catalog::new(&lib, &cfg);
+    catalog.open(&cfg, false);
+    for (mode, expected) in [(0, "plain.mpr"), (1, "plain.mpr"), (2, "pair.mpr")] {
+        catalog.press((200, 135 + mode * 19), 0);
+        assert_eq!(catalog.mode, mode as usize);
+        assert_eq!(catalog.filtered.len(), 1);
+        assert_eq!(catalog.name(true), expected);
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }

@@ -70,8 +70,8 @@ const WARN_FRAME_MS: u128 = 1000 / 30;
 pub struct RailNav {
     /// The page's presentation clock, including fixed-step capture.
     pub elapsed_ms: u128,
-    /// When set, force each row's `sdbtnanm` frame (including empty rows).
-    pub slot_frames: Option<[usize; BTN_ROWS]>,
+    /// Resolve occupied and empty slide frames against the actual page buttons.
+    pub(super) slide: Option<super::Slide>,
     /// Draw button labels (hidden while leaving / until expand finishes).
     pub show_labels: bool,
     /// Draw the page title on the rail top.
@@ -88,7 +88,7 @@ impl Default for RailNav {
     fn default() -> Self {
         Self {
             elapsed_ms: 0,
-            slot_frames: None,
+            slide: None,
             show_labels: true,
             show_title: true,
             mp_frame: None,
@@ -226,7 +226,8 @@ impl Skin {
             page,
             "main" | "single" | "results" | "options" | "display" | "load" | "campaign"
         );
-        let preview_hole = preview_pages && nav.preview_anim_frame.is_none();
+        let preview_hole = preview_pages
+            && (nav.preview_anim_frame.is_none() || nav.slide.is_some_and(|s| !s.leaving));
 
         let sdtp_frame = if nav.sdtp_open { 1usize } else { 0usize };
         if let Some(img) = self.sdtp.get(sdtp_frame).or_else(|| self.sdtp.first()) {
@@ -242,11 +243,6 @@ impl Skin {
                 RAIL_X,
                 0,
             );
-        }
-
-        if preview_hole {
-            // Preview box sits above the setup nameplate band.
-            fill_rect(c, PREVIEW_X0, PREVIEW_Y0, PREVIEW_W, PREVIEW_H, BLACK);
         }
 
         // Transition only: full `sdwrntmp` barrier at rail origin (not the 92×53 warn crop).
@@ -265,6 +261,11 @@ impl Skin {
                 RAIL_X,
                 0,
             );
+        }
+
+        if preview_hole {
+            // The thumbnail is aspect-fitted. Mask the shutter behind its letterbox.
+            fill_rect(c, PREVIEW_X0, PREVIEW_Y0, PREVIEW_W, PREVIEW_H, BLACK);
         }
 
         if warn_pages && nav.preview_anim_frame.is_none() && !self.sdwrnanm.is_empty() {
@@ -306,7 +307,9 @@ impl Skin {
                 // Empty rows (and underlays) tile the real sdbtnbkgd sheet.
                 blit_tiled(c, img, RAIL_X, y, RAIL_W, BTN_ROW_H);
             }
-            let forced = nav.slot_frames.map(|frames| frames[row]);
+            let forced = nav
+                .slide
+                .map(|s| super::slot_frame(s.ticks, row as u32, s.leaving, occupied[row]));
             if forced.is_none() && !occupied[row] {
                 continue;
             }

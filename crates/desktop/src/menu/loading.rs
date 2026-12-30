@@ -177,7 +177,12 @@ impl LoadingScreen {
     /// Never reuse the menu's last preview, seats, or map label in that case.
     pub(crate) fn from_save(lib: &Library, cfg: &Config) -> Self {
         let csf = load_csf(lib, &cfg.profile);
-        let (preview, seats, title) = super::maps::load_preview(lib, &cfg.map, None);
+        let super::maps::MapPreview {
+            image: preview,
+            seats,
+            title,
+            ..
+        } = super::maps::load_preview(lib, &cfg.map, None);
         let label = super::battlefield_label(lib, cfg, &csf, title.as_deref());
         if cfg.campaign {
             Self::build_campaign(lib, cfg, &csf, label, preview)

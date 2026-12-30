@@ -98,8 +98,10 @@ pub struct Game {
     views: BattleViews,
     cfg: Config,
     lib: Library,
-    /// Absent in `--direct` and while a battle is loaded (frees movie/skin resources).
+    /// The active shell must remain absent during battle (including error routing).
     menu: Option<Menu>,
+    /// Only a locally launched skirmish can return to the same mounted setup.
+    parked_lobby: Option<Box<Menu>>,
     /// `None` until the first pointer event — avoids edge-pan from the (0,0) default.
     hover: Option<(i32, i32)>,
     message: Option<String>,
@@ -339,6 +341,7 @@ impl Game {
             show_action_lines: lib.unit_action_lines(),
             lib,
             menu,
+            parked_lobby: None,
             hover: None,
             message: None,
             session: None,
@@ -672,11 +675,18 @@ impl Game {
         }
     }
 
-    fn wheel(&mut self, up: bool) {
+    fn wheel(&mut self, lines: f32) {
+        let up = lines > 0.;
         if self.is_loading() {
             return;
         }
         if self.in_shell() {
+            if self.asset_page.is_none()
+                && !self.intro_pending
+                && self.menu.as_mut().is_some_and(|menu| menu.map_wheel(lines))
+            {
+                return;
+            }
             self.shell_key(if up { "ArrowUp" } else { "ArrowDown" });
         } else if self.hud.menu {
             self.hud.panel_wheel(up);
@@ -715,6 +725,9 @@ impl Game {
         }
         if std::mem::take(&mut self.intro_pending) {
             self.audio.screen("intro");
+            if let Some(menu) = self.menu.as_mut() {
+                menu.begin_nav_in();
+            }
         }
         if let Some(BattleResponse::State { mission, .. }) = self.state.as_ref() {
             self.hud.post_mission_texts(mission.as_deref());
@@ -727,7 +740,11 @@ impl Game {
         for _ in 0..self.hud.advance_notices() {
             self.audio.general("messagechartyped");
         }
-        self.audio.advance(dt_ms);
+        let in_shell = self.in_shell();
+        if !in_shell {
+            self.audio.advance(dt_ms);
+        }
+        let audio_dt = dt_ms;
         self.timing_ms = (0.0, 0.0);
         let dt_ms = if self.skip_frame_dt {
             self.skip_frame_dt = false;
@@ -745,22 +762,18 @@ impl Game {
             return None;
         }
 
-        if self.in_shell() {
+        if in_shell {
             c.clear([12, 14, 22, 255]);
             let load_ready = if let Some(menu) = self.menu.as_mut() {
                 if menu.quit {
                     self.quit = true;
                 }
-                let leaving = menu.transitioning();
                 menu.draw_with_display(c, &self.cfg, self.hover.unwrap_or((0, 0)), &self.display);
-                if leaving && !menu.transitioning() {
-                    self.audio.general("guimoveinsound");
-                }
-                // Setup ExitOut finished: one-shot signal for queue_menu_load.
-                menu.take_load_ready()
+                menu.finish_event(&self.audio)
             } else {
                 false
             };
+            self.audio.advance(audio_dt);
             if load_ready {
                 self.queue_menu_load();
                 if self.is_loading() {
@@ -866,6 +879,7 @@ impl Game {
     }
 
     pub(crate) fn resume_after_hide(&mut self, hidden_at: Instant, now: Instant) {
+        self.resume_score_after_hide(hidden_at, now);
         if let Some(menu) = self.menu.as_mut() {
             menu.resume_after_hide(hidden_at, now);
         }
@@ -989,7 +1003,9 @@ impl Game {
         } else {
             battle_credits
         };
-        let transitioning = self.menu.as_ref().map(Menu::transitioning).unwrap_or(false);
+        let transitioning = self.intro_pending
+            || self.menu.as_ref().is_some_and(Menu::transitioning)
+            || self.score_transitioning();
         let loading_percent = self
             .startup
             .as_ref()
@@ -1282,11 +1298,13 @@ impl Game {
         if let Some(page) = &mut self.asset_page {
             return page.pointer(action, x, y);
         }
+        if self.intro_pending {
+            return;
+        }
         let start = {
             let Some(menu) = self.menu.as_mut() else {
                 return;
             };
-            let phase = menu.transitioning();
             let page = menu.page();
             let dropdown = menu.dropdown();
             let flags = self.cfg.setup.flags;
@@ -1303,20 +1321,13 @@ impl Game {
                 self.audio.general("guicheckboxsound");
             }
             self.audio.dropdown_change(dropdown, menu.dropdown());
-            if action == "up"
-                && (start || page != menu.page() || !phase && menu.transitioning() || menu.quit)
-            {
-                self.audio.general("guimainbuttonsound");
-                if menu.transitioning() {
-                    self.audio.general("guimoveoutsound");
-                }
-            }
+            let ready = menu.finish_event(&self.audio);
             if menu.quit {
                 self.quit = true;
                 return;
             }
             // Instant start (no sheets) or ExitOut already complete.
-            start || menu.take_load_ready()
+            start || ready
         };
         self.apply_menu_action();
         if start {
@@ -1327,6 +1338,9 @@ impl Game {
     fn shell_key(&mut self, key: &str) {
         if let Some(page) = &mut self.asset_page {
             return page.key(key);
+        }
+        if self.intro_pending {
+            return;
         }
         let start = {
             let Some(menu) = self.menu.as_mut() else {
@@ -1339,7 +1353,7 @@ impl Game {
                 self.quit = true;
                 return;
             }
-            start || menu.take_load_ready()
+            menu.finish_event(&self.audio) || start
         };
         self.apply_menu_action();
         if start {
@@ -1500,8 +1514,13 @@ impl Game {
         }
         self.chrono.release();
         self.script_cam.clear();
-        // Drop menu only on real delivery (stops movie / clears backdrop clocks).
-        self.menu = None;
+        // Setup has already stopped its movie. Retain the mounted lobby and
+        // map catalog so returning from the standings needs no second scan.
+        self.parked_lobby = self
+            .menu
+            .take()
+            .filter(|m| !self.cfg.campaign && m.page() == "setup")
+            .map(Box::new);
         self.press_origin = None;
         self.hover = None;
         self.body_hit = None;
@@ -1622,12 +1641,13 @@ impl Game {
         // Lobby chrome is always Allied; --direct never rebuilds a Menu.
         let _ = self.lib.select_side(0);
         self.audio.shell_cues(&self.lib);
-        self.audio.screen("intro");
-        self.menu = if self.direct {
-            None
-        } else {
-            Some(Menu::new(&self.lib, &self.cfg))
-        };
+        if !self.direct {
+            self.menu = Some(match self.parked_lobby.take() {
+                Some(menu) => *menu,
+                None => Menu::new(&self.lib, &self.cfg),
+            });
+        }
+        self.intro_pending = self.menu.is_some();
     }
 
     /// A mission that follows another one loads without a menu to fall back on.

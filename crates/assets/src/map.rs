@@ -53,6 +53,8 @@ pub struct Preview {
     pub rgb: Vec<u8>,
     pub map_width: usize,
     pub map_height: usize,
+    /// Comma-separated filter tags for maps without a catalog entry.
+    pub game_mode: Option<String>,
     pub local: [i32; 4],
     pub theater: String,
     pub waypoints: BTreeMap<u32, (i32, i32)>,
@@ -91,6 +93,9 @@ pub fn preview_with_name(data: &[u8]) -> Result<(Preview, Option<String>), Strin
         rgb,
         map_width,
         map_height,
+        game_mode: section_entries(&sections, "Basic")
+            .and_then(|rows| entry_value(rows, "GameMode"))
+            .map(str::to_owned),
         local,
         theater,
         waypoints,

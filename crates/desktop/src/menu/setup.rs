@@ -102,6 +102,22 @@ const TEXT_SIZE: u32 = 14;
 const VALUE_SIZE: u32 = 12;
 const HEADER_SIZE: u32 = 14;
 const DROP_ITEM_H: i32 = 18;
+const COLOR_ITEM_H: i32 = 23;
+
+// Lobby swatches are flat UI colors. Keep the saved seat ids (blue first)
+// separate from their menu order (gold first) and the shaded unit palettes.
+const SWATCHES: [[u8; 4]; crate::art::HOUSE_COLORS.len()] = [
+    [41, 117, 230, 255],
+    [255, 24, 24, 255],
+    [57, 210, 41, 255],
+    [222, 226, 8, 255],
+    [255, 161, 24, 255],
+    [148, 40, 189, 255],
+    [49, 214, 230, 255],
+    [255, 153, 238, 255],
+];
+const COLOR_ORDER: [u8; SWATCHES.len()] = [3, 1, 0, 2, 4, 6, 5, 7];
+const RANDOM_COLOR: u8 = SWATCHES.len() as u8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Field {
@@ -351,12 +367,11 @@ impl Panel {
                 fill_if_hot(c, COL_COLOR, y, hover, self.open_is(row, Field::Color));
                 draw_color_swatch(
                     c,
-                    &self.palette,
                     seat.color,
                     COL_COLOR.0 + 4,
-                    y + 5,
-                    (COL_COLOR.1 - COL_COLOR.0 - ARROW_BTN_W - 4).max(12),
-                    16,
+                    y + 3,
+                    COL_COLOR.1 - COL_COLOR.0 + 1 - ARROW_BTN_W - 8,
+                    ROW_H - 6,
                 );
                 blit_arrow_btn(
                     c,
@@ -544,7 +559,7 @@ impl Panel {
         }
 
         if let Some(open) = self.open {
-            if let Some(choice) = hit_dropdown_option(open, x, y, n, cfg.profile.as_str()) {
+            if let Some(choice) = open.list(cfg, n).hit(x, y) {
                 apply_dropdown(cfg, open, choice, n);
                 self.open = None;
                 return true;
@@ -645,20 +660,18 @@ impl Panel {
         open: OpenDrop,
         hover: (i32, i32),
     ) {
-        let (x0, x1) = field_col(open.field);
-        let options = dropdown_options(open.field, n, cfg.profile.as_str());
-        let w = x1 - x0 + 1;
-        let h = options as i32 * DROP_ITEM_H;
-        let y0 = dropdown_y(open.row, h);
+        let list = open.list(cfg, n);
+        let (x0, y0, w, h) = list.bounds;
         c.labels.cover(x0, y0, w, h, c.w as i32);
         c.rect(x0, y0, w, h, DROP_BG);
-        c.outline(x0, y0, w, h, BORDER);
-        let color_n = n.min(8);
+        if open.field != Field::Color {
+            c.outline(x0, y0, w, h, BORDER);
+        }
         let country_n = country_dropdown_len(cfg.profile.as_str());
-        for i in 0..options {
-            let iy = y0 + i as i32 * DROP_ITEM_H;
-            let hot = hit(hover.0, hover.1, x0, iy, w, DROP_ITEM_H);
-            if hot {
+        let hovered = list.hit(hover.0, hover.1);
+        for (pos, i) in list.items().enumerate() {
+            let iy = y0 + pos as i32 * list.item_h;
+            if open.field != Field::Color && hovered == Some(i) {
                 c.rect(x0 + 1, iy + 1, w - 2, DROP_ITEM_H - 2, FILL_HOT);
             }
             match open.field {
@@ -692,28 +705,10 @@ impl Panel {
                     );
                 }
                 Field::Color => {
-                    if i >= color_n {
-                        super::font::label(
-                            c,
-                            "???",
-                            x0 + 2,
-                            iy + 2,
-                            w - 4,
-                            TEXT_SIZE,
-                            true,
-                            YELLOW,
-                        );
-                    } else {
-                        draw_color_swatch(
-                            c,
-                            &self.palette,
-                            i as u8,
-                            x0 + 6,
-                            iy + 3,
-                            28,
-                            DROP_ITEM_H - 6,
-                        );
+                    if hovered.unwrap_or(cfg.setup.rows[open.row].color as usize) == i {
+                        c.rect(x0 + 2, iy, w - 4, list.item_h, [255, 0, 0, 255]);
                     }
+                    draw_color_swatch(c, i as u8, x0 + 4, iy + 2, w - 8, list.item_h - 4);
                 }
                 Field::Start => {
                     let text = if i == 0 { "???" } else { START_NUM[i.min(8)] };
@@ -753,19 +748,70 @@ fn field_col(field: Field) -> (i32, i32) {
     }
 }
 
-fn dropdown_options(field: Field, n: usize, profile: &str) -> usize {
-    let seats = n.clamp(2, 8);
-    match field {
-        Field::Cpu => 4,
-        // Concrete pool + shared random sentinel (RA2 omits Yuri).
-        Field::Country => country_dropdown_len(profile),
-        // TODO(compat): color list is seat-count capped only; taken-color filtering
-        // (hide already-claimed swatches) is not ported yet.
-        Field::Color => seats.min(8) + 1,
-        // Random plus one start slot per player.
-        Field::Start => seats + 1,
-        // None plus teams 1..=min(4, seats).
-        Field::Team => seats.min(4) + 1,
+/// Drawing and hit testing both use the same row-to-value mapping.
+struct DropList {
+    bounds: Rect,
+    item_h: i32,
+    colors: Option<[u8; COLOR_ORDER.len() + 1]>,
+}
+
+impl OpenDrop {
+    fn list(self, cfg: &Config, seats: usize) -> DropList {
+        let (x0, x1) = field_col(self.field);
+        let mut colors = None;
+        let count = match self.field {
+            Field::Cpu => 4,
+            Field::Country => country_dropdown_len(&cfg.profile),
+            Field::Color => {
+                let mut taken = [false; SWATCHES.len()];
+                for (i, &seat) in cfg.setup.rows[..seats].iter().enumerate() {
+                    if i != self.row && seat_active(i, seat) && seat.color < RANDOM_COLOR {
+                        taken[seat.color as usize] = true;
+                    }
+                }
+                let mut ids = [RANDOM_COLOR; COLOR_ORDER.len() + 1];
+                let mut len = 1;
+                for color in COLOR_ORDER {
+                    if !taken[color as usize] {
+                        ids[len] = color;
+                        len += 1;
+                    }
+                }
+                colors = Some(ids);
+                len
+            }
+            Field::Start => seats + 1,
+            Field::Team => seats.min(4) + 1,
+        };
+        let (item_h, y) = if self.field == Field::Color {
+            // The expanded palette overlays the lower controls on larger maps.
+            (COLOR_ITEM_H, row_y(self.row) + ROW_H - 3)
+        } else {
+            (
+                DROP_ITEM_H,
+                dropdown_y(self.row, count as i32 * DROP_ITEM_H),
+            )
+        };
+        DropList {
+            bounds: (x0, y, x1 - x0 + 1, count as i32 * item_h),
+            item_h,
+            colors,
+        }
+    }
+}
+
+impl DropList {
+    fn items(&self) -> impl ExactSizeIterator<Item = usize> {
+        (0..(self.bounds.3 / self.item_h) as usize)
+            .map(|i| self.colors.as_ref().map_or(i, |ids| ids[i] as usize))
+    }
+
+    fn hit(&self, x: i32, y: i32) -> Option<usize> {
+        if !contains((x, y), self.bounds) {
+            return None;
+        }
+        self.items()
+            .nth(((y - self.bounds.1) / self.item_h) as usize)
     }
 }
 
@@ -794,25 +840,6 @@ fn hit_col(x: i32, y: i32, col: (i32, i32), row_y: i32) -> bool {
     hit(x, y, col.0, row_y, col.1 - col.0 + 1, ROW_H)
 }
 
-fn hit_dropdown_option(
-    open: OpenDrop,
-    x: i32,
-    y: i32,
-    seats: usize,
-    profile: &str,
-) -> Option<usize> {
-    let (x0, x1) = field_col(open.field);
-    let n = dropdown_options(open.field, seats, profile);
-    let w = x1 - x0 + 1;
-    let h = n as i32 * DROP_ITEM_H;
-    let y0 = dropdown_y(open.row, h);
-    if !hit(x, y, x0, y0, w, h) {
-        return None;
-    }
-    let idx = ((y - y0) / DROP_ITEM_H) as usize;
-    if idx < n { Some(idx) } else { None }
-}
-
 fn draw_cell_border(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32) {
     c.outline(x, y, w, h, BORDER);
 }
@@ -830,26 +857,12 @@ fn fill_if_hot(c: &mut Canvas, col: (i32, i32), y: i32, hover: (i32, i32), open:
     }
 }
 
-fn draw_color_swatch(
-    c: &mut Canvas,
-    palette: &crate::art::SeatPalette,
-    color: u8,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-) {
-    if color >= 8 {
-        // Random: striped hint.
-        for i in 0..4 {
-            let slice = w / 4;
-            c.rect(x + i * slice, y, slice.max(1), h, palette.0[i as usize]);
-        }
-        c.outline(x, y, w, h, BORDER);
-        return;
+fn draw_color_swatch(c: &mut Canvas, color: u8, x: i32, y: i32, w: i32, h: i32) {
+    if let Some(&ink) = SWATCHES.get(color as usize) {
+        c.rect(x, y, w, h, ink);
+    } else {
+        super::font::label(c, "???", x, y + 3, w, 12, false, YELLOW);
     }
-    c.rect(x, y, w, h, palette.0[color as usize]);
-    c.outline(x, y, w, h, BORDER);
 }
 
 fn blit_arrow_btn(
@@ -994,7 +1007,7 @@ fn apply_dropdown(cfg: &mut Config, open: OpenDrop, choice: usize, n: usize) {
             // Newly opened AI seat: random country/color/start, no team.
             if prev == 0 {
                 cfg.setup.rows[row].country = 10;
-                cfg.setup.rows[row].color = 8;
+                cfg.setup.rows[row].color = RANDOM_COLOR;
                 cfg.setup.rows[row].start = 0;
                 cfg.setup.rows[row].team = 0;
             }
@@ -1008,13 +1021,7 @@ fn apply_dropdown(cfg: &mut Config, open: OpenDrop, choice: usize, n: usize) {
             }
         }
         Field::Color => {
-            let color_n = n.min(8);
-            let color = if choice >= color_n {
-                8
-            } else {
-                choice.min(7) as u8
-            };
-            assign_color(cfg, row, color, n);
+            cfg.setup.rows[row].color = choice as u8;
         }
         Field::Start => {
             let start = if choice == 0 { 0 } else { choice.min(n) as u8 };
@@ -1027,18 +1034,6 @@ fn apply_dropdown(cfg: &mut Config, open: OpenDrop, choice: usize, n: usize) {
     }
 }
 
-fn assign_color(cfg: &mut Config, row: usize, color: u8, n: usize) {
-    // TODO(compat): occupied-color swap is a partial stand-in. Full replacement
-    // needs taken-color option filtering plus the recorded swap/pick rules.
-    if color < 8
-        && let Some(other) = find_color_owner(cfg, color, row, n)
-    {
-        let prev = cfg.setup.rows[row].color;
-        cfg.setup.rows[other].color = prev;
-    }
-    cfg.setup.rows[row].color = color;
-}
-
 fn assign_start(cfg: &mut Config, row: usize, start: u8, n: usize) {
     if start > 0
         && let Some(other) = find_start_owner(cfg, start, row, n)
@@ -1047,18 +1042,6 @@ fn assign_start(cfg: &mut Config, row: usize, start: u8, n: usize) {
         cfg.setup.rows[other].start = prev;
     }
     cfg.setup.rows[row].start = start;
-}
-
-fn find_color_owner(cfg: &Config, color: u8, except: usize, n: usize) -> Option<usize> {
-    for (i, &seat) in cfg.setup.rows[..n].iter().enumerate() {
-        if i == except {
-            continue;
-        }
-        if seat_active(i, seat) && seat.color == color {
-            return Some(i);
-        }
-    }
-    None
 }
 
 fn find_start_owner(cfg: &Config, start: u8, except: usize, n: usize) -> Option<usize> {

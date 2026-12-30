@@ -7,7 +7,11 @@ fn empty_catalog() -> Catalog {
         campaign: false,
         opened: false,
         mode: 0,
-        scroll: 0,
+        modes: map_modes(
+            &Library::empty(crate::library::ProfileId::Yuri),
+            &HashMap::new(),
+        ),
+        list: MapList::new(&Library::empty(crate::library::ProfileId::Yuri)),
         selected: 0,
         skirmish: Vec::new(),
         dialogs: MapDialogs::new(),
@@ -23,9 +27,6 @@ fn empty_catalog() -> Catalog {
         committed_players: 4,
         committed_preview: None,
         committed_mode: 0,
-        scroll_up: make_scroll_arrow(true),
-        scroll_down: make_scroll_arrow(false),
-        scroll_grip: make_scroll_grip(),
     }
 }
 
@@ -192,11 +193,16 @@ fn waypoint_projection_uses_local_size() {
 }
 
 #[test]
-fn hit_helpers_use_half_open_ranges() {
-    assert!(hit_mode(MODE_X0, LIST_Y0).is_some());
-    assert!(hit_mode(MODE_X1, LIST_Y0).is_none());
-    assert!(hit_map_row(MAP_X0, LIST_Y0, 0, 3).is_some());
-    assert!(hit_map_row(MAP_TEXT_X1, LIST_Y0, 0, 3).is_none());
+fn list_rejects_the_partial_row_and_only_reserves_a_visible_bar() {
+    let layout = empty_catalog().list.layout;
+    let (x, y, w, h) = layout.maps;
+    assert_eq!(layout.row(layout.maps, false, (x + w - 6, y + 4)), Some(0));
+    assert_eq!(layout.row(layout.maps, true, (x + w - 6, y + 4)), None);
+    assert_eq!(layout.row(layout.maps, true, (x + 3, y + h - 3)), None);
+    assert_eq!(
+        layout.row(layout.maps, true, (x + 3, y + 2 + 17 * ROW_H)),
+        Some(17)
+    );
 }
 
 #[test]
@@ -207,35 +213,26 @@ fn campaign_side_number_accepts_allied_and_soviet() {
 }
 
 #[test]
-fn scroll_arrow_fallback_is_16px_with_silver_edge() {
-    let up = make_scroll_arrow(true);
-    assert_eq!((up.w, up.h), (16, 16));
-    // Corner pixel is silver edge.
-    assert_eq!(&up.pixels[0..4], &SCROLL_EDGE);
-}
-
-#[test]
 fn selected_mode_label_defaults_to_combat_and_tracks_commit() {
     let mut cat = empty_catalog();
-    assert_eq!(MODE_LABELS[0], "作戰");
-    assert_eq!(MODE_LABELS[1], "自由交戰");
-    assert_eq!(MODE_LABELS[2], "小隊聯盟");
-    assert_eq!(MODE_TAGS.len(), MODE_LABELS.len());
-    assert_eq!(cat.selected_mode_label(), MODE_LABELS[0]);
+    assert_eq!(cat.modes[0].label, "作戰");
+    assert_eq!(cat.modes[1].label, "自由交戰");
+    assert_eq!(cat.modes[2].label, "小隊聯盟");
+    assert_eq!(cat.selected_mode_label(), cat.modes[0].label);
     cat.mode = 1;
     // Browsing change alone must not rewrite the applied label (cancel path).
-    assert_eq!(cat.selected_mode_label(), MODE_LABELS[0]);
+    assert_eq!(cat.selected_mode_label(), cat.modes[0].label);
     let mut cfg = test_cfg();
     // commit needs a non-empty candidate (empty_catalog already has one).
     assert!(cat.commit(&mut cfg));
-    assert_eq!(cat.selected_mode_label(), MODE_LABELS[1]);
+    assert_eq!(cat.selected_mode_label(), cat.modes[1].label);
     assert_eq!(cfg.map, "maps/alpha.map");
     assert!(!cfg.campaign);
     cat.mode = 2;
     cat.open(&cfg, false);
     // Re-open restores committed mode; cancel would keep 自由交戰.
     assert_eq!(cat.mode, 1);
-    assert_eq!(cat.selected_mode_label(), MODE_LABELS[1]);
+    assert_eq!(cat.selected_mode_label(), cat.modes[1].label);
 }
 
 #[test]
@@ -259,12 +256,12 @@ fn mode_filter_uses_matching_tag_for_each_label() {
         Entry {
             name: "c.map".into(),
             label: "C".into(),
-            modes: vec!["unholyalliance".into()],
+            modes: vec!["teamgame".into()],
             players: 2,
             preview: None,
         },
     ];
-    for (mode, expect_name) in [(0usize, "a.map"), (1, "b.map"), (2, "c.map")] {
+    for (mode, expect_name) in [(0usize, "a.map"), (1, "a.map"), (2, "c.map")] {
         cat.mode = mode;
         cat.rebuild_filter();
         assert_eq!(
@@ -272,11 +269,11 @@ fn mode_filter_uses_matching_tag_for_each_label() {
             1,
             "mode {} ({})",
             mode,
-            MODE_LABELS[mode]
+            cat.modes[mode].label
         );
         let entry = cat.entry_at(0).expect("filtered entry");
         assert_eq!(entry.name, expect_name);
-        assert!(mode_matches(&entry.modes, MODE_TAGS[mode]));
+        assert!(mode_matches(&entry.modes, &cat.modes[mode].filter));
     }
 }
 
@@ -306,7 +303,7 @@ fn campaign_commit_does_not_overwrite_skirmish_committed() {
     assert_eq!(cat.committed_name, skirmish_name);
     assert_eq!(cat.committed_label, skirmish_label);
     assert_eq!(cat.committed_players, skirmish_players);
-    assert_eq!(cat.selected_mode_label(), MODE_LABELS[0]);
+    assert_eq!(cat.selected_mode_label(), cat.modes[0].label);
     assert_eq!(cfg.setup.rows[2].cpu, 2);
     assert_eq!(cfg.setup.rows[0].start, 7);
     cat.leave_campaign_browse();
@@ -332,9 +329,9 @@ fn confirm_map_normalizes_setup_cancel_does_not() {
     cfg.setup.rows[3].cpu = 3;
     cfg.setup.rows[0].start = 5; // out of range for 2p
     cfg.setup.rows[1].start = 5; // duplicate / also OOB
-    cfg.setup.rows[0].color = 3; // invalid fixed color when only 2 seats
+    cfg.setup.rows[0].color = 7; // fixed colors are independent of start slots
     cfg.setup.rows[0].team = 4; // invalid team when only 2 seats
-    cfg.setup.rows[1].color = 0;
+    cfg.setup.rows[1].color = 5;
     cfg.setup.rows[1].team = 1; // still valid
     let before = cfg.setup.clone();
 
@@ -355,9 +352,11 @@ fn confirm_map_normalizes_setup_cancel_does_not() {
     assert_eq!(cfg.setup.rows[3].cpu, 0);
     assert_eq!(cfg.setup.rows[0].start, 0);
     assert_eq!(cfg.setup.rows[1].start, 0);
-    assert_eq!(cfg.setup.rows[0].color, 8);
+    assert_eq!(cfg.setup.rows[0].color, 7);
     assert_eq!(cfg.setup.rows[0].team, 0);
-    assert_eq!(cfg.setup.rows[1].color, 0);
+    assert_eq!(cfg.setup.rows[1].color, 5);
+    let resolved = cfg.setup.resolved_colors();
+    assert_eq!(&resolved[..2], &[Some(7), Some(5)]);
     assert_eq!(cfg.setup.rows[1].team, 1);
     // Human + first AI stay enabled.
     assert_eq!(cfg.setup.rows[0].cpu, 0);

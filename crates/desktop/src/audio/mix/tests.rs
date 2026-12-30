@@ -77,3 +77,22 @@ fn sample_banks_wrap_one_random_body_or_all_loop_samples() {
     );
     assert_eq!(Mixer::order(&mut rng, &basic), [4, 5, 7]);
 }
+
+#[test]
+fn a_clear_cannot_finish_an_emblem_still_waiting_in_the_queue() {
+    let mut mixer = Mixer::new(
+        44100,
+        Arc::default(),
+        Bank::default(),
+        Settings::default(),
+        Arc::default(),
+    );
+    let count = Arc::default();
+    mixer.emblem = Some(EmblemTicket::acquire(&count));
+    let queued = Command::CampaignEmblem(0, EmblemTicket::acquire(&count));
+    mixer.handle(Command::Clear);
+    assert_eq!(count.load(Ordering::Acquire), 1);
+    // The output may disconnect before it receives the replacement.
+    drop(queued);
+    assert_eq!(count.load(Ordering::Acquire), 0);
+}

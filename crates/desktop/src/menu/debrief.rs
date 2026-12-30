@@ -1,12 +1,12 @@
 //! The pages between two missions: the score, and the offer to try again.
 use super::{
-    BTN_ROWS, Canvas, Config, LOGIC_H, LOGIC_W, Library, NavPhase, RailNav, SLIDE_FRAMES, Skin,
+    Canvas, Config, LOGIC_H, LOGIC_W, Library, RailNav, Skin,
     campaign_catalog::{Closing, Verdict},
     clear_logic,
     dialogs::{Rect, contains, neutral_popup},
-    font, load_csf, phase_complete, present_logic,
-    results::continue_press,
-    skin, slot_frame, to_logic, ui_ticks,
+    font, load_csf, present_logic,
+    results::{CONTINUE_ROW, ScoreRail, Stage},
+    skin, to_logic, ui_ticks,
 };
 use crate::canvas::Image;
 use std::{collections::HashMap, time::Instant};
@@ -16,7 +16,6 @@ const SIZE: u32 = 15;
 /// Long commendations shrink until they fit their box.
 const SMALLEST: u32 = 11;
 const LEADING: i32 = 2;
-const CONTINUE_ROW: usize = 8;
 /// The panel folds down over the backdrop, last sheet first.
 const PANEL: (i32, i32) = (80, 0);
 const MESSAGE: Rect = (127, 32, 388, 80);
@@ -59,16 +58,6 @@ const HINTS: [(Rect, &str); 5] = [
     ((157, 366, 142, 68), "stt:standscorepartime"),
     ((331, 366, 143, 68), "stt:standscoreyourtime"),
 ];
-
-/// Where the page is in its life after a frame.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Stage {
-    Moving,
-    /// The first frame that shows the figures.
-    Opened,
-    Open,
-    Gone,
-}
 
 /// The mission's side of the page. The scenario supplies the rest.
 pub(crate) struct Tally {
@@ -154,11 +143,7 @@ pub(crate) struct Score {
     hints: [String; HINTS.len()],
     lines: Vec<Line>,
     logic: Canvas,
-    pressed: bool,
-    origin: Option<Instant>,
-    age_ms: u128,
-    /// Age of the page when the player moved on.
-    leaving: Option<u128>,
+    pub(crate) rail: ScoreRail,
 }
 
 impl Score {
@@ -188,10 +173,7 @@ impl Score {
             hints: HINTS.map(|(_, key)| caption(&text, key, "")),
             lines: Self::lines(&text, verdict, par, tally),
             logic: page_canvas(),
-            pressed: false,
-            origin: None,
-            age_ms: 0,
-            leaving: None,
+            rail: ScoreRail::default(),
         }
     }
 
@@ -230,38 +212,6 @@ impl Score {
         lines
     }
 
-    /// Time since the rail finished unfolding, while the page is open.
-    fn open_ms(&self) -> Option<u128> {
-        if self.leaving.is_some() {
-            return None;
-        }
-        let delay = if self.skin.can_nav_anim() {
-            u128::from(CONTINUE_ROW as u32 + SLIDE_FRAMES) * 1000 / super::UI_FPS
-        } else {
-            0
-        };
-        self.age_ms.checked_sub(delay)
-    }
-
-    /// Fold the page up again.
-    fn leave(&mut self) -> bool {
-        self.leaving = Some(self.age_ms);
-        true
-    }
-
-    pub(crate) fn cancel_press(&mut self) {
-        self.pressed = false;
-    }
-
-    /// True when this ends the player's visit to the page.
-    pub(crate) fn pointer(&mut self, action: &str, x: i32, y: i32) -> bool {
-        self.open_ms().is_some() && continue_press(&mut self.pressed, action, x, y) && self.leave()
-    }
-
-    pub(crate) fn proceed(&mut self) -> bool {
-        self.open_ms().is_some() && self.leave()
-    }
-
     fn hint(&self, at: (i32, i32)) -> &str {
         if super::rail_row_at(at.0, at.1) == Some(CONTINUE_ROW) {
             return &self.proceed_hint;
@@ -273,12 +223,8 @@ impl Score {
     }
 
     pub(crate) fn draw(&mut self, dest: &mut Canvas, hover: (i32, i32), now: Instant) -> Stage {
-        let before = self.origin.and_then(|_| self.open_ms());
-        let origin = *self.origin.get_or_insert(now);
-        self.age_ms = now.saturating_duration_since(origin).as_millis();
-        let open = self.open_ms();
-        let leaving = self.leaving.is_some();
-        let ticks = ui_ticks(self.age_ms - self.leaving.unwrap_or(0));
+        let frame = self.rail.frame(now, self.skin.can_nav_anim());
+        let open = frame.open_ms;
         let hover = to_logic(hover.0, hover.1);
         let hint = if open.is_some() {
             self.hint(hover).to_owned()
@@ -291,13 +237,13 @@ impl Score {
         c.labels.clear();
         clear_logic(c);
         self.skin.base(c, "results");
-        let fold = if leaving {
+        let fold = if let Some(ticks) = frame.closing_ticks {
             ticks as usize
         } else {
             self.panel
                 .len()
                 .saturating_sub(1)
-                .saturating_sub(ticks as usize)
+                .saturating_sub(ui_ticks(frame.nav.elapsed_ms) as usize)
         };
         if let Some(panel) = self.panel.get(fold) {
             c.blit(panel, PANEL.0, PANEL.1);
@@ -326,40 +272,19 @@ impl Score {
                 );
             }
         }
-        let nav = RailNav {
-            elapsed_ms: self.age_ms,
-            slot_frames: open.is_none().then(|| {
-                std::array::from_fn(|row| {
-                    slot_frame(ticks, row as u32, leaving, row == CONTINUE_ROW)
-                })
-            }),
-            show_labels: open.is_some(),
-            show_title: open.is_some(),
-            ..RailNav::default()
-        };
         self.skin.rail(
             c,
             "results",
             &self.title,
             &[(CONTINUE_ROW, &self.proceed, true)],
             hover,
-            self.pressed,
+            self.rail.pressed,
             &hint,
-            nav,
+            frame.nav,
         );
         present_logic(c, dest);
         std::mem::swap(&mut c.labels, &mut dest.labels);
-        match open {
-            Some(_) if before.is_none() => Stage::Opened,
-            Some(_) => Stage::Open,
-            None if leaving
-                && (!self.skin.can_nav_anim()
-                    || phase_complete(ticks, NavPhase::Out, false, false)) =>
-            {
-                Stage::Gone
-            }
-            None => Stage::Moving,
-        }
+        frame.stage
     }
 }
 
@@ -441,7 +366,7 @@ impl Replay {
         self.skin.base(c, "main");
         let nav = RailNav {
             elapsed_ms,
-            slot_frames: Some([16; BTN_ROWS]),
+            slide: Some(super::Slide::CLOSED),
             ..RailNav::default()
         };
         self.skin.rail(c, "main", "", &[], (-1, -1), false, "", nav);
