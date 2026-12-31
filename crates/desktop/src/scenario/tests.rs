@@ -1145,6 +1145,8 @@ fn numbered_weapon_sockets_reach_the_rules_for_every_slot() {
         "RIG".into(),
         vec![
             ("Weapon3FLH".into(), "9,9,9".into()),
+            ("weapon17flh".into(), "0,0,0".into()),
+            ("AlternateFLH9".into(), "10,20,30".into()),
             ("Weapon17FLH".into(), "64,48,180".into()),
             ("EliteWeapon2FLH".into(), "8,0,5".into()),
             ("WeaponFLH".into(), "7,7,7".into()),
@@ -1158,6 +1160,18 @@ fn numbered_weapon_sockets_reach_the_rules_for_every_slot() {
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.as_str())
     };
+    assert_eq!(
+        rules["RIG"]
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "Weapon3FLH",
+            "AlternateFLH9",
+            "Weapon17FLH",
+            "EliteWeapon2FLH"
+        ]
+    );
     assert_eq!(value("Weapon3FLH"), Some("1,2,3"), "a map override wins");
     assert_eq!(value("Weapon17FLH"), Some("64,48,180"));
     assert_eq!(value("EliteWeapon2FLH"), Some("8,0,5"));

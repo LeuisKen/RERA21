@@ -1823,7 +1823,14 @@ fn merge_weapon_mounts(
             entries.push(("Voxel".into(), value.to_owned()));
         }
     }
-    let art = index_art_sections(art);
+    // Index section names only. Keep field order and duplicate precedence
+    // intact without copying every key and value in the art file.
+    let mut sections = HashMap::with_capacity(art.len());
+    for (name, rows) in art {
+        sections
+            .entry(name.to_ascii_lowercase())
+            .or_insert(rows.as_slice());
+    }
     let types: Vec<_> = [
         "VehicleTypes",
         "AircraftTypes",
@@ -1854,9 +1861,9 @@ fn merge_weapon_mounts(
             .rev()
             .find(|(k, _)| k.eq_ignore_ascii_case("Image"))
             .map_or(id.as_str(), |(_, v)| v.trim());
-        let Some(fields) = art
+        let Some(&fields) = sections
             .get(&image.to_ascii_lowercase())
-            .or_else(|| art.get(&id.to_ascii_lowercase()))
+            .or_else(|| sections.get(&id.to_ascii_lowercase()))
         else {
             continue;
         };
@@ -1865,23 +1872,31 @@ fn merge_weapon_mounts(
             // sprite strip, whereas FireUp on the image is a scalar delay.
             let body = fields
                 .iter()
+                .rev()
                 .find(|(k, _)| k.eq_ignore_ascii_case("Image"))
                 .map(|(_, value)| value.trim().to_ascii_lowercase())
                 .filter(|name| !matches!(name.as_str(), "" | "null" | "none"))
-                .and_then(|name| art.get(name.trim_end_matches(".shp").trim_end_matches(".vxl")))
+                .and_then(|name| {
+                    sections.get(name.trim_end_matches(".shp").trim_end_matches(".vxl"))
+                })
+                .copied()
                 .unwrap_or(fields);
             if !entries
                 .iter()
                 .any(|(k, _)| k.eq_ignore_ascii_case("Crawls"))
-                && let Some((_, value)) =
-                    body.iter().find(|(k, _)| k.eq_ignore_ascii_case("Crawls"))
+                && let Some((_, value)) = body
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("Crawls"))
             {
                 entries.push(("Crawls".into(), value.clone()));
             }
             for action in ["FireUp", "FireProne", "SecondaryFire", "SecondaryProne"] {
                 if !entries.iter().any(|(k, _)| k.eq_ignore_ascii_case(action))
-                    && let Some((_, value)) =
-                        body.iter().find(|(k, _)| k.eq_ignore_ascii_case(action))
+                    && let Some((_, value)) = body
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(action))
                     && value.trim().parse::<i16>().is_ok()
                 {
                     entries.push((action.into(), value.clone()));
@@ -1889,12 +1904,14 @@ fn merge_weapon_mounts(
             }
             if let Some((_, name)) = body
                 .iter()
+                .rev()
                 .find(|(k, _)| k.eq_ignore_ascii_case("Sequence"))
-                && let Some(sequence) = art.get(&name.trim().to_ascii_lowercase())
+                && let Some(sequence) = sections.get(&name.trim().to_ascii_lowercase())
             {
                 let frames = |action: &str| {
                     let (_, strip) = sequence
                         .iter()
+                        .rev()
                         .find(|(k, _)| k.eq_ignore_ascii_case(action))?;
                     strip.split(',').nth(1)?.trim().parse::<u16>().ok()
                 };
@@ -1934,13 +1951,17 @@ fn merge_weapon_mounts(
         // Passenger gun ports and exchangeable armaments are numbered, and may
         // be sparse. Preserve explicit map overrides exactly as for the hull's
         // own weapons.
-        for (name, value) in fields {
+        // Last definition wins, including case variants. Restore source order
+        // only for the newly inherited fields, leaving map entries untouched.
+        let inherited = entries.len();
+        for (name, value) in fields.iter().rev() {
             if is_numbered_socket(name)
                 && !entries.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
             {
                 entries.push((name.to_owned(), value.clone()));
             }
         }
+        entries[inherited..].reverse();
         for name in [
             "PrimaryFireFLH",
             "PrimaryFirePixelOffset",
@@ -1952,7 +1973,10 @@ fn merge_weapon_mounts(
             "SecondSpawnOffset",
         ] {
             if !entries.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
-                && let Some((_, value)) = fields.iter().find(|(k, _)| k.eq_ignore_ascii_case(name))
+                && let Some((_, value)) = fields
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
             {
                 entries.push((name.to_owned(), value.clone()));
             }
