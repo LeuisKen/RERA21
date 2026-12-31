@@ -9475,11 +9475,9 @@ fn buildup_and_structure_size_respect_visibility() {
     assert_eq!(session.buildup(99), None);
 }
 
-#[test]
-fn opening_native_spots_accept_only_three_same_side_infantry() {
-    let mut session = BattleSession::new();
-    let mut body = json!({
-        "profileId": "yuri", "width": 12, "height": 12, "blocked": [],
+fn opening_spot_fixture(profile: &str) -> serde_json::Value {
+    json!({
+        "op": "start", "profileId": profile, "width": 12, "height": 12, "blocked": [],
         "rules": rules_sections(),
         "skirmishSeats": [
             {"side": 0, "team": 0, "cpu": 0},
@@ -9491,53 +9489,232 @@ fn opening_native_spots_accept_only_three_same_side_infantry() {
             {"id": 3, "side": 0, "kind": 0, "x": 2, "y": 2, "hp": 100, "typeId": "E1"},
             {"id": 4, "side": 1, "kind": 1, "x": 10, "y": 10, "hp": 240, "typeId": "HTK"}
         ]
-    });
-    let open = |session: &mut BattleSession, data: &serde_json::Value| {
-        session.start_native(
-            serde_json::from_value(data.clone()).unwrap(),
-            NativeOpening {
-                playable: vec![true; 144],
-                ground_levels: vec![0; 144],
-                facings: &HashMap::new(),
-                terrain: Vec::new(),
-                overlays: Vec::new(),
-                smudges: Vec::new(),
-                ramps: Vec::new(),
-                terrain_objects: Vec::new(),
-                bridges: Vec::new(),
-            },
-        )
-    };
-    let BattleResponse::State { units, .. } = open(&mut session, &body) else {
-        panic!("three infantry in distinct spots should start");
-    };
-    assert_eq!(units.len(), 4);
-    assert_eq!(units[0].hp, 125);
-    assert_eq!(units[3].hp, 300);
-    let mut spots = [1, 2, 3].map(|id| session.infantry_sub_cell(id).unwrap());
-    spots.sort_unstable();
-    assert_eq!(spots, [2, 3, 4]);
-    assert_eq!(session.infantry_sub_cell(4), None);
-    let mut bad = body.clone();
-    bad["units"][1]["side"] = json!(1);
+    })
+}
+
+fn open_spot_fixture(session: &mut BattleSession, data: &serde_json::Value) -> BattleResponse {
+    session.start_native(
+        serde_json::from_value(data.clone()).unwrap(),
+        NativeOpening {
+            playable: vec![true; 144],
+            ground_levels: vec![0; 144],
+            facings: &HashMap::new(),
+            terrain: Vec::new(),
+            overlays: Vec::new(),
+            smudges: Vec::new(),
+            ramps: Vec::new(),
+            terrain_objects: Vec::new(),
+            bridges: Vec::new(),
+        },
+    )
+}
+
+fn escort_fixture(profile: &str) -> serde_json::Value {
+    let mut body = opening_spot_fixture(profile);
+    body["infantrySpots"] = json!([[1, 2], [2, 3], [3, 4]]);
+    body["openingEscorts"] = json!([1, 4]);
+    body["rules"]["General"] = json!([["BaseUnit", "MobileYard"]]);
+    body["rules"]["SpecialFlags"] = json!([["InitialVeteran", "yes"]]);
+    body["rules"]["VehicleTypes"] = json!([["0", "HTK"], ["1", "MobileYard"]]);
+    body["rules"]["MobileYard"] = json!([["Strength", "900"], ["Speed", "4"]]);
+    body["units"].as_array_mut().unwrap().push(json!({
+        "id": 5, "side": 1, "kind": 1, "x": 9, "y": 9, "hp": 240, "typeId": "MobileYard"
+    }));
+    body
+}
+
+#[test]
+fn opening_escorts_bind_house_watch_and_scenario_rank_only_to_purchases() {
+    use rera21_sim::battle::RecruitMission;
+    let mut session = BattleSession::new();
+    for profile in ["ra2", "yuri"] {
+        for start in [open_spot_fixture, handle] {
+            let mut body = escort_fixture(profile);
+            assert!(matches!(
+                start(&mut session, &body),
+                BattleResponse::State { .. }
+            ));
+            let battle = session.battle.as_ref().unwrap();
+            assert!(battle.inventory_mission(1) == Some(RecruitMission::Guard));
+            assert!(battle.inventory_mission(4) == Some(RecruitMission::AreaGuard));
+            assert!(battle.inventory_mission(5) == Some(RecruitMission::Guard));
+            assert_eq!(
+                [1, 2, 3, 4, 5].map(|id| session.unit_rank(id)),
+                [1, 0, 0, 1, 0]
+            );
+
+            body["online"] = json!(true);
+            body["skirmishSeats"][1]["cpu"] = json!(0);
+            body["rules"]["General"] =
+                json!([["BaseUnit", "MobileYard"], ["InitialVeteran", "yes"]]);
+            body["rules"]
+                .as_object_mut()
+                .unwrap()
+                .remove("SpecialFlags");
+            assert!(matches!(
+                start(&mut session, &body),
+                BattleResponse::State { .. }
+            ));
+            assert!(
+                session.battle.as_ref().unwrap().inventory_mission(4)
+                    == Some(RecruitMission::Guard)
+            );
+            assert_eq!([1, 4].map(|id| session.unit_rank(id)), [0, 0]);
+        }
+    }
+}
+
+#[test]
+fn opening_escorts_do_not_infer_purchases_from_the_roster() {
+    use rera21_sim::battle::RecruitMission;
+    let mut session = BattleSession::new();
+    let mut body = escort_fixture("ra2");
+    body.as_object_mut().unwrap().remove("openingEscorts");
+    let mut rng = rera21_sim::time::ScenarioRng::new(91);
+    let window: Vec<_> = rng.window().collect();
+    let check = rng.range(0..=u32::from(u16::MAX));
+    for state in [
+        None,
+        Some(json!({"window": window, "reports": [[1,1],[2,2],[3,3],[4,4],[5,5]], "check": check})),
+    ] {
+        if let Some(state) = state {
+            body["openingState"] = state;
+        }
+        assert!(matches!(
+            handle(&mut session, &body),
+            BattleResponse::State { .. }
+        ));
+        assert_eq!([1, 2, 3, 4, 5].map(|id| session.unit_rank(id)), [0; 5]);
+        assert!(
+            session.battle.as_ref().unwrap().inventory_mission(4) == Some(RecruitMission::Guard)
+        );
+    }
+}
+
+#[test]
+fn opening_escorts_reject_invalid_ids_without_replacing_the_session() {
+    let mut session = BattleSession::new();
+    let body = escort_fixture("yuri");
+    assert!(matches!(
+        handle(&mut session, &body),
+        BattleResponse::State { .. }
+    ));
+    let original = session.save_stamp().unwrap();
+    for ids in [json!([1, 1]), json!([1, 99]), json!([4, 5])] {
+        let mut bad = body.clone();
+        bad["openingEscorts"] = ids;
+        assert_eq!(
+            handle(&mut session, &bad),
+            BattleResponse::error("invalid_request")
+        );
+        assert_eq!(session.save_stamp(), Some(original));
+    }
+    let mut bad = body;
+    bad["rules"]["HTK"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(["AllowedToStartInMultiplayer", "no"]));
     assert_eq!(
-        open(&mut session, &bad),
-        BattleResponse::error("invalid_layout")
+        handle(&mut session, &bad),
+        BattleResponse::error("invalid_request")
     );
-    bad = body.clone();
-    bad["units"][1]["kind"] = json!(1);
-    bad["units"][1]["typeId"] = json!("HTK");
-    assert_eq!(
-        open(&mut session, &bad),
-        BattleResponse::error("invalid_layout")
-    );
-    let mut fourth = body["units"][0].clone();
-    fourth["id"] = json!(5);
-    body["units"].as_array_mut().unwrap().push(fourth);
-    assert_eq!(
-        open(&mut session, &body),
-        BattleResponse::error("invalid_layout")
-    );
+    assert_eq!(session.save_stamp(), Some(original));
+}
+
+#[test]
+fn opening_native_spots_accept_only_three_same_side_infantry() {
+    let mut session = BattleSession::new();
+    for profile in ["ra2", "yuri"] {
+        let mut body = opening_spot_fixture(profile);
+        assert_eq!(
+            handle(&mut session, &body),
+            BattleResponse::error("invalid_layout")
+        );
+        let BattleResponse::State { units, .. } = open_spot_fixture(&mut session, &body) else {
+            panic!("three infantry in distinct spots should start");
+        };
+        assert_eq!(units.len(), 4);
+        assert_eq!(units[0].hp, 125);
+        assert_eq!(units[3].hp, 300);
+        let mut spots = [1, 2, 3].map(|id| session.infantry_sub_cell(id).unwrap());
+        spots.sort_unstable();
+        assert_eq!(spots, [2, 3, 4]);
+        assert_eq!(session.infantry_sub_cell(4), None);
+        let mut bad = body.clone();
+        bad["units"][1]["side"] = json!(1);
+        assert_eq!(
+            open_spot_fixture(&mut session, &bad),
+            BattleResponse::error("invalid_layout")
+        );
+        bad = body.clone();
+        bad["units"][1]["kind"] = json!(1);
+        bad["units"][1]["typeId"] = json!("HTK");
+        assert_eq!(
+            open_spot_fixture(&mut session, &bad),
+            BattleResponse::error("invalid_layout")
+        );
+        let mut fourth = body["units"][0].clone();
+        fourth["id"] = json!(5);
+        body["units"].as_array_mut().unwrap().push(fourth);
+        assert_eq!(
+            open_spot_fixture(&mut session, &body),
+            BattleResponse::error("invalid_layout")
+        );
+    }
+}
+
+#[test]
+fn opening_planned_spots_are_shared_by_native_and_wire_starts() {
+    let mut session = BattleSession::new();
+    for profile in ["ra2", "yuri"] {
+        let mut planned = opening_spot_fixture(profile);
+        planned["infantrySpots"] = json!([[3, 4], [2, 2], [1, 3]]);
+        for start in [open_spot_fixture, handle] {
+            assert!(matches!(
+                start(&mut session, &planned),
+                BattleResponse::State { .. }
+            ));
+            let spots = |s: &BattleSession| [1, 2, 3].map(|id| s.infantry_sub_cell(id).unwrap());
+            assert_eq!(spots(&session), [3, 2, 4]);
+            for invalid in [
+                json!([[1, 2], [2, 2], [3, 4]]),
+                json!([[1, 3], [2, 2], [3, 4], [1, 4]]),
+                json!([[1, 3], [2, 2], [3, 4], [4, 4]]),
+                json!([[1, 3], [2, 2], [3, 4], [99, 4]]),
+                json!([[1, 0], [2, 2], [3, 4]]),
+                json!([[1, 3], [2, 2], [3, 5]]),
+            ] {
+                let mut bad = planned.clone();
+                bad["infantrySpots"] = invalid;
+                assert_eq!(
+                    start(&mut session, &bad),
+                    BattleResponse::error("invalid_layout")
+                );
+                assert_eq!(spots(&session), [3, 2, 4]);
+            }
+            let mut neutral = planned.clone();
+            neutral["units"].as_array_mut().unwrap().push(json!({
+                "id": 5, "side": SIDE_NEUTRAL, "kind": 0, "x": 5, "y": 4, "hp": 100, "typeId": "E1"
+            }));
+            neutral["owners"] = json!({"5":"Neutral"});
+            neutral["infantrySpots"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!([5, 1]));
+            assert!(matches!(
+                start(&mut session, &neutral),
+                BattleResponse::State { .. }
+            ));
+            assert_eq!(session.infantry_sub_cell(5), Some(0));
+            assert_eq!(spots(&session), [3, 2, 4]);
+            let mut bad = planned.clone();
+            bad["units"][1]["side"] = json!(1);
+            assert_eq!(
+                start(&mut session, &bad),
+                BattleResponse::error("invalid_layout")
+            );
+        }
+    }
 }
 
 #[test]

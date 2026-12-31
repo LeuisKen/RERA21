@@ -12,7 +12,7 @@ const target = resolve(process.env.CARGO_TARGET_DIR || 'target');
 const lanes = [1, 2, 4];
 const scenarios = [];
 for (const profile of ['ra2', 'yuri']) {
-  for (const size of ['quick', 'stress', 'wide', 'timed']) {
+  for (const size of ['quick', 'stress', 'wide', 'timed', 'opening']) {
     const ticks = Number(process.env.RERA21_REPLAY_STEPS || 32);
     const opts = { profile, size, ticks: size === 'timed' ? 64 : size === 'wide' ? Math.min(64, ticks) : ticks };
     scenarios.push({ name: profile + '-' + size, ...parallelScenario(opts) });
@@ -32,7 +32,7 @@ function native({ requests, verify, name }, threads) {
   const results = proc.stdout.trimEnd().split('\n').map((line, i) => {
     const [stamp, tasks, nanos, json] = line.split('\t');
     const state = JSON.parse(json);
-    verify(i, state);
+    verify(i, state, stamp);
     const hash = createHash('sha256').update(JSON.stringify(state)).digest('hex');
     return [stamp, hash, Number(tasks), Number(nanos) / 1e6];
   });

@@ -1298,6 +1298,19 @@ impl Battle {
         blocked: Vec<bool>,
         seed: Option<u32>,
     ) -> Self {
+        Self::new_with_infantry_plan(width, height, units, blocked, seed, &[])
+    }
+
+    /// Reserve the validated skirmish spots before drawing for any remaining
+    /// soldiers. Map-authored positions bind separately after terrain setup.
+    pub fn new_with_infantry_plan(
+        width: i32,
+        height: i32,
+        units: Vec<Unit>,
+        blocked: Vec<bool>,
+        seed: Option<u32>,
+        placements: &[(u32, u8)],
+    ) -> Self {
         let cells = if width > 0 && height > 0 {
             (width as usize).saturating_mul(height as usize)
         } else {
@@ -1445,7 +1458,7 @@ impl Battle {
             let _ = battle.assemble_spawned(id, side, kind);
         }
         battle.rebuild_occupancy();
-        battle.assign_infantry_spots(seed);
+        battle.assign_infantry_spots(seed, placements);
         battle.refresh_winner();
         battle
     }
@@ -1873,6 +1886,27 @@ impl Battle {
                 }
             }
         }
+    }
+
+    /// Continue the setup stream without redrawing construction variants.
+    pub fn finish_deployment(
+        &mut self,
+        rng: crate::time::ScenarioRng,
+        reports: &[(u32, u16)],
+    ) -> bool {
+        if self.tick != 0
+            || !reports
+                .iter()
+                .map(|p| p.0)
+                .eq(self.units.iter().map(|u| u.id))
+        {
+            return false;
+        }
+        for (agent, &(_, value)) in self.agents.iter_mut().zip(reports) {
+            agent.report_variant = value;
+        }
+        self.scenario_rng = rng;
+        true
     }
 
     pub fn report_index(&self, id: u32, variants: usize) -> Option<usize> {
@@ -5613,10 +5647,10 @@ impl Battle {
 
     /// Rebuild the sub-cell table in stable unit order.
     pub(crate) fn reseed_infantry_subs(&mut self) {
-        self.assign_infantry_spots(None);
+        self.assign_infantry_spots(None, &[]);
     }
 
-    fn assign_infantry_spots(&mut self, seed: Option<u32>) {
+    fn assign_infantry_spots(&mut self, seed: Option<u32>, placements: &[(u32, u8)]) {
         let mut draws = seed.map(crate::time::random::Random::from_seed);
         self.ensure_occ_subs();
         let roster: Vec<(u32, i32, i32)> = self
@@ -5642,8 +5676,22 @@ impl Battle {
         for deck in self.deck_traffic.values_mut() {
             deck.slots = Default::default();
         }
+        // Planned positions must take precedence even when the first unit in
+        // ID order has no preference and would otherwise claim a reserved spot.
+        for &(id, spot) in placements {
+            let Some(i) = self.index_of(id) else {
+                continue;
+            };
+            let u = self.units[i];
+            if u.side != SIDE_NEUTRAL && u.kind == KIND_INFANTRY && u.hp > 0 {
+                self.infantry_claim_at(id, u.x, u.y, Some(spot));
+            }
+        }
         let waiting = core::mem::take(&mut self.door_crowds);
         for (id, x, y) in roster {
+            if !placements.is_empty() && self.unit_sub_cell(id).is_some() {
+                continue;
+            }
             if !waiting.is_empty()
                 && let Some(cell) = self.cell_index(x, y)
                 && waiting.get(&cell).is_some_and(|ids| ids.contains(&id))

@@ -2948,6 +2948,38 @@ fn campaign_events_capture_then_script_delete_chain() {
 }
 
 #[test]
+fn planned_spots_precede_unassigned_ids_and_do_not_consume_their_draws() {
+    let create = |plan: &[(u32, u8)]| {
+        Battle::new_with_infantry_plan(
+            12,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(4, SIDE_PLAYER, KIND_INFANTRY, 1, 0),
+                u(5, SIDE_ENEMY, KIND_BASE, 11, 0),
+            ],
+            open_map(12, 1),
+            Some(3),
+            plan,
+        )
+    };
+    let first_draw = create(&[]).unit_sub_cell(1);
+    let mut b = create(&[(3, 2), (2, 4), (1, 3)]);
+    assert_eq!(b.unit_sub_cell(4), first_draw);
+    b.reseed_infantry_subs();
+    for (id, spot) in [(1, 3), (2, 4), (3, 2)] {
+        assert_eq!(b.unit_sub_cell(id), Some(spot));
+        assert_eq!(b.occ_subs.sub_slots(0, 0).unwrap().get(spot), Some(id));
+    }
+    let partial = create(&[(3, 2), (2, 4)]);
+    assert_eq!(partial.unit_sub_cell(1), Some(3));
+    assert_eq!(partial.unit_sub_cell(2), Some(4));
+    assert_eq!(partial.unit_sub_cell(3), Some(2));
+}
+
+#[test]
 fn opening_spots_are_seeded_and_release_only_the_departing_soldier() {
     let create = |seed| {
         Battle::new_with_infantry_seed(

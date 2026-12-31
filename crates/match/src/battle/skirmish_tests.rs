@@ -1337,3 +1337,33 @@ mod loopback {
         }
     }
 }
+
+#[test]
+fn opening_refunds_credit_the_actual_accounts_once_and_validate_seats() {
+    for profile in ["ra2", "yuri"] {
+        let mut body = dual_cpu_start(independent_seats(), 4000);
+        body["profileId"] = json!(profile);
+        body["openingRefunds"] = json!([[1, 1300], [0, 350], [4, 77]]);
+        let mut session = BattleSession::new();
+        for _ in 0..2 {
+            let reply = handle(&mut session, &body);
+            assert!(matches!(reply, BattleResponse::State { .. }), "{reply:?}");
+            assert_eq!(session.battle.as_ref().unwrap().credits(), 4350);
+            assert_eq!(session.opponents[0].credits(), 5300);
+            assert_eq!(session.opponents[1].credits(), 4077);
+        }
+        let before = session.sync_stamp();
+        for invalid in [
+            json!([[4, 0], [4, 8]]),
+            json!([[2, 100]]),
+            json!([[255, 1]]),
+        ] {
+            body["openingRefunds"] = invalid;
+            assert!(matches!(
+                handle(&mut session, &body),
+                BattleResponse::Error { .. }
+            ));
+            assert_eq!(session.sync_stamp(), before);
+        }
+    }
+}

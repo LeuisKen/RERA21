@@ -1,6 +1,26 @@
 use super::*;
 use rera21_match::mission::Sections;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+pub(crate) fn place_escorts<'a>(
+    plan: &mut OpeningPlan,
+    rules: &'a Rules,
+    active: &[(usize, Seat)],
+    origins: &[(i32, i32)],
+    last: i32,
+    seed: u32,
+    mut claim: impl FnMut(i32, i32) -> bool,
+) -> Vec<Vec<rera21_match::battle::Escort<'a>>> {
+    let countries = resolved_country_ids(active);
+    let mut forces = plan.starting_forces(rules, &countries, seed);
+    let mut out = vec![Vec::new(); active.len()];
+    for (i, &origin) in origins.iter().enumerate() {
+        assert_eq!(forces.place_base(origin, last, |_, _| true), Some(origin));
+        let left = forces.deploy(i, origin, last, |_, x, y| claim(x, y), |e| out[i].push(e));
+        plan.remainders.push(left);
+    }
+    out
+}
 
 fn sample_sections() -> Sections {
     let mut sections = Sections::new();
@@ -77,7 +97,7 @@ fn setup_budget_is_not_capped_again_during_placement() {
     };
     setup.rows[0].color = 1;
     let seats = [(0, setup.rows[0]), (1, setup.rows[1])];
-    let plan = build_plan(&setup, "map", &seats, true).unwrap();
+    let plan = plan_opening(&Rules::new(&sample_sections()), &setup, "map", &seats).unwrap();
     assert_eq!(plan.budget.credits, 600_000);
     assert_eq!(plan.budget.unit_count, 512);
     assert_eq!(plan.seats[0].color, 1);
@@ -99,41 +119,37 @@ fn opening_ten_uses_the_shared_cost_pool_for_each_country() {
         let seats = [(0, setup.rows[0]), (1, setup.rows[1])];
         let origins = [(12, 12), (42, 42)];
         let mut cells = HashSet::from(origins);
-        let mut plan = plan_opening(&rules, &setup, "yuri", "map", &seats).unwrap();
+        let mut plan = plan_opening(&rules, &setup, "map", &seats).unwrap();
         let placed = place_escorts(&mut plan, &rules, &seats, &origins, 60, 42, |x, y| {
             cells.insert((x, y))
-        })
-        .unwrap();
+        });
         assert_eq!(
-            plan.stock_budget(&rules, &countries.map(country_key)),
+            plan.starting_forces(&rules, &resolved_country_ids(&seats), 42)
+                .budget(),
             budget
         );
         assert_eq!(plan.remainders, [0, 0]);
         for (index, seat) in placed.iter().enumerate() {
-            let tanks = seat.iter().take_while(|p| p.unit.kind == 1).count();
+            let tanks = seat.iter().take_while(|p| p.kind == 1).count();
             assert_eq!((tanks, seat.len() - tanks), expected[index]);
             let (tank, foot) = if countries[index] == 0 {
                 ("MTNK", "E1")
             } else {
                 ("HTNK", "E2")
             };
-            assert!(seat[..tanks].iter().all(|p| p.unit.type_id == tank));
-            assert!(seat[tanks..].iter().all(|p| p.unit.type_id == foot));
-            let mut groups = HashMap::<(i32, i32), usize>::new();
+            assert!(seat[..tanks].iter().all(|p| p.type_id == tank));
+            assert!(seat[tanks..].iter().all(|p| p.type_id == foot));
+            let mut groups = HashMap::<(i32, i32), HashSet<u8>>::new();
             for p in &seat[tanks..] {
-                *groups.entry((p.x, p.y)).or_default() += 1;
+                let spot = p.spot.unwrap();
+                assert!(matches!(spot, 2..=4));
+                assert!(groups.entry((p.x, p.y)).or_default().insert(spot));
             }
-            assert!(groups.values().all(|&n| n <= 3));
-            assert!(groups.len() < seat.len() - tanks);
-            if countries == [0, 0] && index == 0 {
-                let mut sizes: Vec<_> = groups.into_values().collect();
-                sizes.sort_unstable();
-                assert_eq!(sizes, [1, 1, 3]);
-                assert!(seat.iter().all(|p| {
-                    let (x, y) = origins[index];
-                    (p.x - x).abs().max((p.y - y).abs()) == 4
-                }));
-            }
+            assert!(groups.values().all(|spots| spots.len() <= 3));
+            assert!(seat.iter().all(|p| {
+                let (x, y) = origins[index];
+                (3..=5).contains(&(p.x - x).abs().max((p.y - y).abs()))
+            }));
         }
     }
 }
@@ -145,7 +161,7 @@ fn opening_one_free_cell_holds_three_soldiers_then_refunds_the_remainder() {
     let setup = Setup::default();
     let mut open = true;
     let rules = Rules::new(&sections);
-    let mut plan = plan_opening(&rules, &setup, "yuri", "map", &[(0, setup.rows[0])]).unwrap();
+    let mut plan = plan_opening(&rules, &setup, "map", &[(0, setup.rows[0])]).unwrap();
     let placed = place_escorts(
         &mut plan,
         &rules,
@@ -154,13 +170,12 @@ fn opening_one_free_cell_holds_three_soldiers_then_refunds_the_remainder() {
         24,
         7,
         |x, y| (x, y) == (8, 4) && std::mem::take(&mut open),
-    )
-    .unwrap();
+    );
     assert_eq!(placed[0].len(), 3);
     assert!(
         placed[0]
             .iter()
-            .all(|p| p.unit.type_id == "E1" && (p.x, p.y) == (8, 4))
+            .all(|p| p.type_id == "E1" && (p.x, p.y) == (8, 4))
     );
     assert_eq!(plan.remainders, [1400]);
 }
@@ -184,22 +199,21 @@ fn stock_escorts_reject_fixed_three_tank_seven_infantry() {
     occupied.insert((8, 8));
     occupied.insert((20, 20));
     let rules = Rules::new(&sections);
-    let mut plan = plan_opening(&rules, &setup, "yuri", "map", &active).expect("escorts");
+    let mut plan = plan_opening(&rules, &setup, "map", &active).expect("escorts");
     let placed = place_escorts(&mut plan, &rules, &active, &origins, 40, 42, |x, y| {
         occupied.insert((x, y))
-    })
-    .expect("escorts");
-    assert!(plan.stock_economy);
+    });
+
     assert_eq!(placed.len(), 2);
     for seat in &placed {
-        let tanks = seat.iter().filter(|p| p.unit.kind == 1).count();
-        let infantry = seat.iter().filter(|p| p.unit.kind == 0).count();
+        let tanks = seat.iter().filter(|p| p.kind == 1).count();
+        let infantry = seat.iter().filter(|p| p.kind == 0).count();
         assert!(
             !(tanks == 3 && infantry == 7),
             "fixed 3 vehicle / 7 infantry mix must not return"
         );
         for p in seat {
-            assert_ne!(p.unit.type_id, "AMCV");
+            assert_ne!(p.type_id, "AMCV");
             assert_ne!((p.x, p.y), (8, 8));
             assert_ne!((p.x, p.y), (20, 20));
         }
@@ -226,12 +240,11 @@ fn classic_zero_unit_count_yields_no_escorts() {
     occupied.insert((4, 4));
     occupied.insert((12, 12));
     let rules = Rules::new(&sections);
-    let mut plan = plan_opening(&rules, &setup, "ra2", "map", &active).expect("zero");
+    let mut plan = plan_opening(&rules, &setup, "map", &active).expect("zero");
     let placed = place_escorts(&mut plan, &rules, &active, &origins, 24, 7, |x, y| {
         occupied.insert((x, y))
-    })
-    .expect("zero");
-    assert!(!plan.stock_economy);
+    });
+
     assert!(placed.iter().all(|s| s.is_empty()));
 }
 
@@ -255,7 +268,7 @@ fn tiny_map_placement_stays_in_bounds() {
     occupied.insert((2, 2));
     occupied.insert((5, 5));
     let rules = Rules::new(&sections);
-    let mut plan = plan_opening(&rules, &setup, "yuri", "tiny", &active).expect("tiny");
+    let mut plan = plan_opening(&rules, &setup, "tiny", &active).expect("tiny");
     let placed = place_escorts(
         &mut plan,
         &rules,
@@ -269,8 +282,7 @@ fn tiny_map_placement_stays_in_bounds() {
             }
             occupied.insert((x, y))
         },
-    )
-    .expect("tiny");
+    );
     for seat in &placed {
         for p in seat {
             assert!(
@@ -301,48 +313,84 @@ fn resolved_countries_drive_budget_owners_not_seat_row() {
     let ids = resolved_country_ids(&active);
     assert_eq!(ids[0], "Americans");
     assert_eq!(ids[1], "Russians");
-    let plan = build_plan(&setup, "map", &active, true).expect("plan");
+    let plan = plan_opening(&Rules::new(&sections), &setup, "map", &active).expect("plan");
     assert_eq!(plan.seats[1].country, 4);
     let rules = Rules::new(&sections);
-    let lines = plan.classic_lines_for(&rules, &ids[1], &["Americans", "Russians"]);
-    assert!(
-        lines.iter().any(|(id, _, _)| id == "HTNK" || id == "E2"),
-        "Russia seat must pull Soviet-owned opening stock"
+    let mut forces = plan.starting_forces(&rules, &ids, 1);
+    let mut ids = Vec::new();
+    forces.deploy(
+        1,
+        (10, 10),
+        30,
+        |_, x, y| (x, y) != (10, 10),
+        |e| ids.push(e.type_id),
     );
+    assert!(ids.contains(&"HTNK") && ids.contains(&"E2"));
 }
 
 #[test]
-fn classic_lines_exclude_mcv_and_scale_with_unit_count() {
-    let sections = sample_sections();
-    let rules = Rules::new(&sections);
-    let plan = OpeningPlan {
-        map: rera21_match::battle::MapOverride::new("m", true),
-        budget: OpeningBudget {
-            credits: 10_000,
-            unit_count: 6,
-        },
-        seats: Vec::new(),
-        remainders: Vec::new(),
-        allow_pause: true,
-        stock_economy: false,
-        tech_level: Some(10),
-        crates_appear: false,
-        must_ally: false,
-        ally_change_allowed: true,
-    };
-    let lines = plan.classic_lines_for(&rules, "Americans", &["Americans", "Russians"]);
-    assert!(!lines.is_empty());
-    assert!(lines.iter().all(|(id, _, _)| id != "AMCV"));
-    let empty = OpeningPlan {
-        budget: OpeningBudget {
-            credits: 10_000,
-            unit_count: 0,
-        },
-        ..plan
-    };
-    assert!(
-        empty
-            .classic_lines_for(&rules, "Americans", &["Americans"])
-            .is_empty()
+fn base_vehicle_uses_country_ownership_and_never_defaults_to_an_opponent() {
+    let mut sections = sample_sections();
+    sections
+        .get_mut("Countries")
+        .unwrap()
+        .push(("2".into(), "Local".into()));
+    sections.insert(
+        "Local".into(),
+        vec![
+            ("ParentCountry".into(), "Americans".into()),
+            ("Side".into(), "GDI".into()),
+        ],
     );
+    let rules = Rules::new(&sections);
+    let setup = Setup::default();
+    let plan = plan_opening(&rules, &setup, "map", &[(0, setup.rows[0])]).unwrap();
+    let forces = plan.starting_forces(&rules, &["Local", "Russians", "Unknown"], 7);
+    assert_eq!(forces.base_unit(&rules, 0), Some("AMCV"));
+    for i in 1..=3 {
+        assert_eq!(forces.base_unit(&rules, i), None);
+    }
+}
+
+#[test]
+fn mixed_force_shares_the_draw_stream_through_the_final_check() {
+    let rules = Rules::new(&sample_sections());
+    let mut setup = Setup::default();
+    setup.rows[1].country = 4;
+    let seats = [(0, setup.rows[0]), (1, setup.rows[1])];
+    let plan = plan_opening(&rules, &setup, "map", &seats).unwrap();
+    let mut forces = plan.starting_forces(&rules, &resolved_country_ids(&seats), 43);
+    let origins = [(20, 20), (60, 60)];
+    let mut occupied = HashSet::from(origins);
+    let mut units = vec![];
+    for (i, origin) in origins.into_iter().enumerate() {
+        assert_eq!(forces.place_base(origin, 90, |_, _| true), Some(origin));
+        let refund = forces.deploy(
+            i,
+            origin,
+            90,
+            |_, x, y| occupied.insert((x, y)),
+            |e| units.push((e.x - origin.0, e.y - origin.1, e.spot)),
+        );
+        assert_eq!(refund, 0);
+    }
+    assert_eq!(units.len(), 28);
+    assert_eq!(
+        units[..12],
+        [
+            (-4, -4, None),
+            (4, 0, None),
+            (-4, 4, None),
+            (-4, 0, None),
+            (4, 4, None),
+            (0, 4, Some(3)),
+            (0, -4, Some(2)),
+            (0, -4, Some(3)),
+            (0, -4, Some(4)),
+            (4, -4, Some(4)),
+            (4, -4, Some(2)),
+            (0, 4, Some(2))
+        ]
+    );
+    assert_eq!(forces.finish(1..31).unwrap().check(), 7080);
 }

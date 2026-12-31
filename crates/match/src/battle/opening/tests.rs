@@ -1,101 +1,6 @@
 use super::*;
 
 #[test]
-fn opening_checks_start_permission_and_ceiling_separately_from_production() {
-    let foot = StartCandidate {
-        name_index: 1,
-        kind: StartKind::Infantry,
-        cost: 100,
-        tech_level: -1,
-        allowed_multiplayer: true,
-        owners: 1,
-    };
-    let choices = [
-        foot,
-        StartCandidate {
-            name_index: 2,
-            tech_level: 3,
-            ..foot
-        },
-        StartCandidate {
-            name_index: 3,
-            allowed_multiplayer: false,
-            ..foot
-        },
-    ];
-    let available = native_starting_types(&choices, &[], 2);
-    assert_eq!(available, [foot]);
-    let mut rng = Random::from_seed(12);
-    let skipped = spawn_native_starting_units(500, &available, 2, &mut rng, |_| {
-        panic!("foreign seat cannot place this type")
-    });
-    assert_eq!(skipped, 0);
-    let mut attempts = 0;
-    let unspent = spawn_native_starting_units(500, &available, 1, &mut rng, |_| {
-        attempts += 1;
-        attempts == 2
-    });
-    assert_eq!(attempts, 21);
-    assert_eq!(unspent, 400);
-}
-
-#[test]
-fn native_budget_averages_owned_costs() {
-    let rules = [
-        StartCandidate {
-            name_index: 1,
-            kind: StartKind::Infantry,
-            cost: 200,
-            tech_level: 1,
-            allowed_multiplayer: true,
-            owners: 0b1,
-        },
-        StartCandidate {
-            name_index: 2,
-            kind: StartKind::Vehicle,
-            cost: 800,
-            tech_level: 1,
-            allowed_multiplayer: true,
-            owners: 0b1,
-        },
-    ];
-    // owned=2, total=1000, average = (1 + 1000) / 2 = 500, ×3 = 1500
-    assert_eq!(native_budget(3, &rules, 0b1), 1_500);
-    assert_eq!(native_budget(0, &rules, 0b1), 0);
-    assert_eq!(native_budget(3, &rules, 0b10), 0);
-}
-
-#[test]
-fn spawn_native_prefers_vehicles_then_infantry() {
-    let rules = [
-        StartCandidate {
-            name_index: 1,
-            kind: StartKind::Vehicle,
-            cost: 500,
-            tech_level: 1,
-            allowed_multiplayer: true,
-            owners: 0b1,
-        },
-        StartCandidate {
-            name_index: 2,
-            kind: StartKind::Infantry,
-            cost: 200,
-            tech_level: 1,
-            allowed_multiplayer: true,
-            owners: 0b1,
-        },
-    ];
-    let mut rng = Random::from_seed(1);
-    let mut spent = 0u32;
-    let left = spawn_native_starting_units(1_000, &rules, 0b1, &mut rng, |c| {
-        spent = spent.saturating_add(c.cost);
-        true
-    });
-    assert_eq!(spent.saturating_add(left), 1_000);
-    assert!(spent >= 500);
-}
-
-#[test]
 fn large_opening_keeps_all_colors_starts_and_credits() {
     let drafts = (0..96)
         .map(|side| SeatDraft {
@@ -118,7 +23,6 @@ fn large_opening_keeps_all_colors_starts_and_credits() {
         country_count: 3,
         start_count: 96,
         color_count: 96,
-        stock_economy: true,
         allow_pause: true,
     };
     let coords: Vec<_> = (0..96).map(|n| (n * 10, 0)).collect();
@@ -165,7 +69,6 @@ fn resolve_seats_fills_random_and_rejects_no_hostile() {
                 country_count: 5,
                 start_count: 4,
                 color_count: 8,
-                stock_economy: true,
                 allow_pause: true,
             },
             &mut rng
@@ -185,7 +88,6 @@ fn resolve_seats_fills_random_and_rejects_no_hostile() {
             country_count: 5,
             start_count: 4,
             color_count: 8,
-            stock_economy: true,
             allow_pause: true,
         },
         &mut rng,
@@ -312,7 +214,7 @@ fn stock_budget_excludes_mcv_and_uses_combatant_mask() {
         ],
     );
     let rules = Rules::new(&sections);
-    let mut plan = OpeningPlan {
+    let plan = OpeningPlan {
         map: MapOverride::new("m", true),
         budget: OpeningBudget {
             credits: 10_000,
@@ -321,7 +223,6 @@ fn stock_budget_excludes_mcv_and_uses_combatant_mask() {
         seats: Vec::new(),
         remainders: Vec::new(),
         allow_pause: true,
-        stock_economy: true,
         tech_level: Some(10),
         crates_appear: false,
         must_ally: false,
@@ -329,29 +230,33 @@ fn stock_budget_excludes_mcv_and_uses_combatant_mask() {
     };
     // owned land escorts: E1/E2/MTNK/HTNK (AMCV excluded). total=2000, n=4
     // average = (2 + 2000) / 4 = 500; ×3 = 1500
-    assert_eq!(plan.stock_budget(&rules, &["Americans", "Russians"]), 1_500);
-    plan.stock_economy = false;
-    assert_eq!(plan.stock_budget(&rules, &["Americans"]), 0);
-
-    let lines = {
-        plan.stock_economy = false;
-        plan.classic_lines_for(&rules, "Americans", &["Americans", "Russians"])
-    };
-    assert!(!lines.is_empty());
-    assert!(lines.iter().all(|(id, _, _)| id != "AMCV"));
-    assert!(
-        lines
+    assert_eq!(
+        plan.starting_forces(&rules, &["Americans", "Russians"], 7)
+            .budget(),
+        1_500
+    );
+    let forces = plan.starting_forces(&rules, &["Americans", "Americans", "Russians"], 77);
+    assert_eq!(forces.budget(), 1500);
+    assert_eq!(forces.rosters.len(), 2);
+    assert_eq!(forces.base_unit(&rules, 0), Some("AMCV"));
+    assert_eq!(
+        forces.rosters[0]
+            .vehicles
             .iter()
-            .any(|(id, kind, n)| { id == "MTNK" && *kind == StartKind::Vehicle as u8 && *n > 0 })
+            .map(|t| t.id.as_str())
+            .collect::<Vec<_>>(),
+        ["MTNK"]
     );
 }
 
 #[test]
 fn place_ring_accepts_origin_on_tiny_map() {
-    let placed = OpeningBudget::place_ring(2, 2, 5, 1, |x, y| x == 2 && y == 2);
+    let placed = search((2, 2), 5, 4, &mut ScenarioRng::new(1), |x, y, _| {
+        x == 2 && y == 2
+    });
     assert!(placed);
     let mut hits = 0u32;
-    let ok = OpeningBudget::place_ring(1, 1, 3, 2, |x, y| {
+    let ok = search((1, 1), 3, 4, &mut ScenarioRng::new(2), |x, y, _| {
         hits = hits.saturating_add(1);
         x == 0 && y == 0 // never: clamp keeps >= 1
     });
@@ -450,29 +355,17 @@ fn starting_ownership_rules(alliance_passive: bool) -> crate::rules::Rules {
 #[test]
 fn owner_mask_ignores_prod_gates_and_special_tokens() {
     let rules = starting_ownership_rules(false);
-    let cands = candidates_from_rules(&rules, 10);
-    let by_id = |name: &str| {
-        let idx = rules.get(name).unwrap().index;
-        cands.iter().find(|c| c.name_index == idx).copied()
+    let forces = StartingForces::new(&rules, &["Americans", "Alliance"], 10, 4, 42.into());
+    let ids = |i: usize| {
+        forces.rosters[i]
+            .vehicles
+            .iter()
+            .chain(&forces.rosters[i].infantry)
+            .map(|t| t.id.as_str())
+            .collect::<Vec<_>>()
     };
-    let am = country_bit(&rules, "Americans");
-    let al = country_bit(&rules, "Alliance");
-    assert_eq!(am, 0b01);
-    assert_eq!(al, 0b10);
-
-    // Case-insensitive Owner id; ForbiddenHouses=Americans must not clear the bit.
-    let v_case = by_id("V_CASE").unwrap();
-    assert_eq!(v_case.owners & am, am);
-    assert_eq!(v_case.owners & al, 0);
-    assert_eq!(v_case.cost, 101);
-
-    let v_parent = by_id("V_PARENT").unwrap();
-    assert_eq!(v_parent.owners & al, al);
-    assert_eq!(v_parent.owners & am, 0);
-
-    assert_eq!(by_id("V_UNKNOWN").unwrap().owners, 0);
-    assert_eq!(by_id("I_NONE").unwrap().owners, 0);
-    assert_eq!(by_id("I_RANDOM").unwrap().owners, 0);
+    assert_eq!(ids(0), ["V_CASE", "I_ALIAS", "I_EXACT"]);
+    assert_eq!(ids(1), ["V_PARENT", "I_PARENT"]);
 
     // Empty Owner → no combatant bits (not "all multiplay").
     let mut sections = crate::rules::Sections::new();
@@ -494,9 +387,10 @@ fn owner_mask_ignores_prod_gates_and_special_tokens() {
         ],
     );
     let bare_rules = crate::rules::Rules::new(&sections);
-    let bare = candidates_from_rules(&bare_rules, 10);
-    assert_eq!(bare.len(), 1);
-    assert_eq!(bare[0].owners, 0);
+    assert_eq!(
+        StartingForces::new(&bare_rules, &["Americans"], 10, 1, 1.into()).budget(),
+        0
+    );
 }
 
 #[test]
@@ -535,27 +429,34 @@ fn high_country_indices_keep_their_own_escorts_in_both_modes() {
         seats: Vec::new(),
         remainders: Vec::new(),
         allow_pause: true,
-        stock_economy: true,
         tech_level: Some(10),
         crates_appear: false,
         must_ally: false,
         ally_change_allowed: true,
     };
-    assert_eq!(plan.stock_budget(&rules, &["Country15"]), 0);
-    assert_eq!(plan.stock_budget(&rules, &["Country19", "Country15"]), 400);
+    assert_eq!(plan.starting_forces(&rules, &["Country15"], 7).budget(), 0);
+    assert_eq!(
+        plan.starting_forces(&rules, &["Country19", "Country15"], 7)
+            .budget(),
+        400
+    );
     let mut count = 0;
-    let left = plan.spawn_stock_seat(&rules, "Country19", 400, 17, |id, _| {
-        assert_eq!(id, "Scout");
-        count += 1;
-        true
-    });
+    let mut forces = plan.starting_forces(&rules, &["Country19", "Country15"], 17);
+    let mut used = std::collections::HashSet::from([(10, 10)]);
+    let left = forces.deploy(
+        0,
+        (10, 10),
+        30,
+        |_, x, y| used.insert((x, y)),
+        |unit| {
+            assert_eq!(unit.type_id, "Scout");
+            count += 1;
+        },
+    );
     assert_eq!((left, count), (0, 4));
-    let lines = plan.classic_lines_for(&rules, "Country19", &["Country19"]);
-    assert_eq!(lines.len(), 1);
-    assert_eq!(lines[0].0, "Scout");
-    assert!(
-        plan.classic_lines_for(&rules, "Country15", &["Country19"])
-            .is_empty()
+    assert_eq!(
+        forces.deploy(1, (20, 20), 30, |_, _, _| true, |_| panic!("foreign unit")),
+        0
     );
 }
 
@@ -571,7 +472,6 @@ fn stock_budget_matches_ownership_corpus() {
         seats: Vec::new(),
         remainders: Vec::new(),
         allow_pause: true,
-        stock_economy: true,
         tech_level: Some(10),
         crates_appear: false,
         must_ally: false,
@@ -579,58 +479,30 @@ fn stock_budget_matches_ownership_corpus() {
     };
     // Americans escorts: V_CASE+I_ALIAS+I_EXACT = 101+200+302=603, n=3
     // avg = (1+603)/3 = 201; ×4 = 804.
-    assert_eq!(plan.stock_budget(&rules, &["Americans"]), 804);
+    assert_eq!(
+        plan.starting_forces(&rules, &["Americans"], 7).budget(),
+        804
+    );
     // Alliance: V_PARENT+I_PARENT = 901+402=1303, n=2, avg=(1+1303)/2=652, ×4=2608.
-    assert_eq!(plan.stock_budget(&rules, &["Alliance"]), 2_608);
+    assert_eq!(
+        plan.starting_forces(&rules, &["Alliance"], 7).budget(),
+        2_608
+    );
     // Both: 101+901+200+302+402=1906, n=5, avg=(2+1906)/5=381, ×4=1524.
-    assert_eq!(plan.stock_budget(&rules, &["Americans", "Alliance"]), 1_524);
+    assert_eq!(
+        plan.starting_forces(&rules, &["Americans", "Alliance"], 7)
+            .budget(),
+        1_524
+    );
 
     let passive = starting_ownership_rules(true);
     // Passive Alliance dropped from the union → same as Americans-only.
     assert_eq!(
-        plan.stock_budget(&passive, &["Americans", "Alliance"]),
-        plan.stock_budget(&passive, &["Americans"])
+        plan.starting_forces(&passive, &["Americans", "Alliance"], 7)
+            .budget(),
+        plan.starting_forces(&passive, &["Americans"], 7).budget()
     );
-    assert_eq!(plan.stock_budget(&passive, &["Alliance"]), 0);
-    assert_eq!(countries_mask(&passive, &["Alliance"]), 0);
-    assert_eq!(
-        countries_mask(&passive, &["Americans", "Alliance"]),
-        country_bit(&passive, "Americans")
-    );
-}
-
-#[test]
-fn spawn_terminates_on_zero_cost_or_empty_mask() {
-    let rules = [
-        StartCandidate {
-            name_index: 1,
-            kind: StartKind::Infantry,
-            cost: 0,
-            tech_level: 1,
-            allowed_multiplayer: true,
-            owners: 0b1,
-        },
-        StartCandidate {
-            name_index: 2,
-            kind: StartKind::Vehicle,
-            cost: 0,
-            tech_level: 1,
-            allowed_multiplayer: true,
-            owners: 0b1,
-        },
-    ];
-    let mut rng = Random::from_seed(1);
-    let mut calls = 0u32;
-    let left = spawn_native_starting_units(1_000, &rules, 0b1, &mut rng, |_| {
-        calls = calls.saturating_add(1);
-        true
-    });
-    assert_eq!(left, 1_000);
-    assert_eq!(calls, 0);
-    assert_eq!(
-        spawn_native_starting_units(500, &rules, 0, &mut Random::from_seed(2), |_| true),
-        0
-    );
+    assert_eq!(plan.starting_forces(&passive, &["Alliance"], 7).budget(), 0);
 }
 
 #[test]
@@ -675,241 +547,6 @@ fn farthest_pins_fixed_and_pulls_distant_random() {
     assert_eq!(seats[1].start, 4);
 }
 
-/// Same-faction classic mix: vehicle 700 + infantry 201, UnitCount 7 → 4 / 2.
-///
-/// ceil((2×901×7)/(3×2×700))=4; rem (6307−5600)/2 → ceil(707/(2×201))=2.
-#[test]
-fn classic_cost_same_faction_vehicle_infantry_ratio() {
-    let rules = [
-        StartCandidate {
-            name_index: 10,
-            kind: StartKind::Vehicle,
-            cost: 700,
-            tech_level: 1,
-            allowed_multiplayer: true,
-            owners: 0b1,
-        },
-        StartCandidate {
-            name_index: 20,
-            kind: StartKind::Infantry,
-            cost: 201,
-            tech_level: 1,
-            allowed_multiplayer: true,
-            owners: 0b1,
-        },
-    ];
-    let lines = generate_classic_lines(7, &[10], &rules, 0b1, 0b1);
-    assert_eq!(lines.len(), 2);
-    assert_eq!(
-        lines[0],
-        StartingLine {
-            name_index: 10,
-            kind: StartKind::Vehicle,
-            count: 4,
-        }
-    );
-    assert_eq!(
-        lines[1],
-        StartingLine {
-            name_index: 20,
-            kind: StartKind::Infantry,
-            count: 2,
-        }
-    );
-}
-
-/// Mid-share trunc would yield 1 vehicle + 1 infantry; kept denominator → 2 / 0.
-/// ceil((2×1051×2)/(3×2×700))=ceil(4204/4200)=2; rem negative → no infantry.
-#[test]
-fn classic_cost_vehicle_share_keeps_denominator() {
-    let rules = [
-        StartCandidate {
-            name_index: 10,
-            kind: StartKind::Vehicle,
-            cost: 700,
-            tech_level: 1,
-            allowed_multiplayer: true,
-            owners: 0b1,
-        },
-        StartCandidate {
-            name_index: 20,
-            kind: StartKind::Infantry,
-            cost: 351,
-            tech_level: 1,
-            allowed_multiplayer: true,
-            owners: 0b1,
-        },
-    ];
-    let lines = generate_classic_lines(2, &[10], &rules, 0b1, 0b1);
-    assert_eq!(
-        lines,
-        vec![StartingLine {
-            name_index: 10,
-            kind: StartKind::Vehicle,
-            count: 2,
-        }]
-    );
-}
-
-#[test]
-fn classic_infantry_share_is_fixed_after_vehicle_purchases() {
-    let vehicle = StartCandidate {
-        name_index: 10,
-        kind: StartKind::Vehicle,
-        cost: 600,
-        tech_level: 1,
-        allowed_multiplayer: true,
-        owners: 1,
-    };
-    let first = StartCandidate {
-        name_index: 11,
-        kind: StartKind::Infantry,
-        cost: 100,
-        ..vehicle
-    };
-    let second = StartCandidate {
-        name_index: 12,
-        ..first
-    };
-    let lines = generate_classic_lines(9, &[10], &[vehicle, first, second], 1, 1);
-    assert_eq!(
-        lines
-            .iter()
-            .map(|l| (l.name_index, l.count))
-            .collect::<Vec<_>>(),
-        [(10, 3), (11, 3), (12, 3)]
-    );
-}
-
-/// Budget trunc to 700 leaves rem 0; fractional rem 1/2 still ceil-buys one infantry.
-#[test]
-fn classic_cost_fractional_remainder_buys_infantry() {
-    let rules = [
-        StartCandidate {
-            name_index: 10,
-            kind: StartKind::Vehicle,
-            cost: 700,
-            tech_level: 1,
-            allowed_multiplayer: true,
-            owners: 0b1,
-        },
-        StartCandidate {
-            name_index: 20,
-            kind: StartKind::Infantry,
-            cost: 701,
-            tech_level: 1,
-            allowed_multiplayer: true,
-            owners: 0b1,
-        },
-    ];
-    let lines = generate_classic_lines(1, &[10], &rules, 0b1, 0b1);
-    assert_eq!(lines.len(), 2);
-    assert_eq!(
-        lines[0],
-        StartingLine {
-            name_index: 10,
-            kind: StartKind::Vehicle,
-            count: 1,
-        }
-    );
-    assert_eq!(
-        lines[1],
-        StartingLine {
-            name_index: 20,
-            kind: StartKind::Infantry,
-            count: 1,
-        }
-    );
-}
-
-#[test]
-fn classic_cost_edges_ownership_disable_zero_and_empty() {
-    let owned = [
-        StartCandidate {
-            name_index: 1,
-            kind: StartKind::Vehicle,
-            cost: 700,
-            tech_level: 1,
-            allowed_multiplayer: true,
-            owners: 0b1,
-        },
-        StartCandidate {
-            name_index: 2,
-            kind: StartKind::Infantry,
-            cost: 201,
-            tech_level: 1,
-            allowed_multiplayer: true,
-            owners: 0b1,
-        },
-        // Foreign owner — ignored for this seat / pool.
-        StartCandidate {
-            name_index: 3,
-            kind: StartKind::Vehicle,
-            cost: 50,
-            tech_level: 1,
-            allowed_multiplayer: true,
-            owners: 0b10,
-        },
-        // Disabled multiplayer.
-        StartCandidate {
-            name_index: 4,
-            kind: StartKind::Infantry,
-            cost: 100,
-            tech_level: 1,
-            allowed_multiplayer: false,
-            owners: 0b1,
-        },
-        // Zero cost — excluded from average and purchases.
-        StartCandidate {
-            name_index: 5,
-            kind: StartKind::Infantry,
-            cost: 0,
-            tech_level: 1,
-            allowed_multiplayer: true,
-            owners: 0b1,
-        },
-    ];
-    assert!(generate_classic_lines(7, &[1], &owned, 0, 0b1).is_empty());
-    assert!(generate_classic_lines(0, &[1], &owned, 0b1, 0b1).is_empty());
-
-    let lines = generate_classic_lines(7, &[1], &owned, 0b1, 0b1);
-    assert_eq!(lines.len(), 2);
-    assert_eq!(lines[0].name_index, 1);
-    assert_eq!(lines[0].count, 4);
-    assert_eq!(lines[1].name_index, 2);
-    assert_eq!(lines[1].count, 2);
-    assert!(
-        lines
-            .iter()
-            .all(|l| l.name_index != 3 && l.name_index != 4 && l.name_index != 5)
-    );
-
-    // Infantry-only: full budget goes to the remainder pool.
-    let infantry_only = [StartCandidate {
-        name_index: 20,
-        kind: StartKind::Infantry,
-        cost: 201,
-        tech_level: 1,
-        allowed_multiplayer: true,
-        owners: 0b1,
-    }];
-    let only = generate_classic_lines(7, &[], &infantry_only, 0b1, 0b1);
-    assert_eq!(only.len(), 1);
-    // budget = (201×7)/1 = 1407; ceil(1407/201)=7
-    assert_eq!(only[0].count, 7);
-
-    // All zero-cost → empty (no budget pool).
-    let zeros = [StartCandidate {
-        name_index: 9,
-        kind: StartKind::Vehicle,
-        cost: 0,
-        tech_level: 1,
-        allowed_multiplayer: true,
-        owners: 0b1,
-    }];
-    assert!(generate_classic_lines(5, &[9], &zeros, 0b1, 0b1).is_empty());
-}
-
 #[test]
 fn rules_opening_sizes_palette_and_reserves_explicit_choices_once() {
     use rera21_profiles::seats::{RANDOM_COLOR, SOLO_MAX_SEATS, side_for_row};
@@ -929,7 +566,6 @@ fn rules_opening_sizes_palette_and_reserves_explicit_choices_once() {
         drafts,
         SOLO_MAX_SEATS as u8,
         true,
-        true,
     );
     let resolve = |r: &OpeningRequest| plan_opening(r, &mut Random::from_seed(91));
     let colors: std::collections::BTreeSet<_> = resolve(&req)
@@ -946,4 +582,121 @@ fn rules_opening_sizes_palette_and_reserves_explicit_choices_once() {
     req.seats[0].start = 128;
     req.seats[1].start = 128;
     assert_eq!(resolve(&req).unwrap_err(), "invalid_seats");
+}
+
+#[test]
+fn registry_order_and_type_eligibility_precede_sampling() {
+    let sections = serde_json::from_value(serde_json::json!({
+        "Countries":[["0","A"],["1","B"]],
+        "A":[["Side","GDI"]],"B":[["Side","Nod"]],
+        "General":[["BaseUnit","BASE"]],
+        "VehicleTypes":[["0","ZED"],["1","BASE"],["2","HIGH"],["3","LOW"],["4","ZED"],["5","BAN"]],
+        "ZED":[["Cost","700"],["Owner","A,B"],["TechLevel","1"]],
+        "BASE":[["Cost","2500"],["Owner","A,B"]],
+        "HIGH":[["Cost","999"],["Owner","A,B"],["TechLevel","3"]],
+        "LOW":[["Cost","200"],["Owner","A"],["TechLevel","-1"]],
+        "BAN":[["Cost","333"],["Owner","A"],["AllowedToStartInMultiplayer","no"]]
+    }))
+    .unwrap();
+    for base_game in [true, false] {
+        let rules = Rules::skirmish(&sections, base_game);
+        let mut forces = StartingForces::new(&rules, &["A", "B", "A"], 2, 1, 46.into());
+        assert_eq!(forces.budget(), 450);
+        let ids = forces.rosters[0]
+            .vehicles
+            .iter()
+            .map(|v| v.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["ZED", "LOW"]);
+        let mut bought = Vec::new();
+        assert_eq!(
+            forces.deploy(
+                1,
+                (20, 20),
+                40,
+                |_, x, y| (x, y) != (20, 20),
+                |e| bought.push(e.type_id)
+            ),
+            0
+        );
+        assert_eq!(bought, ["ZED"]);
+    }
+}
+
+#[test]
+fn failure_limit_is_cumulative_and_only_successful_placements_cost_money() {
+    let rules = starting_ownership_rules(false);
+    let mut forces = StartingForces::new(&rules, &["Americans"], 10, 2, 17.into());
+    assert_eq!(forces.place_base((20, 20), 40, |_, _| true), Some((20, 20)));
+    let mut tries = 0;
+    let mut landed = 0;
+    let left = forces.deploy(
+        0,
+        (20, 20),
+        40,
+        |_, x, y| {
+            if (x, y) == (20, 20) {
+                tries += 1;
+                return tries == 10;
+            }
+            false
+        },
+        |_| landed += 1,
+    );
+    assert_eq!((tries, landed, left), (21, 1, forces.budget() - 101));
+    assert!(forces.finish([1, 2].into_iter()).is_ok());
+}
+
+#[test]
+fn map_creation_and_start_position_advance_the_same_stream_in_profile_order() {
+    let order = [(4, 0), (3, 0)];
+    for base_game in [true, false] {
+        let mut expected = ScenarioRng::new(15);
+        for _ in 0..4 {
+            expected.range(450..=1800);
+        }
+        let mut start = 0;
+        if !base_game {
+            start = expected.range(0..=2);
+            for _ in 0..4 {
+                expected.range(450..=1800);
+            }
+        }
+        let first = expected.next_u32() as u16;
+        expected.next_u32();
+        let last = expected.next_u32() as u16;
+        if base_game {
+            start = expected.range(0..=2);
+        }
+        let (stream, position) =
+            OpeningSequence::load_map(15, base_game, 2, 3, &order, &[1], |_| None);
+        assert_eq!(position, start as usize);
+        assert_eq!(stream.reports, [(4, first), (3, last)]);
+        assert_eq!(stream.rng, expected);
+    }
+}
+
+#[test]
+fn a_blocked_base_uses_the_inner_ring_without_moving_the_escort_anchor() {
+    let rules = starting_ownership_rules(false);
+    let origin = (35, 35);
+    let mut forces = StartingForces::new(&rules, &["Americans"], 10, 1, 29.into());
+    let base = forces
+        .place_base(origin, 80, |x, y| (x, y) != origin)
+        .unwrap();
+    assert_eq!(base.0.abs_diff(origin.0).max(base.1.abs_diff(origin.1)), 1);
+    let mut first = None;
+    forces.deploy(
+        0,
+        origin,
+        80,
+        |_, x, y| (x, y) != origin,
+        |p| {
+            first.get_or_insert((p.x, p.y));
+        },
+    );
+    let cell = first.unwrap();
+    assert_eq!(cell.0.abs_diff(origin.0).max(cell.1.abs_diff(origin.1)), 4);
+    let mut blocked = StartingForces::new(&rules, &["Americans"], 10, 1, 29.into());
+    assert!(blocked.place_base(origin, 80, |_, _| false).is_none());
 }

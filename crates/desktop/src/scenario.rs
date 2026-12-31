@@ -29,6 +29,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rera21_match::battle::MAX_MAP_AXIS as MAX_DIM;
 use rera21_profiles::seats::{CLASSIC_MAX_SEATS, SOLO_MAX_SEATS};
+#[cfg(test)]
 const KIND_INFANTRY: u8 = 0;
 const KIND_TANK: u8 = 1;
 const KIND_BASE: u8 = 2;
@@ -39,9 +40,6 @@ const BASE_FOOTPRINT: i32 = 4;
 const DEPLOY_ANCHOR_OFFSET: i32 = 1;
 const ORE_STAGE_CREDITS: u32 = 25;
 const GEM_STAGE_CREDITS: u32 = 50;
-
-/// Opening construction vehicle by faction: 0 allied, 1 soviet, 2 yuri.
-const FACTION_MCV: [&str; 3] = ["AMCV", "SMCV", "PCV"];
 
 /// Keep the selection policy fixed alongside the merged UI rules for this battle.
 pub struct ClientRules {
@@ -90,8 +88,8 @@ pub(crate) fn generate(lib: &Library, id: &str) -> Result<generated::Generated, 
 /// Every enabled seat opens as a faction MCV on its map start cell (waypoint is
 /// the MCV cell, not yard top-left). Each seat keeps its country kit and raw
 /// [`Setup::side_for_row`] owner. Opening funds use `setup.credits` via
-/// `starting_credits` (campaign leaves `None`); stock leftovers apply after
-/// native start. `short_game` uses [`resolve_short_game`]. Skirmish fills
+/// `starting_credits` (campaign leaves `None`); unused allowances enter each ledger at
+/// initialization. `short_game` uses [`resolve_short_game`]. Skirmish fills
 /// `skirmish_seats` from enabled rows; same-team setups with no hostile opponent
 /// are rejected. Campaign paths leave seats empty.
 pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, String> {
@@ -235,7 +233,6 @@ fn load_with_roster(
     if !cfg.campaign {
         req.scenario = skirmish_metadata(&map_sections);
     }
-    let mut opening_plan: Option<OpeningPlan> = None;
     let initial_facings = if cfg.campaign {
         let (mut facings, mut order) = campaign::populate(&mut req, &map_ini, &land)?;
         width = req.width;
@@ -254,7 +251,12 @@ fn load_with_roster(
             map_name,
             simulation_seed,
         )?;
-        opening_plan = Some(plan);
+        req.opening_refunds = plan
+            .seats
+            .iter()
+            .zip(plan.remainders)
+            .filter_map(|(seat, refund)| (refund != 0).then_some((seat.side, refund)))
+            .collect();
         req.skirmish_ai = req.rules.is_some();
         req.skirmish_assists = setup.assists;
         bind_skirmish_seats(&mut req, setup)?;
@@ -339,9 +341,8 @@ fn load_with_roster(
     if matches!(&response, BattleResponse::Error { .. }) {
         return Err(format!("start rejected: {response:?}"));
     }
-    if let Some(plan) = opening_plan.as_ref() {
+    if !cfg.campaign {
         session.set_ally_build(cfg.setup.flags[4]);
-        session.apply_opening_remainders(plan);
     }
     if let (Some(art), Some(ini)) = (&art_sections, &art_ini) {
         crate::art::Art::bind_damage_fires(&mut session, lib, &hud_rules, ini);
@@ -820,6 +821,7 @@ fn assign_start_origins(
     map: &Map,
     seats: &mut [(usize, Seat)],
     recipe_capacity: Option<usize>,
+    first: usize,
 ) -> Result<Vec<(i32, i32)>, String> {
     let limit = recipe_capacity.unwrap_or(CLASSIC_MAX_SEATS);
     let mut free: Vec<_> = map
@@ -856,8 +858,18 @@ fn assign_start_origins(
         origins[i] = pt;
     }
     free.retain(|&(start, _)| !claimed[usize::from(start - 1)]);
-    // The generated waypoint order maximizes separation. For existing maps
-    // continue to assign the lowest free authored waypoint in roster order.
+    // Fixed positions and the generated layout already encode their spawn order.
+    // On authored maps draw the first unpinned start, then separate opponents.
+    if recipe_capacity.is_none() && claimed.iter().all(|&v| !v) && first < free.len() {
+        let coords = free.iter().map(|&(_, pt)| pt).collect::<Vec<_>>();
+        let mut order = (1..=free.len() as u8).collect::<Vec<_>>();
+        order.swap(0, first);
+        rera21_match::battle::reorder_starts_farthest(&mut order, &coords, 0);
+        free = order
+            .into_iter()
+            .map(|n| free[usize::from(n - 1)])
+            .collect();
+    }
     let mut free = free.into_iter();
     for (i, (row, seat)) in seats.iter_mut().enumerate() {
         if seat.start != 0 {
@@ -873,10 +885,6 @@ fn assign_start_origins(
         origins[i] = pt;
     }
     Ok(origins)
-}
-
-fn faction_mcv(faction: u8) -> &'static str {
-    FACTION_MCV[usize::from(clamp_faction(faction))]
 }
 
 fn hp_for(kind: u8) -> i32 {
@@ -2284,13 +2292,13 @@ fn register_skirmish_mcv(
     types: &mut BTreeMap<String, String>,
     next_id: &mut u32,
     side: u8,
-    fac: u8,
+    base: &str,
     mcv_cell: (i32, i32),
 ) {
     let base_id = *next_id;
     *next_id = next_id.saturating_add(1);
     units.push(unit_dto(base_id, side, KIND_TANK, mcv_cell.0, mcv_cell.1));
-    types.insert(base_id.to_string(), faction_mcv(fac).to_string());
+    types.insert(base_id.to_string(), base.to_string());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2302,26 +2310,17 @@ fn place_skirmish_mcv(
     units: &mut Vec<UnitDto>,
     types: &mut BTreeMap<String, String>,
     next_id: &mut u32,
-    seat_row: usize,
     side: u8,
     origin: (i32, i32),
-    fac: u8,
+    base: &str,
     rules: Option<&Sections>,
-) -> Result<(), String> {
+) {
     let (ox, oy) = origin;
-    // Spawn is the MCV cell; illegal single cell fails — never search/teleport.
-    if !skirmish_origin_legal(width, height, origin, |x, y| {
-        cell_placement_blocked(land, x, y)
-    }) {
-        return Err(format!(
-            "skirmish seat {seat_row}: start cell {ox},{oy} is not a legal MCV spawn"
-        ));
-    }
     occupied.insert(cell_key(ox, oy));
-    register_skirmish_mcv(units, types, next_id, side, fac, origin);
+    register_skirmish_mcv(units, types, next_id, side, base, origin);
 
     // Reserve deploy pad when free so budget escorts and AI deploy stay clear.
-    let (fw, fh) = deploy_pad_size(&deploys_into_of(rules, faction_mcv(fac)));
+    let (fw, fh) = deploy_pad_size(&deploys_into_of(rules, base));
     let pad = mcv_pad_top_left(ox, oy);
     let pad_ok = mcv_pad_clear((width, height), pad, (fw, fh), origin, occupied, |x, y| {
         cell_placement_blocked(land, x, y)
@@ -2329,21 +2328,23 @@ fn place_skirmish_mcv(
     if pad_ok {
         reserve_base_footprint(occupied, pad.0, pad.1, width, height, fw, fh);
     }
-    Ok(())
 }
 
 fn register_escort(
     units: &mut Vec<UnitDto>,
     types: &mut BTreeMap<String, String>,
+    spots: &mut Vec<(u32, u8)>,
     next_id: &mut u32,
     side: u8,
-    escort: &opening::PlacedEscort,
+    escort: rera21_match::battle::Escort<'_>,
 ) {
     let id = *next_id;
     *next_id = next_id.saturating_add(1);
-    // The match scales baseline HP to each type's Strength once at start.
-    units.push(unit_dto(id, side, escort.unit.kind, escort.x, escort.y));
-    types.insert(id.to_string(), escort.unit.type_id.clone());
+    units.push(unit_dto(id, side, escort.kind, escort.x, escort.y));
+    types.insert(id.to_string(), escort.type_id.to_owned());
+    if let Some(spot) = escort.spot {
+        spots.push((id, spot));
+    }
 }
 
 /// Map placements reserve cells before seat MCVs and cost-budgeted escorts.
@@ -2358,8 +2359,7 @@ fn skirmish_units_with_sites(
 ) -> Result<(HashMap<u32, u8>, OpeningPlan), String> {
     let mut seats = active_skirmish_seats(setup)?;
     let capacity = generated_capacity(profile, map_id);
-    let origins = assign_start_origins(&land.map, &mut seats, capacity)?;
-    let mut ground = origins.iter().copied().collect();
+    let mut ground = HashSet::new();
     let (mut facings, mut order) = campaign::populate_neutral(req, map_ini, land, &mut ground)?;
     let mut occupied = ground.into_iter().map(|(x, y)| cell_key(x, y)).collect();
     let (width, height) = (req.width, req.height);
@@ -2385,13 +2385,54 @@ fn skirmish_units_with_sites(
     req.map_health.extend(site_health);
     order.finish(req);
 
-    let rules = req.rules.as_ref();
+    let sections = req.rules.as_ref().ok_or("missing skirmish rules")?;
+    let base_game = profile.eq_ignore_ascii_case("ra2");
+    let rules = Rules::skirmish(sections, base_game);
+    let choices = if capacity.is_some() || seats.iter().any(|(_, seat)| seat.start != 0) {
+        0
+    } else {
+        land.map.waypoints.range(..CLASSIC_MAX_SEATS as u32).count() as u8
+    };
+    let (stream, first) = rera21_match::battle::OpeningSequence::load_map(
+        seed,
+        base_game,
+        seats.len(),
+        choices,
+        &req.placement_order,
+        &req.unplaced_reports,
+        |id| {
+            req.types
+                .get(&id.to_string())
+                .and_then(|name| rules.get(name))
+        },
+    );
+    let origins = assign_start_origins(&land.map, &mut seats, capacity, first)?;
+    let first_mobile = req.units.len();
+    let mut plan = opening::plan_opening(&rules, setup, map_id, &seats)?;
+    let countries = opening::resolved_country_ids(&seats);
+    let mut forces = plan.starting_forces(&rules, &countries, stream);
+    let last = i32::try_from(land.map.width.saturating_add(land.map.height))
+        .unwrap_or(i32::MAX)
+        .saturating_sub(1);
     let mut next_id = req.units.last().map_or(1, |u| u.id.saturating_add(1));
-    for (i, (row, seat)) in seats.iter().enumerate() {
-        let country = concrete_country(seat.country);
-        let fac = faction_for_country(country);
+    // Keep future anchors clear, including those in the generated layouts.
+    let mut reserved: HashSet<_> = origins.iter().map(|&(x, y)| cell_key(x, y)).collect();
+    for (i, (row, _)) in seats.iter().enumerate() {
         let side = Setup::side_for_row(*row);
-        // Every enabled seat opens as a deployable faction MCV (never a pre-built yard).
+        let base = forces
+            .base_unit(&rules, i)
+            .ok_or_else(|| format!("no eligible BaseUnit for {}", countries[i]))?;
+        reserved.remove(&cell_key(origins[i].0, origins[i].1));
+        let base_cell = forces
+            .place_base(origins[i], last, |x, y| {
+                let key = cell_key(x, y);
+                !reserved.contains(&key)
+                    && !occupied.contains(&key)
+                    && skirmish_origin_legal(width, height, (x, y), |x, y| {
+                        !land.in_playable(x, y) || cell_placement_blocked(land, x, y)
+                    })
+            })
+            .ok_or_else(|| format!("skirmish seat {row}: no legal base cell"))?;
         place_skirmish_mcv(
             land,
             width,
@@ -2400,45 +2441,41 @@ fn skirmish_units_with_sites(
             &mut req.units,
             &mut req.types,
             &mut next_id,
-            *row,
             side,
+            base_cell,
+            base,
+            Some(sections),
+        );
+        let refund = forces.deploy(
+            i,
             origins[i],
-            fac,
-            rules,
-        )?;
+            last,
+            |unit, x, y| {
+                if x < 0 || y < 0 || x >= width || y >= height || !land.in_playable(x, y) {
+                    return false;
+                }
+                let allowed = match land.surface(x, y) {
+                    SURFACE_LAND => unit.mobility != 1,
+                    SURFACE_WATER => matches!(unit.mobility, 1..=3),
+                    _ => false,
+                };
+                allowed && !reserved.contains(&cell_key(x, y)) && occupied.insert(cell_key(x, y))
+            },
+            |escort| {
+                req.opening_escorts.push(next_id);
+                register_escort(
+                    &mut req.units,
+                    &mut req.types,
+                    &mut req.infantry_spots,
+                    &mut next_id,
+                    side,
+                    escort,
+                )
+            },
+        );
+        plan.remainders.push(refund);
     }
-
-    let empty_rules = Sections::new();
-    let map_last = i32::try_from(land.map.width.saturating_add(land.map.height))
-        .unwrap_or(i32::MAX)
-        .saturating_sub(1)
-        .max(1);
-    let land_ref = &*land;
-    let rules = Rules::new(rules.unwrap_or(&empty_rules));
-    let mut plan = opening::plan_opening(&rules, setup, profile, map_id, &seats)?;
-    let escorts = opening::place_escorts(
-        &mut plan,
-        &rules,
-        &seats,
-        &origins,
-        map_last,
-        seed,
-        |x, y| {
-            if x < 0 || y < 0 || x >= width || y >= height {
-                return false;
-            }
-            if !land_ref.in_playable(x, y) || cell_placement_blocked(land_ref, x, y) {
-                return false;
-            }
-            occupied.insert(cell_key(x, y))
-        },
-    )?;
-    for (&(row, _), seat_escorts) in seats.iter().zip(escorts.iter()) {
-        let side = Setup::side_for_row(row);
-        for escort in seat_escorts {
-            register_escort(&mut req.units, &mut req.types, &mut next_id, side, escort);
-        }
-    }
+    req.opening_state = Some(forces.finish(req.units[first_mobile..].iter().map(|u| u.id))?);
     Ok((facings, plan))
 }
 

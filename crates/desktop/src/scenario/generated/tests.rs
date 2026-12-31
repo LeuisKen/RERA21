@@ -75,13 +75,13 @@ fn full_map_does_not_alias_overlays_outside_legacy_plane() {
     let mut seen = HashSet::new();
     let mut seats: Vec<_> = (0..players).map(|row| (row, Seat::default())).collect();
     seats[0].1.start = players as u8;
-    let starts = assign_start_origins(&map, &mut seats, Some(players)).unwrap();
+    let starts = assign_start_origins(&map, &mut seats, Some(players), 0).unwrap();
     assert_eq!(starts[0], map.waypoints[&(players as u32 - 1)]);
     for (i, pt) in starts.iter().enumerate() {
         assert!(seen.insert(*pt));
         assert_eq!(*pt, map.waypoints[&(u32::from(seats[i].1.start) - 1)]);
     }
-    assert!(assign_start_origins(&map, &mut seats, None).is_err());
+    assert!(assign_start_origins(&map, &mut seats, None, 0).is_err());
     for profile in ["yuri", "ra2"] {
         let (ore, _, variants) = collect_ore_list(&mut map, w, h, &prices, profile);
         assert_eq!(ore.len(), map.overlays.len());

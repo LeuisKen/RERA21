@@ -143,11 +143,6 @@ impl ClassicRts {
             .iter()
             .find_map(|&(key, path)| key.eq_ignore_ascii_case(theater).then_some(path))
     }
-
-    /// Whether stock-economy native starting budgets apply (Yuri path).
-    pub fn uses_stock_opening_budget(&self) -> bool {
-        matches!(self.economy, Economy::StockResources)
-    }
 }
 
 const RA2_OPENING: OpeningDefaults = OpeningDefaults {
@@ -281,8 +276,6 @@ mod tests {
         };
         assert_eq!(custom.clamp_unit_count(99), 10);
 
-        assert!(!ra2.module.uses_stock_opening_budget());
-        assert!(yuri.module.uses_stock_opening_budget());
         assert_eq!(yuri.module.opening.country_count, 10);
         assert_eq!(ra2.module.opening.country_count, 9);
 

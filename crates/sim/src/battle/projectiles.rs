@@ -2193,8 +2193,13 @@ impl Battle {
     /// Initialize the shared sequence once when loading a scenario. An
     /// active battle cannot be rewound by rebinding weapons or movement.
     pub fn seed_scenario(&mut self, seed: u32) {
+        self.start_scenario_stream(crate::time::ScenarioRng::new(seed));
+    }
+
+    /// Start map object construction after the initial house and waypoint draws.
+    pub fn start_scenario_stream(&mut self, rng: crate::time::ScenarioRng) {
         if self.tick == 0 {
-            self.scenario_rng = crate::time::scenario::ScenarioRng::new(seed);
+            self.scenario_rng = rng;
             self.projectiles.jitter_rearm = true;
         }
     }

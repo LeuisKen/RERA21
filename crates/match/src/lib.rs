@@ -197,7 +197,6 @@ impl ClassicOptions {
             } else {
                 opening.color_count
             },
-            stock_economy: module.uses_stock_opening_budget(),
             allow_pause,
         }
     }

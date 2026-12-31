@@ -2554,6 +2554,15 @@ impl Battle {
         })
     }
 
+    /// Sparse assignments are kept in ascending unit ID order.
+    pub(super) fn assigned_sub_cells(&self) -> impl ExactSizeIterator<Item = (u32, u8)> + '_ {
+        self.ground_path
+            .sub_ids
+            .iter()
+            .copied()
+            .zip(self.ground_path.sub_vals.iter().copied())
+    }
+
     /// The preferred infantry sub-cell, if assigned. This does not reserve a slot.
     #[inline]
     pub fn unit_sub_cell(&self, id: u32) -> Option<u8> {

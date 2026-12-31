@@ -37,8 +37,13 @@ struct SaveContent {
     library: [u8; 32],
 }
 
+// Rebuilding a skirmish replays deployment before the journal's first input.
+const OPENING_REVISION: u32 = 1;
+
 #[derive(Serialize, Deserialize)]
 struct Header {
+    #[serde(default)]
+    opening_revision: u32,
     name: String,
     time_ms: u64,
     map: String,
@@ -57,6 +62,16 @@ struct Header {
 }
 
 impl Header {
+    fn check_opening(&self) -> Result<(), String> {
+        if !self.campaign && self.opening_revision != OPENING_REVISION {
+            return Err(
+                "遭遇战开局规则版本不兼容，无法继续此存档。 / Incompatible skirmish opening rules."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
     fn info(&self, id: &str) -> SaveInfo {
         SaveInfo {
             id: id.to_owned(),
@@ -347,6 +362,7 @@ impl Game {
         }
         let session = self.session.as_ref().ok_or("没有进行中的战局。")?;
         let header = Header {
+            opening_revision: OPENING_REVISION,
             name: name.trim().to_owned(),
             time_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -418,6 +434,7 @@ impl Game {
         if source.header.content.as_ref().map(|c| c.mod_id.as_str()) != self.cfg.mod_id.as_deref() {
             return Err("存档使用了不同的 MOD / This save uses a different MOD".into());
         }
+        source.header.check_opening()?;
         let cfg = source.header.config(&self.cfg);
         let screen = LoadingScreen::from_save(&self.lib, &cfg);
         let progress = Arc::new(Progress::default());

@@ -247,6 +247,12 @@ impl Battle {
                 state.word(a.warp_until.saturating_sub(self.tick));
                 state.word(u32::from(self.chrono_source_held(i)));
             }
+            // Rank can change a sentry's effective weapon before its first shot.
+            if let Some(row) = self.abilities.rows.get(i) {
+                row.veteran.stamp(state);
+            } else {
+                state.word(0);
+            }
             state.word(u32::from(a.commissioned));
             if self.units[i].kind == KIND_BASE {
                 state.word(a.grid_visit_hp as u32);

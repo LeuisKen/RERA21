@@ -1289,14 +1289,6 @@ fn deploy_pad_size_follows_the_building() {
 }
 
 #[test]
-fn unknown_factions_open_as_the_first_one() {
-    assert_eq!(
-        [0, 1, 2, 9].map(faction_mcv),
-        ["AMCV", "SMCV", "PCV", "AMCV"]
-    );
-}
-
-#[test]
 fn starting_credits_follow_setup_only_outside_campaign() {
     assert_eq!(resolve_starting_credits(false, 10_000), Some(10_000));
     assert_eq!(resolve_starting_credits(false, 5_000), Some(5_000));
@@ -1412,15 +1404,21 @@ fn opening_escort_dto_carries_full_baseline_hp_before_match_scaling() {
     let mut types = BTreeMap::new();
     let mut next = 1;
     for (kind, type_id) in [(KIND_TANK, "MTNK"), (KIND_INFANTRY, "E1")] {
-        let escort = opening::PlacedEscort {
-            unit: opening::EscortUnit {
-                type_id: type_id.into(),
-                kind,
-            },
+        let escort = rera21_match::battle::Escort {
+            type_id,
+            kind,
             x: 2,
             y: 3,
+            spot: (kind == KIND_INFANTRY).then_some(3),
         };
-        register_escort(&mut units, &mut types, &mut next, 0, &escort);
+        register_escort(
+            &mut units,
+            &mut types,
+            &mut Vec::new(),
+            &mut next,
+            0,
+            escort,
+        );
     }
     assert_eq!(units[0].hp, 240);
     assert_eq!(units[1].hp, 100);
@@ -1502,21 +1500,20 @@ fn opening_budget_replaces_fixed_three_tank_seven_infantry() {
     occupied.insert(cell_key(10, 10));
     occupied.insert(cell_key(30, 30));
     let rules = Rules::new(&sections);
-    let mut plan = opening::plan_opening(&rules, &setup, "yuri", "map", &active).unwrap();
-    let placed = opening::place_escorts(&mut plan, &rules, &active, &origins, 80, 11, |x, y| {
-        occupied.insert(cell_key(x, y))
-    })
-    .expect("budget escorts");
-    assert!(plan.stock_economy);
+    let mut plan = opening::plan_opening(&rules, &setup, "map", &active).unwrap();
+    let placed =
+        opening::tests::place_escorts(&mut plan, &rules, &active, &origins, 80, 11, |x, y| {
+            occupied.insert(cell_key(x, y))
+        });
     assert!(setup.unit_count > 0);
     for seat in &placed {
-        let tanks = seat.iter().filter(|p| p.unit.kind == KIND_TANK).count();
-        let infantry = seat.iter().filter(|p| p.unit.kind == KIND_INFANTRY).count();
+        let tanks = seat.iter().filter(|p| p.kind == KIND_TANK).count();
+        let infantry = seat.iter().filter(|p| p.kind == KIND_INFANTRY).count();
         assert!(
             !(tanks == 3 && infantry == 7),
             "fixed 3/7 mix must not return from opening budget"
         );
-        assert!(seat.iter().all(|p| p.unit.type_id != "AMCV"));
+        assert!(seat.iter().all(|p| p.type_id != "AMCV"));
     }
     // UnitCount 0 → MCV only (no escorts).
     setup.unit_count = 0;
@@ -1524,12 +1521,11 @@ fn opening_budget_replaces_fixed_three_tank_seven_infantry() {
     occupied0.insert(cell_key(10, 10));
     occupied0.insert(cell_key(30, 30));
     let rules = Rules::new(&sections);
-    let mut plan =
-        opening::plan_opening(&rules, &setup, "yuri", "map", &active).expect("zero escorts");
-    let placed0 = opening::place_escorts(&mut plan, &rules, &active, &origins, 80, 11, |x, y| {
-        occupied0.insert(cell_key(x, y))
-    })
-    .expect("zero escorts");
+    let mut plan = opening::plan_opening(&rules, &setup, "map", &active).expect("zero escorts");
+    let placed0 =
+        opening::tests::place_escorts(&mut plan, &rules, &active, &origins, 80, 11, |x, y| {
+            occupied0.insert(cell_key(x, y))
+        });
     assert!(placed0.iter().all(|s| s.is_empty()));
 }
 
@@ -1669,7 +1665,7 @@ fn start_origins_honour_fixed_slots_dedup_and_random_fill() {
             },
         ),
     ];
-    let origins = assign_start_origins(&map, &mut seats, None).expect("origins");
+    let origins = assign_start_origins(&map, &mut seats, None, 0).expect("origins");
     assert_eq!(origins[0], (0, 1)); // start 1 → wp0
     assert_eq!(origins[2], (20, 1)); // start 3 → wp2
     // Random seat takes the lowest free waypoint (wp1).
@@ -1692,7 +1688,7 @@ fn start_origins_honour_fixed_slots_dedup_and_random_fill() {
             },
         ),
     ];
-    let err = assign_start_origins(&map, &mut dup, None).unwrap_err();
+    let err = assign_start_origins(&map, &mut dup, None, 0).unwrap_err();
     assert!(err.contains("already taken"), "{err}");
 
     let mut missing = [
@@ -1712,7 +1708,7 @@ fn start_origins_honour_fixed_slots_dedup_and_random_fill() {
             },
         ),
     ];
-    let err = assign_start_origins(&map, &mut missing, None).unwrap_err();
+    let err = assign_start_origins(&map, &mut missing, None, 0).unwrap_err();
     assert!(err.contains("missing waypoint"), "{err}");
 
     let mut crowded = [
@@ -1756,7 +1752,7 @@ fn start_origins_honour_fixed_slots_dedup_and_random_fill() {
             },
         ),
     ];
-    let err = assign_start_origins(&map, &mut crowded, None).unwrap_err();
+    let err = assign_start_origins(&map, &mut crowded, None, 0).unwrap_err();
     assert!(err.contains("no free start"), "{err}");
 }
 
@@ -1901,9 +1897,9 @@ fn skirmish_opens_as_faction_mcv_for_player_and_extra_seats() {
 
     // Human (side 0, Allied) + skipped first CPU row + extra seat (side 4, Soviet).
     // Start coords are the MCV cell itself — no +1,+1 shift.
-    register_skirmish_mcv(&mut units, &mut types, &mut next_id, 0, 0, (10, 20));
-    register_skirmish_mcv(&mut units, &mut types, &mut next_id, 4, 1, (40, 50));
-    register_skirmish_mcv(&mut units, &mut types, &mut next_id, 5, 2, (7, 9));
+    register_skirmish_mcv(&mut units, &mut types, &mut next_id, 0, "AMCV", (10, 20));
+    register_skirmish_mcv(&mut units, &mut types, &mut next_id, 4, "SMCV", (40, 50));
+    register_skirmish_mcv(&mut units, &mut types, &mut next_id, 5, "PCV", (7, 9));
 
     assert_eq!(units.len(), 3);
     assert_eq!(units[0].side, 0);
