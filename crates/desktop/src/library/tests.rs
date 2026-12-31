@@ -222,6 +222,26 @@ fn an_expansion_reads_its_own_film_before_the_one_of_the_same_name() {
     assert_eq!(read("yuri", film), b"expansion");
     assert_eq!(read("yuri", "b.bik"), b"only");
     assert_eq!(read("ra2", film), b"base");
+
+    for profile in ["ra2", "yuri"] {
+        let lib = Library::open(std::slice::from_ref(&root), profile).unwrap();
+        let mut movie = lib.movie_region(film).unwrap().open().unwrap();
+        let expected = lib.read(film).unwrap();
+        let mut bytes = Vec::new();
+        movie.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, expected);
+        assert!(movie.seek(SeekFrom::End(1)).is_err());
+        movie.seek(SeekFrom::End(-1)).unwrap();
+        assert_eq!(
+            movie.seek(SeekFrom::Current(1)).unwrap(),
+            expected.len() as u64
+        );
+        assert_eq!(movie.read(&mut [0]).unwrap(), 0);
+        movie.rewind().unwrap();
+        assert!(movie.seek(SeekFrom::Current(-1)).is_err());
+        movie.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, expected);
+    }
     let _ = fs::remove_dir_all(&root);
 }
 

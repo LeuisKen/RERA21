@@ -1108,3 +1108,125 @@ fn back_from_advanced_returns_home_then_exits() {
     p.key("Escape");
     assert!(p.leave);
 }
+
+fn import_movie_pair(base: &Path, input: &Path) -> [Library; 2] {
+    let req = Request::Import(input.to_owned());
+    store::prepare_pair(
+        base,
+        ProfileId::Yuri,
+        req.clone(),
+        req,
+        &Progress::default(),
+    )
+    .unwrap()
+    .commit(base)
+    .unwrap();
+    let classic = store::saved_in(base, Some("ra2")).unwrap().1;
+    let expansion = store::saved_in(base, Some("yuri")).unwrap().1;
+    assert_eq!(classic.len(), 1);
+    assert_eq!(&expansion[1..], &classic);
+    for name in ["movies01.mix", "movies02.mix", "movmd03.mix"] {
+        assert_eq!(
+            classic[0].join(name).is_file(),
+            name != "movmd03.mix",
+            "{name}"
+        );
+        assert_eq!(
+            expansion[0].join(name).is_file(),
+            name == "movmd03.mix",
+            "{name}"
+        );
+    }
+    [
+        Library::open(&classic, "ra2").unwrap(),
+        Library::open(&expansion, "yuri").unwrap(),
+    ]
+}
+
+#[test]
+fn paired_import_separates_movie_discs_and_verifies_their_checksums() {
+    use std::io::Write;
+
+    let tmp = tempdir().unwrap();
+    let game = tmp.path().join("Game");
+    source(&game, ProfileId::Ra2);
+    source(&game, ProfileId::Yuri);
+    let film = "a01_f00e.bik";
+    fs::write(game.join("Movies01.MIX"), campaign_pack(film, b"base")).unwrap();
+    fs::write(
+        game.join("movies02.mix"),
+        campaign_pack("s01_f00e.bik", b"soviet"),
+    )
+    .unwrap();
+    fs::write(game.join("movmd03.mix"), campaign_pack(film, b"expansion")).unwrap();
+
+    let archive = tmp.path().join("game.zip");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+    for item in fs::read_dir(&game).unwrap() {
+        let item = item.unwrap();
+        zip.start_file(
+            format!("Game/{}", item.file_name().to_string_lossy()),
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(&fs::read(item.path()).unwrap()).unwrap();
+    }
+    zip.finish().unwrap();
+
+    for input in [game, archive] {
+        let saved = tempdir().unwrap();
+        let base = saved.path();
+        let [ra2, yuri] = import_movie_pair(base, &input);
+        assert_eq!(ra2.read(film).unwrap(), b"base");
+        assert_eq!(yuri.read(film).unwrap(), b"expansion");
+        assert_eq!(ra2.read("s01_f00e.bik").unwrap(), b"soviet");
+        assert_eq!(yuri.read("s01_f00e.bik").unwrap(), b"soviet");
+        drop((ra2, yuri));
+
+        let entries = store::entries(base).unwrap();
+        assert_eq!(entries.len(), 2);
+        for entry in entries {
+            let verify = || {
+                store::prepare(
+                    base,
+                    entry.profile,
+                    Request::Existing(entry.clone()),
+                    &Progress::default(),
+                )
+            };
+            verify().unwrap();
+            let name = match entry.profile {
+                ProfileId::Ra2 => "movies01.mix",
+                ProfileId::Yuri => "movmd03.mix",
+            };
+            let path = entry.path(base).unwrap().join(name);
+            let mut bytes = fs::read(&path).unwrap();
+            *bytes.last_mut().unwrap() ^= 1;
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(
+                verify().err().unwrap().to_string(),
+                format!("Checksum mismatch: {name}")
+            );
+            *bytes.last_mut().unwrap() ^= 1;
+            fs::write(path, bytes).unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires RERA21_ASSETS pointing to a combined install with all three movie discs"]
+fn paired_copy_decodes_each_profiles_first_campaign_movie() {
+    let input = PathBuf::from(std::env::var_os("RERA21_ASSETS").unwrap());
+    let saved = tempdir().unwrap();
+    let [ra2, yuri] = import_movie_pair(saved.path(), &input).map(|lib| {
+        let region = lib.movie_region("a01_f00e.bik").unwrap();
+        let mut movie =
+            rera21_media::movie::open(region.open().unwrap(), region.len, true).unwrap();
+        let frame = movie.next_frame().unwrap().unwrap();
+        assert_eq!(frame.index, 0);
+        let mut rgba = vec![0; frame.info.width * frame.info.height * 4];
+        frame.rgba(&mut rgba).unwrap();
+        (region.len, frame.info.width, frame.info.height)
+    });
+    assert_ne!(ra2, yuri);
+}

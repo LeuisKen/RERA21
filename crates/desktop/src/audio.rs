@@ -147,6 +147,7 @@ enum Command {
     Adjust(Settings),
     Movie(u64),
     MovieData(u64, Vec<[i16; 2]>),
+    MovieFinish(u64),
     MovieEnd(u64),
     Clear,
     Quit,
@@ -163,6 +164,11 @@ impl MoviePort {
     pub fn send(&self, id: u64, data: Vec<[i16; 2]>) {
         let _ = self.tx.send(Command::MovieData(id, data));
     }
+    /// Normal EOF releases the music bus once the last samples have played.
+    pub fn finish(&self, id: u64) {
+        let _ = self.tx.send(Command::MovieFinish(id));
+    }
+    /// Skips and errors discard any remaining samples immediately.
     pub fn end(&self, id: u64) {
         let _ = self.tx.send(Command::MovieEnd(id));
     }
@@ -509,7 +515,7 @@ mod tests {
 
 #[cfg(test)]
 #[test]
-#[ignore = "requires mounted movies in RERA21_ASSETS and an FFmpeg decoder"]
+#[ignore = "requires mounted movies in RERA21_ASSETS"]
 fn mounted_clip_sends_pcm_and_stops_with_video() {
     use std::{
         sync::mpsc,

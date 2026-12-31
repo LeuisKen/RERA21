@@ -1,3 +1,4 @@
+import { checkMovies } from './movie-browser.mjs';
 import { createBattleClient } from '/web/rera21-match.mjs';
 
 async function digest(state) {
@@ -54,6 +55,7 @@ async function replay() {
       client.close();
     }
   }
+  await checkMovies();
   const runs = [];
   let largeDigest;
   for (const threads of lanes) {

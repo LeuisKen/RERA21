@@ -133,6 +133,12 @@ impl Playing {
     }
 }
 
+struct MovieAudio {
+    id: u64,
+    frames: VecDeque<[i16; 2]>,
+    finished: bool,
+}
+
 pub(super) struct Mixer {
     pub rate: u32,
     pub catalog: Arc<Catalog>,
@@ -150,7 +156,7 @@ pub(super) struct Mixer {
     /// An announcement is playing or waiting for its turn.
     pub speaking: Arc<AtomicBool>,
     music_gain: f32,
-    movie: Option<(u64, VecDeque<[i16; 2]>)>,
+    movie: Option<MovieAudio>,
     movie_gain: f32,
     clock: u64,
     pub log: Option<std::io::BufWriter<std::fs::File>>,
@@ -494,7 +500,11 @@ impl Mixer {
                 self.active.clear();
                 self.emblem = None;
                 self.speech.clear();
-                self.movie = None;
+                // A screen transition can arrive before the device consumes
+                // the final samples of a naturally finished clip.
+                if self.movie.as_ref().is_some_and(|m| !m.finished) {
+                    self.movie = None;
+                }
                 self.song(TrackMode::Stop);
             }
             Command::Music(mode) => self.song(mode),
@@ -536,16 +546,35 @@ impl Mixer {
                     }
                 }
             }
-            Command::Movie(id) => self.movie = Some((id, VecDeque::new())),
+            Command::Movie(id) => {
+                self.movie = Some(MovieAudio {
+                    id,
+                    frames: VecDeque::new(),
+                    finished: false,
+                });
+            }
             Command::MovieData(id, chunk) => {
-                if let Some((active, queue)) = &mut self.movie
-                    && *active == id
+                if let Some(movie) = &mut self.movie
+                    && movie.id == id
+                    && !movie.finished
                 {
-                    queue.extend(chunk);
+                    // A disconnected device can stop consuming the ring while
+                    // the presentation continues. Keep at most a second of
+                    // pending audio in addition to the current picture.
+                    let stale = movie.frames.len().saturating_sub(self.rate as usize);
+                    movie.frames.drain(..stale);
+                    movie.frames.extend(chunk);
+                }
+            }
+            Command::MovieFinish(id) => {
+                if let Some(movie) = &mut self.movie
+                    && movie.id == id
+                {
+                    movie.finished = true;
                 }
             }
             Command::MovieEnd(id) => {
-                if self.movie.as_ref().is_some_and(|(key, _)| *key == id) {
+                if self.movie.as_ref().is_some_and(|movie| movie.id == id) {
                     self.movie = None;
                 }
             }
@@ -554,13 +583,23 @@ impl Mixer {
     }
     pub fn mix(&mut self, out: &mut [[f32; 2]]) {
         out.fill([0.; 2]);
-        if let Some((_, queue)) = &mut self.movie {
-            for frame in out.iter_mut() {
-                if let Some([l, r]) = queue.pop_front() {
-                    *frame = [l as f32 * self.movie_gain, r as f32 * self.movie_gain];
-                }
+        let mut music_start = 0;
+        if let Some(movie) = &mut self.movie {
+            let n = movie.frames.len().min(out.len());
+            for (frame, [l, r]) in out.iter_mut().zip(movie.frames.drain(..n)) {
+                *frame = [l as f32 * self.movie_gain, r as f32 * self.movie_gain];
             }
-        } else if let Some(song) = &mut self.music {
+            if movie.finished && movie.frames.is_empty() {
+                self.movie = None;
+                music_start = n;
+            } else {
+                music_start = out.len();
+            }
+        }
+        if music_start < out.len()
+            && let Some(song) = &mut self.music
+        {
+            let out = &mut out[music_start..];
             let n = song.render(out, self.rate, self.music_gain);
             if n < out.len() {
                 self.advance_song();

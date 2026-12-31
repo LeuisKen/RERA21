@@ -244,7 +244,56 @@ pub fn install_package(
     names: &[&str],
     optional: &[&str],
     missions: impl FnOnce(&Path) -> Result<Vec<String>>,
+    progress: impl FnMut(u64) -> io::Result<()>,
+) -> Result<Installed> {
+    install_with_budget(
+        source,
+        dest,
+        names,
+        optional,
+        missions,
+        progress,
+        &mut ImportBudget::new(&[]),
+    )
+}
+
+/// A single source can supply two profiles. Account for both in one transaction,
+/// with separate space for the host's explicitly listed movie packs. Neither
+/// budget can borrow from the other or increase the per-file or ZIP limit.
+pub struct ImportBudget<'a> {
+    movies: &'a [&'a str],
+    data_left: u64,
+    movies_left: u64,
+}
+
+impl<'a> ImportBudget<'a> {
+    pub fn new(movies: &'a [&'a str]) -> Self {
+        Self {
+            movies,
+            data_left: LIMIT,
+            movies_left: LIMIT,
+        }
+    }
+
+    fn charge(&mut self, name: &str, size: u64) -> Result<()> {
+        let (left, error) = if self.movies.contains(&name) {
+            (&mut self.movies_left, "Movie packs exceed 1 GiB")
+        } else {
+            (&mut self.data_left, "Import exceeds 1 GiB")
+        };
+        *left = left.checked_sub(size).ok_or(error)?;
+        Ok(())
+    }
+}
+
+pub fn install_with_budget(
+    source: &Path,
+    dest: &Path,
+    names: &[&str],
+    optional: &[&str],
+    missions: impl FnOnce(&Path) -> Result<Vec<String>>,
     mut progress: impl FnMut(u64) -> io::Result<()>,
+    budget: &mut ImportBudget<'_>,
 ) -> Result<Installed> {
     let safe = |name: &str| !name.is_empty() && !name.contains(['/', '\\', ':', '\0']);
     if names.is_empty()
@@ -265,10 +314,9 @@ pub fn install_package(
             let [set] = zip_sets(&mut zip, [names], &mut progress)?;
             Some((zip, set))
         };
-        let mut remaining = LIMIT;
         let mut hashes = BTreeMap::new();
         let mut extract = |name: &str, size: u64, input: &mut dyn Read| -> Result<()> {
-            remaining = remaining.checked_sub(size).ok_or("Import exceeds 1 GiB")?;
+            budget.charge(name, size)?;
             let path = dest.join(name);
             let out = File::create_new(&path)?;
             created.push(path);
@@ -395,6 +443,17 @@ mod tests {
     use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
     const NAMES: &[&str] = &["language.mix", "ra2.mix", "multi.mix"];
+
+    #[test]
+    fn separate_import_limits_apply_across_all_files_in_a_pair() {
+        let mut budget = ImportBudget::new(&["one.mix", "two.mix"]);
+        budget.charge("base.mix", LIMIT).unwrap();
+        budget.charge("one.mix", LIMIT - 1).unwrap();
+        assert!(budget.charge("extra.map", 1).is_err());
+        assert!(budget.charge("two.mix", 2).is_err());
+        budget.charge("two.mix", 1).unwrap();
+        assert!(budget.charge("one.mix", 1).is_err());
+    }
 
     fn pack(path: &Path, members: &[&str]) {
         let mut zip = ZipWriter::new(File::create(path).unwrap());

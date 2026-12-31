@@ -96,3 +96,65 @@ fn a_clear_cannot_finish_an_emblem_still_waiting_in_the_queue() {
     drop(queued);
     assert_eq!(count.load(Ordering::Acquire), 0);
 }
+
+#[test]
+fn movie_finish_drains_but_skip_and_replacement_discard_pending_pcm() {
+    let mut mixer = Mixer::new(
+        44100,
+        Arc::default(),
+        Bank::default(),
+        Settings {
+            effects: 100,
+            ..Settings::default()
+        },
+        Arc::default(),
+    );
+    let mut buf = [[0.; 2]; 2];
+    mixer.handle(Command::Movie(1));
+    mixer.handle(Command::MovieData(1, vec![[99; 2]; 10]));
+    mixer.handle(Command::Movie(2));
+    mixer.handle(Command::MovieEnd(1));
+    mixer.handle(Command::MovieFinish(1));
+    mixer.handle(Command::MovieData(1, vec![[99; 2]]));
+    mixer.mix(&mut buf);
+    assert_eq!(buf, [[0.; 2]; 2]);
+    assert!(mixer.movie.is_some());
+
+    mixer.handle(Command::MovieData(2, vec![[16384, -16384]; 3]));
+    mixer.handle(Command::MovieFinish(2));
+    mixer.handle(Command::Clear);
+    mixer.handle(Command::MovieData(2, vec![[99; 2]]));
+    mixer.mix(&mut buf);
+    assert_eq!(buf, [[0.5, -0.5]; 2]);
+    assert!(mixer.movie.is_some());
+    mixer.mix(&mut buf);
+    assert_eq!(buf, [[0.5, -0.5], [0.; 2]]);
+    assert!(mixer.movie.is_none());
+
+    mixer.handle(Command::Movie(3));
+    mixer.handle(Command::MovieData(3, vec![[99; 2]; 10]));
+    mixer.handle(Command::MovieEnd(3));
+    mixer.mix(&mut buf);
+    assert_eq!(buf, [[0.; 2]; 2]);
+    assert!(mixer.movie.is_none());
+}
+
+#[test]
+fn stopped_device_cannot_accumulate_an_entire_soundtrack() {
+    let mut mixer = Mixer::new(
+        44100,
+        Arc::default(),
+        Bank::default(),
+        Settings::default(),
+        Arc::default(),
+    );
+    mixer.handle(Command::Movie(1));
+    for n in 0..90 {
+        mixer.handle(Command::MovieData(1, vec![[n; 2]; 2940]));
+    }
+    let movie = mixer.movie.as_ref().unwrap();
+    assert_eq!(movie.frames.len(), 44100 + 2940);
+    assert_eq!(movie.frames.back(), Some(&[89; 2]));
+    mixer.handle(Command::Clear);
+    assert!(mixer.movie.is_none());
+}

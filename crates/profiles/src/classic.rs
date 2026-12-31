@@ -233,6 +233,16 @@ pub const YURI: Profile<ClassicRts> = Profile {
     },
 };
 
+/// Expansion archives have an MD suffix, optionally followed by a disc number.
+pub fn is_md_pack(name: &str) -> bool {
+    name.to_ascii_lowercase()
+        .strip_suffix(".mix")
+        .is_some_and(|stem| {
+            stem.trim_end_matches(|c: char| c.is_ascii_digit())
+                .ends_with("md")
+        })
+}
+
 pub fn builtins() -> Catalog<'static, ClassicRts> {
     Catalog::new(&[RA2, YURI]).expect("built-in profile definitions must be valid")
 }
