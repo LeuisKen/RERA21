@@ -771,6 +771,36 @@ fn loss_of_an_escort_anchor_does_not_discard_a_combat_contact() {
 }
 
 #[test]
+fn a_foot_patrol_checks_its_leash_at_a_stop_not_between_strides() {
+    for base_game in [false, true] {
+        for (goal, elapsed, pursuing) in [
+            (Some((16, 2)), 0, true),
+            (Some((16, 2)), 1, true),
+            (Some((16, 2)), 2, false),
+            (Some((14, 2)), 0, false),
+            (None, 0, false),
+        ] {
+            let mut b = patrol(16);
+            b.set_guard_distances(256, base_game);
+            b.units[0].x = 14;
+            b.rebuild_occupancy();
+            b.agents[0].order = Order::Guard { target: 2 };
+            b.agents[0].maneuver = Maneuver::None;
+            b.agents[0].firing_goal = goal;
+            b.agents[0].motion.walk_arrival = b.tick - elapsed;
+            b.visit_area_watch(0, (2, 2), 30, &|_, _, _| true);
+            if pursuing {
+                assert_eq!(b.agents[0].order, Order::Guard { target: 2 });
+                assert_eq!(b.agents[0].firing_goal, goal);
+            } else {
+                assert!(b.walking_to_post(0));
+                assert_eq!(b.agents[0].firing_goal, None);
+            }
+        }
+    }
+}
+
+#[test]
 fn a_vehicle_rechecks_its_escort_distance_at_the_end_of_a_pursuit_leg() {
     use crate::battle::KIND_TANK;
 

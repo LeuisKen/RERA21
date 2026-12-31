@@ -211,6 +211,7 @@ impl Battle {
             && dx * dx + dy * dy > leash * leash
             && search.radius > 0
             && !self.is_braced(i)
+            && !self.between_pursuit_strides(i)
             && !self.trading_fire_at_post(i)
         {
             let a = &mut self.agents[i];
@@ -323,6 +324,21 @@ impl Battle {
             && self.fixed_ground_drive(i)
             && self.is_area_watch(i)
             && !self.abilities.rows[i].fixed_approach
+    }
+
+    /// On landing the walk clock reaches zero before the next cell can be
+    /// reserved. A patrol visit in that gap still has a navigation destination.
+    fn between_pursuit_strides(&self, i: usize) -> bool {
+        let a = &self.agents[i];
+        let arrival = a.motion.walk_arrival;
+        arrival != 0
+            && (arrival == self.tick || arrival.checked_add(1) == Some(self.tick))
+            && matches!(a.order, Order::Guard { .. })
+            && self.is_walking_infantry(i)
+            && a.firing_goal.is_some_and(|(x, y)| {
+                let u = &self.units[i];
+                (i32::from(x), i32::from(y)) != (u.x, u.y)
+            })
     }
 
     fn trading_fire_at_post(&self, i: usize) -> bool {
