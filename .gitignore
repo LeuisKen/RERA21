@@ -6,3 +6,6 @@
 /artifacts/
 .env
 .env.*
+
+/.github/reports/
+/.github/screenshots/

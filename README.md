@@ -18,32 +18,16 @@ Use game files you own or have permission to use. The WebAssembly (Wasm) adapter
 
 [中文简介](README.zh-CN.md) · 《红警2》和《尤里的复仇》双模式均已实现，两版的盟军、苏军战役共 38 关已全部支持。联机功能也在逐步完善中，欢迎您的体验～
 
-## Skirmishes in the native client
-
-| Red Alert 2 · Arctic Circle | Yuri’s Revenge · A Little Piece of Dune |
-| :---: | :---: |
-| [![Soviet infantry and tanks attack an Allied base in the snow on Arctic Circle](.github/screenshots/ra2-arctic-circle.png)](.github/screenshots/ra2-arctic-circle.png) | [![Yuri’s tanks and Initiates attack a Soviet base on A Little Piece of Dune](.github/screenshots/yuri-a-little-piece-of-dune.png)](.github/screenshots/yuri-a-little-piece-of-dune.png) |
-
 ## How to test tank movement in a clean-room exercise
 
 **Why does a tank look airborne on a slope?** Try this black-box test. Keep the map, camera, heading and move order fixed. Give the implementer only the steps, screenshots and expected behavior. After each change, replay the order and compare when the tracks meet the slope and when the barrel levels out.
 
-| Reference client | RERA21 before | RERA21 after |
-| :---: | :---: | :---: |
-| <img width="180" alt="Reference · Tank tracks follow the incline and the barrel points downhill" src=".github/screenshots/tank-slope-reference.png"> | <img width="180" alt="RERA21 before · The tank rises but its hull stays level" src=".github/screenshots/tank-slope-before.png"> | <img width="180" alt="RERA21 after · Tracks, turret and barrel tilt with the slope" src=".github/screenshots/tank-slope-after.png"> |
-
-The middle image shows the bug. The tank’s center rose but the hull stayed level. Now the [hull, turret and barrel share the terrain tilt](crates/desktop/src/art/incline.rs). Across 34 slope samples, mean absolute RGB error in a 50 × 50 pixel crop around the tank fell from **33.74 to 23.28**. That measures local appearance. Checking motion also requires consecutive frames.
+In the earlier build, the tank’s center rose while the hull stayed level. Now the [hull, turret and barrel share the terrain tilt](crates/desktop/src/art/incline.rs). Across 34 slope samples, mean absolute RGB error in a 50 × 50 pixel crop around the tank fell from **33.74 to 23.28**. That measures local appearance. Checking motion also requires consecutive frames.
 
 This clean-room exercise uses only inputs and visible results.
 
 <details>
 <summary>Compare three more cases · vehicle rocking, bridge repair and wall occlusion</summary>
-
-| Reference client | RERA21 before | RERA21 after |
-| :---: | :---: | :---: |
-| <img width="194" alt="Reference · Battle Fortress lifts its front tracks on contact" src=".github/screenshots/vehicle-rock-reference.png"> | <img width="194" alt="RERA21 before · The hull stays flat during the crush" src=".github/screenshots/vehicle-rock-before.png"> | <img width="194" alt="RERA21 after · The front lifts as the tracks pass over the target" src=".github/screenshots/vehicle-rock-after.png"> |
-| <img width="194" alt="Reference · An engineer has restored the bridge deck" src=".github/screenshots/bridge-repair-reference.png"> | <img width="194" alt="RERA21 before · A gap remains visible even though vehicles can cross" src=".github/screenshots/bridge-repair-before.png"> | <img width="194" alt="RERA21 after · The deck and rails reconnect after repair" src=".github/screenshots/bridge-repair-after.png"> |
-| <img width="96" alt="Reference · A wall cap is visible in front of the barracks" src=".github/screenshots/wall-depth-reference.png"> | <img width="96" alt="RERA21 before · The foundation covers the wall cap" src=".github/screenshots/wall-depth-before.png"> | <img width="96" alt="RERA21 after · The post correctly hides part of the foundation" src=".github/screenshots/wall-depth-after.png"> |
 
 - **Vehicle rocking.** Align both runs at the first movement. Watch the Battle Fortress lift its front tracks on contact, then check when they settle in the following frames.
 - **Bridge repair.** A tank could drive across a visible gap. The [bridge deck and railings](crates/desktop/src/decor/bridges.rs) now reappear when the engineer restores the crossing.
@@ -54,7 +38,7 @@ This clean-room exercise uses only inputs and visible results.
 <details>
 <summary>Pixel measurements and a fixed-step capture command</summary>
 
-The three columns show a reference client and two RERA21 builds running the same scene. We aligned the slope crops by up to one pixel horizontally and two vertically. We matched frames by map position and elevation, excluding two spawn points that shifted to neighboring cells. Frame numbers can differ between clients.
+We compared the same scene across a reference client and two RERA21 builds. We aligned the slope crops by up to one pixel horizontally and two vertically. We matched frames by map position and elevation, excluding two spawn points that shifted to neighboring cells. Frame numbers can differ between clients.
 
 After [setting up the client](#run-on-macos), this example runs 120 steps with a fixed seed and saves a local screenshot. To reproduce a specific scene, also match the map, starting positions and input sequence.
 

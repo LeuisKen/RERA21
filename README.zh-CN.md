@@ -16,32 +16,16 @@
 
 请使用你拥有或获准使用的游戏文件。WebAssembly（Wasm）接口目前供对战平台测试开局参数和接入流程。
 
-## 遭遇战实机截图
-
-| 红警2 · 北极圈 | 尤里的复仇 · 沙丘一角 |
-| :---: | :---: |
-| [![北极圈的雪地上，苏军步兵和坦克进攻盟军基地](.github/screenshots/ra2-arctic-circle.png)](.github/screenshots/ra2-arctic-circle.png) | [![沙丘一角，尤里新兵与坦克进攻苏军基地](.github/screenshots/yuri-a-little-piece-of-dune.png)](.github/screenshots/yuri-a-little-piece-of-dune.png) |
-
 ## 洁净室开发示例（clean-room） · 逐帧对比坦克上坡
 
 **坦克已经开到坡上，为什么看起来还悬在空中？** 在这项黑盒练习中，测试者固定地图、镜头、车辆朝向和移动指令，只把操作步骤、连续截图和预期表现交给实现者。实现者用 Rust 调整车辆姿态，重放同一组指令，逐帧检查履带何时贴上斜坡、炮管何时回到水平。
-
-| 参照客户端 | RERA21 修复前 | RERA21 修复后 |
-| :---: | :---: | :---: |
-| <img width="180" alt="参照画面 · 斜坡上，坦克履带贴着路面，炮管向下倾斜" src=".github/screenshots/tank-slope-reference.png"> | <img width="180" alt="RERA21 修复前 · 车身升高后仍保持水平" src=".github/screenshots/tank-slope-before.png"> | <img width="180" alt="RERA21 修复后 · 履带贴合斜坡，炮塔和炮管随车身倾斜" src=".github/screenshots/tank-slope-after.png"> |
 
 旧版只改变了车体中心的高度。现在[车身、炮塔和炮管共用坡面倾角](crates/desktop/src/art/incline.rs)。对照 34 组坡面样本，车身中心 50 × 50 像素区域内的 RGB 平均绝对误差从 **33.74 降至 23.28**。这个数值只反映局部画面，动作时机要看连续帧。
 
 这里的洁净室练习只依赖输入和可见结果。
 
 <details>
-<summary>展开另外三组实测图，查看碾压、修桥和围墙遮挡</summary>
-
-| 参照客户端 | RERA21 修复前 | RERA21 修复后 |
-| :---: | :---: | :---: |
-| <img width="194" alt="参照画面 · 战斗要塞碾压时前端抬起" src=".github/screenshots/vehicle-rock-reference.png"> | <img width="194" alt="RERA21 修复前 · 碾压时车身保持水平" src=".github/screenshots/vehicle-rock-before.png"> | <img width="194" alt="RERA21 修复后 · 履带接触目标后前端抬起" src=".github/screenshots/vehicle-rock-after.png"> |
-| <img width="194" alt="参照画面 · 工程师修桥后路面连续" src=".github/screenshots/bridge-repair-reference.png"> | <img width="194" alt="RERA21 修复前 · 桥已可通行，桥面仍有缺口" src=".github/screenshots/bridge-repair-before.png"> | <img width="194" alt="RERA21 修复后 · 修桥后桥面和护栏连通" src=".github/screenshots/bridge-repair-after.png"> |
-| <img width="96" alt="参照画面 · 兵营前的墙柱顶端完整可见" src=".github/screenshots/wall-depth-reference.png"> | <img width="96" alt="RERA21 修复前 · 兵营地基遮住了柱帽" src=".github/screenshots/wall-depth-before.png"> | <img width="96" alt="RERA21 修复后 · 墙柱正确挡住后面的地基" src=".github/screenshots/wall-depth-after.png"> |
+<summary>另外三个测试场景 · 车辆碾压、修桥和围墙遮挡</summary>
 
 - **车辆碾压**　以首次移动为起点，观察战斗要塞前端在接触目标时是否抬起，再检查后续帧中车身何时落回地面。
 - **工程师修桥**　旧版的坦克能开过画面中的缺口。修复后，[桥面和护栏](crates/desktop/src/decor/bridges.rs)随可通行状态一起恢复。
@@ -52,7 +36,7 @@
 <details>
 <summary>查看像素测量方法和固定步进截图命令</summary>
 
-三列截图分别来自参照客户端、修复前和修复后的 RERA21，均为同一场景。坡面测试在水平方向最多移动 1 像素、垂直方向最多移动 2 像素来对齐画面。只统计两端出生点一致的样本，排除了两处被移到邻格的出生点。配对时按地图位置和高度选择画面，两端帧号可以不同。
+我们在参照客户端和修复前后的 RERA21 中运行同一场景。坡面测试在水平方向最多移动 1 像素、垂直方向最多移动 2 像素来对齐画面。只统计两端出生点一致的样本，排除了两处被移到邻格的出生点。配对时按地图位置和高度选择画面，两端帧号可以不同。
 
 下面的命令以固定种子运行 120 步并保存一张本地图像。请先[安装运行环境](#在-macos-上试玩)。复查具体场景时，还要固定地图、初始位置和操作序列。
 
