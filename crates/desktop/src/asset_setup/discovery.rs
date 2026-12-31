@@ -484,6 +484,7 @@ impl Page {
         let (tx, result) = mpsc::channel();
         match std::thread::Builder::new()
             .name("game-data-review".into())
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let _ = tx.send(work(&flag));
             }) {
@@ -559,6 +560,7 @@ impl Page {
         let (tx, result) = mpsc::channel();
         match std::thread::Builder::new()
             .name("game-data-scan".into())
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let _ = tx.send(search(&flag));
             }) {

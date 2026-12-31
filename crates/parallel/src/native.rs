@@ -22,6 +22,7 @@ fn pool() -> Option<&'static ThreadPool> {
         }
         ThreadPoolBuilder::new()
             .num_threads(threads - 1)
+            .stack_size(8 * 1024 * 1024)
             .thread_name(|i| std::format!("battle-observer-{i}"))
             .build()
             .ok()

@@ -16,7 +16,18 @@ use crate::scenario::{self, ClientRules, LoadedScenario};
 use crate::terrain::Terrain;
 use rera21_assets::ini::Ini;
 use rera21_match::battle::{BattleResponse, BattleSession};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU8, Ordering},
+};
+#[cfg(not(target_arch = "wasm32"))]
+use std::thread::JoinHandle;
 use web_time::{Duration, Instant};
+
+/// Worker stack size matching Windows link stack and save restore thread (8 MB).
+/// iOS main threads default to 1 MB, which overflows during battle startup.
+pub(super) const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 /// Skirmish first paint; campaign starts at 3 (verified loading API).
 pub(super) fn initial_percent(campaign: bool) -> u8 {
@@ -43,27 +54,38 @@ pub(super) enum Step {
     ShowStart,
     Mount,
     Scenario,
-    Decor,
     ArtHud,
     /// Paint 100% this frame; deliver on the next.
     ShowDone,
     Deliver,
 }
 
-/// Everything a battle starts with.
+/// Everything a battle starts with (large components boxed to stay off the 1 MB iOS stack).
 pub(super) struct Parts {
     /// Waypoint that the first view of a mission is centered on.
     pub home: Option<u32>,
-    pub land: Terrain,
-    pub session: BattleSession,
+    pub land: Box<Terrain>,
+    pub session: Box<BattleSession>,
     pub state: BattleResponse,
-    pub decor: Decor,
-    pub art: Art,
+    pub decor: Box<Decor>,
+    pub art: Box<Art>,
     pub fog: Fog,
     pub motion: Motion,
     pub input: Input,
     pub hud: Hud,
     pub bar: crate::bottom::Bar,
+}
+
+#[derive(Default)]
+struct Progress {
+    percent: AtomicU8,
+    cancelled: AtomicBool,
+}
+
+struct WorkerResult {
+    lib: Library,
+    cfg: Config,
+    outcome: Result<(Box<LoadedScenario>, Box<Decor>), String>,
 }
 
 /// In-progress menu→battle load (menu kept until [`Step::Deliver`]).
@@ -72,22 +94,41 @@ pub(super) struct Startup {
     pub percent: u8,
     pub step: Step,
     last_ui: Option<Instant>,
+    progress: Arc<Progress>,
+    worker: Option<JoinHandle<WorkerResult>>,
     // Results of the finished stages. Each waits for the stage that uses it.
-    scenario: Option<LoadedScenario>,
-    decor: Option<Decor>,
-    parts: Option<Parts>,
+    scenario: Option<Box<LoadedScenario>>,
+    decor: Option<Box<Decor>>,
+    parts: Option<Box<Parts>>,
+}
+
+impl Drop for Startup {
+    fn drop(&mut self) {
+        self.progress.cancelled.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Startup {
-    pub(super) fn begin(screen: LoadingScreen, campaign: bool) -> Self {
-        Self {
+    pub(super) fn begin(screen: LoadingScreen, campaign: bool) -> Box<Self> {
+        Box::new(Self {
             screen,
             percent: initial_percent(campaign),
             step: Step::ShowStart,
             last_ui: None,
+            progress: Arc::new(Progress::default()),
+            worker: None,
             scenario: None,
             decor: None,
             parts: None,
+        })
+    }
+
+    pub(super) fn abort_into(mut self, lib: &mut Library) {
+        self.progress.cancelled.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take()
+            && let Ok(res) = worker.join()
+        {
+            *lib = res.lib;
         }
     }
 
@@ -101,8 +142,9 @@ impl Startup {
     }
 
     /// Finish async assembly into owned battle parts.
-    pub(super) fn into_parts(self) -> Result<Parts, String> {
+    pub(super) fn into_parts(mut self) -> Result<Box<Parts>, String> {
         self.parts
+            .take()
             .ok_or_else(|| "startup missing battle".to_string())
     }
 }
@@ -148,9 +190,9 @@ pub(super) fn load_decor(lib: &Library, cfg: &Config, scenario: &LoadedScenario)
 pub(super) fn assemble(
     lib: &Library,
     cfg: &Config,
-    scenario: LoadedScenario,
-    decor: Decor,
-) -> Parts {
+    scenario: Box<LoadedScenario>,
+    decor: Box<Decor>,
+) -> Box<Parts> {
     let LoadedScenario {
         land,
         session,
@@ -158,12 +200,17 @@ pub(super) fn assemble(
         map,
         client,
         facings,
-    } = scenario;
+    } = *scenario;
     let ClientRules {
         hud: hud_rules,
         front_types,
     } = client;
-    let mut art = Art::new(lib, &cfg.profile, &land.map.theater, hud_rules.clone());
+    let mut art = Box::new(Art::new(
+        lib,
+        &cfg.profile,
+        &land.map.theater,
+        hud_rules.clone(),
+    ));
     art.pips.apply_passenger_map(&map);
     art.configure_particle_detail(&map);
     if let BattleResponse::State { units, tick, .. } = &state {
@@ -193,10 +240,10 @@ pub(super) fn assemble(
         hud.set_seat_colors(colors);
         input.set_skirmish(&cfg.setup);
     }
-    Parts {
+    Box::new(Parts {
         home: home_waypoint(cfg.campaign, &map),
-        land,
-        session,
+        land: Box::new(land),
+        session: Box::new(session),
         state,
         decor,
         art,
@@ -205,7 +252,7 @@ pub(super) fn assemble(
         input,
         hud,
         bar: crate::bottom::Bar::new(lib),
-    }
+    })
 }
 
 /// A scenario can start away from the construction yard. Multiplayer maps
@@ -220,11 +267,51 @@ fn home_waypoint(campaign: bool, map: &Ini) -> Option<u32> {
     }
 }
 
-/// Run every stage synchronously (`--direct`).
-pub(super) fn prepare_sync(lib: &mut Library, cfg: &mut Config) -> Result<Parts, String> {
-    mount_side(lib, cfg.faction)?;
-    let scenario = load_scenario(lib, cfg)?;
-    let decor = load_decor(lib, cfg, &scenario);
+fn spawn_heavy_stages(
+    mut lib: Library,
+    mut cfg: Config,
+    progress: Arc<Progress>,
+) -> Result<JoinHandle<WorkerResult>, String> {
+    std::thread::Builder::new()
+        .name("battle-startup".into())
+        .stack_size(WORKER_STACK_BYTES)
+        .spawn(move || {
+            let outcome = (|| {
+                if progress.cancelled.load(Ordering::Relaxed) {
+                    return Err("已取消加载战局。".to_string());
+                }
+                mount_side(&mut lib, cfg.faction)?;
+                progress.percent.store(PCT_MOUNT, Ordering::Relaxed);
+                if progress.cancelled.load(Ordering::Relaxed) {
+                    return Err("已取消加载战局。".to_string());
+                }
+                let scenario = Box::new(load_scenario(&mut lib, &mut cfg)?);
+                progress.percent.store(PCT_SCENARIO, Ordering::Relaxed);
+                if progress.cancelled.load(Ordering::Relaxed) {
+                    return Err("已取消加载战局。".to_string());
+                }
+                let decor = Box::new(load_decor(&lib, &cfg, &scenario));
+                progress.percent.store(PCT_DECOR, Ordering::Relaxed);
+                Ok((scenario, decor))
+            })();
+            WorkerResult { lib, cfg, outcome }
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// Run every stage synchronously (`--direct`), executing heavy init on an 8 MB worker stack.
+pub(super) fn prepare_sync(lib: &mut Library, cfg: &mut Config) -> Result<Box<Parts>, String> {
+    let profile = lib.profile();
+    let owned_lib = std::mem::replace(lib, Library::empty(profile));
+    let owned_cfg = cfg.clone();
+    let progress = Arc::new(Progress::default());
+    let worker = spawn_heavy_stages(owned_lib, owned_cfg, progress)?;
+    let res = worker
+        .join()
+        .map_err(|_| "battle startup worker panicked".to_string())?;
+    *lib = res.lib;
+    *cfg = res.cfg;
+    let (scenario, decor) = res.outcome?;
     Ok(assemble(lib, cfg, scenario, decor))
 }
 
@@ -238,6 +325,34 @@ pub(super) fn advance(
     cfg: &mut Config,
     now: Instant,
 ) -> Result<bool, String> {
+    // Keep polling active worker progress on every frame without blocking UI.
+    if startup.step == Step::Scenario {
+        let pct = startup.progress.percent.load(Ordering::Relaxed);
+        if pct > startup.percent {
+            startup.bump(pct);
+        }
+        let Some(worker) = startup.worker.as_ref() else {
+            return Err("startup missing worker".to_string());
+        };
+        if !cfg.offscreen && !worker.is_finished() {
+            return Ok(false);
+        }
+        let res = startup
+            .worker
+            .take()
+            .expect("checked worker above")
+            .join()
+            .map_err(|_| "battle startup worker panicked".to_string())?;
+        *lib = res.lib;
+        *cfg = res.cfg;
+        let (scenario, decor) = res.outcome?;
+        startup.scenario = Some(scenario);
+        startup.decor = Some(decor);
+        startup.bump(PCT_DECOR);
+        startup.step = Step::ArtHud;
+        return Ok(false);
+    }
+
     // First frame always advances past ShowStart after paint; later stages use 15Hz.
     let allow = match startup.step {
         Step::ShowStart => {
@@ -257,27 +372,15 @@ pub(super) fn advance(
             Ok(false)
         }
         Step::Mount => {
-            mount_side(lib, cfg.faction)?;
-            startup.bump(PCT_MOUNT);
+            let profile = lib.profile();
+            let owned_lib = std::mem::replace(lib, Library::empty(profile));
+            let owned_cfg = cfg.clone();
+            let progress = Arc::clone(&startup.progress);
+            startup.worker = Some(spawn_heavy_stages(owned_lib, owned_cfg, progress)?);
             startup.step = Step::Scenario;
             Ok(false)
         }
-        Step::Scenario => {
-            startup.scenario = Some(load_scenario(lib, cfg)?);
-            startup.bump(PCT_SCENARIO);
-            startup.step = Step::Decor;
-            Ok(false)
-        }
-        Step::Decor => {
-            let scenario = startup
-                .scenario
-                .as_ref()
-                .ok_or("startup decor without scenario")?;
-            startup.decor = Some(load_decor(lib, cfg, scenario));
-            startup.bump(PCT_DECOR);
-            startup.step = Step::ArtHud;
-            Ok(false)
-        }
+        Step::Scenario => unreachable!("handled above"),
         Step::ArtHud => {
             let scenario = startup
                 .scenario
@@ -368,6 +471,11 @@ mod tests {
     fn show_start_differs_from_deliver() {
         assert_ne!(Step::ShowStart, Step::Deliver);
         assert_ne!(Step::ShowDone, Step::Deliver);
+    }
+
+    #[test]
+    fn worker_stack_is_eight_megabytes() {
+        assert_eq!(WORKER_STACK_BYTES, 8 * 1024 * 1024);
     }
 
     #[test]

@@ -50,7 +50,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
     let capture_frames = plan_capture_frames(&script, frames_limit.is_some(), snapshot.is_some());
 
     let title = title::Title::new(cfg.interactive(), cfg.direct);
-    let game = Game::new(cfg)?;
+    let game = Game::new_boxed(cfg)?;
 
     // Only `--frames` measurement keeps wall samples; capacity is the bound.
     let frame_ms = match frames_limit {
@@ -58,7 +58,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
         _ => Vec::new(),
     };
 
-    let mut app = App {
+    let mut app = Box::new(App {
         title,
         displays: displays::Displays::default(),
         game,
@@ -102,7 +102,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
         modifiers: ModifiersState::empty(),
         fatal: None,
         finished: false,
-    };
+    });
 
     // Creating the native event loop alone can activate the application.
     // Scripted captures need neither a window nor a GPU surface.
@@ -126,7 +126,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
         let event_loop = EventLoop::new().map_err(|e| format!("event loop: {e}"))?;
         event_loop.set_control_flow(ControlFlow::Wait);
         event_loop
-            .run_app(&mut app)
+            .run_app(app.as_mut())
             .map_err(|e| format!("event loop: {e}"))?;
     }
 
@@ -177,7 +177,7 @@ impl Visibility {
 struct App {
     title: title::Title,
     displays: displays::Displays,
-    game: Game,
+    game: Box<Game>,
     canvas: Canvas,
     window: Option<Arc<Window>>,
     presenter: Option<Presenter>,

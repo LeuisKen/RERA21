@@ -198,6 +198,7 @@ impl Manager {
         self.focus = None;
         match std::thread::Builder::new()
             .name("map-library".into())
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let _ = tx.send(task(profile));
             }) {

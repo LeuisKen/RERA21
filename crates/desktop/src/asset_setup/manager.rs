@@ -428,6 +428,7 @@ impl Page {
         let (tx, result) = mpsc::channel();
         let task = std::thread::Builder::new()
             .name("mod-data".into())
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let _ = tx.send(run(&base, &worker));
             });
@@ -669,6 +670,7 @@ pub(crate) fn open_folder(path: PathBuf) -> Result<(), String> {
     let mut child = command.arg(path).spawn().map_err(|e| e.to_string())?;
     std::thread::Builder::new()
         .name("reveal-folder".into())
+        .stack_size(8 * 1024 * 1024)
         .spawn(move || {
             let _ = child.wait();
         })

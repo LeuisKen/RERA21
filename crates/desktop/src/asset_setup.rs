@@ -657,6 +657,7 @@ impl Page {
         let (tx, result) = mpsc::channel();
         let task = std::thread::Builder::new()
             .name("game-data".into())
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let prepared = work(&base, &worker).map_err(|e| e.to_string());
                 let _ = tx.send(prepared);

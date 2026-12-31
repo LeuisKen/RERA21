@@ -205,6 +205,7 @@ impl Output {
         let sink = device.as_ref().map(|d| (d.ring.clone(), d.target));
         let worker = thread::Builder::new()
             .name("audio-mix".into())
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || pump(mixer, rx, sink))
             .map_err(|e| eprintln!("Audio worker: {e}"))
             .ok();

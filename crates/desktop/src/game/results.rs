@@ -19,7 +19,7 @@ impl Game {
         if self.cfg.campaign
             || !self
                 .session
-                .as_mut()
+                .as_deref_mut()
                 .is_some_and(BattleSession::resign_player)
         {
             return false;
@@ -84,7 +84,7 @@ impl Game {
             }
             let Some(rows) = self
                 .session
-                .as_ref()
+                .as_deref()
                 .and_then(BattleSession::skirmish_results)
             else {
                 return false;
