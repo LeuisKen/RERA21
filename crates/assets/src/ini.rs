@@ -275,8 +275,22 @@ fn decode_text(data: &[u8]) -> String {
     } else {
         data
     };
-    // Lossy UTF-8 keeps every ASCII byte intact when multi-byte runs are invalid.
-    String::from_utf8_lossy(bytes).into_owned()
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_owned();
+    }
+    // As in the map reader, keep legacy bytes distinct instead of replacing
+    // them with U+FFFD: scenario keys and references must retain their identity.
+    // Escape the two Latin-1 high bytes that Unicode trim() treats as whitespace
+    // (including in the mission readers), using otherwise unused private-use
+    // code points. This is byte preservation, not character-set detection.
+    bytes
+        .iter()
+        .map(|&byte| match byte {
+            0x85 => '\u{e085}',
+            0xa0 => '\u{e0a0}',
+            _ => char::from(byte),
+        })
+        .collect()
 }
 
 fn split_lines(text: &str) -> impl Iterator<Item = &str> {
@@ -594,6 +608,61 @@ SetName=First\n\
         let value = ini.get("S", "Key").expect("value");
         assert!(value.contains("Tail"), "ascii tail kept: {value:?}");
         assert!(ini.get("S", "Key").is_some());
+    }
+
+    #[test]
+    fn legacy_identifiers_keep_distinct_keys_and_cross_section_references() {
+        // Distinct GBK-encoded names become identical under lossy UTF-8.
+        let ini = Ini::parse(
+            b"[Triggers]\r\n\xd6\xd0\xce\xc4=first\r\n\xd6\xd0\xc8\xd5=second\r\n\
+[Tags]\n1=\xd6\xd0\xce\xc4\n2=\xd6\xd0\xc8\xd5\n\
+[\xd6\xd0\xce\xc4]\nValue=one\n[\xd6\xd0\xc8\xd5]\nValue=two\n",
+        )
+        .unwrap();
+
+        let first = ini.get("Tags", "1").unwrap();
+        let second = ini.get("Tags", "2").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(ini.section("Triggers").unwrap().len(), 2);
+        assert_eq!(ini.get("Triggers", first), Some("first"));
+        assert_eq!(ini.get("Triggers", second), Some("second"));
+        assert_eq!(ini.get(first, "Value"), Some("one"));
+        assert_eq!(ini.get(second, "Value"), Some("two"));
+    }
+
+    #[test]
+    fn legacy_identifier_bytes_are_not_unicode_whitespace() {
+        // 0x85 and 0xA0 can be trailing bytes of a legacy multibyte name.
+        // Their Latin-1 characters count as whitespace in Rust's str::trim,
+        // which is also used by the scenario readers for IDs in CSV fields.
+        let ini = Ini::parse(b"[Triggers]\n\x81\x85=first\n\x81\xa0=second\n[Tags]\n1=0,n,\x81\x85\n2=0,n,\x81\xa0\n").unwrap();
+        let reference = |key| {
+            ini.get("Tags", key)
+                .unwrap()
+                .rsplit(',')
+                .next()
+                .unwrap()
+                .trim()
+        };
+        assert_ne!(reference("1"), reference("2"));
+        assert_eq!(ini.get("Triggers", reference("1")), Some("first"));
+        assert_eq!(ini.get("Triggers", reference("2")), Some("second"));
+    }
+
+    #[test]
+    fn valid_utf8_identifiers_and_text_keep_their_unicode_values() {
+        let text = "[触发器]\n启动=任务开始\n结束=任务完成\n";
+        for bom in [false, true] {
+            let mut bytes = if bom {
+                vec![0xEF, 0xBB, 0xBF]
+            } else {
+                Vec::new()
+            };
+            bytes.extend_from_slice(text.as_bytes());
+            let ini = Ini::parse(&bytes).unwrap();
+            assert_eq!(ini.get("触发器", "启动"), Some("任务开始"));
+            assert_eq!(ini.get("触发器", "结束"), Some("任务完成"));
+        }
     }
 
     #[test]
