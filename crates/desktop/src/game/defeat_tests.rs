@@ -1,6 +1,6 @@
 //! Native HUD, score transition and silent mixer with mounted skirmish assets.
 use super::{BattleResponse, Canvas, Game, clamp_cam, startup};
-use crate::{config, menu::font::Overlay, platform, scenario};
+use crate::{canvas::as_pixels, config, menu::font::Overlay, platform, scenario};
 use rera21_match::battle::OrderTarget;
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -304,7 +304,7 @@ fn play(case: &str, dir: &Path) {
             }
             let mut layer = Canvas::new();
             game.hud.draw_notices(&mut layer);
-            notices = layer.pixels.chunks_exact(4).any(|px| px[..3] != [0; 3]);
+            notices = as_pixels(&layer.pixels).iter().any(|px| px[..3] != [0; 3]);
         }
         cleared |= wipe;
         spoken |= cleared && speaking;
