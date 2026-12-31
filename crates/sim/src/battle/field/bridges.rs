@@ -1069,8 +1069,19 @@ impl Battle {
                     && piece.kind == spec.kind
                     && piece.x_axis == spec.x_axis
                 {
+                    let changed_pose = !piece.high && piece.damaged();
+                    let neighbours = [piece.prev, piece.next];
                     piece.hp = piece.max_hp;
                     bridges.mark_dirty(i as u16);
+                    // Low bridge frames depend on neighbouring damage too.
+                    // Refresh only affected rows, preserving untouched art.
+                    if changed_pose {
+                        for neighbour in neighbours {
+                            if neighbour != u16::MAX {
+                                bridges.mark_dirty(neighbour);
+                            }
+                        }
+                    }
                 }
             } else {
                 gaps.push((x, y));
