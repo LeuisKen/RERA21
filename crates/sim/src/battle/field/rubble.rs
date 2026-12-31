@@ -172,6 +172,43 @@ mod tests {
     }
 
     #[test]
+    fn trigger_construction_only_ignores_rubble() {
+        use crate::battle::KIND_TANK;
+        use crate::map::terrain::{Grid, LandKind};
+        let mut b = site(2);
+        b.scenario_destroy(&[1]);
+        assert!(!b.can_build(1, 1, 3, 2));
+        assert!(b.can_create_building(1, 1, 3, 2));
+        assert!(!b.mineral_land_open(1, 1));
+
+        b.set_mineral_present(2, 1, true);
+        assert!(!b.can_create_building(1, 1, 3, 2));
+        b.set_mineral_present(2, 1, false);
+        b.reserve_hidden_cells(&[[2, 1]]);
+        assert!(!b.can_create_building(1, 1, 3, 2));
+        b.reserve_hidden_cells(&[]);
+        b.set_buildable_land(LandKind::Clear, false);
+        assert!(!b.can_create_building(1, 1, 3, 2));
+        b.set_buildable_land(LandKind::Clear, true);
+        assert!(!b.can_create_building(1, 1, 6, 2));
+        assert!(b.bind_terrain(Grid::from_surface(6, 5, &[13; 30], &[0; 30]).unwrap()));
+        b.terrain_grid_mut().unwrap().get_mut(2, 1).unwrap().ramp = 1;
+        assert!(!b.can_create_building(1, 1, 3, 2));
+        b.terrain_grid_mut().unwrap().get_mut(2, 1).unwrap().ramp = 0;
+        assert!(b.can_create_building(1, 1, 3, 2));
+        assert!(b.reinforce(Unit {
+            id: 2,
+            side: SIDE_PLAYER,
+            kind: KIND_TANK,
+            x: 2,
+            y: 1,
+            hp: 100,
+        }));
+        assert!(b.units().iter().any(|u| u.id == 2 && (u.x, u.y) == (2, 1)));
+        assert!(!b.can_create_building(1, 1, 3, 2));
+    }
+
+    #[test]
     fn rubble_only_follows_lethal_loss_and_is_not_duplicated() {
         let mut b = site(2);
         assert_eq!(b.power_damage(1, 99, 0, 0, false), 99);

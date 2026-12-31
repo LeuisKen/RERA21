@@ -15,8 +15,8 @@ use super::super::factory::catalog::{P_BUILDING, producer_slot};
 use super::super::gatherers::starts_in_vain;
 use super::super::houses::{CampaignCharge, Capacity};
 use super::super::live::{LiveBattle, MissionHouses};
-use super::create_building;
 use super::{Battle, Rules, UnitMeta};
+use super::{BuildingPlacement, create_building};
 use crate::mission::{BaseNode, Mission, UnitProdJob};
 use crate::rules::Techno;
 use rera21_sim::battle::ExitRefusal;
@@ -103,8 +103,8 @@ fn update_base_plans(live: &mut LiveBattle<'_>, houses: &mut MissionHouses<'_>, 
                 &node.type_id,
                 &plan.owner,
                 plan.side,
-                node.x,
-                node.y,
+                (node.x, node.y),
+                BuildingPlacement::Constructed,
             ) {
                 if let Some(slot) = live.battle.mission_house(producer) {
                     houses.mission.record_house_product(slot, techno);

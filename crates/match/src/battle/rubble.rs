@@ -34,6 +34,100 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn scripted_replacement(leave_rubble: bool) -> BattleSession {
+        let request = json!({
+            "op":"start", "profileId":"yuri", "campaign":true,
+            "width":16, "height":8, "blocked":[],
+            "units":[
+                {"id":1,"side":1,"kind":2,"hp":800,"x":3,"y":3},
+                {"id":2,"side":0,"kind":1,"hp":240,"x":12,"y":3}
+            ],
+            "types":{"1":"Statue","2":"Truck"},
+            "owners":{"1":"Red","2":"Blue"},
+            "foundations":{"1":[2,2]}, "objectTags":{"1":"marked"},
+            "rules":{
+                "BuildingTypes":[["0","Statue"],["1","Beacon"]],
+                "Statue":[["Strength","800"],["Foundation","2x2"],["LeaveRubble",if leave_rubble {"Yes"} else {"No"}]],
+                "Beacon":[["Strength","500"],["Foundation","2x2"]],
+                "VehicleTypes":[["0","Truck"]],
+                "Truck":[["Strength","240"]],
+                "OverlayTypes":[["0","Debris"]], "Debris":[["IsRubble","true"]]
+            },
+            "scenario":{
+                "Basic":[["Player","Blue"]], "Houses":[["0","Blue"],["1","Red"]],
+                "Blue":[["Country","Greeks"]], "Red":[["Country","Russians"]],
+                "Waypoints":[["0","3003"]],
+                "Tags":[["marked","0,Marked,destroy"],["createTag","0,Create,create"]],
+                "Triggers":[["destroy","Red,<none>,Destroy,0,1,1,1,0"],["create","Red,<none>,Create,0,1,1,1,0"]],
+                "Events":[["destroy","1,13,0,1"],["create","1,13,0,2"]],
+                "Actions":[["destroy","1,32,0,0,0,0,0,0,A"],["create","1,125,0,Beacon,0,0,0,0,A"]]
+            }
+        });
+        let mut session = BattleSession::new();
+        let start = session.handle(&serde_json::to_vec(&request).unwrap());
+        assert!(
+            matches!(start, super::super::BattleResponse::State { .. }),
+            "{start:?}"
+        );
+        session.step(8, &[]);
+        session.step(7, &[]);
+        let battle = session.battle.as_ref().unwrap();
+        assert!(battle.units().iter().all(|u| u.id != 1 || u.hp <= 0));
+        assert_eq!(
+            battle.field_overlays().len(),
+            if leave_rubble { 4 } else { 0 }
+        );
+        assert_eq!(battle.can_build(3, 3, 2, 2), !leave_rubble);
+        session
+    }
+
+    #[test]
+    fn scripted_building_can_replace_a_destroyed_rubble_site() {
+        for leave_rubble in [false, true] {
+            let mut session = scripted_replacement(leave_rubble);
+            session.step(8, &[]);
+            session.step(7, &[]);
+            let battle = session.battle.as_ref().unwrap();
+            let beacon = battle
+                .units()
+                .iter()
+                .find(|u| {
+                    u.hp > 0
+                        && session
+                            .unit_meta
+                            .get(&u.id)
+                            .and_then(|m| m.type_id.as_deref())
+                            .is_some_and(|t| t.eq_ignore_ascii_case("Beacon"))
+                })
+                .expect("action 125 creates the replacement at its waypoint");
+            assert_eq!((beacon.side, beacon.x, beacon.y), (1, 3, 3));
+            assert_eq!(battle.structure_size(beacon.id), Some((2, 2)));
+            assert!(session.mission.as_ref().unwrap().owns(beacon.id, "Red"));
+        }
+    }
+
+    #[test]
+    fn scripted_building_still_rejects_a_reserved_foundation() {
+        let mut session = scripted_replacement(true);
+        session
+            .battle
+            .as_mut()
+            .unwrap()
+            .reserve_hidden_cells(&[[4, 4]]);
+        session.step(8, &[]);
+        session.step(7, &[]);
+        let battle = session.battle.as_ref().unwrap();
+        assert!(battle.units().iter().all(|u| {
+            u.hp <= 0
+                || !session
+                    .unit_meta
+                    .get(&u.id)
+                    .and_then(|m| m.type_id.as_deref())
+                    .is_some_and(|t| t.eq_ignore_ascii_case("Beacon"))
+        }));
+        assert_eq!(battle.field_overlays().len(), 4);
+    }
+
     #[test]
     fn rubble_uses_the_final_catalog_and_overlay_order_not_numeric_ini_keys() {
         let sections = serde_json::from_value(json!({
