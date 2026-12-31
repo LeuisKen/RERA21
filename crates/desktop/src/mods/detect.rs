@@ -185,15 +185,9 @@ impl Inspection {
         }
         if name == "modcd.ini" {
             let field = |key| {
-                ini.get("General", key)
-                    .map(str::trim)
-                    .filter(|s| {
-                        !s.is_empty()
-                            && s.len() <= 1024
-                            && !s.contains(char::REPLACEMENT_CHARACTER)
-                            && !s.chars().any(char::is_control)
-                    })
-                    .map(str::to_owned)
+                ini.get_text("General", key)
+                    .filter(|s| s.len() <= 1024)
+                    .map(std::borrow::Cow::into_owned)
             };
             self.name = field("Name").or_else(|| self.name.take());
             self.version = field("Version").or_else(|| self.version.take());

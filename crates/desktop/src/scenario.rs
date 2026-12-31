@@ -1277,9 +1277,11 @@ fn merge_section_entries(target: &mut Vec<(String, String)>, overlay: &[(String,
         if rera21_match::rules::MineralGlobals::inherits_scan(key, value) {
             continue;
         }
-        // An empty read keeps the previous animation or building reference.
+        // An empty read keeps the inherited condition or object reference.
         if value.trim().is_empty()
-            && (key.eq_ignore_ascii_case("DamageFireTypes")
+            && (key.eq_ignore_ascii_case("ConditionYellow")
+                || key.eq_ignore_ascii_case("ConditionRed")
+                || key.eq_ignore_ascii_case("DamageFireTypes")
                 || key.eq_ignore_ascii_case("OreTwinkle")
                 || key.eq_ignore_ascii_case("OreTwinkleChance")
                 || AI_BUILDING_LISTS
@@ -1488,7 +1490,9 @@ fn apply_map_rules_overlay(base: Sections, map: &Sections) -> Sections {
         if base_index.contains_key(&lower) {
             continue;
         }
-        if lower != "specialflags" && !new_type_ids.contains(&lower) {
+        if !matches!(lower.as_str(), "specialflags" | "audiovisual")
+            && !new_type_ids.contains(&lower)
+        {
             continue;
         }
         out.insert(map_key.clone(), map_entries.clone());

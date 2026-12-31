@@ -579,17 +579,19 @@ pub(super) fn techno_display_name(
     let Some(rules) = rules else {
         return String::new();
     };
-    if let Some(ui) = plaintext_ini_label(rules, id, "UIName") {
-        return ui;
-    }
-    if let Some(hit) = resolve_ini_csf_label(rules, csf, id, "UIName") {
-        return hit;
-    }
-    if let Some(name) = plaintext_ini_label(rules, id, "Name") {
-        return name;
-    }
-    if let Some(hit) = resolve_ini_csf_label(rules, csf, id, "Name") {
-        return hit;
+    for field in ["UIName", "Name"] {
+        let Some(label) = rules.get_text(id, field) else {
+            continue;
+        };
+        if label.eq_ignore_ascii_case("none") {
+            continue;
+        }
+        if !label.contains(':') {
+            return label.into_owned();
+        }
+        if let Some(hit) = csf.and_then(|table| resolve_ini_csf_label(table, &label)) {
+            return hit;
+        }
     }
     if let Some(csf) = csf
         && let Some(hit) = lookup_csf(csf, &format!("Name:{id}"))
@@ -612,25 +614,7 @@ pub(super) fn support_display_name(
     }
 }
 
-fn plaintext_ini_label(rules: &Ini, section: &str, key: &str) -> Option<String> {
-    let raw = rules.get(section, key)?.trim();
-    if raw.is_empty() || raw.eq_ignore_ascii_case("none") || raw.contains(':') {
-        return None;
-    }
-    Some(raw.to_string())
-}
-
-fn resolve_ini_csf_label(
-    rules: &Ini,
-    csf: Option<&HashMap<String, String>>,
-    section: &str,
-    field: &str,
-) -> Option<String> {
-    let raw = rules.get(section, field)?.trim();
-    if raw.is_empty() || raw.eq_ignore_ascii_case("none") {
-        return None;
-    }
-    let csf = csf?;
+fn resolve_ini_csf_label(csf: &HashMap<String, String>, raw: &str) -> Option<String> {
     lookup_csf(csf, raw).or_else(|| {
         let stripped = raw.trim_start_matches('$');
         if stripped != raw {

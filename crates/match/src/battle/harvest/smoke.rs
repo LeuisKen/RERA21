@@ -7,6 +7,20 @@ use rera21_sim::battle::smoke::{
 };
 use std::sync::Arc;
 
+// Read the scalar at single precision before applying the percentage scale.
+// Rounding to thousandths here changes strict comparisons at exact HP values.
+fn parse_condition(raw: &str) -> Option<f64> {
+    let value = raw.trim();
+    let number = value.strip_suffix('%').unwrap_or(value);
+    let scalar = f64::from(number.trim().parse::<f32>().ok()?);
+    let ratio = if value.ends_with('%') {
+        scalar * 0.01
+    } else {
+        scalar
+    };
+    ratio.is_finite().then_some(ratio.clamp(0.0, 1.0))
+}
+
 #[derive(Debug)]
 struct Vent {
     building: String,
@@ -116,7 +130,7 @@ impl Harvest {
         &mut self,
         map: Option<&MissionSections>,
         rules: Option<&MissionSections>,
-        types: impl Iterator<Item = &'a str>,
+        types: impl Iterator<Item = (&'a str, i32)>,
         campaign: Option<&mut Battle>,
     ) -> Vec<(&'a str, DamageVent)> {
         let get = |section: &str, key: &str| {
@@ -237,15 +251,14 @@ impl Harvest {
             });
         }
 
-        let threshold = |name: &str, default| {
-            get("AudioVisual", name)
-                .and_then(crate::rules::parse_millipercent)
-                .filter(|v| (0..=1000).contains(v))
-                .map(|v| v as u16)
-                .unwrap_or(default)
+        let condition = |name: &str| {
+            map.into_iter()
+                .chain(rules)
+                .find_map(|layer| parse_condition(section_entry(layer, "AudioVisual", name)?))
+                .unwrap_or(0.5)
         };
-        let yellow = threshold("ConditionYellow", 500);
-        let red = threshold("ConditionRed", 250);
+        let yellow = condition("ConditionYellow");
+        let red = condition("ConditionRed");
         let source = |system: &str| {
             let particle = smoke_particle(system)?;
             if !get(system, "Spawns").is_some_and(|s| crate::rules::parse_bool(s, false)) {
@@ -278,7 +291,7 @@ impl Harvest {
             battle.bind_scenario_smoke(sources);
         }
         let mut vents = Vec::new();
-        for name in types {
+        for (name, strength) in types {
             let Some(systems) = get(name, "DamageParticleSystems") else {
                 continue;
             };
@@ -295,13 +308,24 @@ impl Harvest {
                 let offset = get(name, "DamageSmokeOffset")
                     .and_then(offset)
                     .unwrap_or_default();
+                // Health is compared as a fraction for yellow, but as absolute
+                // HP for red. Resolve once per type, outside the simulation.
+                let max = f64::from(strength);
+                let candidate = (max * yellow).ceil();
+                let yellow_max = if candidate / max <= yellow {
+                    candidate
+                } else {
+                    candidate - 1.0
+                };
+                let critical = max * red;
                 vents.push((
                     name,
                     DamageVent {
                         offset,
                         sources,
-                        yellow,
-                        red,
+                        yellow_max: yellow_max as i32,
+                        red_floor: critical.floor() as i32,
+                        red_ceil: critical.ceil() as i32,
                     },
                 ));
             }
