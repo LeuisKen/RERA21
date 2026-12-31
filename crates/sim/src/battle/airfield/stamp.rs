@@ -99,6 +99,11 @@ impl Flight {
         if let Some(cell) = self.waypoint {
             stamp.point(cell);
         }
+        // Flights without a fixed target keep their existing digest.
+        if let Some(cell) = self.cell {
+            stamp.word(2);
+            stamp.point(cell);
+        }
         stamp.word(self.home.is_some().into());
         if let Some(berth) = self.home {
             stamp.word(berth.pad);
@@ -191,5 +196,20 @@ mod tests {
         let steady = sample(&f);
         f.course.set(8192, 45);
         assert_ne!(steady, sample(&f));
+    }
+
+    #[test]
+    fn digest_separates_fixed_cells_from_a_flight_without_a_target() {
+        let sights = [None, Some((0, 0)), Some((0, 1)), Some((1, 0))];
+        let stamps = sights.map(|cell| {
+            sample(&Flight {
+                leg: Leg::Outbound,
+                cell,
+                ..Default::default()
+            })
+        });
+        for (i, stamp) in stamps.iter().enumerate() {
+            assert!(!stamps[..i].contains(stamp));
+        }
     }
 }

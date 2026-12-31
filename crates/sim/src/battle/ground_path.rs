@@ -187,6 +187,15 @@ impl Scratch {
         }
     }
 
+    fn begin_deck_search(&mut self, cells: usize) {
+        self.ensure_deck(cells);
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.seen.fill(0);
+            self.stamp = 1;
+        }
+    }
+
     fn ensure_deck(&mut self, cells: usize) {
         let nodes = cells.saturating_mul(2);
         if self.g.len() < nodes {
@@ -827,7 +836,12 @@ impl Battle {
             !service && ui.is_some_and(|i| matches!(self.agents[i].order, Order::Move { .. }));
         mover.deck_goal = best_effort && ui.is_some_and(|i| self.needs_deck(i, goal));
         let retain = ui.is_some_and(|i| {
-            let drive = self.is_ground_drive(i) && self.is_ship_drive(i);
+            // A new pass supersedes the approach retained by a throttle
+            // drive. Follow its own revalidated detour until it expires.
+            let drive = self.is_ground_drive(i)
+                && self.is_ship_drive(i)
+                && !self.probing_pass()
+                && !self.has_passing_detour(id);
             let foot = self.is_walking_infantry(i)
                 && (self.agents[i].maneuver == super::maneuvers::Maneuver::WalkMove
                     || self.resumes_sabotage(i));
@@ -849,8 +863,7 @@ impl Battle {
         {
             return Some(step);
         }
-        if dual
-            && facility == 0
+        if facility == 0
             && !retain
             && best_effort
             && !self.ground_path.detours.is_empty()
@@ -1190,12 +1203,7 @@ impl Battle {
         }
         let cells = self.cell_count();
         if dual {
-            self.ground_path.ensure_deck(cells);
-            self.ground_path.stamp = self.ground_path.stamp.wrapping_add(1);
-            if self.ground_path.stamp == 0 {
-                self.ground_path.seen.fill(0);
-                self.ground_path.stamp = 1;
-            }
+            self.ground_path.begin_deck_search(cells);
         } else {
             self.bfs_stamp = self.bfs_stamp.wrapping_add(1);
             if self.bfs_stamp == 0 {
@@ -1474,12 +1482,7 @@ impl Battle {
         let dual = self.ground_path.terrain.is_some();
         let cells = self.cell_count();
         if dual {
-            self.ground_path.ensure_deck(cells);
-            self.ground_path.stamp = self.ground_path.stamp.wrapping_add(1);
-            if self.ground_path.stamp == 0 {
-                self.ground_path.seen.fill(0);
-                self.ground_path.stamp = 1;
-            }
+            self.ground_path.begin_deck_search(cells);
         } else {
             self.bfs_stamp = self.bfs_stamp.wrapping_add(1);
             if self.bfs_stamp == 0 {
@@ -1765,7 +1768,10 @@ impl Battle {
                         );
                     }
                 } else {
-                    let Some(ng) = g.checked_add(CELL_COST + bias) else {
+                    // The floor is uniform, but a projected vehicle lane still
+                    // costs more to traverse than a free neighbouring cell.
+                    let cost = self.traffic_cost(ni, (nx, ny), false, CELL_COST);
+                    let Some(ng) = g.checked_add(cost + bias) else {
                         continue;
                     };
                     if self.bfs_seen[ni] == stamp && self.ground_path.g[ni] <= ng {
@@ -1791,7 +1797,16 @@ impl Battle {
                 }
             }
         }
-        if (corridor.is_some() && (!found || !self.probing_pass())) || (span.is_some() && !found) {
+        let reached_bank = !found
+            && best_effort
+            && best_node != start_node
+            && span.is_some_and(|slot| {
+                let (cell, upper) = unpack_deck(best_node);
+                !upper && self.reached_destination_region(slot, cell, goal_i)
+            });
+        if (corridor.is_some() && (!found || !self.probing_pass()))
+            || (span.is_some() && !found && !reached_bank)
+        {
             if found {
                 return self.retain_ground_route(start_node, found_node, dual, mover);
             }
@@ -1837,15 +1852,15 @@ impl Battle {
         }
         // Skip cheap, direct, partial and multi-deck routes. Both thresholds
         // are admission policy only: they never truncate a running search.
-        if dual
-            && found
+        if found
             && best_effort
             && !start_bridge
             && mover.facility == 0
             && !mover.lone
             && !mover.infantry
             && (self.probing_pass()
-                || (expanded >= detour::MIN_EXPANDED
+                || (dual
+                    && expanded >= detour::MIN_EXPANDED
                     && self.ground_path.g[end_node] > h0.saturating_add(detour::MIN_EXTRA_COST)))
             && let Some(i) = self.index_of(mover.id)
             && self.detour_move(i, start, goal)
@@ -2031,6 +2046,55 @@ impl Battle {
         let mover = self.ground_mover_facts(id, mode);
         self.ground_edge_arrive(from, to, self.unit_on_bridge(id), &mover)
             .is_some()
+    }
+
+    /// Walk the two-level graph in stride order for building ingress.
+    /// A footprint cell is excluded even if a friendly lane crosses it.
+    pub(super) fn ground_approach(
+        &mut self,
+        ui: usize,
+        inside: impl Fn(i32, i32) -> bool,
+        accepts: impl Fn(&Self, i32, i32, bool) -> bool,
+    ) -> Option<(i32, i32)> {
+        let u = self.units[ui];
+        let mover = self.ground_mover_at(u.id, self.agents[ui].mobility, Some(ui));
+        let start = pack_deck(self.cell_index(u.x, u.y)?, self.unit_on_bridge(u.id));
+        self.ground_path.begin_deck_search(self.cell_count());
+        let stamp = self.ground_path.stamp;
+        self.ground_path.seen[start] = stamp;
+        self.bfs_queue.clear();
+        self.bfs_queue.push_back(start as i32);
+        while let Some(node) = self.bfs_queue.pop_front() {
+            let (from, upper) = unpack_deck(node as usize);
+            let (x, y) = self.cell_xy(from);
+            if accepts(self, x, y, upper) {
+                return Some((x, y));
+            }
+            for (dx, dy) in NEIGH8 {
+                let (nx, ny) = (x + dx, y + dy);
+                let Some(to) = self.cell_index(nx, ny) else {
+                    continue;
+                };
+                if inside(nx, ny) {
+                    continue;
+                }
+                let decks = self.terrain_grid()?.cells()[to].has_bridge();
+                for deck in [false, true] {
+                    let next = pack_deck(to, deck);
+                    if (deck && !decks) || self.ground_path.seen[next] == stamp {
+                        continue;
+                    }
+                    if self
+                        .ground_edge_arrive_deck(from, to, upper, deck, &mover)
+                        .is_some()
+                    {
+                        self.ground_path.seen[next] = stamp;
+                        self.bfs_queue.push_back(next as i32);
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Resolve whether `from → to` is legal and which deck we arrive on.

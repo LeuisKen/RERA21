@@ -2904,6 +2904,9 @@ impl Game {
             p.sampled += poses.len() as u64;
             p.candidates += list.samples.candidates.len() as u64;
         }
+        if let (Some(land), Some(session)) = (&mut self.land, self.session.as_ref()) {
+            self.ground.sync_banks(land, session);
+        }
         let decor = self.decor.as_mut().unwrap();
         let land = self.land.as_ref().unwrap();
         scene::Profile::timed(list.profile.as_mut().map(|p| &mut p.ground), || {

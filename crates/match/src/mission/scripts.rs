@@ -772,7 +772,7 @@ impl Teams {
             Phase::Bombarding { x, y, issued: true } => {
                 battle.script_attack_ground(side, &[id], x, y);
             }
-            Phase::Guarding { .. } => battle.script_stop(side, &[id]),
+            Phase::Guarding { .. } => battle.script_guard(side, &[id]),
             Phase::Assigning { mission, .. } => battle.script_assign(side, &[id], mission),
             _ => {}
         }
@@ -1730,6 +1730,9 @@ impl Teams {
                 return false;
             }
             Phase::Guarding { end_tick } => {
+                if let Some(g) = self.groups.get(&group_id) {
+                    battle.maintain_script_guard(side, g.arrivals(), self.stray);
+                }
                 // Expiry marks the line complete. Fetching another line is
                 // a distinct visit, with no new countdown on the successor.
                 if battle.tick_count() >= end_tick
@@ -2097,7 +2100,7 @@ impl Teams {
                 let end_tick = battle.tick_count().saturating_add(duration);
                 if self.load_members(group_id) {
                     let members = std::mem::take(&mut self.scratch_members);
-                    battle.script_stop(side, &members);
+                    battle.script_guard(side, &members);
                     self.scratch_members = members;
                 }
                 if let Some(g) = self.groups.get_mut(&group_id) {

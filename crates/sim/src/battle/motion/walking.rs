@@ -376,11 +376,14 @@ impl Battle {
         // spot is reserved, the foot locomotor walks at unit speed, even
         // when the unit uses amphibious terrain costs for path selection.
         let pace = (distance / scale).clamp(1, i32::from(u16::MAX));
-        // Reduce the integer lepton step, after converting the type speed.
-        if agent.motion.posture.prone {
-            pace - pace / 3
-        } else {
+        // The cover action changes pace after conversion to integer leptons.
+        let posture = agent.motion.posture;
+        if !posture.prone {
             pace
+        } else if self.running_cover && !posture.crawls {
+            (pace + pace / 2).min(i32::from(u16::MAX))
+        } else {
+            pace - pace / 3
         }
     }
 

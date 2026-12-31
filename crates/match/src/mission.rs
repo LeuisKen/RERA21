@@ -316,6 +316,8 @@ pub struct Mission {
     conds: conditions::State,
     /// Campaign-control flags from scripted actions (alliances, AI, growth, cells).
     acts: actions::State,
+    /// Weighted structure centre, independent of camera position and shroud.
+    pub(crate) hunt_center: Option<(i32, i32)>,
     /// Rules-derived Power by normalized type id (House AI surplus).
     type_power: HashMap<String, i32>,
     /// Rules-derived facility marks by normalized type id (script enters 60–63).
@@ -856,6 +858,7 @@ impl Mission {
             difficulty_mask,
             conds: conditions::State::default(),
             acts,
+            hunt_center: None,
             type_power: HashMap::new(),
             type_facility: HashMap::new(),
         }
@@ -1037,15 +1040,23 @@ impl Mission {
             .map(|(_, name)| name.as_str())
     }
 
-    /// Credit the house controlling the deposit at unload time, including
+    /// Credit the house entitled to an income or transfer, including
     /// inactive plans. Multiple map houses can share one tactical side.
-    pub(crate) fn deposit_ore(&mut self, slot: u32, amount: u32) {
-        if let Some(plan) = self.plans.iter_mut().find(|plan| {
-            plan.side != SIDE_PLAYER
-                && self.house_pop_index.get(&plan.owner) == Some(&(slot as usize))
-        }) {
-            plan.credits = plan.credits.saturating_add(amount);
+    pub(crate) fn credit_house(&mut self, slot: u32, amount: u32) {
+        if let Some(balance) = self.house_balance_mut(slot) {
+            *balance = balance.saturating_add(amount);
         }
+    }
+
+    /// The construction ledger exists even for a house without base nodes.
+    pub(crate) fn house_balance_mut(&mut self, slot: u32) -> Option<&mut u32> {
+        self.plans
+            .iter_mut()
+            .find(|plan| {
+                plan.side != SIDE_PLAYER
+                    && self.house_pop_index.get(&plan.owner) == Some(&(slot as usize))
+            })
+            .map(|plan| &mut plan.credits)
     }
 
     /// Fold player / base-plan credits into House AI observations before picks.

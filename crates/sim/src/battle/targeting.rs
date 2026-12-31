@@ -135,6 +135,26 @@ impl TargetingState {
 }
 
 impl Battle {
+    // Airborne passengers remain in the cell list. Check the same list
+    // for explicit orders, including queued orders, and weapon release.
+    pub(super) fn contact_layer_allowed(&self, attacker: usize, target: usize) -> bool {
+        self.agents[target].motion.descent != Some(super::motion::Descent::Cell)
+            || self.searches_ground_contacts(attacker)
+    }
+
+    // An AG-disabled projectile can still hit a surface object when the
+    // land or naval targeting rules permit it.
+    pub(super) fn searches_ground_contacts(&self, attacker: usize) -> bool {
+        let agent = &self.agents[attacker];
+        agent.spec.as_ref().is_none_or(|spec| {
+            let mask = spec.targets | spec.secondary.as_ref().map_or(0, |w| w.targets);
+            mask & super::TARGETS_AIR == 0
+                || mask & super::TARGETS_GROUND != 0
+                || (mask & super::TARGETS_SURFACE_OBJECT != 0
+                    && (agent.naval.land != 1 || agent.naval.sea != 6))
+        })
+    }
+
     /// Share the broad phase across computer houses in the economy pass.
     /// Orders and teams still observe live diplomacy, weapons, wounds and
     /// other decisions in seat order. Never carry points into movement.
@@ -352,6 +372,7 @@ impl Battle {
                 || !self.air_target(i)
         };
         let filter = self.contact_filter(attacker, side, mends);
+        let search_ground = self.searches_ground_contacts(attacker);
         let mut collect = |i: usize| {
             if !filter.accepts(self, attacker, i) {
                 return;
@@ -360,6 +381,9 @@ impl Battle {
             // Acquisition order follows cell or aircraft membership, whereas
             // weapon selection below always tests the live height.
             let ground = is_ground(i);
+            if ground && !search_ground {
+                return;
+            }
             // A foundation is present in every occupied cell. Its near
             // edge can enter the search before the anchor cell does.
             let (x, y) = if ground

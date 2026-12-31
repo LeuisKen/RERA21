@@ -90,29 +90,72 @@ impl Battle {
         Some([cell(x), cell(y)])
     }
 
+    fn team_rally_zone(&mut self, side: u8, members: &[u32]) -> Option<(i32, i32, [i32; 3])> {
+        // Prefer the formation centre. If its terrain or occupants prevent
+        // entry, rally on the first field member in task order instead.
+        let anchor = members.iter().find_map(|&id| {
+            let i = self.index_of(id)?;
+            (self.units[i].side == side && self.on_recruit_roster(i) && !self.is_carried(id))
+                .then_some(i)
+        })?;
+        let [cx, cy] = self.team_center(members, |i| self.units[i].side == side)?;
+        self.ensure_occupancy();
+        let (x, y) = (cx / 256, cy / 256);
+        let unit = &self.units[anchor];
+        Some(if self.passable_for(x, y, unit.id) {
+            (x, y, self.rally_point(x, y))
+        } else {
+            (unit.x, unit.y, self.object_center_256(anchor))
+        })
+    }
+
+    fn within_rally_zone(pos: [i32; 3], zone: [i32; 3], limit: u64) -> bool {
+        let distance = (0..3).fold(0u64, |sum, axis| {
+            sum.saturating_add(u64::from(pos[axis].abs_diff(zone[axis])).pow(2))
+        });
+        super::range_square(distance) < limit
+    }
+
+    /// A timed guard reasserts its post after local scatter. Keep the
+    /// member's weapon and scan clocks, and leave independent patrols alone.
+    pub fn maintain_script_guard(&mut self, side: u8, members: &[u32], stray: u32) {
+        if !self.campaign || self.winner.is_some() {
+            return;
+        }
+        let mut rally = None;
+        let limit = (u64::from(stray) + 1).saturating_pow(2);
+        for &id in members {
+            let Some(i) = self.index_of(id) else { continue };
+            let a = &self.agents[i];
+            // An active building approach owns its own GuardMove.
+            if a.maneuver != Maneuver::GuardMove
+                || a.engineer_target.is_some()
+                || !matches!(a.order, Order::Move { .. })
+                || self.units[i].hp <= 0
+                || self.units[i].side != side
+                || self.is_area_watch(i)
+                || self.is_carried(id)
+            {
+                continue;
+            }
+            let Some((_, _, zone)) =
+                *rally.get_or_insert_with(|| self.team_rally_zone(side, members))
+            else {
+                return;
+            };
+            if Self::within_rally_zone(self.object_center_256(i), zone, limit) {
+                self.agents[i].order = Order::Idle;
+                self.clear_maneuver(i);
+            }
+        }
+    }
+
     pub fn script_regroup(&mut self, side: u8, members: &[u32], stray: u32) -> bool {
         if members.len() < 2 {
             return true;
         }
-        // Prefer the formation centre. If its terrain or occupants prevent
-        // entry, rally on the first field member in task order instead.
-        let Some(anchor) = members.iter().find_map(|&id| {
-            let i = self.index_of(id)?;
-            (self.units[i].side == side && self.on_recruit_roster(i) && !self.is_carried(id))
-                .then_some(i)
-        }) else {
+        let Some((x, y, zone)) = self.team_rally_zone(side, members) else {
             return false;
-        };
-        let Some([cx, cy]) = self.team_center(members, |i| self.units[i].side == side) else {
-            return false;
-        };
-        self.ensure_occupancy();
-        let (x, y) = (cx / 256, cy / 256);
-        let unit = &self.units[anchor];
-        let (x, y, zone) = if self.passable_for(x, y, unit.id) {
-            (x, y, self.rally_point(x, y))
-        } else {
-            (unit.x, unit.y, self.object_center_256(anchor))
         };
         let limit = (u64::from(stray) + 1).saturating_pow(2);
         let mut together = true;
@@ -122,12 +165,9 @@ impl Battle {
                 continue;
             }
             let pos = self.object_center_256(i);
-            let distance = (0..3).fold(0u64, |sum, axis| {
-                sum.saturating_add(u64::from(pos[axis].abs_diff(zone[axis])).pow(2))
-            });
             let moving = matches!(self.agents[i].order, Order::Move { .. });
             let watching = self.is_area_watch(i);
-            if super::range_square(distance) < limit
+            if Self::within_rally_zone(pos, zone, limit)
                 || (watching && matches!(self.agents[i].order, Order::Guard { .. }))
             {
                 if !watching && moving {

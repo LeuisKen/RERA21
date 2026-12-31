@@ -191,7 +191,7 @@ impl Battle {
                 return (self.armed(ui) && can_approach()).then_some(Approach);
             }
             if self.accepts_player_attack(ui, ti) {
-                return Some(self.weapon_action(ui, ti));
+                return Some(self.attack_action(ui, ti, false));
             }
             let mobile = can_approach();
             // An armed unit that cannot fire on the structure still gets a
@@ -211,7 +211,13 @@ impl Battle {
         None
     }
 
-    fn weapon_action(&self, ui: usize, ti: usize) -> MemberAction {
+    fn attack_action(&self, ui: usize, ti: usize, forced: bool) -> MemberAction {
+        if self.c4_target(ui, ti, forced) {
+            return MemberAction::Sabotage;
+        }
+        if self.is_bridge_hut(ti) && self.can_plant_charge(self.units[ui].id, self.units[ti].id) {
+            return MemberAction::Plant;
+        }
         if self.units[ui].kind == super::KIND_INFANTRY
             && self.agents[ui]
                 .ballistics
@@ -243,13 +249,7 @@ impl Battle {
         if !self.player_controls_at(ui) {
             return None;
         }
-        Some(if self.c4_target(ui, ti, true) {
-            MemberAction::Sabotage
-        } else if self.is_bridge_hut(ti) && self.can_plant_charge(self.units[ui].id, target) {
-            MemberAction::Plant
-        } else {
-            self.weapon_action(ui, ti)
-        })
+        Some(self.attack_action(ui, ti, true))
     }
 
     pub fn attack_slot(&self, id: u32, target: u32) -> Option<u8> {

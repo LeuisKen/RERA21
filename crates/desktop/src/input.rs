@@ -93,8 +93,8 @@ pub(crate) enum TargetAction {
     Rescue,
     Garrison,
     Boarding,
-    Select,
-    Inspect,
+    Select(crate::cursor::Icon),
+    Inspect(crate::cursor::Icon),
     Blocked(crate::cursor::Icon),
     Ground,
     /// The object offers nothing itself. The click only brings the selection to it.
@@ -128,7 +128,7 @@ impl TargetAction {
             ) => Icon::Deploy,
             Self::Boarding | Self::Garrison | Self::Command(_) => Icon::Enter,
             Self::Attack(icon) | Self::Group(icon) | Self::Blocked(icon) => *icon,
-            Self::Select | Self::Inspect => Icon::Select,
+            Self::Select(icon) | Self::Inspect(icon) => *icon,
             Self::Ground => Icon::Move,
             Self::Beside => Icon::Blocked,
         }
@@ -796,13 +796,17 @@ impl Input {
                 && self.is_hostile(t.side)
             {
                 match session.fixed_fire(*id) {
+                    // A gun with no legal shot keeps the plain pointer,
+                    // but a normal click still inspects the visible enemy.
                     Some(FixedFire::Emplacement) => {
-                        return TargetAction::Blocked(crate::cursor::Icon::Arrow);
+                        return TargetAction::Inspect(crate::cursor::Icon::Arrow);
                     }
                     Some(FixedFire::Braced) => {
                         return TargetAction::Blocked(crate::cursor::Icon::Blocked);
                     }
-                    Some(FixedFire::UnarmedBuilding) => return TargetAction::Inspect,
+                    Some(FixedFire::UnarmedBuilding) => {
+                        return TargetAction::Inspect(crate::cursor::Icon::Select);
+                    }
                     None => {}
                 }
             }
@@ -840,9 +844,17 @@ impl Input {
             }
         }
         if t.player_commands() {
-            TargetAction::Select
+            TargetAction::Select(if t.kind == KIND_BASE && ids.contains(&t.id) {
+                crate::cursor::Icon::Arrow
+            } else {
+                crate::cursor::Icon::Select
+            })
         } else if !civilian || session.inspectable(t.id) {
-            TargetAction::Inspect
+            TargetAction::Inspect(if self.inspected == Some(t.id) {
+                crate::cursor::Icon::Arrow
+            } else {
+                crate::cursor::Icon::Select
+            })
         } else if session.mobile_selection(ids) {
             TargetAction::Beside
         } else {
@@ -1047,14 +1059,14 @@ impl Input {
                             });
                         }
                         TargetAction::Boarding | TargetAction::Blocked(_) => return None,
-                        TargetAction::Inspect => {
+                        TargetAction::Inspect(_) => {
                             self.selected.clear();
                             self.returning.clear();
                             self.last_select = None;
                             self.inspected = Some(t.id);
                             return None;
                         }
-                        TargetAction::Select => {
+                        TargetAction::Select(_) => {
                             return self.click_select(t, false, world.cargo, world.deployed);
                         }
                         TargetAction::Ground | TargetAction::Beside => {

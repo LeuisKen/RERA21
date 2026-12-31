@@ -213,12 +213,19 @@ struct Flight {
     height: u32,
     thrust: Thrust,
     target: u32,
+    /// The cell of an attack without a target object.
+    cell: Option<(i32, i32)>,
     lift: u16,
     ammo: u16,
     service: PadService,
 }
 
 impl Flight {
+    /// Whether the flight has an object or a fixed cell to attack.
+    fn engaged(&self) -> bool {
+        self.target != 0 || self.cell.is_some()
+    }
+
     fn sample_mount(&mut self, rule: FixedWingProfile) {
         self.previous_yaw = self.mount.yaw();
         let tilt = rule.attitude;
@@ -619,6 +626,15 @@ impl Battle {
         (craft.rule.ammo != 0).then_some((craft.state.ammo, craft.rule.ammo))
     }
 
+    /// Whether the aircraft can take an order to fire at a cell. Airlifts and
+    /// off-map strikes keep the route and the target of their own mission.
+    pub(super) fn fixed_wing_takes_cells(&self, id: u32) -> bool {
+        self.airfield
+            .aircraft
+            .get(&id)
+            .is_some_and(|craft| !craft.state.strike && !matches!(craft.state.leg, Leg::Airlift(_)))
+    }
+
     pub(super) fn fixed_wing_can_fire(&self, i: usize) -> bool {
         self.airfield
             .aircraft
@@ -914,7 +930,7 @@ impl Battle {
             } else if let Some(home) = f.home.filter(|_| f.leg == Leg::Returning) {
                 self.parking_heading(home)
             } else if let Some((tx, ty)) =
-                dest.filter(|_| f.target != 0 && !matches!(f.leg, Leg::Egress { .. }))
+                dest.filter(|_| f.engaged() && !matches!(f.leg, Leg::Egress { .. }))
             {
                 bearing(tx - x, ty - y)
             } else {
@@ -989,6 +1005,7 @@ impl Battle {
         let mut dest = None;
         let mut approach_from = (px, py);
         let mut target = 0;
+        let mut cell = None;
         let mut range = 0;
         match self.agents[i].order {
             Order::Attack { target: id } => {
@@ -1005,6 +1022,19 @@ impl Battle {
                     range = self
                         .select_engage_weapon(i, ti)
                         .map_or(0, |(_, weapon)| weapon.range_256);
+                } else {
+                    self.agents[i].order = Order::Idle;
+                }
+            }
+            Order::AttackGround { x, y, scenery } => {
+                let reach = self
+                    .ground_weapon(i, x, y)
+                    .filter(|_| !scenery || self.has_scenery(x, y))
+                    .map(|(_, weapon)| weapon.range_256);
+                if let Some(reach) = reach {
+                    cell = Some((x, y));
+                    dest = Some((x * CELL, y * CELL));
+                    range = reach;
                 } else {
                     self.agents[i].order = Order::Idle;
                 }
@@ -1027,18 +1057,19 @@ impl Battle {
         let mut steering = false;
         let mut inward = None;
         let armed = rule.ammo == 0 || f.ammo > 0;
-        if target != 0 && !armed && !f.leg.attacking() {
+        if (target != 0 || cell.is_some()) && !armed && !f.leg.attacking() {
             // The attack waits until the aircraft has new ammunition. Only an
             // airfield supplies it, so any other aircraft drops the order.
             if rule.landing != Landing::Airfield {
                 self.agents[i].order = Order::Idle;
             }
-            (target, dest) = (0, None);
+            (target, cell, dest) = (0, None, None);
         }
+        let attacking = target != 0 || cell.is_some();
         if f.leg == Leg::Parked {
             if rule.landing != Landing::Airfield
                 && dest == Some((unit.x * CELL, unit.y * CELL))
-                && target == 0
+                && !attacking
             {
                 self.agents[i].order = Order::Idle;
                 dest = None;
@@ -1087,8 +1118,8 @@ impl Battle {
                     self.stand_down(i, &mut f, &rule, (px, py));
                 }
             } else if dest.is_some()
-                && (target != f.target || f.leg.unordered())
-                && (target == 0 || armed)
+                && ((target, cell) != (f.target, f.cell) || f.leg.unordered())
+                && (!attacking || armed)
             {
                 f.leg = Leg::Outbound;
                 f.approach = None;
@@ -1099,15 +1130,14 @@ impl Battle {
                 return true;
             }
             f.target = target;
-            if target != 0 {
+            f.cell = cell;
+            if attacking {
                 f.waypoint = None;
             }
             // The movement step uses the navigation point from its start.
             // A new attack visit can replace that point for the next step.
             let active_approach = f.approach;
-            if target != 0
-                && let Some(point) = dest
-            {
+            if attacking && let Some(point) = dest {
                 self.update_approach(&mut f, rule, point, approach_from, range);
             }
             let inbound = f.home.filter(|_| f.leg == Leg::Returning).map(|home| {
@@ -1179,7 +1209,7 @@ impl Battle {
                                 f.aim = bearing(tx - px, ty - py);
                             }
                             if rule.landing != Landing::Ground
-                                || target != 0
+                                || attacking
                                 || can_bank(f.course.raw(), toward, distance as i32)
                             {
                                 f.course.set(toward, turn);

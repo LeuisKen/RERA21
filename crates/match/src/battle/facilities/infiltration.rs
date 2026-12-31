@@ -178,8 +178,12 @@ pub(super) fn parse_infiltrate_target(
     t
 }
 
-/// Apply newly observed [`BuildingPulse::Infiltrated`] rows.
-/// `side_purse` supplies non-player credit balances for money-steal (player uses ledger).
+pub(super) struct SpyAccounts<'a> {
+    pub sides: &'a mut [u32; 256],
+    pub mission: Option<&'a mut crate::mission::Mission>,
+}
+
+/// Apply each visit in order so a second spy sees the reduced balance.
 pub(super) fn apply_infiltrated(
     battle: &mut Battle,
     meta: &HashMap<u32, UnitMeta>,
@@ -187,12 +191,13 @@ pub(super) fn apply_infiltrated(
     spy: SpyGlobals,
     pulse: BuildingPulse,
     effects: &mut InfiltrateEffects,
-    side_purse: &mut [u32; 256],
+    accounts: SpyAccounts<'_>,
 ) {
     let BuildingPulse::Infiltrated {
         building,
-        actor: _,
+        house: receiver,
         side: spy_side,
+        ..
     } = pulse
     else {
         return;
@@ -249,9 +254,22 @@ pub(super) fn apply_infiltrated(
         effects.stolen_tech.push((spy_side, tech));
         InfiltrationKind::Technology
     } else if target.storage > 0 {
-        let stolen = steal_amount(battle, victim, spy.steal_1000, side_purse);
-        if stolen > 0 {
-            credit_spy(battle, effects, spy_side, victim, stolen, side_purse);
+        if let Some(mission) = accounts.mission {
+            transfer_mission_cash(
+                battle,
+                mission,
+                (spy_side, receiver),
+                (victim, victim_house),
+                spy.steal_1000,
+            );
+        } else {
+            let balance = if victim == SIDE_PLAYER {
+                battle.credits()
+            } else {
+                accounts.sides[usize::from(victim)]
+            };
+            let amount = steal_amount(balance, spy.steal_1000);
+            credit_spy(battle, effects, spy_side, victim, amount, accounts.sides);
         }
         InfiltrationKind::Cash
     } else if matches!(target.factory_kind, 1 | 2) {
@@ -273,19 +291,51 @@ pub(super) fn apply_infiltrated(
     });
 }
 
-fn steal_amount(battle: &Battle, victim_side: u8, steal_1000: u32, side_purse: &[u32; 256]) -> u32 {
-    let bal = if victim_side == SIDE_PLAYER {
-        battle.credits()
-    } else {
-        // Non-player purses: session snapshots via [`super::Facilities::set_side_purse`].
-        side_purse
-            .get(usize::from(victim_side))
-            .copied()
-            .unwrap_or(0)
-    };
-    if bal == 0 || steal_1000 == 0 {
-        return 0;
+/// Resolve both accounts before debiting. A missing scenario ledger can
+/// prevent the transfer without suppressing the building's infiltration cue.
+fn transfer_mission_cash(
+    battle: &mut Battle,
+    mission: &mut crate::mission::Mission,
+    (spy, receiver): (u8, Option<u32>),
+    (victim, source): (u8, Option<u32>),
+    share: u32,
+) {
+    if spy == victim && (spy == SIDE_PLAYER || receiver == source) {
+        return;
     }
+    let room = if spy == SIDE_PLAYER {
+        u32::MAX - battle.credits()
+    } else {
+        let Some(credits) = receiver.and_then(|slot| mission.house_balance_mut(slot)) else {
+            return;
+        };
+        u32::MAX - *credits
+    };
+    let amount = if victim == SIDE_PLAYER {
+        let amount = steal_amount(battle.credits(), share).min(room);
+        if !battle.spend(amount) {
+            return;
+        }
+        amount
+    } else {
+        let Some(credits) = source.and_then(|slot| mission.house_balance_mut(slot)) else {
+            return;
+        };
+        let amount = steal_amount(*credits, share).min(room);
+        *credits -= amount;
+        amount
+    };
+    if amount == 0 {
+        return;
+    }
+    if spy == SIDE_PLAYER {
+        battle.grant(amount);
+    } else if let Some(slot) = receiver {
+        mission.credit_house(slot, amount);
+    }
+}
+
+fn steal_amount(bal: u32, steal_1000: u32) -> u32 {
     ((u64::from(bal) * u64::from(steal_1000)) / 1000) as u32
 }
 

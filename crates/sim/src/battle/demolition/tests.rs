@@ -964,6 +964,33 @@ fn guard_and_forced_attack_without_pair_never_plant_neutral() {
 }
 
 #[test]
+fn group_pointer_uses_the_nearest_members_demolition_ability() {
+    use crate::battle::MemberAction;
+    let mut b = Battle::new(
+        8,
+        4,
+        vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+            u(2, SIDE_ENEMY, KIND_BASE, 2, 1),
+            u(3, SIDE_PLAYER, KIND_INFANTRY, 6, 1),
+        ],
+        open_map(8, 4),
+    );
+    b.set_campaign(true);
+    assert!(b.configure_c4(2, None, true));
+    assert!(b.configure_c4(3, Some(4), false));
+    for ids in [[1, 3], [3, 1]] {
+        assert_eq!(b.group_pointer(&ids, 2), Some(MemberAction::Fire));
+    }
+    assert!(b.configure_c4(1, Some(4), false));
+    for ids in [[1, 3], [3, 1]] {
+        assert_eq!(b.group_pointer(&ids, 2), Some(MemberAction::Sabotage));
+    }
+    assert!(b.configure_c4(2, None, false));
+    assert_eq!(b.group_pointer(&[1, 3], 2), Some(MemberAction::Fire));
+}
+
+#[test]
 fn forced_sabotage_applies_only_to_the_designated_building_and_planter() {
     use crate::battle::{MemberAction, OrderTarget};
 

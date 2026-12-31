@@ -92,10 +92,14 @@ impl ActionPass<'_> {
                 ids,
                 SaleOrder::FireSale,
             );
-            let ids = hunt_targets(self.battle, mission, &owner);
-            mission.detach_orders(&ids);
-            self.harvest
-                .interrupt_ordered(self.battle.scenario_hunt(&ids), tick);
+            send_house_hunt(
+                self.battle,
+                self.rules.as_deref(),
+                self.meta,
+                self.harvest,
+                mission,
+                &owner,
+            );
         }
         // Houses choose the next jobs after receiving this step's events.
         let first = *self.next_id;
@@ -315,10 +319,7 @@ fn apply_with_sales(
                 battle.scenario_wake(&ids);
             }
             WorldEffect::Hunt { owner } => {
-                let ids = hunt_targets(battle, mission, &owner);
-                mission.detach_orders(&ids);
-                let tick = battle.tick_count();
-                harvest.interrupt_ordered(battle.scenario_hunt(&ids), tick);
+                send_house_hunt(battle, rules.as_deref(), meta, harvest, mission, &owner);
             }
             WorldEffect::Sell(ids) => {
                 start_sales(
@@ -524,6 +525,66 @@ fn hunt_targets(battle: &Battle, mission: &Mission, owner: &str) -> Vec<u32> {
     ids.sort_unstable();
     ids.dedup();
     ids
+}
+
+fn send_house_hunt(
+    battle: &mut Battle,
+    rules: Option<&Rules>,
+    meta: &mut HashMap<u32, UnitMeta>,
+    harvest: &mut super::Harvest,
+    mission: &mut Mission,
+    owner: &str,
+) {
+    let ids = hunt_targets(battle, mission, owner);
+    mission.detach_orders(&ids);
+    dispatch_hunt(battle, rules, meta, harvest, ids, mission.hunt_center);
+}
+
+/// Placed orders and house-wide orders share the same destination and
+/// deployment rules. Only the latter detach existing team assignments.
+pub(super) fn dispatch_hunt(
+    battle: &mut Battle,
+    rules: Option<&Rules>,
+    meta: &mut HashMap<u32, UnitMeta>,
+    harvest: &mut super::Harvest,
+    mut ids: Vec<u32>,
+    center: Option<(i32, i32)>,
+) {
+    if ids.is_empty() {
+        return;
+    }
+    let tick = battle.tick_count();
+    let base = rules.and_then(|rules| {
+        ids.retain(|&id| {
+            let Some(unit) = super::unit_by_sorted_id(battle.units(), id) else {
+                return false;
+            };
+            let side = unit.side;
+            if side == SIDE_PLAYER
+                || battle.is_controlled(id)
+                || !super::techno_for(meta, rules, id)
+                    .and_then(|t| rules.get(&t.deploys_into))
+                    .is_some_and(|t| t.construction_yard)
+            {
+                return true;
+            }
+            battle.script_stop(side, &[id]);
+            super::deploy::deploy_ai_vehicle(battle, rules, meta, side, id);
+            false
+        });
+        // A live yard authorizes the trip, but the destination is the
+        // weighted centre of the whole base, not the primary yard.
+        let (_, yard) = battle.units_on_side(SIDE_PLAYER).find(|(_, u)| {
+            u.hp > 0
+                && u.kind == KIND_BUILDING
+                && super::techno_for(meta, rules, u.id).is_some_and(|t| t.construction_yard)
+        })?;
+        battle
+            .base_center_cell(SIDE_PLAYER)
+            .or(center)
+            .or(Some((yard.x, yard.y)))
+    });
+    harvest.interrupt_ordered(battle.scenario_hunt_at(&ids, base), tick);
 }
 
 /// On-map living buildings registered to `owner` (action 9 / FireSale).
@@ -830,7 +891,7 @@ pub(super) fn create_building(
         return None;
     }
     let placed = live.battle.units().iter().find(|u| u.id == id);
-    if placed.is_none_or(|u| u.x != x || u.y != y) || !live.battle.reserve_structure(id, w, h) {
+    if placed.is_none_or(|u| u.x != x || u.y != y) || !live.battle.place_structure(id, w, h) {
         // Roll back placement without firing a death weapon or reporting a loss.
         let _ = live.battle.scenario_sell(&[id]);
         live.meta.remove(&id);

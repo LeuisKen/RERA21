@@ -676,6 +676,7 @@ impl SessionAbilities {
             crusher: profile.crusher || profile.omni_crusher,
             c4: techno.c4_delay.is_some(),
             guard_area: profile.default_to_guard_area,
+            stupid_hunt: profile.stupid_hunt,
             hold_distance: !profile.can_approach_target,
             fixed_approach: !profile.can_recalc_approach_target,
             attack_friendlies: profile.attack_friendlies,

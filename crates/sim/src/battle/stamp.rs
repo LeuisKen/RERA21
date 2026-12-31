@@ -58,6 +58,7 @@ impl Battle {
         self.stamp_electric_links(&mut state);
         self.stamp_control(&mut state);
         self.stamp_rubble(&mut state);
+        self.stamp_bridges(&mut state);
         self.stamp_mission_visits(&mut state);
         for (&cell, waiting) in &self.door_crowds {
             state.word(cell as u32);

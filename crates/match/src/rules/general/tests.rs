@@ -106,7 +106,12 @@ fn skirmish_ai_preserves_sparse_difficulty_rows_and_signed_weights() {
         ),
         (
             "IQ",
-            &[("Harvester", "1"), ("RepairSell", "2"), ("Production", "4")],
+            &[
+                ("Harvester", "1"),
+                ("RepairSell", "2"),
+                ("Production", "4"),
+                ("GuardArea", "3"),
+            ],
         ),
     ]));
     let ai = &rules.general.skirmish_ai;
@@ -129,6 +134,7 @@ fn skirmish_ai_preserves_sparse_difficulty_rows_and_signed_weights() {
     assert_eq!(ai.iq_harvester, Some(1));
     assert_eq!(ai.iq_repair_sell, Some(2));
     assert_eq!(ai.iq_production, Some(4));
+    assert_eq!(ai.iq_guard_area, Some(3));
     assert_eq!(
         Rules::new(&Sections::new()).general.skirmish_ai,
         Default::default()

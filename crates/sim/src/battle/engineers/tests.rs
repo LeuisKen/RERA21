@@ -1843,7 +1843,8 @@ fn a_team_sends_its_spy_in_and_its_engineer_to_claim() {
         BuildingPulse::Infiltrated {
             building: 2,
             actor: 1,
-            side: SIDE_ENEMY
+            side: SIDE_ENEMY,
+            ..
         }
     )));
     assert_eq!(
@@ -1892,7 +1893,8 @@ fn infiltrate_consumes_spy_on_hostile_spyable() {
         BuildingPulse::Infiltrated {
             building: 2,
             actor: 1,
-            side: SIDE_PLAYER
+            side: SIDE_PLAYER,
+            ..
         }
     )));
 }
@@ -1931,7 +1933,8 @@ fn controlled_spy_uses_the_current_house_for_infiltration() {
         [BuildingPulse::Infiltrated {
             building: 2,
             actor: 1,
-            side: SIDE_PLAYER
+            side: SIDE_PLAYER,
+            ..
         }]
     ));
 }
@@ -1974,7 +1977,8 @@ fn a_spy_enters_a_map_building_unless_its_owner_is_an_ally() {
                 BuildingPulse::Infiltrated {
                     building: 2,
                     actor: 1,
-                    side: SIDE_PLAYER
+                    side: SIDE_PLAYER,
+                    ..
                 }
             )),
             !ally
@@ -2040,4 +2044,60 @@ fn capturing_and_vacating_an_outpost_checks_the_house_even_on_one_side() {
     assert!(b.weapon_powered(1));
     b.assign_side(1, crate::battle::SIDE_NEUTRAL);
     assert!(!b.weapon_powered(1));
+}
+
+#[test]
+fn ingress_reaches_the_opposite_bank_from_land_and_from_the_deck() {
+    use crate::map::terrain::{Grid, LandKind};
+    for (id, elevation, data) in [(24, 4, 0), (74, 0, 1), (205, 0, 1)] {
+        let mut b = Battle::new(
+            12,
+            7,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 3),
+                u(2, SIDE_ENEMY, KIND_BASE, 10, 3),
+            ],
+            open_map(12, 7),
+        );
+        mark_engineer(&mut b, 1);
+        mark_capturable(&mut b, 2);
+        let mut grid = Grid::default();
+        grid.resize(12, 7);
+        let mut water = vec![false; 84];
+        for y in 0..7 {
+            for x in 0..12 {
+                let c = grid.get_mut(x, y).unwrap();
+                if (3..=7).contains(&x) {
+                    c.land = LandKind::Water;
+                    water[(y * 12 + x) as usize] = true;
+                } else {
+                    c.z = elevation;
+                }
+            }
+        }
+        b.set_surfaces(water, vec![false; 84]);
+        assert!(b.bind_terrain(grid));
+        let bridge = (3..=7).map(|x| (x, 3, id, data)).collect::<Vec<_>>();
+        b.field_seed_bridges(&bridge, 100);
+        b.rebuild_occupancy();
+        assert!(b.capture(1, 2));
+        b.units[0].x = 5;
+        assert!(b.set_unit_on_bridge(1, true));
+        b.rebuild_occupancy();
+        assert!(b.capture_approach_cell(0, 1).is_some());
+        assert!(b.field_destroy_bridge_at(6, 3));
+        assert!(b.capture_approach_cell(0, 1).is_none());
+    }
+}
+
+#[test]
+fn timed_guard_does_not_clear_a_guard_engineers_building_approach() {
+    let mut b = guarded_engineer(10);
+    assert!(b.begin_engineer_contact(0, 1, false));
+    let order = b.agents[0].order;
+    assert!(matches!(order, Order::Move { .. }));
+    assert_eq!(b.agents[0].engineer_target, Some(2));
+    b.maintain_script_guard(SIDE_ENEMY, &[1], 2 * 256);
+    assert_eq!(b.agents[0].order, order);
+    assert_eq!(b.agents[0].engineer_target, Some(2));
 }

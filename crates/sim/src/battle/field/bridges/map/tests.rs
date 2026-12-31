@@ -6,6 +6,35 @@ fn map() -> Battle {
 }
 
 #[test]
+fn bridge_sync_tracks_damage_and_collapse_by_coordinate_without_changing_save_stamps() {
+    let mut a = map();
+    let mut b = map();
+    let mut rows: Vec<_> = (2..=8).map(|x| (x, 5, 24, 0)).collect();
+    a.field_seed_bridges(&rows, 1000);
+    rows.reverse();
+    b.field_seed_bridges(&rows, 1000);
+    let intact = a.sync_stamp();
+    let save = a.save_stamp();
+    assert_eq!(intact, b.sync_stamp());
+    assert!(!a.field_damage_bridge_cell(5, 5));
+    let cracked = a.sync_stamp();
+    assert_ne!(intact, cracked);
+    assert_eq!(a.save_stamp(), save);
+    assert!(!b.field_damage_bridge_cell(5, 5));
+    assert_eq!(cracked, b.sync_stamp());
+    assert!(a.field_damage_bridge_cell(5, 5));
+    let gap = a.sync_stamp();
+    assert_ne!(gap, intact);
+    assert_ne!(gap, cracked);
+    assert!(b.field_damage_bridge_cell(5, 5));
+    assert_eq!(gap, b.sync_stamp());
+    assert_eq!(a.field_repair_bridge(1, 5, 1000), 1);
+    assert_ne!(a.sync_stamp(), gap);
+    assert_eq!(b.field_repair_bridge(1, 5, 1000), 1);
+    assert_eq!(a.sync_stamp(), b.sync_stamp());
+}
+
+#[test]
 fn authored_high_deck_has_three_lanes_and_one_structural_strip() {
     for (id, horizontal, intact, cracked) in [
         (24, true, 0, 6),
@@ -211,5 +240,154 @@ fn low_bridge_uses_the_middle_overlay_only_and_keeps_its_material() {
             assert_eq!(c.bridge, BridgeDeck::Low);
             assert_eq!(c.bridge_elev, 0);
         }
+    }
+}
+
+#[test]
+fn repairing_a_gap_also_restores_distant_cracked_rows() {
+    for (overlay, high) in [(74, false), (205, false), (24, true), (237, true)] {
+        let mut b = map();
+        let cells = (1..=10)
+            .map(|x| {
+                let id = if high {
+                    overlay
+                } else {
+                    overlay
+                        + match x {
+                            1 => 20,
+                            10 => 18,
+                            _ => 0,
+                        }
+                };
+                (x, 5, id, u8::from(!high))
+            })
+            .collect::<Vec<_>>();
+        b.field_seed_bridges(&cells, 1);
+        for x in [2, 9] {
+            assert!(!b.field_damage_bridge_cell(x, 5));
+        }
+        assert!(!b.field_bridge_repairable(0, 5));
+        assert!(b.field_destroy_bridge_at(5, 5));
+        assert!(b.engineer_restore_span(0, 5));
+        assert!(b.field_bridge_pieces().iter().all(|p| p.hp == p.max_hp));
+        for x in [2, 9] {
+            assert!(!b.field_damage_bridge_cell(x, 5));
+        }
+        assert!(!b.field_bridge_repairable(0, 5));
+    }
+}
+
+#[test]
+fn terrain_limits_allow_an_empty_or_single_row_crossing_to_be_rebuilt() {
+    for x_axis in [true, false] {
+        for count in [1, 6] {
+            let mut b = map();
+            let xy = |a| if x_axis { (a, 5) } else { (5, a) };
+            let mut grid = crate::map::terrain::Grid::default();
+            grid.resize(12, 12);
+            let (hx, hy) = xy(2);
+            let (ex, ey) = xy(3 + count);
+            grid.get_mut(hx, hy).unwrap().z = HIGH_DECK_LEVELS;
+            grid.get_mut(ex, ey).unwrap().z = HIGH_DECK_LEVELS;
+            assert!(b.bind_terrain(grid));
+            let (x, y) = xy(3);
+            let (u, v) = xy(2 + count);
+            let spec = BridgeSpec {
+                start_x: x as i16,
+                start_y: y as i16,
+                end_x: u as i16,
+                end_y: v as i16,
+                kind: super::super::BridgeKind::Wood,
+                high: true,
+                x_axis,
+            };
+            let (id, frame) = spec.deck_overlay();
+            let overlay = [(x, y, id, frame)];
+            b.field_seed_bridges(if count == 1 { &overlay } else { &[] }, 123);
+            b.field_seed_bridge_spans(&[BridgeSpec {
+                end_x: spec.end_x + 1,
+                ..spec
+            }
+            .into()]);
+            assert!(!b.can_sabotage_span(hx, hy));
+            let before_banks = b.sync_stamp();
+            b.field_seed_bridge_spans(&[spec.into(), spec.into()]);
+            assert_eq!(b.field.bridges.spans.len(), 1);
+            assert_ne!(b.sync_stamp(), before_banks);
+            let with_banks = b.sync_stamp();
+            b.field_seed_bridge_spans(&[spec.into()]);
+            assert_eq!(b.sync_stamp(), with_banks);
+            assert_eq!(
+                b.field_bridge_gaps().count(),
+                if count == 1 { 0 } else { count as usize }
+            );
+            if count == 1 {
+                assert!(!b.field_bridge_repairable(hx, hy));
+                assert!(b.can_sabotage_span(hx, hy));
+                b.sabotage_bridge(hx, hy);
+            }
+            assert!(b.engineer_restore_span(ex, ey));
+            assert!(b.field_bridge_gaps().next().is_none());
+            assert!(
+                b.field_bridge_pieces()
+                    .iter()
+                    .all(|p| p.hp == 123 && p.authored)
+            );
+            assert!(!b.engineer_restore_span(hx, hy));
+            assert_eq!(b.field_bridge_pieces().len(), count as usize);
+            if count == 1 {
+                assert_eq!(b.field_bridge_overlay(x, y), Some((id, frame, true)));
+                assert!(!b.field_damage_bridge_cell(x, y));
+                assert_eq!(b.field_bridge_overlay(x, y), Some((id, frame + 6, true)));
+            }
+        }
+    }
+}
+
+#[test]
+fn repair_across_a_raised_pier_preserves_the_permanent_road() {
+    for x_axis in [true, false] {
+        let mut b = map();
+        let mut grid = crate::map::terrain::Grid::default();
+        grid.resize(12, 12);
+        let at = |i| if x_axis { (i, 5) } else { (5, i) };
+        for n in [1, 5, 6, 10] {
+            let (x, y) = at(n);
+            grid.get_mut(x, y).unwrap().z = HIGH_DECK_LEVELS;
+        }
+        assert!(b.bind_terrain(grid));
+        b.field_seed_bridges(&[], 123);
+        let (x, y) = at(2);
+        let (u, v) = at(9);
+        let span = BridgeSpec {
+            start_x: x as i16,
+            start_y: y as i16,
+            end_x: u as i16,
+            end_y: v as i16,
+            kind: super::super::BridgeKind::Concrete,
+            high: true,
+            x_axis,
+        };
+        b.field_seed_bridge_spans(&[span.into()]);
+        assert_eq!(b.field_bridge_gaps().count(), 0);
+        let piers = [5, 6]
+            .into_iter()
+            .map(at)
+            .map(|(a, b)| (a as i16, b as i16))
+            .collect();
+        b.field_seed_bridge_spans(&[BridgeSite { span, piers }]);
+        assert_eq!(b.field_bridge_gaps().count(), 6);
+        let (a, c) = at(1);
+        let (d, e) = at(10);
+        assert_eq!(b.field_repair_bridge(a, c, 123), 6);
+        assert!(!b.field_bridge_repairable(d, e));
+        for n in 2..=9 {
+            let (x, y) = at(n);
+            assert_eq!(b.field_bridge_overlay(x, y).is_some(), n != 5 && n != 6);
+        }
+        b.sabotage_bridge(d, e);
+        assert_eq!(b.field_repair_bridge(d, e, 123), 6);
+        assert_eq!(b.field_bridge_pieces().len(), 6);
+        assert!(!b.field_bridge_repairable(a, c));
     }
 }

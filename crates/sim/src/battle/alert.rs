@@ -159,9 +159,22 @@ impl Battle {
     /// Drives and jumpjets with a bound mission rate acquire on their
     /// first visit. Other units acquire immediately and stagger idle retries.
     pub fn scenario_hunt(&mut self, ids: &[u32]) -> &[u32] {
+        self.scenario_hunt_at(ids, None)
+    }
+
+    fn hunt_rally_only(&self, i: usize) -> bool {
+        self.abilities.rows[i].stupid_hunt
+            || !(self.has_weapon(i)
+                || (self.agents[i].special.engineer && self.computer_controlled(i)))
+    }
+
+    /// A house-wide Hunt gives noncombatants one trip to the opposing
+    /// base. They do not acquire a weapon target or enter the Hunt loop.
+    pub fn scenario_hunt_at(&mut self, ids: &[u32], base: Option<(i32, i32)>) -> &[u32] {
         if !self.campaign || self.winner.is_some() || ids.is_empty() {
             return &[];
         }
+        let base = base.filter(|&(x, y)| self.in_bounds(x, y));
         self.order_ids.clear();
         for &id in ids {
             let Some(i) = self.index_of(id) else {
@@ -184,7 +197,12 @@ impl Battle {
             {
                 continue;
             }
-            if !self.has_weapon(i) && !(a.special.engineer && self.computer_controlled(i)) {
+            if self.hunt_rally_only(i)
+                && (base.is_none()
+                    || u.side == SIDE_PLAYER
+                    || a.mobility == super::MOBILITY_FLY
+                    || !self.unit_mobile(i))
+            {
                 continue;
             }
             self.order_ids.push(id);
@@ -204,9 +222,19 @@ impl Battle {
             let Some(i) = self.index_of(id) else {
                 return false;
             };
-            self.begin_hunt(i);
+            if self.hunt_rally_only(i) {
+                self.agents[i].sleeping = false;
+                self.order_ids.push(id);
+            } else {
+                self.begin_hunt(i);
+            }
             self.agents[i].worker
         });
+        if !self.order_ids.is_empty()
+            && let Some((x, y)) = base
+        {
+            self.commit_side_move(x, y, super::MoveSource::Automatic);
+        }
         self.order_ids = selected;
         &self.order_ids
     }
@@ -280,7 +308,37 @@ impl Battle {
         if self.agents[i].firing_goal.is_some() && self.land_hunter(i) {
             self.resume_firing_approach(i);
         } else {
+            if self.campaign && matches!(self.agents[i].order, Order::Attack { .. }) {
+                self.resume_house_guard(i);
+            }
             self.agents[i].order = Order::Idle;
+        }
+    }
+
+    /// A computer vehicle leaving Attack takes the current owner's duty.
+    /// A high-IQ house retains an existing post; a new one starts here.
+    fn resume_house_guard(&mut self, i: usize) {
+        let a = &self.agents[i];
+        if !self.is_ground_drive(i)
+            || a.hunting
+            || a.worker
+            || a.sleeping
+            || self.is_sticky_watch(i)
+            || self.person_controlled(i)
+            || self.script_members.binary_search(&self.units[i].id).is_ok()
+        {
+            return;
+        }
+        let Some(area) = self.mission_area_duty(i) else {
+            return;
+        };
+        if area || self.abilities.rows[i].guard_area {
+            if !self.is_area_watch(i) {
+                self.begin_area_watch(i, self.tick.saturating_add(1));
+            }
+        } else if let Some(rate) = self.infantry_guard_ticks {
+            self.leave_sentry_post(i);
+            self.scenario_ground_guard(self.units[i].id, rate);
         }
     }
 

@@ -172,10 +172,136 @@ fn earlier_gun_aims_at_rest_cell_before_the_first_stride_only() {
 }
 
 #[test]
+fn an_escort_keeps_the_players_anchor_when_a_reply_ends() {
+    use crate::battle::{LocomotorKind, maneuvers::Maneuver};
+
+    let mut b = Battle::new(
+        10,
+        8,
+        vec![
+            u(1, SIDE_ENEMY, KIND_TANK, 4, 2),
+            u(2, SIDE_PLAYER, KIND_TANK, 2, 2),
+            u(3, SIDE_PLAYER, KIND_TANK, 8, 3),
+        ],
+        open_map(10, 8),
+    );
+    b.set_campaign(true);
+    b.configure_mission_houses(Some(0), []);
+    b.configure_mission_guards([(0, false)]);
+    b.assign_mission_house(1, 1);
+    b.assign_mission_house(2, 0);
+    b.assign_mission_house(3, 0);
+    assert!(b.configure(1, gunner(20, 30)));
+    assert!(b.configure(2, gunner(10, 15)));
+    assert!(b.configure_locomotor(2, LocomotorKind::Drive));
+    assert!(b.configure_motion(2, 65));
+    b.post_guard(1, (7, 3), Some(3));
+    b.agents[1].maneuver = Maneuver::GuardMove;
+    b.agents[1].order = Order::Move { x: 7, y: 3 };
+    b.retaliate_from_primary(&Flight {
+        from_id: 1,
+        to_id: 2,
+        firer_side: SIDE_ENEMY,
+        ..Flight::default()
+    });
+    assert_eq!(b.agents[1].order, Order::Attack { target: 1 });
+    b.expire_tracked_target(1);
+    assert_eq!(b.agents[1].order, Order::Idle);
+    assert_eq!(b.agents[1].escorted_object(), Some(3));
+}
+
+#[test]
+fn only_the_returning_infantry_sentry_breaks_its_move_to_answer_a_hit() {
+    use crate::battle::{LocomotorKind, maneuvers::Maneuver};
+
+    for returning in [false, true] {
+        let mut b = Battle::new(
+            10,
+            8,
+            vec![
+                u(1, SIDE_ENEMY, KIND_TANK, 4, 2),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 2, 2),
+            ],
+            open_map(10, 8),
+        );
+        assert!(b.configure(1, gunner(20, 30)));
+        assert!(b.configure(2, gunner(10, 15)));
+        assert!(b.configure_locomotor(2, LocomotorKind::Foot));
+        assert!(b.configure_motion(2, 100));
+        b.seed_infantry_spots(&[(2, 2)]);
+        if returning {
+            b.scenario_area_guard(2);
+            b.agents[1].maneuver = Maneuver::GuardMove;
+        }
+        let route = Order::Move { x: 1, y: 2 };
+        b.agents[1].order = route;
+        b.retaliate_from_primary(&Flight {
+            from_id: 1,
+            to_id: 2,
+            firer_side: SIDE_ENEMY,
+            ..Flight::default()
+        });
+        let expected = if returning {
+            Order::Attack { target: 1 }
+        } else {
+            route
+        };
+        assert_eq!(b.agents[1].order, expected);
+    }
+}
+
+#[test]
+fn a_mission_guard_already_tracking_its_attacker_can_switch_duty_after_the_fight() {
+    for area in [false, true] {
+        let mut b = crossing_vehicle(1, 2);
+        b.set_campaign(true);
+        b.set_infantry_guard_ticks(26, 35, 26, 36);
+        b.configure_mission_houses(Some(0), []);
+        b.configure_mission_guards([(1, area)]);
+        let shooter = ai(&b, 1);
+        let guard = ai(&b, 2);
+        b.units[shooter].side = SIDE_PLAYER;
+        b.units[guard].side = SIDE_ENEMY;
+        b.assign_mission_house(1, 0);
+        b.assign_mission_house(2, 1);
+        assert!(b.configure(
+            2,
+            UnitSpec {
+                speed: 6,
+                ..gunner(10, 15)
+            }
+        ));
+        b.scenario_ground_guard(2, 26);
+        b.agents[guard].order = Order::Guard { target: 1 };
+        b.retaliate_from_primary(&Flight {
+            from_id: 1,
+            to_id: 2,
+            firer_side: SIDE_PLAYER,
+            ..Flight::default()
+        });
+        assert_eq!(b.agents[guard].order, Order::Attack { target: 1 });
+        b.expire_tracked_target(1);
+        assert_eq!(b.agents[guard].order, Order::Idle);
+        assert_eq!(b.is_area_watch(guard), area);
+    }
+}
+
+#[test]
 fn contact_before_departure_hits_the_sentry_but_only_a_reply_brakes_it() {
-    for (spread, passive) in [(0, false), (77, false), (77, true)] {
+    for (spread, passive, human) in [
+        (0, false, false),
+        (77, false, false),
+        (77, true, false),
+        (0, false, true),
+        (77, false, true),
+    ] {
         let mut b = crossing_vehicle(1, 2);
         let ti = ai(&b, 2);
+        if !human {
+            let shooter = ai(&b, 1);
+            b.units[shooter].side = SIDE_PLAYER;
+            b.units[ti].side = SIDE_ENEMY;
+        }
         let max_hp = hp(&b, 2);
         assert!(b.configure(
             2,
@@ -206,14 +332,14 @@ fn contact_before_departure_hits_the_sentry_but_only_a_reply_brakes_it() {
             spread_256: spread,
             damage: 3,
             verses: [1000; 11],
-            firer_side: SIDE_ENEMY,
+            firer_side: if human { SIDE_ENEMY } else { SIDE_PLAYER },
             targets: TARGETS_GROUND,
             ..Flight::default()
         });
         assert_eq!(hp(&b, 2), max_hp - 3);
         let a = &b.agents[ti];
         assert_eq!(b.surface_position_at(ti), before);
-        if passive {
+        if passive || human {
             assert_eq!(a.order, Order::Guard { target: 1 });
             assert_eq!(a.motion.track.speed(), pace);
             assert_eq!(a.firing_goal, Some((2, 3)));
@@ -475,6 +601,71 @@ fn vertical_drop_checks_the_ground_occupant_independently_of_the_ordered_target(
             flight.contact_point,
             contact.then_some([3 * 256, 2 * 256, 0])
         );
+    }
+}
+
+#[test]
+fn a_dropped_payload_spares_its_carrier_until_lift_off() {
+    use crate::battle::{JumpjetProfile, MoveZone};
+    let mut b = Battle::new(
+        8,
+        5,
+        vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 2, 2),
+            u(2, SIDE_PLAYER, KIND_TANK, 3, 2),
+        ],
+        open_map(8, 5),
+    );
+    for id in [1, 2] {
+        assert!(b.configure_jumpjet(
+            id,
+            JumpjetProfile {
+                height: 750,
+                climb: 6,
+                crash: None,
+                speed: 5,
+                acceleration: 2,
+                turn_rate: 4,
+                guard_ticks: 27,
+                ground_fire_up: 2,
+                fire_frames: 6,
+                hover_frames: 6,
+                balloon_hover: true,
+                deploy_to_land: false,
+                deploy_frames: 0,
+                deploy_frame_ticks: 0,
+                walk_rate: 1,
+                idle_rate: 0,
+                hover_attack: false,
+                turn_to_fire: false,
+            }
+        ));
+    }
+    let (shell, _) = b.vertical_launch([512, 512, 1], 1, 52, Default::default(), false);
+    let drop = Flight {
+        from_id: 1,
+        firer_side: SIDE_PLAYER,
+        targets: TARGETS_GROUND,
+        affects_allies: true,
+        shell: Some(shell),
+        ..Flight::default()
+    };
+    let direct = Flight {
+        shell: None,
+        ..drop
+    };
+    // The flight reservation of a craft parked over water is not lift-off.
+    for (mobility, zone, hurt) in [
+        (MOBILITY_LAND, MoveZone::Ground, false),
+        (MOBILITY_FLY, MoveZone::Ground, false),
+        (MOBILITY_FLY, MoveZone::Air, true),
+    ] {
+        b.agents[0].mobility = mobility;
+        b.agents[0].motion.zone = zone as u8;
+        assert_eq!(b.splash_eligible(&drop, 0, false), hurt);
+        assert!(!b.splash_eligible(&direct, 0, false));
+        // Another craft on the ground has no such protection.
+        assert!(b.splash_eligible(&drop, 1, false));
     }
 }
 

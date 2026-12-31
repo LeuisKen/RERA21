@@ -71,7 +71,7 @@ impl Flight {
 
     /// On the way to a point on the map, or above it.
     pub(super) fn in_transit(&self) -> bool {
-        self.target == 0 && matches!(self.leg, Leg::Outbound | Leg::Holding)
+        !self.engaged() && matches!(self.leg, Leg::Outbound | Leg::Holding)
     }
 
     pub(super) fn transit_braking(&self, rule: &FixedWingProfile) -> u32 {

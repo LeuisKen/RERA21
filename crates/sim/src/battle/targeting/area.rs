@@ -154,8 +154,12 @@ impl Battle {
             let follow = if moving {
                 last != post
             } else {
+                // A completed pursuit leg still holds its firing cell until
+                // this visit. Check the escort distance before starting another.
+                let a = &self.agents[i];
                 !self.is_braced(i)
-                    && self.agents[i].firing_goal.is_none()
+                    && (a.firing_goal.is_none()
+                        || (a.move_cooldown == 0 && self.at_guard_firing_cell(i)))
                     && !self
                         .vehicle_reach(i, ti)
                         .within_spatial(u64::from(self.guard_mode_stray_256))
@@ -207,6 +211,8 @@ impl Battle {
             && dx * dx + dy * dy > leash * leash
             && search.radius > 0
             && !self.is_braced(i)
+            && !self.between_pursuit_strides(i)
+            && !self.trading_fire_at_post(i)
         {
             let a = &mut self.agents[i];
             a.scan.ordered();
@@ -230,6 +236,9 @@ impl Battle {
             self.agents[i].order = Order::Idle;
             self.agents[i].firing_goal = None;
             self.agents[i].scan.lost(self.tick, &mut self.scenario_rng);
+        } else if agent.move_cooldown == 0 && self.at_guard_firing_cell(i) {
+            // Only the mission visit may start the next pursuit leg.
+            self.agents[i].firing_goal = None;
         }
         let a = &self.agents[i];
         if (a.order == Order::Idle || self.walking_to_post(i))
@@ -278,17 +287,23 @@ impl Battle {
         {
             self.visit_hover_patrol(i, ti);
         }
-        if self.landing_for_deploy(i)
-            && self.is_walking_infantry(i)
-            && let Order::Guard { target } = self.agents[i].order
+        if let Order::Guard { target } = self.agents[i].order
             && let Some(ti) = self.index_of(target)
-            && !self.in_attack_range(
-                i,
-                ti,
-                super::super::chebyshev(unit.x, unit.y, self.units[ti].x, self.units[ti].y),
-            )
+            && ((self.landing_for_deploy(i) && self.is_walking_infantry(i))
+                || (self.agents[i].move_cooldown == 0
+                    && !self.is_braced(i)
+                    && self.guard_plans_drive(i, ti)))
         {
-            self.area_destination(i, ti);
+            let dist = super::super::chebyshev(unit.x, unit.y, self.units[ti].x, self.units[ti].y);
+            // Only reserve a drive the movement controller can execute.
+            // A moving escort must check its principal before extending a leg.
+            if !self.in_attack_range(i, ti, dist)
+                && (self.is_walking_infantry(i)
+                    || !self.below_weapon_minimum(i, ti, dist)
+                    || self.breaches(i))
+            {
+                self.area_route(i, ti, stationary);
+            }
         }
         let mut delay = rate.saturating_add(self.scenario_rng.range(1..=5));
         let a = &self.agents[i];
@@ -302,6 +317,65 @@ impl Battle {
             }
         }
         self.agents[i].scan.visit = self.tick.saturating_add(delay.max(1));
+    }
+
+    /// A ground patrol starts each approach on its mission clock. The
+    /// driver's per-step queries may continue it, but never start it early.
+    pub(in crate::battle) fn guard_plans_drive(&self, i: usize, ti: usize) -> bool {
+        self.fixed_ground_drive(i)
+            && self.is_area_watch(i)
+            && !self.agents[i].close_range
+            && !self.abilities.rows[i].fixed_approach
+            && !self.agents[i].worker
+            && self.agents[i].spec.is_some()
+            && !self.is_water_target(ti)
+            && !self.air_target(ti)
+            && self.agents[ti].mobility != MOBILITY_FLY
+    }
+
+    /// Reaching the firing cell and clearing it are distinct. The weapon
+    /// may enter range on one step and lose it before the next Guard visit.
+    pub(in crate::battle) fn at_guard_firing_cell(&self, i: usize) -> bool {
+        let a = &self.agents[i];
+        a.firing_goal.is_some_and(|(x, y)| {
+            let u = self.units[i];
+            (i32::from(x), i32::from(y)) == (u.x, u.y)
+        }) && matches!(a.order, Order::Guard { .. })
+            && self.fixed_ground_drive(i)
+            && self.is_area_watch(i)
+            && !self.abilities.rows[i].fixed_approach
+    }
+
+    /// A patrol can still have a navigation destination between two
+    /// consecutive drive or walking strides, even with a zero movement clock.
+    fn between_pursuit_strides(&self, i: usize) -> bool {
+        let a = &self.agents[i];
+        let (Order::Guard { target }, Some((x, y))) = (a.order, a.firing_goal) else {
+            return false;
+        };
+        if (i32::from(x), i32::from(y)) == (self.units[i].x, self.units[i].y) {
+            return false;
+        }
+        let arrival = a.motion.walk_arrival;
+        (arrival != 0
+            && (arrival == self.tick || arrival.checked_add(1) == Some(self.tick))
+            && self.is_walking_infantry(i))
+            || self
+                .index_of(target)
+                .is_some_and(|ti| self.guard_plans_drive(i, ti))
+    }
+
+    fn trading_fire_at_post(&self, i: usize) -> bool {
+        let Order::Guard { target } = self.agents[i].order else {
+            return false;
+        };
+        self.fixed_ground_drive(i)
+            && self.person_controlled(i)
+            && self.index_of(target).is_some_and(|ti| {
+                matches!(self.weapon_order(ti), Order::Guard { target } | Order::Attack { target }
+                    if target == self.units[i].id)
+                    && self.fires_from_here(i, ti)
+            })
     }
 
     fn visit_hover_patrol(&mut self, i: usize, ti: usize) {
@@ -343,6 +417,10 @@ impl Battle {
         i: usize,
         ti: usize,
     ) -> Option<(i32, i32)> {
+        self.area_route(i, ti, false)
+    }
+
+    fn area_route(&mut self, i: usize, ti: usize, replan: bool) -> Option<(i32, i32)> {
         let row = &self.abilities.rows[i];
         // A player patrol may pursue. Computer patrols also honour
         // CanApproachTarget when the target requires locomotion.
@@ -361,6 +439,20 @@ impl Battle {
             return None;
         }
         let held = self.agents[i].firing_goal;
+        if !replan
+            && self.fixed_ground_drive(i)
+            && let Some((x, y)) = held
+        {
+            // The target can move again between two Guard visits. Finish
+            // the chosen leg unless a new obstacle made its cell unusable.
+            let point = (i32::from(x), i32::from(y));
+            if point == (self.units[i].x, self.units[i].y) {
+                return None;
+            }
+            if self.hunt_cell_open(i, point) {
+                return Some(point);
+            }
+        }
         let goal = self.ordered_firing_destination(i, ti)?;
         let sought = self.agents[i].firing_goal;
         if sought.is_some() && sought != held && !self.fires_from_cell(i, ti, goal) {

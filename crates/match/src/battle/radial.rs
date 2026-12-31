@@ -60,9 +60,26 @@ mod tests {
         for (key, values) in [
             (
                 "BuildingTypes",
-                &[("0", "Gun"), ("1", "Silent"), ("2", "Array"), ("3", "Gap")][..],
+                &[
+                    ("0", "Gun"),
+                    ("1", "Silent"),
+                    ("2", "Array"),
+                    ("3", "Gap"),
+                    ("4", "Marked"),
+                ][..],
             ),
-            ("Gun", &[("Primary", "Cannon"), ("BuildCat", "Combat")][..]),
+            (
+                "Gun",
+                &[
+                    ("Primary", "Cannon"),
+                    ("BuildCat", "Combat"),
+                    ("IsBaseDefense", "yes"),
+                ][..],
+            ),
+            (
+                "Marked",
+                &[("Primary", "Cannon"), ("HasRadialIndicator", "yes")][..],
+            ),
             (
                 "Silent",
                 &[
@@ -101,7 +118,8 @@ mod tests {
         let rules = Rules::new(&sections);
         let coverage = |name, weapon| resolve(&rules, rules.get(name).unwrap(), weapon);
         let gun = coverage("Gun", None).unwrap();
-        assert!(gun.show_selected);
+        assert!(!gun.show_selected);
+        assert!(coverage("Marked", None).unwrap().show_selected);
         assert_eq!(gun.cells, 5);
         assert_eq!(coverage("Gun", Some(8 * 256)).unwrap().cells, 8);
         assert!(coverage("Gun", Some(i32::MAX)).is_none());

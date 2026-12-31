@@ -1046,6 +1046,23 @@ impl Battle {
             {
                 return true;
             }
+            // A contact in reach belongs to the weapon. A parked airship
+            // fires from the ground until an order gives it a destination.
+            // Once lift-off is admitted, the climb always runs to the end.
+            if unit.kind == super::KIND_TANK
+                && profile.balloon_hover
+                && !profile.hover_attack
+                && matches!(agent.order, Order::Guard { .. })
+                && !matches!(agent.maneuver, super::maneuvers::Maneuver::Advance { .. })
+                && agent.motion.zone == MoveZone::Ground as u8
+                && agent.ground_guard.is_some()
+                && !agent.scan.hover_stopped
+                && !agent.hunting
+                && !self.is_area_watch(ui)
+            {
+                self.agents[ui].motion.jet_leg.departure = None;
+                return true;
+            }
             if !attacking
                 && (agent.sleeping
                     || agent.motion.parked_guard

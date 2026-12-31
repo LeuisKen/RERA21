@@ -45,6 +45,8 @@ pub enum BridgeHead {
     None = 0,
     Start = 1,
     End = 2,
+    /// A single elevated section supported by both abutments.
+    Both = 3,
 }
 
 /// One live bridge overlay piece (linked list via indices).
@@ -91,6 +93,22 @@ pub struct BridgeSpec {
     pub kind: BridgeKind,
     pub high: bool,
     pub x_axis: bool,
+}
+
+/// Permanent piers interrupt the deck, but not a repair order at either bank.
+#[derive(Clone, Debug)]
+pub struct BridgeSite {
+    pub span: BridgeSpec,
+    pub piers: Vec<(i16, i16)>,
+}
+
+impl From<BridgeSpec> for BridgeSite {
+    fn from(span: BridgeSpec) -> Self {
+        Self {
+            span,
+            piers: Vec::new(),
+        }
+    }
 }
 
 impl BridgeSpec {
@@ -156,6 +174,8 @@ pub(super) struct Bridges {
     slots: BTreeMap<(i16, i16), u16>,
     cover: BTreeMap<(i16, i16), u16>,
     spans: Vec<BridgeSpec>,
+    piers: alloc::collections::BTreeSet<(i16, i16)>,
+    authored_hp: u16,
     /// Scratch tile list for repair / damage walks.
     scratch: Vec<(i16, i16)>,
     /// Pending image refresh indices (sorted unique).
@@ -507,6 +527,9 @@ impl Bridges {
             }
             return value;
         }
+        if piece.head == BridgeHead::Both {
+            return (if piece.x_axis { 0 } else { 9 }) + if damaged { 6 } else { 0 };
+        }
         // High / mid head pose.
         let next_ok = piece.next != u16::MAX;
         let prev_ok = piece.prev != u16::MAX;
@@ -566,8 +589,10 @@ impl Bridges {
     // A missing authored section can be a torn endpoint as well as an
     // interior gap. The original span survives even after both ends collapse.
     fn gaps(&self, spec: BridgeSpec) -> impl Iterator<Item = (i16, i16)> + '_ {
-        spec.anchors()
-            .filter(move |&(x, y)| self.piece_at(x.into(), y.into()).is_none())
+        spec.anchors().filter(move |&(x, y)| {
+            !(spec.high && self.piers.contains(&(x, y)))
+                && self.piece_at(x.into(), y.into()).is_none()
+        })
     }
 
     /// A hut operates the closest abutment at its own elevation. At a
@@ -661,6 +686,56 @@ impl Bridges {
 }
 
 impl Battle {
+    /// The sparse slot index retains destroyed sections. Walk it by coordinate
+    /// so overlay insertion order and internal neighbour indices do not leak
+    /// into a peer comparison. An absent row is implicit in the span bounds.
+    pub(in crate::battle) fn stamp_bridges(&self, state: &mut crate::battle::SyncStamp) {
+        let bridges = &self.field.bridges;
+        if bridges.pieces.is_empty() && bridges.spans.is_empty() && bridges.falls.is_empty() {
+            return;
+        }
+        state.word(u32::from(bridges.authored_hp));
+        // Equal-distance repair huts resolve ties in span registration order.
+        state.word(bridges.spans.len() as u32);
+        for s in &bridges.spans {
+            state.point((s.start_x.into(), s.start_y.into()));
+            state.point((s.end_x.into(), s.end_y.into()));
+            state.word(u32::from_be_bytes([
+                s.kind as u8,
+                s.high.into(),
+                s.x_axis.into(),
+                0,
+            ]));
+        }
+        state.word(bridges.piers.len() as u32);
+        for &(x, y) in &bridges.piers {
+            state.point((x.into(), y.into()));
+        }
+        state.word(bridges.slots.len() as u32);
+        for &index in bridges.slots.values() {
+            let p = &bridges.pieces[usize::from(index)];
+            state.point((p.x.into(), p.y.into()));
+            state.word(u32::from(p.max_hp) << 16 | u32::from(p.hp));
+            state.word(u32::from(p.overlay_id) << 8 | u32::from(p.value));
+            // A link can only point to the adjacent section on this axis.
+            let links = u8::from(p.prev != u16::MAX) | (u8::from(p.next != u16::MAX) << 1);
+            let geometry =
+                u8::from(p.high) | (u8::from(p.x_axis) << 1) | (u8::from(p.authored) << 2);
+            state.word(u32::from_be_bytes([
+                p.kind as u8,
+                p.head as u8,
+                links,
+                geometry,
+            ]));
+        }
+        state.word(bridges.falls.len() as u32);
+        for fall in &bridges.falls {
+            state.word(fall.id);
+            state.word(fall.started);
+            state.word(u32::from(fall.height));
+        }
+    }
+
     /// Register a bridge overlay piece and sync the terrain deck.
     ///
     /// Ensures a detailed terrain grid exists so deck elev / passability stay
@@ -955,7 +1030,7 @@ impl Battle {
         let Some(spec) = self.repairable_span(x, y) else {
             return false;
         };
-        let Some(hp) = self
+        let hp = self
             .field
             .bridges
             .pieces
@@ -967,13 +1042,11 @@ impl Battle {
                     && on_span(&spec, p.x, p.y)
             })
             .map(|p| p.max_hp)
-        else {
-            return false;
-        };
+            .unwrap_or(self.field.bridges.authored_hp.max(2));
         self.restore_span(spec, hp) != 0
     }
 
-    /// Repair missing sections only. An existing damaged section retains its HP.
+    /// Restore the entire crossing, returning the number of gaps filled.
     pub fn field_repair_bridge(&mut self, hut_x: i32, hut_y: i32, max_hp: u16) -> u32 {
         let Some(spec) = self.repairable_span(hut_x, hut_y) else {
             return 0;
@@ -985,7 +1058,24 @@ impl Battle {
         let bridges = &mut self.field.bridges;
         let mut gaps = core::mem::take(&mut bridges.scratch);
         gaps.clear();
-        gaps.extend(bridges.gaps(spec));
+        for (x, y) in spec.anchors() {
+            if spec.high && bridges.piers.contains(&(x, y)) {
+                continue;
+            }
+            if let Some(i) = bridges.piece_at(x.into(), y.into()) {
+                let piece = &mut bridges.pieces[i];
+                if piece.hp < piece.max_hp
+                    && piece.high == spec.high
+                    && piece.kind == spec.kind
+                    && piece.x_axis == spec.x_axis
+                {
+                    piece.hp = piece.max_hp;
+                    bridges.mark_dirty(i as u16);
+                }
+            } else {
+                gaps.push((x, y));
+            }
+        }
         let authored = bridges.spans.contains(&spec);
         let (overlay, _) = spec.deck_overlay();
         let mut restored = Vec::with_capacity(gaps.len());
@@ -1006,8 +1096,8 @@ impl Battle {
             }
         }
         bridges.scratch = gaps;
-        // Relinking marks the new sections and both neighbours. Refresh only
-        // those links so intact pavement keeps its authored texture variants.
+        // Relinking marks the new sections and their neighbours. Other
+        // intact pavement keeps its authored texture variants.
         for pos in 0..bridges.dirty.len() {
             let i = usize::from(bridges.dirty[pos]);
             let p = &mut bridges.pieces[i];
@@ -1017,7 +1107,14 @@ impl Battle {
                 && p.kind == spec.kind
                 && on_span(&spec, p.x, p.y)
             {
-                p.head = compute_head(p, p.prev != u16::MAX, p.next != u16::MAX);
+                p.head = if authored
+                    && spec.high
+                    && (spec.start_x, spec.start_y) == (spec.end_x, spec.end_y)
+                {
+                    BridgeHead::Both
+                } else {
+                    compute_head(p, p.prev != u16::MAX, p.next != u16::MAX)
+                };
                 bridges.refresh_overlay(i);
             }
         }

@@ -36,6 +36,18 @@ impl Broadcasts {
         }
     }
 
+    /// Record the map's owners before opening triggers can transfer a site.
+    /// Its sight still participates in the first observation.
+    pub(in crate::battle) fn seed_owners(&mut self, battle: &Battle) {
+        for (&id, site) in &mut self.sites {
+            if let Some(i) = Unit::index_in_sorted(battle.units(), id)
+                && battle.buildup(id).is_none()
+            {
+                site.opened_by = Some((battle.units()[i].side, battle.mission_house_at(i)));
+            }
+        }
+    }
+
     pub(in crate::battle) fn is_empty(&self) -> bool {
         self.sites.is_empty()
     }

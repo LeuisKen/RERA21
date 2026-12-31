@@ -486,6 +486,17 @@ impl Battle {
         self.reserve_footprint(id, w, h, false, SiteUse::MapObject)
     }
 
+    /// Commit a newly constructed footprint, as opposed to loading an
+    /// existing site. Failed placements leave ground decorations intact.
+    pub fn place_structure(&mut self, id: u32, w: i32, h: i32) -> bool {
+        if !self.reserve_structure(id, w, h) {
+            return false;
+        }
+        let unit = self.units[self.index_of(id).expect("reserved structure")];
+        self.clear_foundation_marks(unit.x, unit.y, w, h);
+        true
+    }
+
     /// An existing map site may straddle rocks and water. Keep all surface
     /// masks intact so removal exposes the original terrain.
     pub fn reserve_starting_site(&mut self, id: u32, w: i32, h: i32) -> bool {
@@ -1102,6 +1113,7 @@ impl Battle {
         self.units[ui].hp = hp;
 
         if kind == KIND_BASE {
+            self.clear_foundation_marks(x, y, w, h);
             match self.structures.iter().position(|s| s.id == id) {
                 Some(si) => {
                     self.structures[si].w = w;

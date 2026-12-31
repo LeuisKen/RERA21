@@ -314,6 +314,19 @@ fn teleport_crush_and_departure_do_not_touch_the_underpass() {
 }
 
 #[test]
+fn occupancy_stamp_distinguishes_a_vehicle_on_a_span_from_one_below() {
+    let mut b = crossing(vec![unit(1, 1, KIND_TANK)], BridgeDeck::High);
+    let floor = b.sync_stamp();
+    assert!(b.set_loco_bridge(1, true));
+    let deck = b.sync_stamp();
+    assert_ne!(floor, deck);
+    b.rebuild_occupancy();
+    assert_eq!(b.sync_stamp(), deck);
+    assert!(b.set_loco_bridge(1, false));
+    assert_eq!(b.sync_stamp(), floor);
+}
+
+#[test]
 fn stationary_layers_survive_either_spawn_order_repaint_and_compaction() {
     for upper in [1, 2] {
         let mut b = crossing(

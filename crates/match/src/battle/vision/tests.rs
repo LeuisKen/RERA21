@@ -897,7 +897,12 @@ fn shared_merge_and_hide_still_match_cellwise_seed() {
 }
 
 fn broadcast_map(profile: &str, value: &str) -> BattleSession {
+    broadcast_scenario(profile, value, false)
+}
+
+fn broadcast_scenario(profile: &str, value: &str, campaign: bool) -> BattleSession {
     let start = json!({
+        "campaign":campaign,
         "op":"start", "profileId":profile, "width":48, "height":40, "blocked":[], "shroud":true,
         "rules":{
             "BuildingTypes":[["0","Beacon"],["1","Hidden"]],
@@ -1046,4 +1051,16 @@ fn reveal_to_all_waits_for_completion_and_retires_without_erasing_exploration() 
     s.refresh_session_vision();
     assert!(!s.explored_cell(16, 12));
     assert!(!s.screen_sight.as_ref().unwrap().plane.is_explored(16, 12));
+}
+
+#[test]
+fn authored_mission_beacons_are_visible_without_an_opening_ping() {
+    for profile in ["ra2", "yuri"] {
+        let mut s = broadcast_scenario(profile, "yes", true);
+        assert_eq!(s.drain_structure_announcements().count(), 0);
+        assert!(s.explored_cell(16, 12));
+        assert!(!s.explored_cell(32, 24));
+        s.refresh_session_vision();
+        assert_eq!(s.drain_structure_announcements().count(), 0);
+    }
 }

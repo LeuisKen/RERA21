@@ -179,6 +179,7 @@ pub struct AbilityProfile {
     pub type_immune: bool,
     pub warpable: bool,
     pub default_to_guard_area: bool,
+    pub stupid_hunt: bool,
     pub can_approach_target: bool,
     pub can_recalc_approach_target: bool,
     pub attack_friendlies: bool,
@@ -401,6 +402,7 @@ impl Default for AbilityProfile {
             type_immune: false,
             warpable: true,
             default_to_guard_area: false,
+            stupid_hunt: false,
             can_approach_target: true,
             can_recalc_approach_target: true,
             attack_friendlies: false,
@@ -753,6 +755,7 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
             lookup.value(section, "DefaultToGuardArea").unwrap_or(""),
             false,
         ),
+        stupid_hunt: parse_bool(lookup.value(section, "StupidHunt").unwrap_or(""), false),
         can_approach_target: parse_bool(
             lookup.value(section, "CanApproachTarget").unwrap_or(""),
             true,
@@ -829,10 +832,7 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
         }),
         radial_indicator: parse_bool(
             lookup.value(section, "HasRadialIndicator").unwrap_or(""),
-            kind == 2
-                && (techno.primary.is_some() || techno.secondary.is_some())
-                && (techno.build_cat.eq_ignore_ascii_case("Combat")
-                    || parse_bool(lookup.value(section, "IsBaseDefense").unwrap_or(""), false)),
+            false,
         ),
         concentric_indicator: parse_bool(
             lookup

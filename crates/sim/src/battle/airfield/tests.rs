@@ -1,5 +1,8 @@
 use super::*;
-use crate::battle::{KIND_TANK, SIDE_ENEMY, SIDE_PLAYER, TARGETS_GROUND, Unit, UnitSpec};
+use crate::battle::{
+    KIND_TANK, OrderTarget, SIDE_ENEMY, SIDE_PLAYER, TARGETS_GROUND, Unit, UnitSpec,
+};
+use crate::orders::{OrderFocus, OrderKind, OrderSpec};
 use alloc::vec;
 
 fn battle(distance: i32) -> Battle {
@@ -566,4 +569,199 @@ fn airport_transfer_includes_only_parked_contacts() {
     b.assign_mission_house(1, 4);
     b.assign_mission_house(2, 6);
     assert_eq!(b.scenario_transfer(&[1], SIDE_ENEMY), [1]);
+}
+
+/// The player's order to fire at a cell.
+fn bomb(b: &mut Battle, (x, y): (i32, i32)) -> u32 {
+    let spec = OrderSpec::immediate(OrderKind::ForceAttack, OrderFocus::Cell { x, y });
+    b.issue_player_orders(&[2], spec)
+}
+
+fn track(b: &Battle) -> (i32, i32, Option<(i16, i16)>, u32) {
+    let craft = b.units[b.index_of(2).unwrap()];
+    (craft.x, craft.y, b.aircraft_offset_256(2), b.air_height(2))
+}
+
+/// Run until the fighter is on its pad. Returns the target of each shot.
+fn fly_home(b: &mut Battle) -> Vec<(u32, i32, i32)> {
+    let mut hits = Vec::new();
+    for _ in 0..600 {
+        b.tick();
+        let shots = b.shots().iter().filter(|s| s.from == 2);
+        hits.extend(shots.map(|s| (s.to, s.tx, s.ty)));
+        if !b.aircraft_airborne(2) {
+            assert_eq!(track(b), (9, 10, Some((0, 0)), 0));
+            return hits;
+        }
+    }
+    panic!("the fighter did not land");
+}
+
+#[test]
+fn an_attack_on_a_cell_flies_like_an_attack_on_an_object() {
+    for seed in [166, 56] {
+        let mut twins = [battle(6), battle(6)];
+        for b in &mut twins {
+            b.seed_scenario(seed);
+            for _ in 0..40 {
+                b.tick();
+            }
+        }
+        let [object, cell] = &mut twins;
+        object.attack(&[2], 3);
+        assert_eq!(bomb(cell, (15, 10)), 1);
+        let mut released = false;
+        for _ in 0..60 {
+            object.tick();
+            cell.tick();
+            assert_eq!(track(object), track(cell), "seed {seed}");
+            let fired = |b: &Battle| b.shots().iter().any(|s| s.from == 2);
+            assert_eq!(fired(object), fired(cell), "seed {seed}");
+            if fired(cell) {
+                released = true;
+                break;
+            }
+        }
+        assert!(released);
+        // The shot keeps the cell. It does not lock on to the unit there.
+        let shot = cell.shots().iter().find(|s| s.from == 2).unwrap();
+        assert_eq!((shot.to, shot.tx, shot.ty), (0, 15, 10));
+        assert_eq!(cell.aircraft_ammo(2), Some((0, 1)));
+        assert!(fly_home(cell).is_empty());
+        assert_eq!(cell.player_order_target(2), None);
+        // New ammunition does not start the attack again.
+        for _ in 0..60 {
+            cell.tick();
+            assert!(!cell.aircraft_airborne(2));
+        }
+        assert_eq!(cell.aircraft_ammo(2), Some((1, 1)));
+        // The next order starts a new sortie.
+        assert_eq!(bomb(cell, (15, 10)), 1);
+        cell.tick();
+        assert!(cell.aircraft_airborne(2));
+        assert_eq!(fly_home(cell), [(0, 15, 10)]);
+    }
+}
+
+#[test]
+fn a_stop_cancels_an_attack_on_a_cell() {
+    let mut b = battle(6);
+    b.seed_scenario(166);
+    b.tick();
+    assert_eq!(bomb(&mut b, (15, 10)), 1);
+    b.order_stop(&[2]);
+    for _ in 0..40 {
+        b.tick();
+        assert!(!b.aircraft_airborne(2));
+    }
+
+    assert_eq!(bomb(&mut b, (15, 10)), 1);
+    for _ in 0..8 {
+        b.tick();
+    }
+    assert!(b.aircraft_airborne(2));
+    assert!(b.airfield.aircraft[&2].state.engaged());
+    b.order_stop(&[2]);
+    b.tick();
+    let f = &b.airfield.aircraft[&2].state;
+    assert!(f.leg.unordered() && !f.engaged());
+    assert!(fly_home(&mut b).is_empty());
+    assert_eq!(b.aircraft_ammo(2), Some((1, 1)));
+}
+
+#[test]
+fn a_new_cell_replaces_the_target_in_flight() {
+    let mut b = battle(6);
+    b.seed_scenario(166);
+    b.tick();
+    assert_eq!(bomb(&mut b, (15, 10)), 1);
+    for _ in 0..8 {
+        b.tick();
+    }
+    assert_eq!(bomb(&mut b, (15, 15)), 1);
+    assert_eq!(
+        b.player_order_target(2),
+        Some(OrderTarget::AttackGround { x: 15, y: 15 })
+    );
+    assert_eq!(fly_home(&mut b), [(0, 15, 15)]);
+}
+
+#[test]
+fn an_attack_on_a_cell_waits_for_ammunition_on_the_pad() {
+    let mut b = battle(6);
+    b.seed_scenario(166);
+    b.tick();
+    b.airfield.aircraft.get_mut(&2).unwrap().state.ammo = 0;
+    assert_eq!(bomb(&mut b, (15, 10)), 1);
+    let mut waited = 0;
+    while !b.aircraft_airborne(2) {
+        assert!(waited < 60);
+        waited += 1;
+        b.tick();
+    }
+    assert!(waited > 1);
+    assert_eq!(b.aircraft_ammo(2), Some((1, 1)));
+    assert_eq!(fly_home(&mut b), [(0, 15, 10)]);
+}
+
+#[test]
+fn an_attack_on_a_tree_ends_when_the_tree_is_gone() {
+    use crate::combat::debris::Blast;
+    use crate::map::terrain::{Grid, TerrainObject};
+
+    for fell in [false, true] {
+        let mut b = battle(6);
+        let mut grid = Grid::default();
+        grid.resize(32, 24);
+        assert!(grid.place_object(TerrainObject {
+            x: 15,
+            y: 14,
+            width: 1,
+            height: 1,
+            mask: 4,
+            hp: 40,
+            armor: 6,
+            immune: false,
+            legal_target: false,
+        }));
+        assert!(b.bind_terrain(grid));
+        b.seed_scenario(166);
+        b.tick();
+        assert_eq!(bomb(&mut b, (15, 14)), 1);
+        for _ in 0..8 {
+            b.tick();
+        }
+        assert!(b.aircraft_airborne(2));
+        if fell {
+            let blast = Blast {
+                damage: 400,
+                verses: [1000; 11],
+                spread_256: 128,
+                edge_1000: 1000,
+                wood: true,
+                ..Blast::default()
+            };
+            b.detonate_power(0, 1, (15, 14), blast, Default::default());
+            assert!(!b.has_scenery(15, 14));
+        }
+        let hits = fly_home(&mut b);
+        assert_eq!(hits.len(), usize::from(!fell));
+        assert!(hits.iter().all(|&hit| hit == (0, 15, 14)));
+        assert_eq!(b.player_order_target(2), None);
+    }
+}
+
+#[test]
+fn only_a_registered_aircraft_without_a_route_takes_a_cell() {
+    let mut b = battle(6);
+    assert!(b.ground_attack_reach(&[2], 15, 10).is_some());
+    b.airfield.aircraft.get_mut(&2).unwrap().state.strike = true;
+    assert_eq!(b.ground_attack_reach(&[2], 15, 10), None);
+    let f = &mut b.airfield.aircraft.get_mut(&2).unwrap().state;
+    f.strike = false;
+    f.leg = Leg::Airlift(AirliftStage::Inbound);
+    assert_eq!(b.ground_attack_reach(&[2], 15, 10), None);
+    assert_eq!(bomb(&mut b, (15, 10)), 0);
+    b.airfield.aircraft.remove(&2);
+    assert_eq!(b.ground_attack_reach(&[2], 15, 10), None);
 }

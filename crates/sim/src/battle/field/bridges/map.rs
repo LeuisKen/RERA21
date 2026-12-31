@@ -1,7 +1,7 @@
 //! Translate authored bridge overlays into cross sections before binding units.
 use super::{
-    Battle, BridgeDeck, BridgeHead, BridgePiece, BridgeSpec, HIGH_DECK_LEVELS, LandKind,
-    bridge_kind, compute_head, is_high_bridge, is_x_bridge, overlay_ids,
+    Battle, BridgeDeck, BridgeHead, BridgePiece, BridgeSite, BridgeSpec, HIGH_DECK_LEVELS,
+    LandKind, bridge_kind, compute_head, is_high_bridge, is_x_bridge, overlay_ids,
 };
 use alloc::{collections::BTreeMap, vec::Vec};
 
@@ -85,6 +85,7 @@ impl Battle {
     pub fn field_seed_bridges(&mut self, overlays: &[(i32, i32, u16, u8)], strength: u16) {
         // BridgeStrength governs the hit probability. The damage state
         // still needs distinct intact, cracked and destroyed values at 1.
+        self.field.bridges.authored_hp = strength.max(2);
         let mut authored = Vec::new();
         for &(x, y, id, data) in overlays {
             let Some((_, high)) = BridgePiece::map_lanes(x, y, id, data) else {
@@ -163,12 +164,70 @@ impl Battle {
                             });
                         }
                     }
-                    BridgeHead::None => {}
+                    BridgeHead::None | BridgeHead::Both => {}
                 }
             }
         }
         for (i, _, _, _) in authored {
             self.stamp_section(i);
+        }
+    }
+
+    /// Terrain abutments survive destruction and may be the only evidence of
+    /// an authored crossing. Accept only pairs joined by a level deck, never
+    /// connecting unrelated or incompatible pieces on the same row.
+    pub fn field_seed_bridge_spans(&mut self, spans: &[BridgeSite]) {
+        for site in spans {
+            let span = site.span;
+            if !span.high || (site.piers.is_empty() && self.field.bridges.spans.contains(&span)) {
+                continue;
+            }
+            let Some(grid) = self.terrain_grid() else {
+                return;
+            };
+            let (x, y) = (i32::from(span.start_x), i32::from(span.start_y));
+            let (u, v) = (i32::from(span.end_x), i32::from(span.end_y));
+            let (dx, dy) = (i32::from(span.x_axis), i32::from(!span.x_axis));
+            if x > u || y > v || (span.x_axis && y != v) || (!span.x_axis && x != u) {
+                continue;
+            }
+            let Some(bank) = grid.get(x - dx, y - dy) else {
+                continue;
+            };
+            if grid.get(u + dx, v + dy).is_none_or(|b| b.z != bank.z)
+                || site.piers.iter().any(|&(a, b)| {
+                    !super::on_span(&span, a, b) || self.field.bridges.slots.contains_key(&(a, b))
+                })
+                || !span.anchors().all(|(a, b)| {
+                    if site.piers.contains(&(a, b)) {
+                        return grid.get(a.into(), b.into()).is_some_and(|c| c.z == bank.z);
+                    }
+                    grid.get(a.into(), b.into())
+                        .is_some_and(|c| c.z.checked_add(HIGH_DECK_LEVELS) == Some(bank.z))
+                        && self.field.bridges.slots.get(&(a, b)).is_none_or(|&i| {
+                            let p = self.field.bridges.pieces[usize::from(i)];
+                            p.high && p.x_axis == span.x_axis && p.kind == span.kind
+                        })
+                })
+            {
+                continue;
+            }
+            if (x, y) == (u, v)
+                && let Some(i) = self.field.bridges.piece_at(x, y)
+            {
+                self.field.bridges.pieces[i].head = BridgeHead::Both;
+            }
+            self.field.bridges.piers.extend(site.piers.iter().copied());
+            let spans = &mut self.field.bridges.spans;
+            // Replace partial runs inferred from surviving overlays.
+            spans.retain(|old| {
+                !(old.high
+                    && old.kind == span.kind
+                    && old.x_axis == span.x_axis
+                    && super::on_span(&span, old.start_x, old.start_y)
+                    && super::on_span(&span, old.end_x, old.end_y))
+            });
+            spans.push(span);
         }
     }
 
@@ -253,7 +312,9 @@ impl Battle {
         bridges.spans.iter().flat_map(move |&span| {
             let (id, data) = span.deck_overlay();
             span.anchors()
-                .filter(move |xy| !bridges.slots.contains_key(xy))
+                .filter(move |xy| {
+                    !(span.high && bridges.piers.contains(xy)) && !bridges.slots.contains_key(xy)
+                })
                 .map(move |(x, y)| (i32::from(x), i32::from(y), id, data))
         })
     }

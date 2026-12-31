@@ -58,6 +58,8 @@ pub enum BuildingPulse {
         building: u32,
         actor: u32,
         side: u8,
+        /// The spy is consumed before the economy settles this visit.
+        house: Option<u32>,
     },
     Recycled {
         actor: u32,

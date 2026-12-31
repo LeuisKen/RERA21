@@ -365,6 +365,92 @@ fn vertical_hunter_releases_from_rest_then_climbs_over_nearby_contact() {
     panic!("no airborne release over the contact");
 }
 
+/// A map-placed bomber at rest with a contact on one side, a friendly
+/// vehicle on the other, and a payload whose blast reaches all three.
+fn parked_bomber(side: u8) -> Battle {
+    let mut b = vertical_bomber(13);
+    let mut friend = unit(3, KIND_TANK, 12);
+    friend.y = 11;
+    assert!(b.reinforce_exact(friend, MOBILITY_LAND));
+    b.scenario_sleep(&[3]);
+    let foe = if side == SIDE_PLAYER {
+        SIDE_ENEMY
+    } else {
+        SIDE_PLAYER
+    };
+    for (i, side) in [side, foe, side].into_iter().enumerate() {
+        b.units[i].side = side;
+    }
+    let profile = JumpjetProfile {
+        hover_attack: false,
+        ..b.jet_profile(0)
+    };
+    assert!(b.configure_jumpjet(1, profile));
+    let bomb = &mut b.agents[0].ballistics[0];
+    bomb.spread_256 = 512;
+    bomb.edge_1000 = 500;
+    bomb.affects_allies = true;
+    b.scenario_jumpjet_guard(1);
+    b
+}
+
+#[test]
+fn a_parked_bomber_guards_from_the_ground_without_hurting_itself() {
+    for side in [SIDE_PLAYER, SIDE_ENEMY] {
+        let mut b = parked_bomber(side);
+        let mut drops = 0;
+        for step in 1..=300 {
+            b.tick();
+            drops += b.shots().iter().filter(|s| s.from == 1).count();
+            assert_eq!(b.air_height(1), 0, "side {side} step {step}");
+            assert_eq!(b.move_zone_of(1), MoveZone::Ground);
+            assert_eq!(b.units[0].hp, 400, "side {side} step {step}");
+        }
+        assert!(drops >= 4, "side {side}: {drops} drops");
+        assert!(b.units[1].hp < 400);
+        assert!(b.units[2].hp < 400);
+    }
+}
+
+#[test]
+fn an_ordered_bomber_climbs_and_shares_its_first_blast() {
+    let mut b = parked_bomber(SIDE_PLAYER);
+    assert_eq!(b.order_attack(&[1], 2, false), 1);
+    let mut height = 0;
+    for _ in 0..40 {
+        b.tick();
+        assert!(b.air_height(1) >= height);
+        height = b.air_height(1);
+    }
+    assert!(height > 0);
+    assert!(b.units[0].hp < 400);
+    assert!(b.units[1].hp < 400);
+}
+
+#[test]
+fn a_destination_lifts_a_parked_bomber_out_of_an_engagement() {
+    for attack_move in [false, true] {
+        let mut b = parked_bomber(SIDE_PLAYER);
+        assert!((0..60).any(|_| {
+            b.tick();
+            b.shots().iter().any(|s| s.from == 1)
+        }));
+        assert_eq!(b.agents[0].order, Order::Guard { target: 2 });
+        assert_eq!(b.air_height(1), 0);
+        let accepted = if attack_move {
+            b.order_attack_move(&[1], 18, 10, false)
+        } else {
+            b.order_move(&[1], 18, 10, false)
+        };
+        assert_eq!(accepted, 1);
+        for _ in 0..10 {
+            b.tick();
+        }
+        assert!(b.air_height(1) > 0, "attack move: {attack_move}");
+        assert_eq!(b.move_zone_of(1), MoveZone::Air);
+    }
+}
+
 #[test]
 fn stopping_a_bomb_run_leaves_the_released_round_on_course() {
     let mut b = vertical_bomber(8);
@@ -1811,6 +1897,27 @@ fn stopping_before_the_first_vertical_step_keeps_a_hovering_unit_quiet() {
             b.shots().iter().any(|s| s.from == 1 && s.to == 2)
         });
         assert_eq!(fired, opportunity);
+    }
+}
+
+#[test]
+fn timed_team_guard_keeps_hover_search_after_the_team_disbands() {
+    for kind in [KIND_INFANTRY, KIND_TANK] {
+        for disband in [false, true] {
+            let mut b = idle_hover(kind);
+            b.set_campaign(true);
+            b.set_script_members(&[1]);
+            b.script_guard(SIDE_PLAYER, &[1]);
+            if disband {
+                b.set_script_members(&[]);
+            }
+            assert!(b.reinforce_exact(unit(2, KIND_TANK, 4), MOBILITY_LAND));
+            b.scenario_sleep(&[2]);
+            assert!((0..240).any(|_| {
+                b.tick();
+                b.shots().iter().any(|s| s.from == 1 && s.to == 2)
+            }));
+        }
     }
 }
 

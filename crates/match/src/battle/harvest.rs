@@ -59,7 +59,7 @@ impl OreIncome<'_> {
             b.grant(amount);
         } else if let Some(mission) = self.mission.as_deref_mut() {
             if let Some(slot) = b.mission_house(id) {
-                mission.deposit_ore(slot, amount);
+                mission.credit_house(slot, amount);
             }
         } else {
             let total = &mut self.sides[usize::from(side)];
@@ -1648,12 +1648,17 @@ impl Harvest {
 
     fn request_berth(&mut self, b: &mut Battle, id: u32, requester: u32, tick: u32) {
         let worker = self.miners.get_mut(&id);
+        // Exhausted empties still yield. A post-unload Restart still has a
+        // harvest search due, so a loaded peer must wait instead of forcing
+        // LeavingRefinery (that path ends in Guard for player War Miners).
         if worker.as_ref().is_some_and(|m| {
             !m.is_empty()
                 || !matches!(m.phase, Phase::Idle | Phase::Stationed)
                 || matches!(
                     m.clock,
-                    WorkClock::LeavingRefinery(_) | WorkClock::Yielding { .. }
+                    WorkClock::LeavingRefinery(_)
+                        | WorkClock::Yielding { .. }
+                        | WorkClock::Restart(_)
                 )
                 || self.docks.forced_pad(id).is_some()
         }) {

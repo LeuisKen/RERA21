@@ -61,6 +61,99 @@ fn marching_hunter(kind: u8) -> Battle {
 }
 
 #[test]
+fn attack_exit_consults_the_current_house_without_rewriting_a_map_guard_at_spawn() {
+    for area in [false, true] {
+        let mut b = marching_hunter(KIND_TANK);
+        b.configure_mission_houses(Some(0), []);
+        b.configure_mission_guards([(1, !area), (2, area)]);
+        b.assign_mission_house(1, 2);
+        if area {
+            b.scenario_ground_guard(1, 26);
+        } else {
+            b.scenario_area_guard(1);
+        }
+        assert_eq!(b.is_area_watch(0), !area);
+        b.begin_counterattack(0, 2);
+        b.drop_attack_target(0);
+        assert_eq!(b.is_area_watch(0), area);
+        assert!(b.agents[0].ground_guard.is_some());
+    }
+}
+
+#[test]
+fn a_ground_sentry_revisits_its_post_before_taking_another_pursuit_leg() {
+    let mut b = field_pair((2, 2), (15, 2), false);
+    b.scenario_area_guard(1);
+    b.agents[0].order = Order::Guard { target: 2 };
+    b.agents[0].firing_goal = Some((4, 2));
+    b.ensure_occupancy();
+    assert_eq!(b.area_destination(0, 1), Some((4, 2)));
+    b.agents[0].firing_goal = Some((2, 2));
+    b.units[1].x = 3;
+    b.rebuild_occupancy();
+    assert!(b.fires_from_here(0, 1));
+    b.resolve_movers(0..1, false);
+    assert!(b.at_guard_firing_cell(0));
+    b.units[1].x = 15;
+    b.rebuild_occupancy();
+    assert_eq!(b.area_destination(0, 1), None);
+    b.agents[0].scan.visit = b.tick;
+    b.visit_ground_guard(0);
+    let next = b.area_destination(0, 1).unwrap();
+    assert_ne!(next, (2, 2));
+    assert_eq!(
+        b.agents[0].firing_goal,
+        Some((next.0 as u16, next.1 as u16))
+    );
+}
+
+#[test]
+fn losing_range_does_not_start_an_area_drive_between_guard_visits() {
+    let mut b = field_pair((2, 2), (9, 2), false);
+    b.scenario_area_guard(1);
+    b.agents[0].order = Order::Guard { target: 2 };
+    b.agents[0].scan.visit = b.tick + 1;
+    b.resolve_movers(0..1, false);
+    assert_eq!(b.agents[0].firing_goal, None);
+    assert_eq!(b.units[0].x, 2);
+    b.tick += 1;
+    b.visit_ground_guard(0);
+    assert!(b.agents[0].firing_goal.is_some());
+}
+
+#[test]
+fn a_patrol_can_replan_between_strides_but_not_during_a_committed_stride() {
+    let mut b = field_pair((2, 2), (15, 2), false);
+    b.scenario_area_guard(1);
+    b.agents[0].order = Order::Guard { target: 2 };
+    let goal = Some((4, 2));
+    b.agents[0].firing_goal = goal;
+    b.agents[0].move_cooldown = 2;
+    b.agents[0].scan.visit = b.tick;
+    b.visit_ground_guard(0);
+    assert_eq!(b.agents[0].firing_goal, goal);
+    b.agents[0].move_cooldown = 0;
+    b.agents[0].scan.visit = b.tick;
+    b.visit_ground_guard(0);
+    assert!(b.agents[0].firing_goal.is_some());
+    assert_ne!(b.agents[0].firing_goal, goal);
+}
+
+#[test]
+fn a_patrol_can_finish_its_drive_when_the_contact_stops_in_range() {
+    let mut b = field_pair((2, 2), (6, 2), false);
+    bind_drive(&mut b, 1, spec(4 * 256));
+    b.scenario_area_guard(1);
+    b.agents[0].order = Order::Guard { target: 2 };
+    let goal = Some((3, 2));
+    b.agents[0].firing_goal = goal;
+    assert!(b.fires_from_here(0, 1));
+    assert_eq!(b.pending_hunt_drive(0, 1, goal), goal);
+    b.agents[0].order = Order::Attack { target: 2 };
+    assert_eq!(b.pending_hunt_drive(0, 1, goal), None);
+}
+
+#[test]
 fn hunt_keeps_a_lost_targets_approach_and_only_completed_drives_return_to_guard() {
     use crate::battle::{KIND_INFANTRY, MOBILITY_LAND};
     for kind in [KIND_TANK, KIND_INFANTRY] {
@@ -679,8 +772,9 @@ fn intercept_keeps_to_the_ray_on_the_near_side_of_a_reservation() {
 }
 
 #[test]
-fn sentry_finishes_an_existing_intercept_only_while_the_contact_moves() {
+fn fixed_approach_sentry_finishes_an_intercept_only_while_the_contact_moves() {
     let mut b = field_pair((12, 10), (10, 10), false);
+    b.abilities.rows[0].fixed_approach = true;
     b.scenario_area_guard(1);
     b.agents[0].order = Order::Guard { target: 2 };
     let goal = Some((11, 10));
@@ -765,4 +859,17 @@ fn a_blocked_sentry_retries_by_the_path_clock_and_yields_to_new_orders() {
     b.move_to(&[1], 13, 10);
     assert!(!b.approach_waiting(0));
     assert!(b.agents[0].motion.track.retry.is_none());
+}
+
+#[test]
+fn timed_guard_does_not_plan_an_approach_inside_minimum_range() {
+    let mut b = field_pair((2, 2), (3, 2), false);
+    bind_drive(&mut b, 1, spec(6 * 256));
+    b.agents[0].ballistics[0].minimum_256 = 2 * 256;
+    b.scenario_area_guard(1);
+    b.agents[0].order = Order::Guard { target: 2 };
+    assert!(b.below_weapon_minimum(0, 1, 1));
+    b.agents[0].scan.visit = b.tick;
+    b.visit_ground_guard(0);
+    assert_eq!(b.agents[0].firing_goal, None);
 }

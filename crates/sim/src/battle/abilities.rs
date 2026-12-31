@@ -255,6 +255,7 @@ pub struct UnitAbilityBind {
     pub crusher: bool,
     pub c4: bool,
     pub guard_area: bool,
+    pub stupid_hunt: bool,
     pub hold_distance: bool,
     pub fixed_approach: bool,
     /// AttackFriendlies: auto / ordered fire ignores alliance.
@@ -330,6 +331,7 @@ pub struct UnitAbility {
     pub omni_crush_resistant: bool,
     pub c4: bool,
     pub guard_area: bool,
+    pub stupid_hunt: bool,
     pub hold_distance: bool,
     pub fixed_approach: bool,
     pub radar_invisible: bool,
@@ -406,6 +408,7 @@ impl Default for UnitAbility {
             omni_crush_resistant: false,
             c4: false,
             guard_area: false,
+            stupid_hunt: false,
             hold_distance: false,
             fixed_approach: false,
             radar_invisible: false,
@@ -470,6 +473,14 @@ struct HouseQuotes {
 }
 
 impl HouseQuotes {
+    fn value(house: Option<&Self>, row: &UnitAbility) -> u32 {
+        house
+            .and_then(|h| h.experience.get(usize::from(row.type_key)))
+            .copied()
+            .flatten()
+            .unwrap_or(row.veteran.cost)
+    }
+
     fn replace_prices(&mut self, prices: impl IntoIterator<Item = (u16, u32)>) {
         self.experience.clear();
         for (key, cost) in prices {
@@ -672,6 +683,7 @@ impl Battle {
         row.crusher = bind.crusher;
         row.c4 = bind.c4;
         row.guard_area = bind.guard_area;
+        row.stupid_hunt = bind.stupid_hunt;
         row.hold_distance = bind.hold_distance;
         row.fixed_approach = bind.fixed_approach;
         row.attack_friendlies = bind.attack_friendlies;
@@ -1170,6 +1182,21 @@ impl Battle {
         self.abilities_note_kill(killer, victim, false)
     }
 
+    /// Current replacement cost uses the selected object's own house and
+    /// discounts, even when several houses share a tactical side.
+    pub fn selection_cost(&self, id: u32) -> Option<u32> {
+        let ui = self.index_of(id)?;
+        let house = self
+            .controlling_house(ui)
+            .and_then(|slot| self.abilities.mission_crew.get(&slot))
+            .or_else(|| {
+                self.abilities
+                    .crew_houses
+                    .get(usize::from(self.units[ui].side))
+            });
+        Some(HouseQuotes::value(house, self.abilities.rows.get(ui)?))
+    }
+
     fn abilities_award_kill_inner(&mut self, killer: u32, vi: usize) -> bool {
         let victim_row = &self.abilities.rows[vi];
         let house = self
@@ -1180,13 +1207,7 @@ impl Battle {
                     .crew_houses
                     .get(usize::from(self.units[vi].side))
             });
-        let cost_of = |row: &UnitAbility| {
-            house
-                .and_then(|h| h.experience.get(usize::from(row.type_key)))
-                .copied()
-                .flatten()
-                .unwrap_or(row.veteran.cost)
-        };
+        let cost_of = |row: &UnitAbility| HouseQuotes::value(house, row);
         let amount = kill_xp(cost_of(victim_row), victim_row.veteran.level);
         if amount == 0 {
             return false;

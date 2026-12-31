@@ -150,6 +150,8 @@ pub(super) struct Factory {
     /// Parallel to `catalog`: production queue index (not HUD tab).
     prod_queue: Vec<u8>,
     power: Power,
+    /// Installed capacity and demand before damage or temporary grid effects.
+    pub(super) rated_power: i32,
     /// Sorted owned ready building type ids; rebuilt only when `owned_idx` changes.
     owned_sig: Vec<String>,
     prices: PriceBook,
@@ -226,6 +228,7 @@ impl Default for Factory {
             tabs: Default::default(),
             prod_queue: Vec::new(),
             power: Power::default(),
+            rated_power: 0,
             owned_sig: Vec::new(),
             prices: PriceBook::default(),
             owned_idx: Vec::new(),
@@ -1677,6 +1680,7 @@ impl Factory {
         self.owned_idx_scratch.clear();
         let mut prices = PriceBook::for_country(rules, self.country.as_deref());
         let mut power = Power::default();
+        self.rated_power = 0;
         let mut producers = ProducerCounts::default();
         let mut primary = PrimaryState::default();
         let mut live_factories = Vec::new();
@@ -1757,6 +1761,9 @@ impl Factory {
                 prices.consider(rules, techno);
             }
             self.owned_idx_scratch.push(techno.index);
+            self.rated_power = self
+                .rated_power
+                .saturating_add(techno.power.saturating_abs());
             if techno.power > 0 {
                 let max_hp = info.max_hp.filter(|&h| h > 0).unwrap_or(unit.hp);
                 let output = super::facilities::facility_scaled_power(
@@ -2285,7 +2292,7 @@ fn commit_place(
         live.meta.remove(&id);
         return Err("cannot_place");
     }
-    if !live.battle.reserve_structure(id, w, h) {
+    if !live.battle.place_structure(id, w, h) {
         let _ = live.battle.remove_structure(id);
         live.meta.remove(&id);
         return Err("cannot_place");

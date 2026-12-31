@@ -34,9 +34,20 @@ const RESTARTED: core::ops::RangeInclusive<usize> = 1..=2;
 /// Scenario structures are complete before the first step.
 const FIRST_STEP: u32 = 1;
 
+/// Built refineries attach a single storage level. Map placement can also
+/// leave the original active stack behind the refreshed storage layer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum TrayLayout {
+    #[default]
+    Current,
+    Authored,
+    Refreshed,
+}
+
 /// Position of every attached layer. A layer that is removed has none.
 #[derive(Clone, Copy)]
 pub(super) struct Steps {
+    pub(super) tray: TrayLayout,
     looping: [Option<u32>; SLOTS.len()],
     standby: [Option<u32>; STANDBY.len()],
     housing: Option<(&'static str, u32)>,
@@ -198,6 +209,9 @@ impl Clock {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Traits {
+    /// Initial attachment order belongs to the building, not the viewer.
+    #[serde(default)]
+    tray: TrayLayout,
     supply: Supply,
     garrison: bool,
     restarts: bool,
@@ -247,6 +261,7 @@ impl Attachments {
         let row = self.row(at.id?)?;
         let step = |clock: Clock| clock.step(at.tick);
         Some(Steps {
+            tray: row.traits.tray,
             looping: row.clocks.map(step),
             standby: row.standby.map(step),
             housing: row
@@ -294,6 +309,7 @@ impl Row {
         };
         let Some(plan) = plan else { return row };
         row.traits = Traits {
+            tray: TrayLayout::Current,
             supply: plan.supply,
             garrison: garrison_art(plan),
             restarts: plan.special.is_some() || plan.absorbs,
@@ -571,12 +587,20 @@ impl Art {
                     let plan = self.building_plan(lib, type_id);
                     let supply = plan.as_deref().map_or(Supply::Constant, |plan| plan.supply);
                     let online = online(session, unit.id, supply).unwrap_or(true);
-                    let since = session
-                        .structure_completed_at(unit.id)
-                        .unwrap_or(FIRST_STEP)
-                        .min(now);
+                    let completed = session.structure_completed_at(unit.id);
+                    let since = completed.unwrap_or(FIRST_STEP).min(now);
                     let look = look(plan.as_deref().is_some_and(garrison_art));
                     let mut row = Row::attach(unit.id, since, online, look, plan.as_deref(), speed);
+                    if completed.is_none()
+                        && plan.as_ref().is_some_and(|p| p.refinery.is_some())
+                        && session.campaign_unit_house(unit.id).is_some()
+                    {
+                        row.traits.tray = if unit.side == 0 {
+                            TrayLayout::Authored
+                        } else {
+                            TrayLayout::Refreshed
+                        };
+                    }
                     // One completed in the dark keeps its ordinary layers. One
                     // that only comes into view already shows the blackout.
                     row.blackout = row.traits.blackout && since > visited && blackout();

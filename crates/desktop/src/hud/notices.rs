@@ -13,6 +13,7 @@ const CHARACTER_MS: u32 = 16;
 const LIFETIME: Duration = Duration::from_millis(150 * CHARACTER_MS as u64);
 // Planning uses a fixed count of UI clock units, independent of mission text.
 const PLAN_LIFETIME: Duration = Duration::from_millis(480 * CHARACTER_MS as u64);
+const SELECTION_LIFETIME: Duration = Duration::from_millis(240 * CHARACTER_MS as u64);
 const HIGHLIGHT: usize = font::TYPING_TAIL;
 
 /// Rules express a fraction of a minute, truncated to whole game units
@@ -27,6 +28,56 @@ pub(super) fn message_delay(raw: Option<&str>) -> Duration {
         .filter(|n| n.is_finite())
         .unwrap_or(0.6);
     Duration::from_millis(u64::from((minutes * 900.0) as u32) * u64::from(CHARACTER_MS))
+}
+
+pub(crate) enum SelectionNotice {
+    Nothing,
+    Screen,
+    Map,
+    NoCandidates,
+    Summary {
+        category: (&'static str, &'static str),
+        count: usize,
+        worth: u64,
+    },
+}
+
+impl SelectionNotice {
+    pub(crate) fn scope(empty: bool, global: bool) -> Self {
+        if empty {
+            Self::Nothing
+        } else if global {
+            Self::Map
+        } else {
+            Self::Screen
+        }
+    }
+}
+
+fn navigation_line(template: &str, label: &str, count: usize, worth: u64) -> String {
+    use std::fmt::Write;
+    let mut line = String::with_capacity(template.len() + label.len() + 12);
+    let mut number = 0;
+    let mut rest = template;
+    while let Some((prefix, tail)) = rest.split_once('%') {
+        line.push_str(prefix);
+        if let Some(suffix) = tail.strip_prefix('s') {
+            let start = line.len();
+            line.push_str(label);
+            line[start..].make_ascii_uppercase();
+            rest = suffix;
+        } else if let Some(suffix) = tail.strip_prefix('d') {
+            let value = if number == 0 { count as u64 } else { worth };
+            let _ = write!(line, "{value}");
+            number += 1;
+            rest = suffix;
+        } else {
+            line.push('%');
+            rest = tail.strip_prefix('%').unwrap_or(tail);
+        }
+    }
+    line.push_str(rest);
+    line
 }
 
 pub(super) enum Reveal {
@@ -107,6 +158,47 @@ impl Hud {
         let line = self.panel_text(key, fallback);
         let notice = Notice::new(line.to_owned(), art.message_color(), now + LIFETIME);
         self.notices.push(notice);
+    }
+
+    pub(crate) fn selection_notice(&mut self, result: SelectionNotice, ink: [u8; 3]) {
+        let expires = self.notice_now() + SELECTION_LIFETIME;
+        let assets = self.assets.as_ref();
+        let text = |key: &str, fallback: &'static str| {
+            assets
+                .and_then(|a| a.csf.get(key))
+                .map(String::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(fallback)
+        };
+        let summary;
+        let line = match result {
+            SelectionNotice::Nothing => text("msg:nothingselected", "Nothing selected"),
+            SelectionNotice::Screen => text("msg:selacrossscreen", "Selected across SCREEN"),
+            SelectionNotice::Map => text("msg:selacrossmap", "Selected across MAP"),
+            SelectionNotice::NoCandidates => text("msg:navempty", "No units available"),
+            SelectionNotice::Summary {
+                category: (key, fallback),
+                count,
+                worth,
+            } => {
+                let template = if count == 0 {
+                    text("msg:nounitssel", "No %s unit(s) selected")
+                } else {
+                    text("msg:unitsworth", "%d x %s unit(s) worth $%d")
+                };
+                summary = navigation_line(template, text(key, fallback), count, worth);
+                &summary
+            }
+        };
+        Self::push_text(
+            &mut self.notices,
+            assets,
+            self.viewport.sidebar_x,
+            line,
+            ink,
+            expires,
+            Reveal::Immediate,
+        );
     }
 
     pub(crate) fn plan_notice(&mut self, at: Instant, key: &str, fallback: &str, ink: [u8; 3]) {
@@ -201,7 +293,7 @@ impl Hud {
                 .unwrap_or_else(|| font::line_width(&n.text, SIZE));
             n.height = face.map_or(19, |f| f.height() + 1);
             if matches!(reveal, Reveal::Immediate) {
-                // Planning messages reserve a wider right margin and a
+                // Immediate messages reserve a wider right margin and a
                 // second row of padding below the face.
                 n.width += 3;
                 n.height += 1;
@@ -280,6 +372,53 @@ mod tests {
         assert!(!n.advance(t + Duration::from_millis(160)));
         assert_eq!(n.ink(2), Some([10, 195, 93, 255]));
         assert!(!n.advance(t + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn selection_notices_are_localized_immediate_and_silent() {
+        let mut hud = Hud::default();
+        let t = Instant::now();
+        hud.set_capture_time(t);
+        for notice in [
+            SelectionNotice::scope(true, true),
+            SelectionNotice::scope(false, false),
+            SelectionNotice::scope(false, true),
+            SelectionNotice::Summary {
+                category: ("msg:elite", "Elite"),
+                count: 0,
+                worth: 0,
+            },
+            SelectionNotice::Summary {
+                category: ("msg:healthy", "Healthy"),
+                count: 2,
+                worth: 900,
+            },
+        ] {
+            hud.selection_notice(notice, [90, 128, 255]);
+        }
+        assert_eq!(hud.advance_notices(), 0);
+        assert_eq!(
+            hud.notices
+                .iter()
+                .map(|n| n.text.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Nothing selected",
+                "Selected across SCREEN",
+                "Selected across MAP",
+                "No ELITE unit(s) selected",
+                "2 x HEALTHY unit(s) worth $900"
+            ]
+        );
+        assert!(
+            hud.notices
+                .iter()
+                .all(|n| n.expires == t + Duration::from_millis(3840))
+        );
+        assert_eq!(
+            navigation_line("%d 個%s，價值 $%d", "新兵", 3, 2300),
+            "3 個新兵，價值 $2300"
+        );
     }
 
     #[test]

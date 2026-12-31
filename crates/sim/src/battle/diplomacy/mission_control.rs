@@ -212,7 +212,8 @@ fn mission_control_spy_admission_cancellation_and_consumption_retain_owner() {
         BuildingPulse::Infiltrated {
             building: 6,
             actor: 5,
-            side: SIDE_ALLY
+            side: SIDE_ALLY,
+            house: Some(20),
         }
     )));
 }
