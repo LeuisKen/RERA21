@@ -69,7 +69,7 @@ fn initial_health_does_not_emit_until_a_hit_crosses_a_band() {
         let mut b = vehicle();
         b.units[0].kind = kind;
         let max = b.unit_max_hp(0);
-        b.units[0].hp = max / 2;
+        b.units[0].hp = max / 2 - 1;
         let rng = b.scenario_rng.clone();
         b.tick = 1;
         b.visit_projectiles(0);
@@ -87,20 +87,50 @@ fn initial_health_does_not_emit_until_a_hit_crosses_a_band() {
 }
 
 #[test]
-fn repair_then_another_hit_restarts_smoke_while_previous_puffs_drift() {
+fn vehicle_smoke_starts_below_yellow_only() {
     let mut b = vehicle();
     let half = b.unit_max_hp(0) / 2;
+    let rng = b.scenario_rng.clone();
     assert_eq!(b.power_damage(1, half, 0, SIDE_ENEMY, true), half);
     b.tick = 1;
     b.visit_projectiles(0);
+    assert!(b.damage_smoke.active.is_empty());
+    assert!(b.damage_smoke().next().is_none());
+    assert_eq!(b.scenario_rng, rng);
+    assert_eq!(b.power_damage(1, 1, 0, SIDE_ENEMY, true), 1);
+    b.tick = 11;
+    b.visit_projectiles(0);
+    assert_eq!(b.damage_smoke().next().unwrap().owner, 1);
+}
+
+#[test]
+fn building_smoke_still_starts_at_yellow() {
+    let mut b = vehicle();
+    b.units[0].kind = KIND_BASE;
+    let max = b.unit_max_hp(0);
+    b.units[0].hp = max;
+    let half = max / 2;
+    assert_eq!(b.power_damage(1, half, 0, SIDE_ENEMY, true), half);
+    b.tick = 1;
+    b.visit_projectiles(0);
+    assert_eq!(b.damage_smoke().next().unwrap().owner, 1);
+}
+
+#[test]
+fn repair_then_another_hit_restarts_smoke_while_previous_puffs_drift() {
+    let mut b = vehicle();
+    let half = b.unit_max_hp(0) / 2;
+    assert_eq!(b.power_damage(1, half + 1, 0, SIDE_ENEMY, true), half + 1);
+    b.tick = 1;
+    b.visit_projectiles(0);
     assert_eq!(b.damage_smoke().count(), 1);
-    assert!(b.heal_mobile(1, 1));
+    assert!(b.heal_mobile(1, 2));
     b.tick = 2;
     b.visit_projectiles(0);
     assert!(b.damage_smoke.attached.is_empty());
     assert_eq!(b.damage_smoke().count(), 1);
     b.tick = 3;
-    assert_eq!(b.power_damage(1, 1, 0, SIDE_ENEMY, true), 1);
+    assert_eq!(b.power_damage(1, 2, 0, SIDE_ENEMY, true), 2);
     assert_eq!(b.damage_smoke.active.len(), 2);
     for tick in 3..=11 {
         b.tick = tick;
@@ -129,6 +159,12 @@ fn power_hit_starts_one_system_on_the_scenario_grid_and_smoke_outlives_owner() {
         max / 2 - 1
     );
     assert!(b.damage_smoke.active.is_empty());
+    assert_eq!(b.power_damage(1, 1, 0, SIDE_ENEMY, true), 1);
+    assert_eq!(b.units[0].hp, max / 2);
+    assert!(b.damage_smoke.active.is_empty());
+    // A hit ending exactly at the yellow boundary must not schedule smoke or
+    // consume scenario RNG. The following hit crossing below it does.
+    assert_eq!(b.scenario_rng, rng);
     assert_eq!(b.power_damage(1, 1, 0, SIDE_ENEMY, true), 1);
     assert_eq!(b.damage_smoke.active.len(), 1);
     for tick in 359..=360 {
@@ -159,7 +195,7 @@ fn power_hit_starts_one_system_on_the_scenario_grid_and_smoke_outlives_owner() {
     }
     assert_eq!(b.scenario_rng, rng);
     assert_eq!(b.damage_smoke().next().unwrap().position[2], 37);
-    assert_eq!(b.power_damage(1, max, 0, SIDE_ENEMY, true), max / 4);
+    assert_eq!(b.power_damage(1, max, 0, SIDE_ENEMY, true), max / 4 - 1);
     for tick in 363..=371 {
         b.tick = tick;
         b.visit_projectiles(0);
@@ -183,12 +219,15 @@ fn adjacent_expirations_defer_smoke_age_and_drift_together() {
         b.admit_animation(ticks);
     }
     let max = default_hp(KIND_TANK);
-    assert_eq!(b.power_damage(1, max / 2, 0, SIDE_ENEMY, true), max / 2);
+    assert_eq!(
+        b.power_damage(1, max / 2 + 1, 0, SIDE_ENEMY, true),
+        max / 2 + 1
+    );
     let mut held = Vec::new();
     for tick in 359..=442 {
         b.tick = tick;
         if tick == 364 {
-            assert_eq!(b.power_damage(1, max, 0, SIDE_ENEMY, true), max / 2);
+            assert_eq!(b.power_damage(1, max, 0, SIDE_ENEMY, true), max / 2 - 1);
         }
         let rng = b.scenario_rng.clone();
         let before = b.damage_smoke().next().map(|p| p.position);
@@ -210,7 +249,7 @@ fn earlier_animation_chooses_its_ground_effect_before_a_same_step_emission() {
     b.tick = 359;
     let earlier = b.admit_animation(6);
     let half = default_hp(KIND_TANK) / 2;
-    assert_eq!(b.power_damage(1, half, 0, SIDE_ENEMY, true), half);
+    assert_eq!(b.power_damage(1, half + 1, 0, SIDE_ENEMY, true), half + 1);
     b.visit_projectiles(0);
     let effect = crate::battle::GroundEffect {
         delay: 2,
@@ -333,7 +372,7 @@ fn stopping_a_world_source_and_a_mobile_source_does_not_orphan_an_owner() {
     b.bind_scenario_smoke(vec![Some(smoke)]);
     b.start_scenario_smoke(0, 1, 2);
     let half = b.unit_max_hp(0) / 2;
-    b.power_damage(1, half, 0, SIDE_ENEMY, true);
+    b.power_damage(1, half + 1, 0, SIDE_ENEMY, true);
     assert!(b.damage_smoke.attached.contains(&1));
     b.stop_cell_smoke(1, 2);
     assert!(b.damage_smoke.attached.is_empty());
@@ -355,7 +394,7 @@ fn stopping_a_world_source_and_a_mobile_source_does_not_orphan_an_owner() {
 fn entering_a_host_stops_damage_smoke_at_the_last_surface_position() {
     let mut b = vehicle();
     let half = b.unit_max_hp(0) / 2;
-    b.power_damage(1, half, 0, SIDE_ENEMY, true);
+    b.power_damage(1, half + 1, 0, SIDE_ENEMY, true);
     b.tick = 1;
     b.visit_projectiles(0);
     assert_eq!(b.damage_smoke().count(), 1);
