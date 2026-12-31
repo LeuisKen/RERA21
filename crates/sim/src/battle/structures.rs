@@ -13,6 +13,7 @@ enum SiteUse {
     MapObject,
     Movement,
     Construction,
+    TriggerConstruction,
 }
 
 use super::{
@@ -161,6 +162,72 @@ impl Battle {
     /// Check live construction rules for every cell of a new land foundation.
     pub fn can_build(&self, x: i32, y: i32, w: i32, h: i32) -> bool {
         self.can_build_ignoring(x, y, w, h, None)
+    }
+
+    /// A trigger places its building on the exact waypoint. Reserve all
+    /// nearby destinations before touching a unit, decoration or random stream.
+    pub fn create_scenario_structure(&mut self, unit: Unit, w: i32, h: i32) -> bool {
+        let Unit { id, x, y, .. } = unit;
+        if !self.campaign
+            || unit.kind != KIND_BASE
+            || unit.hp <= 0
+            || id == 0
+            || !self.can_append_unit_id(id)
+            || !self.rect_extent_ok(x, y, w, h)
+        {
+            return false;
+        }
+        self.ensure_occupancy();
+        let mut occupants = Vec::new();
+        for cy in y..y + h {
+            for cx in x..x + w {
+                if !self.foundation_cell(cx, cy, false, SiteUse::TriggerConstruction)
+                    || self.apron_held_where(cx, cy, |_| true)
+                {
+                    return false;
+                }
+                self.visit_ground_marks(cx, cy, |ui| occupants.push(ui));
+            }
+        }
+        // A subcell and the solid mark can refer to the same foot soldier.
+        occupants.sort_unstable();
+        occupants.dedup();
+        let mut moves = Vec::with_capacity(occupants.len());
+        for ui in occupants {
+            if self.units[ui].kind == KIND_BASE || !self.unit_mobile(ui) {
+                return false;
+            }
+            let target = self.nearby_ground_at(ui, None, self.tick, |tx, ty| {
+                if ((x..x + w).contains(&tx) && (y..y + h).contains(&ty))
+                    || moves.iter().any(|&(_, pos, _, _)| pos == (tx, ty))
+                    || self.field_has_live_crate(tx, ty)
+                {
+                    return None;
+                }
+                self.warp_site(ui, tx, ty).map(|(_, deck)| deck)
+            });
+            let Some((tx, ty)) = target else {
+                return false;
+            };
+            let Some((cell, deck)) = self.warp_site(ui, tx, ty) else {
+                return false;
+            };
+            moves.push((ui, (tx, ty), cell, deck));
+        }
+        for (ui, pos, cell, deck) in moves {
+            self.finish_warp(ui, pos, cell, deck, true);
+        }
+        for cy in y..y + h {
+            for cx in x..x + w {
+                if self.rubble_at(cx, cy) {
+                    self.field_clear_overlay(cx, cy);
+                }
+            }
+        }
+        self.insert_arrival(unit, super::idle_agent(), None, None);
+        self.commit_footprint(id, w, h, false);
+        self.clear_foundation_marks(x, y, w, h);
+        true
     }
 
     fn can_build_ignoring(&self, x: i32, y: i32, w: i32, h: i32, ignore: Option<u32>) -> bool {
@@ -546,6 +613,10 @@ impl Battle {
         if !place_ok {
             return false;
         }
+        self.commit_footprint(id, w, h, bib)
+    }
+
+    fn commit_footprint(&mut self, id: u32, w: i32, h: i32, bib: bool) -> bool {
         self.invalidate_targeting_index();
         match self.structures.iter().position(|s| s.id == id) {
             Some(si) => {
@@ -1466,9 +1537,12 @@ impl Battle {
         } else {
             self.structure_terrain_ok(x, y)
         };
+        let construction = matches!(usage, SiteUse::Construction | SiteUse::TriggerConstruction);
         surface
             && (usage == SiteUse::MapObject || self.cell_playable(x, y))
-            && (water || usage != SiteUse::Construction || self.buildable_land_at(x, y))
+            && (water
+                || !construction
+                || self.buildable_land_at(x, y, usage == SiteUse::TriggerConstruction))
             && self.terrain_object_mask(x, y).is_none()
     }
 

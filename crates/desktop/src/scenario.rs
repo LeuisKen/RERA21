@@ -1261,7 +1261,11 @@ fn preserve_threat_defaults(base: &mut Sections, map: &Sections, index: &HashMap
     }
 }
 
-fn merge_section_entries(target: &mut Vec<(String, String)>, overlay: &[(String, String)]) {
+fn merge_section_entries(
+    section: &str,
+    target: &mut Vec<(String, String)>,
+    overlay: &[(String, String)],
+) {
     // Reloading a type resolves prior zero weights against the active defaults.
     // A zero written by the current section still wins, so do this before merging.
     target.retain(|(key, value)| {
@@ -1276,6 +1280,18 @@ fn merge_section_entries(target: &mut Vec<(String, String)>, overlay: &[(String,
     }
     for (key, value) in overlay {
         if rera21_match::rules::MineralGlobals::inherits_scan(key, value) {
+            continue;
+        }
+        // Mission flags inherit on an empty or unrecognized boolean. Scatter
+        // also exists as a numeric setting outside the Guard section.
+        if ((section.eq_ignore_ascii_case("Guard")
+            && (key.eq_ignore_ascii_case("Scatter") || key.eq_ignore_ascii_case("Retaliate")))
+            || (section.eq_ignore_ascii_case("CombatDamage")
+                && key.eq_ignore_ascii_case("PlayerScatter"))
+            || key.eq_ignore_ascii_case("LeaveRubble")
+            || key.eq_ignore_ascii_case("IsRubble"))
+            && rera21_match::rules::ini_flag(value).is_none()
+        {
             continue;
         }
         // An empty read keeps the inherited condition or object reference.
@@ -1474,7 +1490,7 @@ fn apply_map_rules_overlay(base: Sections, map: &Sections) -> Sections {
             {
                 "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%".clone_into(verses);
             }
-            merge_section_entries(target, map_entries);
+            merge_section_entries(&base_key, target, map_entries);
         }
     }
 
@@ -1491,8 +1507,10 @@ fn apply_map_rules_overlay(base: Sections, map: &Sections) -> Sections {
         if base_index.contains_key(&lower) {
             continue;
         }
-        if !matches!(lower.as_str(), "specialflags" | "audiovisual")
-            && !new_type_ids.contains(&lower)
+        if !matches!(
+            lower.as_str(),
+            "specialflags" | "audiovisual" | "guard" | "combatdamage"
+        ) && !new_type_ids.contains(&lower)
         {
             continue;
         }

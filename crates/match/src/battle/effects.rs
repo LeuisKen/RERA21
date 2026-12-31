@@ -159,6 +159,7 @@ impl ActionPass<'_> {
         let prior_events = self.battle.campaign_events().len();
         let prior_health = self.battle.pending_health_changes().len();
         let refresh = !arrivals.is_empty() || mission.roster_effect_pending();
+        let first = *self.next_id;
         let tech_changed = apply_with_sales(
             self.sales,
             self.harvest,
@@ -170,6 +171,14 @@ impl ActionPass<'_> {
             self.registered,
             self.support,
         );
+        // Structure actions can create both a site and its unit before
+        // reinforcements arrive. Bind the new roster entries exactly once.
+        if *self.next_id > first {
+            self.bind_new_units(first);
+            let units = self.battle.units();
+            let start = units.partition_point(|u| u.id < first);
+            changes.reveal.extend(units[start..].iter().map(|u| u.id));
+        }
         if tech_changed && let Some(rules) = self.rules.as_deref() {
             self.factory
                 .refresh_after_tech_change(self.battle, rules, self.meta);
@@ -292,7 +301,15 @@ fn apply_with_sales(
                         mission,
                         registered,
                     };
-                    create_building(live, houses, &type_id, &owner, side, x, y);
+                    create_building(
+                        live,
+                        houses,
+                        &type_id,
+                        &owner,
+                        side,
+                        (x, y),
+                        BuildingPlacement::Trigger,
+                    );
                 }
             }
             WorldEffect::Teleport { owner, x, y } => {
@@ -851,9 +868,23 @@ fn restore_bases(
         }
         if let Some(rules) = rules {
             let live = &mut LiveBattle::new(battle, rules, meta, next_id);
-            create_building(live, houses, &type_id, owner, side, x, y);
+            create_building(
+                live,
+                houses,
+                &type_id,
+                owner,
+                side,
+                (x, y),
+                BuildingPlacement::Constructed,
+            );
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum BuildingPlacement {
+    Constructed,
+    Trigger,
 }
 
 pub(super) fn create_building(
@@ -862,8 +893,8 @@ pub(super) fn create_building(
     type_id: &str,
     owner: &str,
     side: u8,
-    x: i32,
-    y: i32,
+    (x, y): (i32, i32),
+    placement: BuildingPlacement,
 ) -> Option<u32> {
     let rules = live.rules;
     let techno = rules.get(type_id)?;
@@ -871,13 +902,10 @@ pub(super) fn create_building(
         return None;
     }
     let (w, h) = factory::techno_foundation(techno);
-    if !live.battle.can_build(x, y, w, h) {
+    let mut id = *live.next_id;
+    if !advance_next_id(live.battle, live.meta, &mut id) {
         return None;
     }
-    if !advance_next_id(live.battle, live.meta, live.next_id) {
-        return None;
-    }
-    let id = *live.next_id;
     let hp = techno.strength.max(1);
     let unit = Unit {
         id,
@@ -887,15 +915,25 @@ pub(super) fn create_building(
         hp,
         kind: KIND_BUILDING,
     };
-    if !live.battle.reinforce_as(unit, 0) {
-        return None;
-    }
-    let placed = live.battle.units().iter().find(|u| u.id == id);
-    if placed.is_none_or(|u| u.x != x || u.y != y) || !live.battle.place_structure(id, w, h) {
-        // Roll back placement without firing a death weapon or reporting a loss.
-        let _ = live.battle.scenario_sell(&[id]);
-        live.meta.remove(&id);
-        return None;
+    match placement {
+        BuildingPlacement::Trigger => {
+            if !live.battle.create_scenario_structure(unit, w, h) {
+                return None;
+            }
+        }
+        BuildingPlacement::Constructed => {
+            if !live.battle.can_build(x, y, w, h) || !live.battle.reinforce_as(unit, 0) {
+                return None;
+            }
+            let placed = live.battle.units().last();
+            if placed.is_none_or(|u| u.id != id || u.x != x || u.y != y)
+                || !live.battle.place_structure(id, w, h)
+            {
+                // Roll back without firing a death weapon or reporting a loss.
+                let _ = live.battle.scenario_sell(&[id]);
+                return None;
+            }
+        }
     }
     live.meta.insert(
         id,
@@ -907,7 +945,18 @@ pub(super) fn create_building(
     );
     let _ = configure_techno(live.battle, id, techno);
     houses.assign(live.battle, id, owner);
-    *live.next_id = live.next_id.saturating_add(1);
+    *live.next_id = id.saturating_add(1);
+    if matches!(placement, BuildingPlacement::Trigger) {
+        // A script creates a fresh site without a production order or
+        // the map's per-structure permission for computer repairs.
+        live.battle.disable_computer_repair(id);
+        super::construction::Placement::Scenario.begin(live.battle, id, rules, techno);
+        // Scripted placement opens the site immediately. Its grant is due
+        // now, even while its body is still being built.
+        if factory::free_unit_for(rules, type_id).is_some() {
+            construction::grant_unit(live, houses, id, side);
+        }
+    }
     Some(id)
 }
 

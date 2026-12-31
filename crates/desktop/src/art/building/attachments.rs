@@ -1,7 +1,7 @@
-//! Clocks of the animations attached to finished structures.
+//! Clocks of the animations attached to structures.
 //!
 //! Each layer holds a cel for a whole number of simulation ticks. Its clock
-//! starts when the structure is completed and survives a change of artwork.
+//! starts at attachment and survives a change of artwork.
 //! A layer fed by the power supply keeps its cel while the supply is cut.
 //! The clocks read the match and never write to it, so neither the display
 //! rate nor the camera can move them.
@@ -243,7 +243,7 @@ struct Report {
     replaced: Option<u32>,
 }
 
-/// One row per finished structure in ascending id order.
+/// One row per attached structure in ascending id order.
 #[derive(Default)]
 pub(crate) struct Attachments {
     rows: Vec<Row>,
@@ -582,13 +582,16 @@ impl Art {
             let blackout = || session.structure_blacked_out(unit.id).unwrap_or(false);
             let mut row = match previous {
                 Some(row) => row,
-                None if session.buildup(unit.id).is_some() => continue,
                 None => {
+                    let placed = session.initial_layers_at(unit.id);
+                    if placed.is_none() && session.buildup(unit.id).is_some() {
+                        continue;
+                    }
                     let plan = self.building_plan(lib, type_id);
                     let supply = plan.as_deref().map_or(Supply::Constant, |plan| plan.supply);
                     let online = online(session, unit.id, supply).unwrap_or(true);
                     let completed = session.structure_completed_at(unit.id);
-                    let since = completed.unwrap_or(FIRST_STEP).min(now);
+                    let since = placed.or(completed).unwrap_or(FIRST_STEP).min(now);
                     let look = look(plan.as_deref().is_some_and(garrison_art));
                     let mut row = Row::attach(unit.id, since, online, look, plan.as_deref(), speed);
                     if completed.is_none()

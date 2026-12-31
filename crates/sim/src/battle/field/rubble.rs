@@ -171,6 +171,105 @@ mod tests {
         assert!(b.field_rubble((1, 1), (1, 1)).next().is_some());
     }
 
+    fn replacement(id: u32, x: i32, y: i32) -> Unit {
+        Unit {
+            id,
+            x,
+            y,
+            side: SIDE_PLAYER,
+            kind: KIND_BASE,
+            hp: 500,
+        }
+    }
+
+    #[test]
+    fn script_still_requires_an_open_foundation_and_a_valid_id() {
+        use crate::map::terrain::{Grid, LandKind};
+        let mut b = site(2);
+        let beacon = replacement(2, 1, 1);
+        assert!(!b.create_scenario_structure(beacon, 3, 2));
+        b.scenario_destroy(&[1]);
+        assert!(!b.can_build(1, 1, 3, 2));
+        assert!(!b.mineral_land_open(1, 1));
+
+        b.set_mineral_present(2, 1, true);
+        assert!(!b.create_scenario_structure(beacon, 3, 2));
+        b.set_mineral_present(2, 1, false);
+        b.reserve_hidden_cells(&[[2, 1]]);
+        assert!(!b.create_scenario_structure(beacon, 3, 2));
+        b.reserve_hidden_cells(&[]);
+        b.set_buildable_land(LandKind::Clear, false);
+        assert!(!b.create_scenario_structure(beacon, 3, 2));
+        b.set_buildable_land(LandKind::Clear, true);
+        assert!(!b.create_scenario_structure(beacon, 6, 2));
+        assert!(b.bind_terrain(Grid::from_surface(6, 5, &[13; 30], &[0; 30]).unwrap()));
+        b.terrain_grid_mut().unwrap().get_mut(2, 1).unwrap().ramp = 1;
+        assert!(!b.create_scenario_structure(beacon, 3, 2));
+        b.terrain_grid_mut().unwrap().get_mut(2, 1).unwrap().ramp = 0;
+        assert!(!b.create_scenario_structure(replacement(0, 1, 1), 3, 2));
+        assert_eq!(b.field_overlays().len(), 6);
+        assert!(b.create_scenario_structure(beacon, 3, 2));
+        assert!(b.field_overlays().is_empty());
+        assert_eq!(b.field.rubble.cells, 0);
+        assert!(b.field_rubble((0, 0), (5, 4)).next().is_none());
+        assert!(b.structure_on_cell(3, 2));
+        assert_eq!(b.scenario_sell(&[2]), vec![2]);
+        assert!(b.can_build(1, 1, 3, 2));
+    }
+
+    #[test]
+    fn trigger_clears_only_the_new_footprint_and_its_covered_anchors() {
+        let mut b = site(2);
+        b.scenario_destroy(&[1]);
+        assert!(b.create_scenario_structure(replacement(2, 2, 1), 2, 2));
+        assert_eq!(b.field.rubble.cells, 2);
+        assert_eq!(b.field_rubble((0, 0), (5, 4)).next(), Some((1, 1, 2)));
+        assert!(!b.create_scenario_structure(replacement(3, 1, 1), 2, 2));
+        assert_eq!(b.field.rubble.cells, 2);
+        assert!(b.create_scenario_structure(replacement(3, 1, 1), 1, 1));
+        assert!(b.field_rubble((0, 0), (5, 4)).next().is_none());
+        assert_eq!(b.field.rubble.cells, 1);
+        assert!(b.rubble_at(1, 2));
+    }
+
+    #[test]
+    fn trigger_moves_occupants_once_and_leaves_the_site_untouched_without_room() {
+        use crate::battle::{KIND_INFANTRY, KIND_TANK};
+        let movers = vec![
+            Unit {
+                kind: KIND_TANK,
+                ..replacement(1, 1, 1)
+            },
+            Unit {
+                kind: KIND_INFANTRY,
+                ..replacement(2, 2, 1)
+            },
+        ];
+        for width in [4, 5] {
+            let mut blocked = vec![true; width * 3];
+            blocked[width + 1..width * 2].fill(false);
+            let mut b = Battle::new(width as i32, 3, movers.clone(), blocked);
+            b.set_campaign(true);
+            b.field_bind_rubble(7, &[(2, (2, 1))]);
+            assert!(b.field_place_rubble(2, 1, 1));
+            let before = b.sync_stamp();
+            let created = b.create_scenario_structure(replacement(3, 1, 1), 2, 1);
+            if width == 4 {
+                assert!(!created);
+                assert_eq!(b.sync_stamp(), before);
+                assert_eq!(b.field_overlays().len(), 2);
+            } else {
+                assert!(created);
+                for (i, unit) in b.units()[..2].iter().enumerate() {
+                    assert_eq!((unit.x, unit.y, unit.hp), (3 + i as i32, 1, 500));
+                    assert!(!b.can_build(unit.x, unit.y, 1, 1));
+                }
+                assert!(b.unit_sub_cell(2).is_some());
+                assert!(b.field_overlays().is_empty());
+            }
+        }
+    }
+
     #[test]
     fn rubble_only_follows_lethal_loss_and_is_not_duplicated() {
         let mut b = site(2);

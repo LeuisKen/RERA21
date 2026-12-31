@@ -86,7 +86,7 @@ impl Battle {
     /// Check the current ground at the moment a deposit is created. A moving
     /// unit is allowed to stand over a new deposit, unlike a foundation.
     pub fn mineral_land_open(&self, x: i32, y: i32) -> bool {
-        self.buildable_land_at(x, y)
+        self.buildable_land_at(x, y, false)
             && !self.field_has_live_crate(x, y)
             && self.terrain_grid().is_none_or(|grid| {
                 grid.get(x, y).is_some_and(|cell| {
@@ -97,7 +97,7 @@ impl Battle {
             })
     }
 
-    pub(super) fn buildable_land_at(&self, x: i32, y: i32) -> bool {
+    pub(super) fn buildable_land_at(&self, x: i32, y: i32, allow_rubble: bool) -> bool {
         let Some(i) = self.cell_index(x, y) else {
             return false;
         };
@@ -105,7 +105,7 @@ impl Battle {
         // land class is buildable. It does not occupy the movement grid.
         if self.mineral_present_at(i)
             || self.construction.hidden.binary_search(&i).is_ok()
-            || self.rubble_at(x, y)
+            || (!allow_rubble && self.rubble_at(x, y))
         {
             return false;
         }

@@ -454,7 +454,19 @@ impl Battle {
         };
         unit.x = x;
         unit.y = y;
-        let id = unit.id;
+        self.insert_arrival(unit, agent, report, site);
+        true
+    }
+
+    /// Commit a validated arrival at its exact coordinates.
+    pub(super) fn insert_arrival(
+        &mut self,
+        unit: Unit,
+        agent: Agent,
+        report: Option<u16>,
+        site: Option<ArrivalSite>,
+    ) {
+        let Unit { id, x, y, .. } = unit;
         let pos = self.units.partition_point(|u| u.id < id);
         self.units.insert(pos, unit);
         self.agents.insert(pos, agent);
@@ -464,7 +476,6 @@ impl Battle {
             self.stack_ground_marks(cell, mark, (pos + 1) as u32);
         }
         let _ = self.register_arrival(id, report);
-        true
     }
 
     /// Warm occupancy then report whether `(x,y)` is terrain-passable and layer-free for `mode`.

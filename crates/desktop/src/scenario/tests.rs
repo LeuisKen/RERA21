@@ -530,6 +530,7 @@ fn blank_animation_overrides_preserve_the_loaded_values() {
         ("OreTwinkleChance".into(), "30".into()),
     ];
     merge_section_entries(
+        "AudioVisual",
         &mut entries,
         &[
             ("damagefiretypes".into(), " ".into()),
@@ -542,7 +543,11 @@ fn blank_animation_overrides_preserve_the_loaded_values() {
     assert_eq!(entries[2].1, "SPARK");
     assert_eq!(entries[3].1, "30");
     assert!(entries[1].1.is_empty());
-    merge_section_entries(&mut entries, &[("DamageFireTypes".into(), "D".into())]);
+    merge_section_entries(
+        "AudioVisual",
+        &mut entries,
+        &[("DamageFireTypes".into(), "D".into())],
+    );
     assert_eq!(entries[0].1, "D");
 }
 
@@ -688,6 +693,44 @@ fn blank_condition_overrides_keep_the_previous_layer() {
         section_field(Some(&merged), "AudioVisual", "ConditionRed"),
         Some("30%")
     );
+}
+
+#[test]
+fn wound_flags_follow_the_rules_and_map_reads() {
+    let sections = |bytes: &[u8]| ini_to_sections(&Ini::parse(bytes).unwrap());
+    let load = |base, map| {
+        Rules::new(&apply_map_rules_overlay(base, &map))
+            .general
+            .combat
+    };
+    let empty = load(Sections::new(), Sections::new());
+    assert!(!empty.player_scatter && empty.guard_scatter && empty.guard_retaliate);
+    let first = sections(b"[combatdamage]\nPlayerScatter=Y\n[GUARD]\nScatter=f\nRetaliate=0\n");
+    let flags = load(Sections::new(), first.clone());
+    assert!(flags.player_scatter && !flags.guard_scatter && !flags.guard_retaliate);
+    let blank = sections(b"[CombatDamage]\nPlayerScatter=\n[Guard]\nScatter=off\nRetaliate=\n");
+    let flags = load(first.clone(), blank);
+    assert!(flags.player_scatter && !flags.guard_scatter && !flags.guard_retaliate);
+    let changed = sections(b"[CombatDamage]\nPlayerScatter=n\n[Guard]\nScatter=1\nRetaliate=t\n");
+    let flags = load(first, changed);
+    assert!(!flags.player_scatter && flags.guard_scatter && flags.guard_retaliate);
+}
+
+#[test]
+fn rubble_flags_inherit_without_affecting_numeric_scatter() {
+    let sections = |bytes: &[u8]| ini_to_sections(&Ini::parse(bytes).unwrap());
+    let base = sections(b"[Tower]\nLeaveRubble=Y\n[Ruins]\nIsRubble=true\n[IQ]\nScatter=1\n");
+    let map = sections(b"[Tower]\nLeaveRubble=\n[Ruins]\nIsRubble=?\n[IQ]\nScatter=2\n");
+    let merged = apply_map_rules_overlay(base, &map);
+    assert_eq!(
+        section_field(Some(&merged), "Tower", "LeaveRubble"),
+        Some("Y")
+    );
+    assert_eq!(
+        section_field(Some(&merged), "Ruins", "IsRubble"),
+        Some("true")
+    );
+    assert_eq!(section_field(Some(&merged), "IQ", "Scatter"), Some("2"));
 }
 
 #[test]

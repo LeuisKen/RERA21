@@ -1613,6 +1613,8 @@ fn unit_sprite<'a>(
             Playback::of(tick, unit.id),
             StructurePose {
                 buildup,
+                initial_layers: buildup.is_some()
+                    && session.and_then(|s| s.initial_layers_at(unit.id)).is_some(),
                 gate: session.and_then(|s| s.gate_position(unit.id)),
                 damage,
                 occupied: pose.occupied,

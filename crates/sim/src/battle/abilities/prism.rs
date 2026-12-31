@@ -148,8 +148,8 @@ impl Battle {
             return None;
         }
         let mut start = row.active_since;
-        if let Some((placed, duration)) = self.agents[i].buildup {
-            start = start.max(placed.saturating_add(duration).saturating_add(1));
+        if let Some(window) = self.agents[i].buildup {
+            start = start.max(window.completion());
         }
         Some(self.tick.saturating_sub(start))
     }

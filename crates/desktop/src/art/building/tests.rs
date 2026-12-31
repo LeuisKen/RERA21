@@ -1209,6 +1209,36 @@ fn building_cache_key_reuses_when_tick_keeps_same_frame() {
 }
 
 #[test]
+fn scenario_construction_caches_only_visible_looping_layers() {
+    let mut plan = sample_plan(DEFAULT_RATE, 4);
+    for key in ["ActiveAnim", "ActiveAnimFour", "SuperAnim"] {
+        let mut layer = plan.overlays[0].clone();
+        layer.key = key;
+        plan.overlays.push(layer);
+    }
+    let key = |tick, initial_layers| {
+        building_cache_key(
+            "SITE",
+            0,
+            tick,
+            &StructurePose {
+                buildup: Some((0, 100)),
+                initial_layers,
+                ..Default::default()
+            },
+            &plan,
+        )
+    };
+    assert_eq!(key(0, false), key(1, false));
+    let start = key(0, true);
+    assert_ne!(key(0, false), start);
+    assert!(start.contains("|IdleAnim:0|ActiveAnim:0|ActiveAnimFour:0"));
+    assert!(!start.contains("SuperAnim"));
+    assert_ne!(start, key(1, true));
+    assert_eq!(start, key(4, true));
+}
+
+#[test]
 fn building_cache_key_updates_for_damage_side_and_buildup() {
     let plan = sample_plan(DEFAULT_RATE, 4);
     let ready = building_cache_key("GACNST", 0, 5, &StructurePose::default(), &plan);

@@ -15,8 +15,8 @@ use super::super::factory::catalog::{P_BUILDING, producer_slot};
 use super::super::gatherers::starts_in_vain;
 use super::super::houses::{CampaignCharge, Capacity};
 use super::super::live::{LiveBattle, MissionHouses};
-use super::create_building;
 use super::{Battle, Rules, UnitMeta};
+use super::{BuildingPlacement, create_building};
 use crate::mission::{BaseNode, Mission, UnitProdJob};
 use crate::rules::Techno;
 use rera21_sim::battle::ExitRefusal;
@@ -103,8 +103,8 @@ fn update_base_plans(live: &mut LiveBattle<'_>, houses: &mut MissionHouses<'_>, 
                 &node.type_id,
                 &plan.owner,
                 plan.side,
-                node.x,
-                node.y,
+                (node.x, node.y),
+                BuildingPlacement::Constructed,
             ) {
                 if let Some(slot) = live.battle.mission_house(producer) {
                     houses.mission.record_house_product(slot, techno);
@@ -177,35 +177,43 @@ fn deliver_free_units(live: &mut LiveBattle<'_>, houses: &mut MissionHouses<'_>)
         if live.battle.buildup(id).is_some() {
             return true;
         }
-        let Some(owner) = live.battle.mission_house(id) else {
-            return false;
-        };
-        let Some(index) =
-            houses.mission.plans.iter().position(|p| {
-                houses.mission.production_house_slot(&p.owner) == Some(owner as usize)
-            })
-        else {
-            return false;
-        };
-        let first = *live.next_id;
-        factory::deliver_free_unit(
-            live,
-            id,
-            &mut factory::FreeCredit::Ai {
-                side: unit.side,
-                country: None,
-                balance: &mut houses.mission.plans[index].credits,
-            },
-        );
-        if *live.next_id > first {
-            let child = *live.next_id - 1;
-            live.battle.assign_mission_house(child, owner);
-            houses.mission.register_house_slot(child, owner);
-            houses.registered.insert(child);
-        }
+        grant_unit(live, houses, id, unit.side);
         false
     });
     houses.mission.pending_free = pending;
+}
+
+/// Credit a failed grant and register a successful one to the building's
+/// current house, including when several houses share the same side.
+pub(super) fn grant_unit(
+    live: &mut LiveBattle<'_>,
+    houses: &mut MissionHouses<'_>,
+    id: u32,
+    side: u8,
+) {
+    let Some(owner) = live.battle.mission_house(id) else {
+        return;
+    };
+    let mission = &mut *houses.mission;
+    let Some((index, country)) = mission.houses.sale_account(owner) else {
+        return;
+    };
+    let before = live.battle.units().len();
+    factory::deliver_free_unit(
+        live,
+        id,
+        &mut factory::FreeCredit::Ai {
+            side,
+            country: Some(country),
+            balance: &mut mission.plans[index].credits,
+        },
+    );
+    if let Some(&child) = live.battle.units().get(before) {
+        let child = child.id;
+        live.battle.assign_mission_house(child, owner);
+        mission.register_house_slot(child, owner);
+        houses.registered.insert(child);
+    }
 }
 
 pub(super) fn complete_recruit_jobs(
