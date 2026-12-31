@@ -48,6 +48,8 @@ mod pointer;
 pub use browser::Client;
 #[cfg(target_arch = "wasm32")]
 use browser::{host_audio, host_files, host_font, host_read};
+#[cfg(not(target_arch = "wasm32"))]
+pub use menu::font::{FontMetrics, PlatformFont, RasterGlyph, set_platform_font};
 
 pub const BUILD_LABEL: &str = env!("RERA21_BUILD_LABEL");
 

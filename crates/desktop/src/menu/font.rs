@@ -687,6 +687,7 @@ fn with_weight<R>(weight: Weight, f: impl FnOnce(&mut FontEngine) -> R) -> Optio
 
 impl FontEngine {
     fn load() -> Option<Self> {
+        #[cfg(not(target_arch = "wasm32"))]
         if let Ok(path) = std::env::var("RERA21_FONT")
             && let Some((data, index)) = read_face(&path)
             && let Some(font) = FontRef::from_index(&data, index)
@@ -738,6 +739,7 @@ impl FontEngine {
             let same_file = std::env::var("RERA21_FONT").is_ok_and(|reg| reg == bold_path);
             if same_file {
                 if let Some(index) = pick_bold_index(data)
+                    && can_rasterize(data, index)
                     && let Some(font) = FontRef::from_index(data, index)
                 {
                     return Self::new(Arc::clone(data), font.offset, font.key);
@@ -750,6 +752,7 @@ impl FontEngine {
             }
         }
         if let Some(index) = pick_bold_index(data)
+            && can_rasterize(data, index)
             && let Some(font) = FontRef::from_index(data, index)
             && font.offset != offset
         {
@@ -1371,6 +1374,7 @@ fn candidate_paths() -> &'static [&'static str] {
     ]
 }
 
+#[cfg(any(test, not(target_arch = "wasm32")))]
 fn can_rasterize(data: &[u8], index: usize) -> bool {
     let Some(font) = FontRef::from_index(data, index) else {
         return false;
@@ -1402,6 +1406,7 @@ fn read_face(path: &str) -> Option<(Vec<u8>, usize)> {
     Some((data, index))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn read_bold_face(path: &str) -> Option<(Vec<u8>, usize)> {
     let data = std::fs::read(path).ok()?;
     let index = pick_bold_index(&data)?;
@@ -1419,6 +1424,7 @@ fn find_postscript(fonts: &FontDataRef<'_>, name: &str) -> Option<usize> {
     })
 }
 
+#[cfg(any(test, not(target_arch = "wasm32")))]
 fn pick_bold_index(data: &[u8]) -> Option<usize> {
     let fonts = FontDataRef::new(data)?;
     if fonts.is_empty() {
