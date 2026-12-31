@@ -16,6 +16,8 @@ mod decor;
 mod display;
 mod fog;
 mod game;
+#[cfg(not(target_arch = "wasm32"))]
+mod host_hooks;
 mod hud;
 mod input;
 mod library;
@@ -48,6 +50,8 @@ mod pointer;
 pub use browser::Client;
 #[cfg(target_arch = "wasm32")]
 use browser::{host_audio, host_files, host_font, host_read};
+#[cfg(not(target_arch = "wasm32"))]
+pub use host_hooks::{push_picked_path, set_clipboard_reader, set_file_picker};
 #[cfg(not(target_arch = "wasm32"))]
 pub use menu::font::{FontMetrics, PlatformFont, RasterGlyph, set_platform_font};
 

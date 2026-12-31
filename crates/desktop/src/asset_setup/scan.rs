@@ -19,7 +19,9 @@ use locations::Locations;
 use rera21_assets::install::check_directory;
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+#[cfg(not(target_os = "ios"))]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
@@ -136,15 +138,24 @@ fn allowed_root(path: &Path) -> bool {
             return false;
         }
     }
-    // Check ancestors first so no probe descends through a link or junction.
-    let mut current = PathBuf::new();
-    for part in path.components() {
-        current.push(part);
-        if matches!(part, Component::Normal(_)) && !plain_directory(&current).unwrap_or(false) {
-            return false;
-        }
+    #[cfg(target_os = "ios")]
+    {
+        // iOS app sandboxes live under /var (a symlink to /private/var) with
+        // unreadable ancestor directories above the container UUID.
+        plain_directory(path).unwrap_or(false)
     }
-    true
+    #[cfg(not(target_os = "ios"))]
+    {
+        // Check ancestors first so no probe descends through a link or junction.
+        let mut current = PathBuf::new();
+        for part in path.components() {
+            current.push(part);
+            if matches!(part, Component::Normal(_)) && !plain_directory(&current).unwrap_or(false) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 fn descend(parent: &Path, name: &str) -> bool {

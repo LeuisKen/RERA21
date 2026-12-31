@@ -666,9 +666,15 @@ pub(crate) fn parse_with_profile(
                 seed = Some(parse_u32(&flag["--seed=".len()..], "--seed")?);
             }
             other if other.starts_with('-') => {
+                #[cfg(target_os = "ios")]
+                skip_unknown_ios_arg(&args, &mut i);
+                #[cfg(not(target_os = "ios"))]
                 return Err(format!("unknown option '{other}'"));
             }
             other => {
+                #[cfg(target_os = "ios")]
+                let _ = other;
+                #[cfg(not(target_os = "ios"))]
                 return Err(format!("unexpected argument '{other}'"));
             }
         }
@@ -919,6 +925,16 @@ fn parse_path_value(value: &str, flag: &str) -> Result<PathBuf, String> {
         return Err(format!("invalid {flag} value '{value}'"));
     }
     Ok(PathBuf::from(value))
+}
+
+#[cfg(any(target_os = "ios", test))]
+fn skip_unknown_ios_arg(args: &[String], index: &mut usize) {
+    if args
+        .get(*index + 1)
+        .is_some_and(|next| !next.starts_with('-'))
+    {
+        *index += 1;
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

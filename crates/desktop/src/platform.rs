@@ -719,6 +719,8 @@ impl App {
             self.pump(Instant::now());
         }
         let input_done = (self.measuring() && self.offscreen.is_none()).then(Instant::now);
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        self.drain_picked_paths();
         self.prepare_surface(false);
         self.canvas.labels.begin();
         let after_submit = self.game.frame(wall_ms, &mut self.canvas);
@@ -962,6 +964,18 @@ impl App {
         }
     }
 
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    fn drain_picked_paths(&mut self) -> bool {
+        let paths = crate::host_hooks::take_picked_paths();
+        if paths.is_empty() {
+            return false;
+        }
+        for path in paths {
+            self.game.dropped_file(&path);
+        }
+        true
+    }
+
     fn on_key(&mut self, event: KeyEvent) {
         if !self.live_input() {
             return;
@@ -997,6 +1011,14 @@ impl App {
                             target_os = "windows"
                         ))]
                         if let Ok(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+                            self.game.input_text(text.trim());
+                        }
+                        #[cfg(not(any(
+                            target_os = "linux",
+                            target_os = "macos",
+                            target_os = "windows"
+                        )))]
+                        if let Some(text) = crate::host_hooks::read_clipboard() {
                             self.game.input_text(text.trim());
                         }
                     }
@@ -1387,6 +1409,13 @@ impl ApplicationHandler for App {
         }
         if self.finished {
             return;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        if self.drain_picked_paths()
+            && self.visibility.drawable()
+            && let Some(window) = self.window.as_ref()
+        {
+            window.request_redraw();
         }
         // macOS can finish a green-button transition *after* the last resize.
         // Check the mode alone here and query the monitor only on a change.

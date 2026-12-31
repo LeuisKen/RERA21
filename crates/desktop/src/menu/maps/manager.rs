@@ -294,19 +294,21 @@ impl Manager {
             return;
         }
         let file = format!("{}.map", id.trim_end_matches(".rmg"));
-        let mut target = None;
-        if external {
+        let target: Option<std::path::PathBuf> = if external {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-            {
-                target = rfd::FileDialog::new()
-                    .set_file_name(&file)
-                    .add_filter("Map", &["map"])
-                    .save_file();
-            }
-            if target.is_none() {
+            let picked = rfd::FileDialog::new()
+                .set_file_name(&file)
+                .add_filter("Map", &["map"])
+                .save_file();
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+            let picked = None;
+            if picked.is_none() {
                 return;
             }
-        }
+            picked
+        } else {
+            None
+        };
         let scene = match crate::scenario::generate(lib, id) {
             Ok(scene) => scene,
             Err(error) => {

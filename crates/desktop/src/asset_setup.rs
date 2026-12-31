@@ -300,6 +300,12 @@ impl Page {
             self.input(text.trim());
             return;
         }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        if let Some(text) = crate::host_hooks::read_clipboard() {
+            self.editing = self.tab != Tab::Mods;
+            self.input(text.trim());
+            return;
+        }
         self.error(self.t(
             "无法读取剪贴板，请直接输入。",
             "Clipboard unavailable. Enter the text directly.",
@@ -354,7 +360,17 @@ impl Page {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
+            if crate::host_hooks::open_file_picker(folder, self.discovery.active()) {
+                return;
+            }
             let _ = folder;
+            #[cfg(target_os = "ios")]
+            if self.local.trim().is_empty()
+                && let Some(dir) = std::env::var_os("RERA21_CONFIG_DIR")
+                && let Some(text) = dir.to_str()
+            {
+                self.local = text.to_owned();
+            }
             self.editing = true;
         }
     }
