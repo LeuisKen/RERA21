@@ -1,6 +1,6 @@
 //! Timed text is indexed by the decoded picture, independently of game time.
 use crate::canvas::Canvas;
-use crate::library::{Library, ProfileId};
+use crate::library::Library;
 use crate::menu::font;
 
 #[derive(Default)]
@@ -87,18 +87,7 @@ fn parse_line(line: &str) -> Option<Cue> {
     (!cue.text.is_empty()).then_some(cue)
 }
 
-fn read_section(bytes: &[u8], movie: &str) -> Vec<Cue> {
-    let Some(data) = bytes.strip_prefix(&[255, 254]) else {
-        return vec![];
-    };
-    let source: String = char::decode_utf16(
-        data.as_chunks()
-            .0
-            .iter()
-            .map(|&unit| u16::from_le_bytes(unit)),
-    )
-    .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
-    .collect();
+fn read_section(source: &str, movie: &str) -> Vec<Cue> {
     let mut active = false;
     let mut cues = Vec::new();
     for l in source.lines().map(str::trim) {
@@ -125,24 +114,15 @@ fn read_section(bytes: &[u8], movie: &str) -> Vec<Cue> {
 impl Track {
     pub(super) fn load(lib: &Library, name: &str, num: u32, den: u32) -> Self {
         let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
-        let files: &[&str] = match lib.profile() {
-            ProfileId::Ra2 => &["subtitle.txt", "subtitlemd.txt"],
-            ProfileId::Yuri => &["subtitlemd.txt"],
+        let Some(source) = lib.movie_subtitles() else {
+            return Self::default();
         };
-        for file in files {
-            if let Ok(bytes) = lib.read(file) {
-                let cues = read_section(&bytes, stem);
-                if !cues.is_empty() {
-                    return Self {
-                        cues,
-                        fps_num: num.into(),
-                        fps_den: den.into(),
-                        ..Self::default()
-                    };
-                }
-            }
+        Self {
+            cues: read_section(source, stem),
+            fps_num: num.into(),
+            fps_den: den.into(),
+            ..Self::default()
         }
-        Self::default()
     }
 
     // Cue time is in sixtieths. Carry fractional picture periods when
@@ -214,10 +194,9 @@ mod tests {
 
     #[test]
     fn local_section_keeps_commas_and_sends_each_due_line_once() {
-        let raw = "\u{feff}BeginMovie X\r\n<Time=00:00:00:08, Text=\"中文, one\">\r\n<Time=00:00:00:08, Duration=00:00:02:10, Text=\"two\">\r\nEndMovie\r\nBeginMovie Y\n<Text=\"later\">";
-        let bytes: Vec<_> = raw.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let raw = "BeginMovie X\r\n<Time=00:00:00:08, Text=\"中文, one\">\r\n<Time=00:00:00:08, Duration=00:00:02:10, Text=\"two\">\r\nEndMovie\r\nBeginMovie Y\n<Text=\"later\">";
         let mut track = Track {
-            cues: read_section(&bytes, "x"),
+            cues: read_section(raw, "x"),
             fps_num: 15,
             fps_den: 1,
             ..Track::default()
@@ -227,8 +206,8 @@ mod tests {
         track.picture(|s, d| lines.push((s.to_owned(), d)));
         assert_eq!(lines, [("中文, one".into(), 1200), ("two".into(), 130)]);
         track.picture(|_, _| panic!("replayed"));
-        assert!(read_section(&bytes, "missing").is_empty());
-        assert!(read_section(b"broken", "x").is_empty());
+        assert!(read_section(raw, "missing").is_empty());
+        assert!(read_section("broken", "x").is_empty());
         assert_eq!(clock("00:01:03:30"), Some(3810));
         assert!(parse_line("<Time=invalid, Text=\"ignored\">").is_none());
     }

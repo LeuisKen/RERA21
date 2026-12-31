@@ -93,6 +93,8 @@ cargo fetch --locked
 
 「更多选项」保留本地资源、从网址下载、资源管理和 MOD 管理。可以直接使用游戏目录、导入副本或填写有权使用的 HTTPS ZIP 直链。ZIP、基础及战役资源、可选影片包各限 1 GiB。红警 2 请保留 `movies01.mix` 和 `movies02.mix`，尤里的复仇请保留 `movmd03.mix`。超出限制时可以解压后直接使用原目录。
 
+红警 2 的战役字幕使用 `subtitle.txt`，尤里的复仇使用 `subtitlemd.txt`。如有独立字幕文件，请保留在游戏目录中。当前版本没有对应字幕时，影片会继续播放。
+
 校验通过后，客户端会记住本地资源位置，方便下次离线启动，不保存下载网址。在主菜单选择「遊戲資源」或用 `--manage-assets` 启动，即可切换、校验或移除资源。解除目录关联不会删除原始文件。导入副本存放在 `~/.config/rera21/game-data/packs` 或 `$RERA21_CONFIG_DIR/game-data/packs` 下。
 
 加上 `--direct` 可跳过大厅直接进入遭遇战。也可以设置 `RERA21_ASSETS` 环境变量来指定资源目录。请保留完整的游戏安装文件，以便读取地图、美术和音频。详见[游戏配置](crates/profiles/src/classic.rs)和[资源加载逻辑](crates/desktop/src/library.rs)。

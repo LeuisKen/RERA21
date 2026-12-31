@@ -95,6 +95,8 @@ The search skips directory links and limits folder traversal to three levels wit
 
 **More options** opens the full setup screen, including storage and MOD management. **Local files** lets you choose a profile and link or copy a source. **Download from URL** accepts a direct HTTPS link to a ZIP. Use only files you are authorized to access. The ZIP, installed game data and optional movie packs each have a separate 1 GiB limit. Keep `movies01.mix` and `movies02.mix` for RA2 and `movmd03.mix` for Yuri. For larger sets, unpack and link the folder in place.
 
+Campaign captions use `subtitle.txt` for RA2 and `subtitlemd.txt` for Yuri. Keep any loose subtitle files in the game folder. If a movie has no translation for the selected game, it plays without subtitles.
+
 The client remembers the verified local source for offline play. It never saves the download URL. Open **遊戲資源** on the main menu or run with `--manage-assets` to switch sources, verify files or remove an import. Unlinking a folder leaves the original files in place. Imports are stored under `~/.config/rera21/game-data/packs` or `$RERA21_CONFIG_DIR/game-data/packs`.
 
 Add `--direct` to start a skirmish without the lobby. You can also set `RERA21_ASSETS` instead of passing `--assets`. Keep the rest of your game installation available for maps, art and audio. See the [game profiles](crates/profiles/src/classic.rs) and [asset loader](crates/desktop/src/library.rs).

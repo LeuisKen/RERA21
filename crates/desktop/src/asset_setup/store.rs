@@ -84,10 +84,10 @@ impl Entry {
     fn files(&self) -> Result<Vec<&str>> {
         let mut names = self.profile.required().to_vec();
         if let Source::Import { additional, .. } = &self.source {
-            let packs = self.profile.import_archives(true);
+            let allowed = self.profile.optional_import_files(true);
             for name in additional.keys() {
                 if name.contains(['/', '\\', ':', '\0'])
-                    || !(name.ends_with(".map") || packs.contains(&name.as_str()))
+                    || !(name.ends_with(".map") || allowed.contains(&name.as_str()))
                 {
                     return Err("Invalid receipt file name".into());
                 }
@@ -495,12 +495,12 @@ fn stage(
             progress.add(0)?;
             // A combined ZIP may supply both slots. Extract the base files
             // once and keep each mode's optional archives in its own slot.
-            let archives = profile.import_archives(!paired_expansion);
+            let optional = profile.optional_import_files(!paired_expansion);
             let installed = install::install_with_budget(
                 input,
                 &dir.path().join("data"),
                 names,
-                &archives,
+                &optional,
                 |staged| {
                     let roots = roots_for(base, list, profile, staged.to_owned(), None)?;
                     let lib = Library::open(&roots, profile.name())?;

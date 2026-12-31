@@ -1159,6 +1159,18 @@ fn paired_import_separates_movie_discs_and_verifies_their_checksums() {
     )
     .unwrap();
     fs::write(game.join("movmd03.mix"), campaign_pack(film, b"expansion")).unwrap();
+    let table = |text: &str| {
+        format!("\u{feff}{text}")
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    fs::write(
+        game.join("LANGMD.MIX"),
+        campaign_pack("subtitle.txt", &table("classic")),
+    )
+    .unwrap();
+    fs::write(game.join("SubtitleMD.txt"), table("expansion")).unwrap();
 
     let archive = tmp.path().join("game.zip");
     let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
@@ -1179,6 +1191,9 @@ fn paired_import_separates_movie_discs_and_verifies_their_checksums() {
         let [ra2, yuri] = import_movie_pair(base, &input);
         assert_eq!(ra2.read(film).unwrap(), b"base");
         assert_eq!(yuri.read(film).unwrap(), b"expansion");
+        assert_eq!(ra2.movie_subtitles(), Some("classic"));
+        assert_eq!(yuri.movie_subtitles(), Some("expansion"));
+        assert!(!ra2.has("subtitlemd.txt"));
         assert_eq!(ra2.read("s01_f00e.bik").unwrap(), b"soviet");
         assert_eq!(yuri.read("s01_f00e.bik").unwrap(), b"soviet");
         drop((ra2, yuri));
@@ -1219,6 +1234,8 @@ fn paired_copy_decodes_each_profiles_first_campaign_movie() {
     let input = PathBuf::from(std::env::var_os("RERA21_ASSETS").unwrap());
     let saved = tempdir().unwrap();
     let [ra2, yuri] = import_movie_pair(saved.path(), &input).map(|lib| {
+        let direct = Library::open(std::slice::from_ref(&input), lib.profile().name()).unwrap();
+        assert_eq!(lib.movie_subtitles(), direct.movie_subtitles());
         let region = lib.movie_region("a01_f00e.bik").unwrap();
         let mut movie =
             rera21_media::movie::open(region.open().unwrap(), region.len, true).unwrap();

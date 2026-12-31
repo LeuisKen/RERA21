@@ -144,7 +144,14 @@ impl ProfileId {
     pub(crate) const MOVIE_PACKS: &'static [&'static str] =
         &["movies01.mix", "movies02.mix", "movmd03.mix"];
 
-    pub(crate) fn import_archives(self, include_base: bool) -> Vec<&'static str> {
+    fn subtitle_file(self) -> &'static str {
+        match self {
+            Self::Ra2 => "subtitle.txt",
+            Self::Yuri => "subtitlemd.txt",
+        }
+    }
+
+    pub(crate) fn optional_import_files(self, include_base: bool) -> Vec<&'static str> {
         let base = if include_base { self.base() } else { &[] };
         base.iter()
             .chain(self.campaign_archives())
@@ -154,6 +161,7 @@ impl ProfileId {
             }))
             .copied()
             .chain((self == Self::Yuri).then_some(YURI_PATCH))
+            .chain(std::iter::once(self.subtitle_file()))
             .collect()
     }
 
@@ -303,6 +311,7 @@ struct Source {
 #[derive(Debug)]
 pub struct Library {
     pub(crate) movie_audio: Option<crate::audio::MoviePort>,
+    subtitles: std::sync::OnceLock<Option<String>>,
     player_name: std::sync::OnceLock<String>,
     digest: std::sync::OnceLock<[u8; 32]>,
     base: Layer,
@@ -358,6 +367,7 @@ impl Library {
     pub(crate) fn empty(profile: ProfileId) -> Self {
         Self {
             movie_audio: None,
+            subtitles: Default::default(),
             player_name: Default::default(),
             digest: Default::default(),
             base: Layer::empty(profile),
@@ -572,6 +582,43 @@ impl Library {
             }
         }
         self.base.by_name.contains_key(normalized)
+    }
+
+    /// Both campaigns reuse film names. Resolve one table per library, never
+    /// a different game's section when a translation is incomplete.
+    pub(crate) fn movie_subtitles(&self) -> Option<&str> {
+        self.subtitles
+            .get_or_init(|| {
+                let bytes = self.read_subtitle_table()?;
+                let data = bytes.strip_prefix(&[0xff, 0xfe])?;
+                let (units, tail) = data.as_chunks::<2>();
+                if !tail.is_empty() {
+                    return None;
+                }
+                Some(
+                    char::decode_utf16(units.iter().copied().map(u16::from_le_bytes))
+                        .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+                        .collect(),
+                )
+            })
+            .as_deref()
+    }
+
+    fn read_subtitle_table(&self) -> Option<Vec<u8>> {
+        use rera21_assets::install::{MAX_SUBTITLE_BYTES, read_ra2_subtitles};
+        if let Some(hit) = self.resolve(self.profile().subtitle_file()) {
+            if hit.len > MAX_SUBTITLE_BYTES {
+                return None;
+            }
+            return read_file_range(hit.path, hit.offset, hit.len).ok();
+        }
+        if self.profile() != ProfileId::Ra2 {
+            return None;
+        }
+        // Some combined translations put the base game's table in the
+        // expansion language archive. Expose just that record, never mount it.
+        let pack = self.base.file("langmd.mix")?;
+        read_ra2_subtitles(&pack.path)
     }
 
     pub(crate) fn movie_region(&self, name: &str) -> Result<MovieRegion, String> {
