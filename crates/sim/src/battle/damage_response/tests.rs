@@ -427,3 +427,97 @@ fn damage_scatter_observes_owner_rank_and_mission() {
         assert_eq!(matches!(b.agents[0].order, Order::Move { .. }), moves);
     }
 }
+
+#[test]
+fn damaged_unarmed_campaign_vehicle_checks_live_house_control() {
+    use crate::battle::{SIDE_ALLY, SIDE_NEUTRAL, UnitSpec};
+
+    // Compare active, human-commandable and passive houses without changing
+    // the guard order or the player-relative side of the allied vehicle.
+    for (side, owner, granted, passive, moves) in [
+        (SIDE_ALLY, Some(20), false, false, true),
+        (SIDE_ALLY, Some(20), true, false, false),
+        (SIDE_ALLY, Some(20), false, true, false),
+        (SIDE_ALLY, Some(10), false, false, false),
+        (SIDE_ALLY, None, false, false, false),
+        (SIDE_PLAYER, Some(10), false, false, false),
+        (SIDE_ENEMY, Some(30), false, false, true),
+        (SIDE_ENEMY, Some(30), true, false, false),
+        (SIDE_NEUTRAL, Some(40), false, false, false),
+    ] {
+        let attacker = if side == SIDE_ENEMY {
+            SIDE_PLAYER
+        } else {
+            SIDE_ENEMY
+        };
+        let unit = |id, side, x, y| Unit {
+            id,
+            side,
+            kind: KIND_TANK,
+            x,
+            y,
+            hp: 100,
+        };
+        let mut b = Battle::new(
+            12,
+            12,
+            vec![
+                unit(1, side, 4, 4),
+                unit(2, attacker, 1, 1),
+                unit(3, SIDE_PLAYER, 10, 10),
+            ],
+            vec![false; 144],
+        );
+        b.set_campaign(true);
+        b.configure_mission_houses(Some(10), [(10, 20), (20, 10)]);
+        if let Some(owner) = owner {
+            b.assign_mission_house(1, owner);
+            b.set_mission_controlled_houses(granted.then_some(owner));
+            b.configure_mission_sight(false, passive.then_some(owner));
+        }
+        b.assign_mission_house(2, if attacker == SIDE_PLAYER { 10 } else { 30 });
+        b.assign_mission_house(3, 10);
+        b.set_combat_damage(CombatDamage {
+            guard_scatter: true,
+            player_scatter: false,
+            ..Default::default()
+        });
+        assert!(b.configure(
+            1,
+            UnitSpec {
+                max_hp: 100,
+                targets: 0,
+                range_256: 0,
+                damage: 0,
+                rof: 0,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            }
+        ));
+        assert!(b.configure_locomotor(1, LocomotorKind::Drive));
+        assert!(b.configure_motion(1, 65));
+        b.scenario_ground_guard(1, 26);
+        b.tick = 6;
+        assert!(!b.has_weapon(0));
+        // Resolve a normal weapon hit, including HP loss and scatter admission.
+        hit_sentry(&mut b);
+        assert_eq!(
+            matches!(b.agents[0].order, Order::Move { .. }),
+            moves,
+            "side={side} owner={owner:?} granted={granted} passive={passive}"
+        );
+        assert_eq!(b.agents[0].maneuver == Maneuver::GuardMove, moves);
+        if moves {
+            // Keep other actors quiet after impact and verify that the
+            // ordinary simulation advances the scattered vehicle's path.
+            b.agents[1].sleeping = true;
+            b.agents[2].sleeping = true;
+            assert!((0..26).any(|_| {
+                b.tick();
+                (b.units[0].x, b.units[0].y) != (4, 4)
+            }));
+        }
+    }
+}
