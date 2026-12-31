@@ -82,6 +82,40 @@ fn filter_drops_pack_preview_digest_keeps_triggers() {
 }
 
 #[test]
+fn legacy_campaign_ids_keep_trigger_tags_and_team_references_distinct() {
+    use rera21_match::mission::Mission;
+
+    // Legacy multibyte IDs must survive INI decoding, scenario conversion,
+    // and the mission reader's Unicode trimming of comma-separated fields.
+    let map = Ini::parse(
+        b"[Basic]\nPlayer=Blue\n[Houses]\n0=Blue\n[Waypoints]\n0=1001\n\
+[TaskForces]\n0=force\x81\x85\n1=force\x81\xa0\n\
+[force\x81\x85]\n0=1,E1\n[force\x81\xa0]\n0=1,DOG\n\
+[TeamTypes]\n0=team\x81\x85\n1=team\x81\xa0\n\
+[team\x81\x85]\nHouse=Blue\nTaskForce=force\x81\x85\nWaypoint=A\n\
+[team\x81\xa0]\nHouse=Blue\nTaskForce=force\x81\xa0\nWaypoint=A\n\
+[Triggers]\ntrig\x81\x85=Blue,<none>,First,0,1,1,1,0\ntrig\x81\xa0=Blue,<none>,Second,0,1,1,1,0\n\
+[Tags]\ntag\x81\x85=2,n,trig\x81\x85\ntag\x81\xa0=0,n,trig\x81\xa0\n\
+[Events]\ntrig\x81\x85=1,13,0,1\ntrig\x81\xa0=1,13,0,1\n\
+[Actions]\ntrig\x81\x85=1,7,0,team\x81\x85,0,0,0,0,A\ntrig\x81\xa0=1,7,0,team\x81\xa0,0,0,0,0,A\n",
+    )
+    .unwrap();
+    let mut mission = Mission::new(&filter_scenario_sections(ini_to_sections(&map)));
+    assert!(mission.advance(14).is_empty());
+    let arrivals = mission.advance(15);
+    assert_eq!(
+        arrivals
+            .iter()
+            .map(|row| row.type_id.as_str())
+            .collect::<Vec<_>>(),
+        ["E1", "DOG"]
+    );
+    let repeated = mission.advance(30);
+    assert_eq!(repeated.len(), 1);
+    assert_eq!(repeated[0].type_id, "E1");
+}
+
+#[test]
 fn map_defaults_when_no_type_strength_is_available() {
     use rera21_match::battle::default_map_hp as scale_hp;
     assert_eq!(scale_hp(KIND_INFANTRY, 256), 100);
