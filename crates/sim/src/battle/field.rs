@@ -97,6 +97,15 @@ pub struct FieldSmudge {
     pub burn: bool,
 }
 
+impl FieldSmudge {
+    fn cells(self) -> impl Iterator<Item = (i16, i16)> {
+        (0..i16::from(self.height)).flat_map(move |dy| {
+            (0..i16::from(self.width))
+                .map(move |dx| (self.x.saturating_add(dx), self.y.saturating_add(dy)))
+        })
+    }
+}
+
 #[derive(Default)]
 struct MarkCatalog {
     width: usize,
@@ -757,13 +766,35 @@ impl Battle {
         Some(candidates[self.scenario_rng.range(0..=last) as usize])
     }
 
+    // Only newly laid foundations clear the terrain. A partial overlap
+    // consumes the whole mark, including cells outside the footprint.
+    pub(super) fn clear_foundation_marks(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        let field = &mut self.field;
+        if field.smudges.is_empty() {
+            return;
+        }
+        for row in y..y + h {
+            for col in x..x + w {
+                let (Ok(cx), Ok(cy)) = (i16::try_from(col), i16::try_from(row)) else {
+                    continue;
+                };
+                let Some(&index) = field.smudge_at.get(&(cx, cy)) else {
+                    continue;
+                };
+                let removed = field.smudges.swap_remove(index);
+                for cell in removed.cells() {
+                    field.smudge_at.remove(&cell);
+                }
+                if let Some(moved) = field.smudges.get(index) {
+                    for cell in moved.cells() {
+                        *field.smudge_at.get_mut(&cell).expect("indexed smudge") = index;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn field_add_smudge(&mut self, smudge: FieldSmudge) -> bool {
-        let cells = |m: FieldSmudge| {
-            (0..i16::from(m.height)).flat_map(move |dy| {
-                (0..i16::from(m.width))
-                    .map(move |dx| (m.x.saturating_add(dx), m.y.saturating_add(dy)))
-            })
-        };
         if smudge.width == 0
             || smudge.height == 0
             || !self.in_bounds(i32::from(smudge.x), i32::from(smudge.y))
@@ -776,7 +807,7 @@ impl Battle {
         }
         let key = (smudge.x, smudge.y);
         let existing = self.field.smudge_at.get(&key).copied();
-        if cells(smudge).any(|cell| {
+        if smudge.cells().any(|cell| {
             self.field
                 .smudge_at
                 .get(&cell)
@@ -789,7 +820,7 @@ impl Battle {
             if (old.x, old.y) != key {
                 return false;
             }
-            for cell in cells(old) {
+            for cell in old.cells() {
                 self.field.smudge_at.remove(&cell);
             }
             self.field.smudges[i] = smudge;
@@ -798,7 +829,7 @@ impl Battle {
             self.field.smudges.push(smudge);
             self.field.smudges.len() - 1
         };
-        for cell in cells(smudge) {
+        for cell in smudge.cells() {
             self.field.smudge_at.insert(cell, i);
         }
         true

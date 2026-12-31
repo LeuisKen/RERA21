@@ -1370,6 +1370,39 @@ fn fixed_guns_decline_unreachable_cells_and_objects_without_interrupting_fire() 
 }
 
 #[test]
+fn a_fixed_gun_returns_to_local_contacts_when_its_designation_moves_away() {
+    let mut b = Battle::new(
+        20,
+        8,
+        vec![
+            u(1, SIDE_PLAYER, KIND_BASE, 3, 2),
+            u(2, SIDE_ENEMY, KIND_TANK, 5, 2),
+            u(3, SIDE_ENEMY, KIND_TANK, 3, 4),
+        ],
+        open_map(20, 8),
+    );
+    b.set_campaign(true);
+    b.set_passive_search(27, Some(10));
+    assert!(b.configure(
+        1,
+        UnitSpec {
+            speed: 0,
+            ..dual_infantry()
+        }
+    ));
+    b.scenario_sleep(&[2, 3]);
+    assert_eq!(b.order_attack_now(&[1], 2), &[1]);
+    b.tick();
+    b.units[1].x = 15;
+    b.tick();
+    assert_ne!(b.agents[0].order, Order::Attack { target: 2 });
+    assert!((0..100).any(|_| {
+        b.tick();
+        b.shots().iter().any(|s| s.from == 1 && s.to == 3)
+    }));
+}
+
+#[test]
 fn a_ground_order_only_replaces_the_mobile_members_waypoints() {
     let mut b = Battle::new(
         16,

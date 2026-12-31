@@ -342,6 +342,10 @@ fn mission_house_quotes_and_directed_alliances_precede_tactical_side() {
     b.set_experience_prices(SIDE_ENEMY, [(1, 100), (3, 300), (4, 300), (5, 300)]);
     b.set_mission_experience_prices(14, [(1, 50), (4, 75)]);
     b.set_mission_experience_prices(15, [(1, 200), (5, 300)]);
+    assert_eq!(b.selection_cost(1), Some(100));
+    assert_eq!(b.selection_cost(4), Some(75));
+    assert_eq!(b.selection_cost(5), Some(300));
+    assert_eq!(b.selection_cost(999), None);
     assert!(!b.abilities_award_kill(1, 3));
     assert!(!b.abilities_award_kill(1, 4));
     assert_eq!(b.abilities.rows[0].veteran.xp, 150);

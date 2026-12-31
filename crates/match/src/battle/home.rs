@@ -65,6 +65,22 @@ fn base_sites(
         .collect()
 }
 
+pub(super) fn opening_hunt_center(
+    battle: &Battle,
+    rules: &Rules,
+    meta: &HashMap<u32, UnitMeta>,
+    prices: PriceBook,
+) -> Option<(i32, i32)> {
+    mean_cell(&base_sites(
+        battle,
+        Some(rules),
+        meta,
+        prices,
+        SIDE_PLAYER,
+        None,
+    ))
+}
+
 /// The base of a computer house after `refresh`. A change belongs to the frame
 /// that is being processed, one less than the count of completed steps.
 pub(super) fn computer_base(
@@ -152,7 +168,7 @@ impl BattleSession {
         }
     }
 
-    fn settle_home_center(&self, refresh: Option<BaseRefresh>) -> Option<[i32; 3]> {
+    fn settle_home_center(&mut self, refresh: Option<BaseRefresh>) -> Option<[i32; 3]> {
         let battle = self.battle.as_ref()?;
         let rules = self.rules.as_ref();
         let buildings = battle
@@ -166,7 +182,11 @@ impl BattleSession {
             .map(|(_, u)| u.id);
         let prices = self.factory.crew_prices();
         let sites = base_sites(battle, rules, &self.unit_meta, prices, SIDE_PLAYER, refresh);
-        let Some((x, y)) = mean_cell(&sites) else {
+        let mean = mean_cell(&sites);
+        if let Some(mission) = self.mission.as_mut() {
+            mission.hunt_center = mean;
+        }
+        let Some((x, y)) = mean else {
             return battle.object_center(last?);
         };
         self.open_home_cell(battle, x, y, refresh.map_or(0, |r| r.tick))

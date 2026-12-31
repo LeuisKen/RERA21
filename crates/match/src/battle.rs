@@ -4,7 +4,9 @@ mod actions;
 pub(crate) mod houses;
 mod plan;
 pub use plan::{PlanBlock, PlannedOrder};
-pub use rera21_sim::battle::{ControlLoad, FixedFire, GrapplePose, MemberAction};
+pub use rera21_sim::battle::{
+    BridgeKind, BridgeSpec, ControlLoad, FixedFire, GrapplePose, MemberAction,
+};
 mod bindings;
 pub(crate) use bindings::warhead_effects;
 mod construction;
@@ -1422,6 +1424,13 @@ impl BattleSession {
             })
     }
 
+    pub fn selection_cost(&self, id: u32) -> u32 {
+        self.battle
+            .as_ref()
+            .and_then(|battle| battle.selection_cost(id))
+            .unwrap_or_default()
+    }
+
     /// Map experience to the order used by rank navigation (highest first).
     pub fn unit_rank(&self, id: u32) -> u8 {
         self.battle
@@ -1578,7 +1587,17 @@ impl BattleSession {
         req: StartRequest,
         opening: NativeOpening<'_>,
     ) -> BattleResponse {
-        let response = self.start(req, Some(opening));
+        self.start_native_with_spans(req, opening, &[])
+    }
+
+    /// Include the limits of bridges identified by terrain before start scripts run.
+    pub fn start_native_with_spans(
+        &mut self,
+        req: StartRequest,
+        opening: NativeOpening<'_>,
+        spans: &[BridgeSpec],
+    ) -> BattleResponse {
+        let response = self.start(req, Some(opening), spans);
         if matches!(response, BattleResponse::State { .. })
             && let Some(rules) = &self.rules
         {
@@ -1861,6 +1880,12 @@ impl BattleSession {
         }
         let battle = self.battle.as_ref()?;
         Some(battle.radar_enabled_with_power(0, self.factory.control_powered()))
+    }
+
+    /// The sidebar scales to installed building ratings, while its colors
+    /// and the actual grid use current production and consumption.
+    pub fn rated_power(&self) -> i32 {
+        self.factory.rated_power
     }
 
     /// Consume the current presentation batch once, in simulation tick order.
@@ -3182,7 +3207,7 @@ impl BattleSession {
             return BattleResponse::error("input_locked");
         }
         match request {
-            Request::Start(req) => self.start(*req, None),
+            Request::Start(req) => self.start(*req, None, &[]),
             Request::Step { ticks, selected } => self.step(ticks, &selected),
             Request::Move { ids, x, y } => self.move_units(ids, x, y, OrderKind::Move),
             Request::Gather { ids, x, y } => self.gather_units(&ids, x, y),
@@ -3247,7 +3272,12 @@ impl BattleSession {
         }
     }
 
-    fn start(&mut self, req: StartRequest, opening: Option<NativeOpening<'_>>) -> BattleResponse {
+    fn start(
+        &mut self,
+        req: StartRequest,
+        opening: Option<NativeOpening<'_>>,
+        spans: &[BridgeSpec],
+    ) -> BattleResponse {
         let native = opening.is_some();
         let Some(profile) = classic::builtins().resolve(&req.profile_id) else {
             return BattleResponse::error("unknown_profile");
@@ -3676,6 +3706,10 @@ impl BattleSession {
             );
             if let Some(rules) = rules.as_ref() {
                 prepared.set_mission_civilian(mission.houses.civilian_slot(mission, rules));
+                let threshold = rules.general.skirmish_ai.iq_guard_area.unwrap_or(4);
+                prepared.configure_mission_guards(mission.plans.iter().filter_map(|plan| {
+                    Some((mission.house_slot(&plan.owner)?, plan.iq >= threshold))
+                }));
                 support.bind_house_factions(mission, rules);
                 abilities.bind_campaign_crew(
                     &mut prepared,
@@ -3757,6 +3791,7 @@ impl BattleSession {
                     bridges: &pending_bridges,
                 },
             );
+            prepared.field_seed_bridge_spans(spans);
         }
         for &id in &req.bridge_units {
             let rows = prepared.units();
@@ -3775,6 +3810,9 @@ impl BattleSession {
             rubble::bind(&mut prepared, catalog, &req.map_rubble);
         }
         session_bindings.rebind_roster(&mut prepared, rules.as_ref(), &unit_meta);
+        if req.campaign {
+            session_bindings.broadcasts.seed_owners(&prepared);
+        }
 
         if let Some(rules) = rules.as_ref()
             && !req.campaign
@@ -3820,8 +3858,7 @@ impl BattleSession {
                 .into_iter()
                 .filter(|&id| {
                     techno_for(&unit_meta, rules, id).is_some_and(|t| {
-                        !t.harvester
-                            && !rules.is_pad_aircraft(&t.id)
+                        !rules.is_pad_aircraft(&t.id)
                             && (t.mobility != MOBILITY_FLY || t.jumpjet.is_some())
                     })
                 })
@@ -3832,7 +3869,18 @@ impl BattleSession {
                 rules.general.approach_reset_multiplier,
                 &req.placement_order,
             );
-            prepared.scenario_hunt(&hunters);
+            if !hunters.is_empty() {
+                let center =
+                    home::opening_hunt_center(&prepared, rules, &unit_meta, factory.crew_prices());
+                effects::dispatch_hunt(
+                    &mut prepared,
+                    Some(rules),
+                    &mut unit_meta,
+                    &mut harvest,
+                    hunters,
+                    center,
+                );
+            }
         }
         if let Some(rules) = rules.as_ref() {
             for &id in &req.area_guarding {
@@ -3973,6 +4021,7 @@ impl BattleSession {
         // Spy / hospital / grind Quarters live before the first economy tick.
         facilities.set_spy_profile(base_game);
         prepared.set_clone_recycling(base_game);
+        prepared.set_running_cover(base_game);
         facilities.bind_quarters(&mut prepared, &unit_meta);
         // Final ownership sync (no charge advance yet on open).
         support.sync(&prepared, &unit_meta, factory.control_powered());
@@ -6302,8 +6351,13 @@ impl BattleSession {
         self.harvest
             .flush_crew_morphs(battle, rules, &mut self.factory, &mut self.unit_meta);
         // Facility cash / self-heal / spy settle + stolen-tech catalog updates.
-        self.facilities
-            .tick_with_factory(battle, &self.unit_meta, &mut income, &mut self.factory);
+        self.facilities.tick_with_factory(
+            battle,
+            &self.unit_meta,
+            &mut income,
+            &mut self.factory,
+            self.mission.as_mut(),
+        );
         let id_before = self.next_id;
         self.factory.tick_with_side_income(
             &mut LiveBattle::new(battle, rules, &mut self.unit_meta, &mut self.next_id),

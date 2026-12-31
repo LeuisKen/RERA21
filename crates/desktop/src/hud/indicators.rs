@@ -5,14 +5,10 @@ use std::time::{Duration, Instant};
 
 const COVER_TICK_MS: u128 = 16;
 const COVER_INTERVAL: u128 = 4;
-const PIP_STEP: Duration = Duration::from_millis(50);
-const FLASH_FPS: u32 = 15;
-const FLASH_CYCLES: usize = 10;
-
-fn elapsed_frames(start: Instant, now: Instant, fps: u32) -> usize {
-    let elapsed = now.saturating_duration_since(start).as_nanos();
-    usize::try_from(elapsed * u128::from(fps) / 1_000_000_000).unwrap_or(usize::MAX)
-}
+const METER_QUANTUM: Duration = Duration::from_millis(16);
+const MAX_SLIDE: u32 = 5;
+const FLASH_INTERVAL: Duration = Duration::from_millis(3 * 16);
+const FLASH_CHANGES: u8 = 10;
 
 #[derive(Default)]
 pub(super) struct RadarCover {
@@ -70,31 +66,47 @@ impl RadarCover {
 struct Pips([i32; 3]);
 
 impl Pips {
-    fn for_power(power: &Power, height: i32, spacing: i32) -> Self {
-        let drain = power.drain.max(0);
-        let peak = power.output.max(drain);
-        if peak == 0 {
-            return Self([1, 0, 0]);
-        }
-        let reserve = (peak - drain).min(100);
-        let scale = f64::from(peak.max(100)) / 100.0;
-        let fraction =
-            (1.0 + ((scale + 5.0) / 5e7).log10() / (2.0 * (scale + 3.0))).clamp(0.0, 1.0);
-        // Retain fractional height until rounding each colored stack to whole pips.
-        let per_unit = f64::from(height) * fraction / f64::from(spacing) / f64::from(peak);
-        Self([drain, reserve, peak - drain - reserve].map(|n| (f64::from(n) * per_unit) as i32))
+    fn for_power(power: &Power, rated: i32, slots: i32) -> Self {
+        // Installed power controls the length. Damage, temporary outages and
+        // bonuses change the mix of colors without resizing the column.
+        let slots = i64::from(slots.max(1));
+        let empty = slots * 400 / (400 + i64::from(rated.max(0)));
+        let filled = (slots - empty).max(1);
+        let drain = i64::from(power.drain.max(0));
+        let peak = i64::from(power.output).max(drain);
+        let surplus = peak - drain;
+        let yellow = filled * surplus.min(100) / peak.max(1);
+        let green = filled * (surplus - 100).max(0) / peak.max(1);
+        Self([
+            (filled - yellow - green) as i32,
+            yellow as i32,
+            green as i32,
+        ])
+    }
+
+    // The slide slows as the column fills. A zero interval allows one
+    // change on the next visit; a stalled draw never catches up in a burst.
+    fn interval(self, target: Self) -> Duration {
+        let total = target.0.iter().sum::<i32>().max(1) as u32;
+        let filled = (self.0.iter().sum::<i32>() as u32).min(total);
+        METER_QUANTUM * (filled * MAX_SLIDE / total)
     }
 
     fn step(&mut self, target: Self) {
-        let Some(i) = (0..3).find(|&i| self.0[i] != target.0[i]) else {
+        // Demand moves first, then surplus, then reserve. Transfer a pip
+        // only when another band is out of balance in the opposite direction.
+        let priority = [0, 2, 1];
+        let Some(i) = priority.into_iter().find(|&i| self.0[i] != target.0[i]) else {
             return;
         };
-        let delta = (target.0[i] - self.0[i]).signum();
-        self.0[i] += delta;
-        if delta > 0 && i < 2 {
-            // Recolor existing surplus as demand rises. Keep the last warning pip.
-            let donor = if i == 0 && self.0[1] > 1 { 1 } else { 2 };
-            self.0[donor] = (self.0[donor] - 1).max(0);
+        let change = (target.0[i] - self.0[i]).signum();
+        self.0[i] += change;
+        let transfer = if change > 0 { [2, 0, 1] } else { priority };
+        if let Some(other) = transfer
+            .into_iter()
+            .find(|&j| (self.0[j] - target.0[j]).signum() == change)
+        {
+            self.0[other] -= change;
         }
     }
 }
@@ -106,35 +118,45 @@ pub(super) struct PowerMeter {
     target: Pips,
     last_step: Option<Instant>,
     flash_start: Option<Instant>,
+    flashes: u8,
     pub highlighted: bool,
 }
 
 impl PowerMeter {
-    pub fn update(&mut self, power: &Power, height: i32, pip_h: i32, now: Instant) {
-        let sample = (power.output, power.drain, height, pip_h);
+    pub fn update(&mut self, power: &Power, rated: i32, slots: i32, now: Instant) {
+        // Quantize the UI clock, not each elapsed frame. Rendering just
+        // below a bucket boundary must not repeatedly discard the remainder.
+        let now = self.last_step.map_or(now, |last| {
+            let elapsed = now.saturating_duration_since(last);
+            let phase = elapsed.as_nanos() % METER_QUANTUM.as_nanos();
+            last + (elapsed - Duration::from_nanos(phase as u64))
+        });
+        let sample = (power.output, power.drain, rated, slots);
         if self.sample != Some(sample) {
             self.sample = Some(sample);
-            self.target = Pips::for_power(power, height, pip_h + 1);
-            self.flash_start = (self.visible == self.target).then_some(now);
-        }
-        if self.last_step.is_none() || self.visible != self.target {
-            if let Some(last) = self.last_step {
-                if now.saturating_duration_since(last) < PIP_STEP {
-                    return;
-                }
-                self.visible.step(self.target);
-            } else {
-                self.visible = Pips([1, 0, 0]);
-            }
-            self.last_step = Some(now);
+            self.target = Pips::for_power(power, rated, slots);
+            self.flashes = FLASH_CHANGES;
             self.highlighted = true;
-            self.flash_start = (self.visible == self.target).then_some(now);
-        } else if let Some(start) = self.flash_start {
-            let phase = elapsed_frames(start, now, FLASH_FPS);
-            if phase >= 2 * FLASH_CYCLES {
-                self.flash_start = None;
+            self.flash_start = Some(now);
+        }
+        if self.visible != self.target {
+            if self.last_step.is_none_or(|last| {
+                now.saturating_duration_since(last) >= self.visible.interval(self.target)
+            }) {
+                self.visible.step(self.target);
+                self.last_step = Some(now);
             }
-            self.highlighted = self.flash_start.is_some() && phase.is_multiple_of(2);
+        } else if self.flashes != 0
+            && self
+                .flash_start
+                .is_some_and(|start| now.saturating_duration_since(start) >= FLASH_INTERVAL)
+            && self
+                .last_step
+                .is_none_or(|last| now.saturating_duration_since(last) >= METER_QUANTUM * MAX_SLIDE)
+        {
+            self.flashes -= 1;
+            self.highlighted = self.flashes != 0 && self.flashes.is_multiple_of(2);
+            self.flash_start = (self.flashes != 0).then_some(now);
         }
     }
 
@@ -198,6 +220,8 @@ pub(super) struct SavedIndicators {
     target: [i32; 3],
     step_age: Option<Duration>,
     flash_age: Option<Duration>,
+    #[serde(default)]
+    flashes: u8,
     highlighted: bool,
     requested: Option<bool>,
     moving: bool,
@@ -216,8 +240,11 @@ impl SavedIndicators {
             sample: meter.sample,
             visible: meter.visible.0,
             target: meter.target.0,
-            step_age: meter.last_step.map(|t| age(t).min(PIP_STEP)),
+            step_age: meter
+                .last_step
+                .map(|t| age(t).min(METER_QUANTUM * MAX_SLIDE)),
             flash_age: meter.flash_start.map(age),
+            flashes: meter.flashes,
             highlighted: meter.highlighted,
             requested: radar.requested,
             moving: radar.moving,
@@ -232,6 +259,7 @@ impl SavedIndicators {
             .iter()
             .chain(&self.target)
             .all(|n| (0..=super::CANVAS_H).contains(n))
+            && self.flashes <= FLASH_CHANGES
             && u128::from(self.remaining) <= COVER_INTERVAL
             && u128::from(self.phase_ns) < COVER_QUANTUM_NS
     }
@@ -244,7 +272,8 @@ impl SavedIndicators {
             target: Pips(self.target),
             last_step: self.step_age.and_then(rebase),
             flash_start: self.flash_age.and_then(rebase),
-            highlighted: self.highlighted,
+            flashes: self.flashes,
+            highlighted: self.highlighted && self.flashes != 0,
         };
         let cover = RadarCover {
             requested: self.requested,
@@ -352,7 +381,7 @@ mod tests {
             output: 200,
             drain: 50,
         };
-        meter.update(&power, 600, 2, t);
+        meter.update(&power, 250, 200, t);
         cover.update(false, 33, t);
         cover.update(true, 33, t);
         let saved_at = t + Duration::from_millis(42);
@@ -362,12 +391,51 @@ mod tests {
         let (mut resumed_meter, mut resumed_cover) = saved.restore(resumed_at);
         for delta in [0, 7, 8, 21, 22, 23, 56, 155] {
             let elapsed = Duration::from_millis(delta);
-            meter.update(&power, 600, 2, saved_at + elapsed);
+            meter.update(&power, 250, 200, saved_at + elapsed);
             cover.update(true, 33, saved_at + elapsed);
-            resumed_meter.update(&power, 600, 2, resumed_at + elapsed);
+            resumed_meter.update(&power, 250, 200, resumed_at + elapsed);
             resumed_cover.update(true, 33, resumed_at + elapsed);
             assert_eq!(resumed_meter.counts(), meter.counts());
             assert_eq!(resumed_cover.frame, cover.frame);
+        }
+    }
+
+    #[test]
+    fn installed_capacity_drives_height_and_live_power_drives_color() {
+        for (output, drain, rated, expected) in [
+            (200, 50, 250, [23, 45, 22]),
+            (200, 100, 300, [51, 50, 0]),
+            (200, 150, 350, [83, 27, 0]),
+            (200, 200, 400, [117, 0, 0]),
+            (200, 400, 600, [141, 0, 0]),
+            (1200, 750, 1950, [123, 16, 56]),
+            (150, 50, 200, [26, 52, 0]),
+            (100, 50, 250, [45, 45, 0]),
+            (0, 50, 250, [90, 0, 0]),
+        ] {
+            assert_eq!(
+                Pips::for_power(&Power { output, drain }, rated, 234).0,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn meter_recolors_surplus_before_growing_the_reserve() {
+        let mut meter = PowerMeter::default();
+        let t = Instant::now();
+        let power = Power {
+            output: 200,
+            drain: 50,
+        };
+        for i in 0..=125 {
+            meter.update(&power, 250, 234, t + Duration::from_millis(i * 32));
+            match i {
+                77 => assert_eq!(meter.counts(), [23, 21, 22]),
+                106 => assert_eq!(meter.counts(), [23, 35, 22]),
+                125 => assert_eq!(meter.counts(), [23, 45, 22]),
+                _ => {}
+            }
         }
     }
 
@@ -379,31 +447,41 @@ mod tests {
             output: 200,
             drain: 50,
         };
-        meter.update(&power, 600, 2, t);
+        meter.update(&power, 250, 200, t);
         assert_eq!(meter.counts(), [1, 0, 0]);
-        assert_eq!(meter.target.0, [15, 31, 15]);
-        meter.update(&power, 600, 2, t + Duration::from_millis(49));
-        assert_eq!(meter.counts(), [1, 0, 0]);
-        meter.update(&power, 600, 2, t + PIP_STEP);
-        assert_eq!(meter.counts(), [2, 0, 0]);
-        for i in 2..=60 {
-            meter.update(&power, 600, 2, t + PIP_STEP * i);
+        assert_eq!(meter.target.0, [20, 38, 19]);
+        for i in 1..=15 {
+            meter.update(&power, 250, 200, t + Duration::from_millis(i));
         }
-        assert_eq!(meter.counts(), [15, 31, 15]);
+        assert_eq!(meter.counts(), [16, 0, 0]);
+        meter.update(&power, 250, 200, t + Duration::from_millis(15));
+        assert_eq!(meter.counts(), [16, 0, 0]);
+        meter.update(&power, 250, 200, t + Duration::from_millis(16));
+        assert_eq!(meter.counts(), [17, 0, 0]);
+        for i in 1..=60 {
+            meter.update(&power, 250, 200, t + Duration::from_millis(31 + i * 100));
+            if i == 4 {
+                assert_eq!(meter.counts(), [20, 0, 1]);
+            }
+        }
+        assert_eq!(meter.counts(), [20, 38, 19]);
         assert!(meter.highlighted);
-        meter.update(&power, 600, 2, t + Duration::from_millis(3067));
-        assert!(!meter.highlighted);
-        meter.update(&power, 600, 2, t + Duration::from_millis(3134));
-        assert!(meter.highlighted);
-        meter.update(&power, 600, 2, t + Duration::from_millis(4334));
-        assert!(!meter.highlighted && meter.flash_start.is_none());
+        let settled = t + Duration::from_secs(7);
+        for i in 0..u32::from(FLASH_CHANGES) {
+            meter.update(&power, 250, 200, settled + FLASH_INTERVAL * i);
+            assert_eq!(
+                meter.highlighted,
+                i % 2 == 1 && i + 1 < u32::from(FLASH_CHANGES)
+            );
+        }
+        assert!(meter.flash_start.is_none());
         power.drain = 200;
-        meter.update(&power, 600, 2, t + Duration::from_secs(5));
-        assert_eq!(meter.counts(), [16, 30, 15]);
+        meter.update(&power, 400, 200, t + Duration::from_secs(8));
+        assert_eq!(meter.counts(), [21, 38, 18]);
         assert!(meter.highlighted);
         power.drain = 0;
-        assert_eq!(Pips::for_power(&power, 600, 3).0, [0, 31, 31]);
-        assert_eq!(Pips::for_power(&Power::default(), 600, 3).0, [1, 0, 0]);
+        assert_eq!(Pips::for_power(&power, 200, 200).0, [1, 33, 33]);
+        assert_eq!(Pips::for_power(&Power::default(), 0, 200).0, [1, 0, 0]);
         assert_eq!(
             power_title(Some("產能=%d\n負載=%d"), &power),
             "產能=200\n負載=0"

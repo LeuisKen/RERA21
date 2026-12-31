@@ -60,7 +60,8 @@ impl Battle {
     }
 
     pub(super) fn object_order_allowed(&self, ui: usize, ti: usize, force: bool) -> bool {
-        self.attack_order_allowed(ui, ti) || (force && self.bridge_charge_allowed(ui, ti))
+        self.contact_layer_allowed(ui, ti)
+            && (self.attack_order_allowed(ui, ti) || (force && self.bridge_charge_allowed(ui, ti)))
     }
 
     pub(super) fn accepts_player_attack(&self, ui: usize, ti: usize) -> bool {
@@ -109,7 +110,9 @@ impl Battle {
             || a.motion.descent.is_some()
             || a.special.engineer
             || (self.control_primary(a) && self.is_controlled(u.id))
-            || (a.mobility == MOBILITY_FLY && a.motion.jet == 0 && !self.deck_aircraft(u.id))
+            || (a.mobility == MOBILITY_FLY
+                && a.motion.jet == 0
+                && !self.fixed_wing_takes_cells(u.id))
             || self.is_berserk(u.id)
             || self.factory_delivering(ui)
             || self.building_up(ui)

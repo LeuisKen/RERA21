@@ -293,19 +293,20 @@ impl Battle {
         (self.units[ui].hp > 0 && height != 0).then_some(u32::from(height))
     }
 
-    /// Recent ground contacts and the suspension decide where the rounds of
-    /// a vehicle start. A level vehicle at rest on its springs adds nothing.
+    /// Recent ground contacts, deck and suspension affect launch positions.
+    /// Read the physical layer directly, independent of occupancy rebuilds.
     pub(super) fn stamp_attitudes(&self, state: &mut super::SyncStamp) {
         for (unit, agent) in self.units.iter().zip(&self.agents) {
             let ramps = agent.motion.ramp_history.filter(|ramps| *ramps != [0; 3]);
             let rock = agent.motion.rock;
-            if ramps.is_none() && rock == Rock::default() {
+            let on_deck = agent.motion.flags & super::FLAG_ON_BRIDGE != 0;
+            if !on_deck && ramps.is_none() && rock == Rock::default() {
                 continue;
             }
             state.word(unit.id);
             state.optional(ramps.map(|[a, b, c]| u32::from_be_bytes([0, a, b, c])));
             state.word(u32::from(rock.pitch as u16) << 16 | u32::from(rock.rate as u16));
-            state.word(rock.loaded.into());
+            state.word(u32::from(rock.loaded) | (u32::from(on_deck) << 1));
         }
     }
 

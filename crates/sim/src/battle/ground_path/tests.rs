@@ -1921,3 +1921,86 @@ fn archipelago_uses_open_sea_and_respects_a_restored_land_link() {
     }
     assert!(!b.needs_sea_crossing(home, rival));
 }
+
+#[test]
+fn swimming_infantry_consider_elevated_crossings_and_recheck_a_gap() {
+    use super::{MOBILITY_AMPHIBIOUS, unpack_deck};
+    let (mut b, start, goal, _) = high_span_attack();
+    assert!(b.set_mobility(1, MOBILITY_AMPHIBIOUS));
+    assert!(b.ground_step(start, goal, 1).is_some());
+    let mut node = b.ground_path.route.unwrap().0;
+    let mut used_deck = false;
+    while b.ground_path.parent[node] >= 0 {
+        used_deck |= unpack_deck(node).1;
+        node = b.ground_path.parent[node] as usize;
+    }
+    assert!(used_deck);
+    assert!(b.field_destroy_bridge_at(30, 10));
+    assert!(b.ground_step(start, goal, 1).is_some());
+    let mut node = b.ground_path.route.unwrap().0;
+    while b.ground_path.parent[node] >= 0 {
+        assert!(!unpack_deck(node).1);
+        node = b.ground_path.parent[node] as usize;
+    }
+}
+
+#[test]
+fn a_blocked_destination_in_the_far_bank_region_keeps_the_crossing() {
+    use super::{MOBILITY_LAND, pack_deck};
+    let (mut b, start, goal, _) = high_span_attack();
+    let mover = b.ground_mover_at(1, MOBILITY_LAND, Some(0));
+    let from = b.cell_index(start.0, start.1).unwrap();
+    let end = b.cell_index(goal.0, goal.1).unwrap();
+    let slot = b.span_corridor(from, end, &mover, false).unwrap();
+    // A sealed landing on the opposite bank allows only an approach.
+    // The search must still cross the selected span to reach it.
+    b.ground_path.begin_facts(b.cell_count(), true);
+    for (dx, dy) in super::NEIGH8 {
+        let cell = b.cell_index(goal.0 + dx, goal.1 + dy).unwrap();
+        b.blocked[cell] = true;
+    }
+    assert!(
+        b.expand_ground_route(start, goal, &mover, true, None, Some(slot))
+            .is_some()
+    );
+    let touched = |x, y| {
+        b.ground_path.seen[pack_deck(b.cell_index(x, y).unwrap(), false)] == b.ground_path.stamp
+    };
+    assert!(touched(56, 18));
+    assert!(!touched(30, 18));
+}
+
+#[test]
+fn a_blocked_corner_accepts_the_last_floor_edge_across_regions_but_not_a_cliff() {
+    use super::{MOBILITY_LAND, pack_deck};
+    let (mut b, start, _, _) = high_span_attack();
+    let goal = (56, 16);
+    let mover = b.ground_mover_at(1, MOBILITY_LAND, Some(0));
+    let from = b.cell_index(start.0, start.1).unwrap();
+    let end = b.cell_index(goal.0, goal.1).unwrap();
+    let slot = b.span_corridor(from, end, &mover, false).unwrap();
+    let at = |x, y| cell(64, x, y);
+    for (x, y) in [(55, 16), (56, 15), (55, 15)] {
+        assert!(b.reached_destination_region(slot, at(x, y), end));
+    }
+    assert!(!b.reached_destination_region(slot, at(54, 16), end));
+    assert!(!b.reached_destination_region(slot, at(7, 9), at(8, 8)));
+
+    // Every approach to this occupied corner ends outside the goal's
+    // square. Only a second, unrestricted search would use the street.
+    for x in 56..64 {
+        for y in 16..24 {
+            b.blocked[at(x, y)] = true;
+        }
+    }
+    b.ground_path.begin_facts(b.cell_count(), true);
+    let stamp = b.ground_path.stamp;
+    assert!(
+        b.expand_ground_route(start, goal, &mover, true, None, Some(slot))
+            .is_some()
+    );
+    assert_eq!(b.ground_path.stamp, stamp + 1);
+    assert!(
+        (9..=11).any(|y| { b.ground_path.seen[pack_deck(at(30, y), true)] == b.ground_path.stamp })
+    );
+}

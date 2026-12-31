@@ -365,6 +365,25 @@ fn an_attack_order_without_ammunition_does_not_change_the_flight() {
     }
 }
 
+/// The same is true of an order to fire at a cell.
+#[test]
+fn an_attack_on_a_cell_without_ammunition_or_an_airfield_is_dropped() {
+    for kind in &FLEET[..3] {
+        let mut b = battle(&[(*kind, (22, 30))], &[target((30, 40))]);
+        b.airfield.aircraft.get_mut(&1).unwrap().state.ammo = 0;
+        b.script_move(SIDE_PLAYER, &[1], 38, 25);
+        run(&mut b, 60);
+        assert!(b.order_ground_one(1, 30, 38));
+        b.tick();
+        assert_eq!(b.player_order_target(1), None);
+        for _ in 0..600 {
+            b.tick();
+            assert!(b.shots().is_empty());
+        }
+        assert!(settled(&b, 1));
+    }
+}
+
 /// A fighter first gets new ammunition at home. Then it attacks.
 #[test]
 fn a_fighter_attacks_after_it_has_new_ammunition() {

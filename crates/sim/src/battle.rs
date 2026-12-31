@@ -1172,6 +1172,7 @@ pub struct Battle {
     area_guard_ticks: u32,
     guard_mode_stray_256: u32,
     stationary_guard_percent: u8,
+    running_cover: bool,
     sticky_ticks: u32,
     area_search_ticks: u16,
     auto_deploy_delay: [u32; diplomacy::SKIRMISH_SIDE_SLOTS],
@@ -1360,6 +1361,7 @@ impl Battle {
             area_guard_ticks: 0,
             guard_mode_stray_256: 2 * 256,
             stationary_guard_percent: 110,
+            running_cover: false,
             sticky_ticks: 0,
             area_search_ticks: 0,
             auto_deploy_delay: [u32::MAX; diplomacy::SKIRMISH_SIDE_SLOTS],
@@ -2835,7 +2837,20 @@ impl Battle {
         self.issue_team_stop(side, ids);
     }
 
+    /// A timed script guard replaces navigation with local sentry duty.
+    /// The team owns the countdown, each member owns its weapon and scan.
+    pub fn script_guard(&mut self, side: u8, ids: &[u32]) {
+        if !self.campaign || self.winner.is_some() {
+            return;
+        }
+        self.reset_team_orders(side, ids, true);
+    }
+
     fn issue_team_stop(&mut self, side: u8, ids: &[u32]) {
+        self.reset_team_orders(side, ids, false);
+    }
+
+    fn reset_team_orders(&mut self, side: u8, ids: &[u32], guard: bool) {
         self.order_ids.clear();
         for &id in ids {
             if let Some(i) = self.index_of(id) {
@@ -2864,6 +2879,16 @@ impl Battle {
                 self.agents[i].path_outside = false;
                 self.clear_maneuver(i);
                 self.settle_hover(i);
+                if guard && self.can_watch_area(i) && !self.agents[i].worker {
+                    // Stop can silence a hovering sentry. A team on guard
+                    // remains able to engage even after its script expires.
+                    self.agents[i].scan.hover_stopped = false;
+                    if let Some(rate) = self.infantry_guard_ticks {
+                        self.agents[i].ground_guard = Some(targeting::GroundGuard::new(rate));
+                        self.agents[i].scan.visit = self.tick.saturating_add(1);
+                        self.set_sentry_post(i, None);
+                    }
+                }
             }
         }
     }
@@ -3109,6 +3134,21 @@ impl Battle {
                 )
             {
                 self.check_interceptor_supply(ui);
+                // The target may walk out of reach during a turn or reload.
+                // A fixed mount cannot convert the order into an approach.
+                if let Order::Attack { target } | Order::Guard { target } = self.agents[ui].order
+                    && self.weapon_powered(ui)
+                    && !self.building_up(ui)
+                    && self
+                        .index_of(target)
+                        .is_none_or(|ti| !self.attack_order_allowed(ui, ti))
+                {
+                    self.release_weapon_contact(ui);
+                    let agent = &mut self.agents[ui];
+                    agent.explicit_fire = None;
+                    agent.scan.ordered();
+                    agent.scan.visit = self.tick.saturating_add(1);
+                }
             }
             if !matches!(self.agents[ui].order, Order::Idle) {
                 continue;
@@ -3468,7 +3508,7 @@ impl Battle {
                                     .pending_hunt_drive(ui, ti, self.agents[ui].firing_goal)
                                     .is_none())
                         {
-                            if !self.timed_ground_hunter(ui) {
+                            if !self.timed_ground_hunter(ui) && !self.at_guard_firing_cell(ui) {
                                 self.agents[ui].firing_goal = None;
                             }
                             if guard || braced || !self.jumpjet_coasts(ui, ti, dist) {
@@ -5001,6 +5041,7 @@ impl Battle {
         // Retaliation also queries weapon compatibility for a death blast.
         // A launched actor, however, has no map position for weapon selection.
         if self.units[target].in_parasite_limbo()
+            || !self.contact_layer_allowed(attacker, target)
             || self.parachuting_at(attacker)
             || self.bunker_vehicle_link(target).is_some()
             || self.grip_blocks_tracking(attacker)

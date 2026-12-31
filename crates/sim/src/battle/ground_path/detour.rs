@@ -76,11 +76,11 @@ impl Battle {
     }
 
     pub(super) fn detour_move(&self, i: usize, start: Point, goal: Point) -> bool {
+        let passing = self.probing_pass() || self.has_passing_detour(self.units[i].id);
         self.is_ground_drive(i)
-            && !self.is_ship_drive(i)
-            && (start.0.abs_diff(goal.0).max(start.1.abs_diff(goal.1)) >= MIN_DISTANCE
-                || self.probing_pass()
-                || self.has_passing_detour(self.units[i].id))
+            && (passing
+                || (!self.is_ship_drive(i)
+                    && start.0.abs_diff(goal.0).max(start.1.abs_diff(goal.1)) >= MIN_DISTANCE))
             && (self.units[i].x, self.units[i].y) == start
             && matches!(self.agents[i].order, Order::Move { x, y } if (x, y) == goal)
     }

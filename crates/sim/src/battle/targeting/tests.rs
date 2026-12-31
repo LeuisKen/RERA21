@@ -181,6 +181,27 @@ fn paratrooper_is_a_live_air_target_with_a_ground_slot_until_touchdown() {
     assert!(b.air_target(1));
     assert!(!b.unit_mobile(1));
     assert!(!b.can_engage_target(1, 0));
+    let mut air_only = range_spec(8);
+    air_only.targets = crate::battle::TARGETS_AIR | crate::battle::TARGETS_SURFACE_OBJECT;
+    assert!(b.configure(1, air_only));
+    let naval = crate::battle::NavalProfile {
+        land: 1,
+        sea: 6,
+        ..Default::default()
+    };
+    assert!(b.configure_naval(1, naval));
+    b.prepare_targeting_index();
+    assert_eq!(b.nearest_living_in_weapon_range_scan(0, SIDE_ENEMY), None);
+    assert_eq!(
+        b.try_nearest_living_in_weapon_range_spatial(0, SIDE_ENEMY),
+        Some(None)
+    );
+    assert!(!b.can_player_attack(&[1], 2));
+    assert!(!b.can_force_attack(&[1], 2));
+    assert_eq!(b.order_force_attack(&[1], 2, false), 0);
+    assert_eq!(b.order_force_attack(&[1], 2, true), 0);
+    assert!(b.configure_naval(1, Default::default()));
+    assert!(b.configure(1, ground_primary_air_secondary(4, 8)));
     b.prepare_targeting_index();
     assert_eq!(
         b.nearest_living_in_weapon_range_scan(0, SIDE_ENEMY),
@@ -192,6 +213,7 @@ fn paratrooper_is_a_live_air_target_with_a_ground_slot_until_touchdown() {
     );
     assert_eq!(b.select_engage_weapon(0, 1).unwrap().0, 1);
     assert!(b.can_player_attack(&[1], 2));
+    assert!(b.can_force_attack(&[1], 2));
     let hp = b.units[1].hp;
     b.attack(&[1], 2);
     for _ in 0..20 {

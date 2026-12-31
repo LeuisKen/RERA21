@@ -2,7 +2,8 @@
 //! counts as one region edge, but every tile still has to be traversed by
 //! the ordinary two-layer search. The floor under a span is independent.
 use super::{
-    Battle, EdgeLink, IslandKey, MOBILITY_LAND, MoverFacts, NEIGH8, TerrainGrid, WallPass,
+    Battle, EdgeLink, IslandKey, MOBILITY_AMPHIBIOUS, MOBILITY_LAND, MoverFacts, NEIGH8,
+    TerrainGrid, WallPass,
 };
 use alloc::{collections::BinaryHeap, vec, vec::Vec};
 use core::cmp::Reverse;
@@ -18,6 +19,7 @@ pub(super) struct Crossings {
 
 struct Plane {
     key: IslandKey<WallPass>,
+    mode: u8,
     gated: bool,
     lanes: Vec<Lane>,
     levels: [Level; 3],
@@ -116,7 +118,9 @@ impl Battle {
         mover: &MoverFacts,
         upper: bool,
     ) -> Option<usize> {
-        if mover.mode != MOBILITY_LAND
+        // Swimming infantry can still choose the elevated route. Their
+        // ground regions also include water, unlike a land-only walker's.
+        if !(mover.mode == MOBILITY_LAND || (mover.infantry && mover.mode == MOBILITY_AMPHIBIOUS))
             || mover.facility != 0
             || mover.deck_goal
             || self.field_bridge_pieces().is_empty()
@@ -139,13 +143,14 @@ impl Battle {
             .crossings
             .planes
             .iter()
-            .position(|p| p.key == key && p.gated == gated)
+            .position(|p| p.key == key && p.gated == gated && p.mode == mover.mode)
         {
             slot
         } else {
             let lanes = self.crossing_lanes(grid, mover);
             let mut plane = Plane {
                 key,
+                mode: mover.mode,
                 gated,
                 lanes,
                 levels: Default::default(),
@@ -199,12 +204,35 @@ impl Battle {
         let fine = &plane.levels[2];
         (upper || fine.path.iter().any(|&z| fine.zones[z as usize].via_span)).then_some(slot)
     }
+
+    /// A blocked approach on the far bank must not discard an already
+    /// traversable crossing. A blockage earlier in the chain still needs
+    /// an unrestricted search to discover alternate routes.
+    pub(super) fn reached_destination_region(&self, slot: usize, cell: usize, goal: usize) -> bool {
+        let coarse = &self.ground_path.crossings.planes[slot].levels[0];
+        if coarse.region[cell] == NONE || coarse.region[goal] == NONE {
+            return false;
+        }
+        if coarse.region[cell] == coarse.region[goal] {
+            return true;
+        }
+        // A single final stride can cross a region boundary. Test that
+        // exact floor edge, so a close cell below a cliff cannot qualify.
+        let at = self.cell_xy(cell);
+        let to = self.cell_xy(goal);
+        at.0.abs_diff(to.0) <= 1
+            && at.1.abs_diff(to.1) <= 1
+            && self
+                .terrain_grid()
+                .is_some_and(|grid| grid.edge_ok(at, false, to, false) != EdgeLink::Blocked)
+    }
 }
 
 impl Crossings {
     pub(super) fn invalidate(&mut self) {
         self.planes.clear();
     }
+
     pub(super) fn marked(&self, slot: usize, i: usize) -> bool {
         let fine = &self.planes[slot].levels[2];
         let z = fine.region[i];

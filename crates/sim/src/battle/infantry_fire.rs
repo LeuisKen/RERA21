@@ -9,7 +9,7 @@ use super::{Battle, KIND_INFANTRY, Order};
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Posture {
     fear: u16,
-    crawls: bool,
+    pub(super) crawls: bool,
     fraidycat: bool,
     pub(super) prone: bool,
     changed: u32,
@@ -30,6 +30,11 @@ impl Battle {
     pub fn panic_animation(&self, id: u32) -> bool {
         self.index_of(id)
             .is_some_and(|i| self.agents[i].motion.posture.panicked())
+    }
+
+    /// Allow infantry without a crawl strip to take cover and run while frightened.
+    pub fn set_running_cover(&mut self, enabled: bool) {
+        self.running_cover = enabled;
     }
 
     pub fn configure_infantry_posture(&mut self, id: u32, crawls: bool, fraidycat: bool) {
@@ -98,7 +103,7 @@ impl Battle {
         let moving = a.move_cooldown != 0
             || matches!(a.order, Order::Move { .. })
             || a.firing_goal.is_some();
-        let prone = p.crawls
+        let prone = (p.crawls || self.running_cover)
             && !p.fraidycat
             && p.fear >= PRONE_THRESHOLD
             && !deployed

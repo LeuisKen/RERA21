@@ -57,6 +57,8 @@ pub(super) struct Diplomacy {
     pub(super) civilian_house: Option<u32>,
     /// Additional campaign controllers are named house slots, never sides.
     controlled_houses: Vec<u32>,
+    /// Ground vehicle duty after an Attack, in scenario house order.
+    guard_area: Vec<(u32, bool)>,
     /// Per-side anger / preferred enemy (`NO_ANGER` = none). MakeEnemy sets; MakeAlly clears.
     anger: [u8; SKIRMISH_SIDE_SLOTS],
     /// PreferredTarget quarry type per side (`0` → treat as [`PREFERRED_ANYTHING`]).
@@ -87,6 +89,7 @@ impl Default for Diplomacy {
             passive_houses: Vec::new(),
             civilian_house: None,
             controlled_houses: Vec::new(),
+            guard_area: Vec::new(),
             anger: [NO_ANGER; SKIRMISH_SIDE_SLOTS],
             preferred_target: [0; SKIRMISH_SIDE_SLOTS],
             pref_cell_x: [0; SKIRMISH_SIDE_SLOTS],
@@ -290,6 +293,7 @@ impl Battle {
         links: impl IntoIterator<Item = (u32, u32)>,
     ) {
         self.diplomacy.player_house = player;
+        self.diplomacy.guard_area.clear();
         self.diplomacy.passive_houses.clear();
         self.diplomacy.civilian_house = None;
         self.diplomacy.house_links = links.into_iter().collect();
@@ -361,6 +365,22 @@ impl Battle {
         controlled.extend(slots);
         controlled.sort_unstable();
         controlled.dedup();
+    }
+
+    pub fn configure_mission_guards(&mut self, houses: impl IntoIterator<Item = (u32, bool)>) {
+        let duties = &mut self.diplomacy.guard_area;
+        duties.clear();
+        duties.extend(houses);
+        duties.sort_unstable();
+    }
+
+    pub(super) fn mission_area_duty(&self, i: usize) -> Option<bool> {
+        let house = self.controlling_house(i)?;
+        let duties = &self.diplomacy.guard_area;
+        let row = duties
+            .binary_search_by_key(&house, |&(owner, _)| owner)
+            .ok()?;
+        Some(duties[row].1)
     }
 
     /// Live roster authority only. Movement, targeting and action-specific

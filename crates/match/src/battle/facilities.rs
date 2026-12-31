@@ -240,11 +240,22 @@ impl Facilities {
 
     /// Multi-side oil + heal + Quarters bind + infiltrate/recycle settle + ExtraPower.
     /// Player grants hit the ledger; other combatants add into `income[side]`.
+    #[cfg(test)]
     pub(super) fn tick_by_side(
         &mut self,
         battle: &mut Battle,
         meta: &HashMap<u32, UnitMeta>,
         income: &mut [u32; 256],
+    ) {
+        self.tick_accounts(battle, meta, income, None);
+    }
+
+    fn tick_accounts(
+        &mut self,
+        battle: &mut Battle,
+        meta: &HashMap<u32, UnitMeta>,
+        income: &mut [u32; 256],
+        mission: Option<&mut crate::mission::Mission>,
     ) {
         // Always refresh facility Quarters from rules when any marks were parsed.
         if self.any_facility {
@@ -262,7 +273,7 @@ impl Facilities {
             self.tick_heal(battle, meta, tick);
         }
 
-        self.settle_building_pulses(battle, meta, income);
+        self.settle_building_pulses(battle, meta, income, mission);
         self.refresh_extra_power(battle, meta);
     }
 
@@ -330,8 +341,9 @@ impl Facilities {
         meta: &HashMap<u32, UnitMeta>,
         income: &mut [u32; 256],
         factory: &mut super::factory::Factory,
+        mission: Option<&mut crate::mission::Mission>,
     ) {
-        self.tick_by_side(battle, meta, income);
+        self.tick_accounts(battle, meta, income, mission);
         self.apply_stolen_tech(factory);
         self.apply_veteran_factory(factory);
         self.apply_power_to_factory(factory);
@@ -582,6 +594,7 @@ impl Facilities {
         battle: &mut Battle,
         meta: &HashMap<u32, UnitMeta>,
         income: &mut [u32; 256],
+        mut mission: Option<&mut crate::mission::Mission>,
     ) {
         // Each pulse is Copy. Economy changes cannot append to this buffer.
         let end = battle.building_pulses().len();
@@ -599,7 +612,10 @@ impl Facilities {
                         self.spy,
                         pulse,
                         &mut self.pending,
-                        &mut self.side_purse,
+                        infiltration::SpyAccounts {
+                            sides: &mut self.side_purse,
+                            mission: mission.as_deref_mut(),
+                        },
                     );
                 }
                 BuildingPulse::Recycled {

@@ -2397,7 +2397,7 @@ fn demolition_feedback_keeps_the_forced_object_command() {
 }
 
 #[test]
-fn out_of_range_and_air_only_guns_keep_selection_but_an_unarmed_building_inspects() {
+fn fixed_guns_inspect_unreachable_targets_unless_forcing_fire() {
     use crate::cursor::Icon;
     for (weapon, air_only, expected) in [
         ("105mm", false, Icon::Arrow),
@@ -2465,8 +2465,19 @@ fn out_of_range_and_air_only_guns_keep_selection_but_an_unarmed_building_inspect
                     )
                     .is_none()
             );
-            if weapon == "none" {
+            if weapon == "none" || !ctrl {
+                assert!(input.selected.is_empty());
                 assert_eq!(input.inspected, Some(2));
+                input.set_modifiers(false, false, false);
+                assert_eq!(
+                    input.target_action(target, &session, None).icon(),
+                    Icon::Arrow
+                );
+                input.inspected = None;
+                assert_eq!(
+                    input.target_action(target, &session, None).icon(),
+                    Icon::Select
+                );
             } else {
                 assert_eq!(input.selected, [9]);
                 assert_eq!(input.inspected, None);
@@ -2608,6 +2619,30 @@ fn ctrl_shift_tracks_hostiles_and_keeps_area_orders_for_terrain() {
     );
     assert!(matches!(order, Some(Request::AttackMove { ids, x: 5, y: 6 }) if ids == [1]));
     assert_eq!(input.selected, [1]);
+}
+
+#[test]
+fn a_selected_building_keeps_its_click_action_without_a_select_cursor() {
+    use crate::cursor::Icon;
+    let session = BattleSession::new();
+    let building = unit(1, SIDE_PLAYER, KIND_BASE, 1, 1);
+    let mut input = Input::default();
+    assert_eq!(
+        input.target_action(&building, &session, None).icon(),
+        Icon::Select
+    );
+    input.selected.push(1);
+    for _ in 0..2 {
+        let action = input.target_action(&building, &session, None);
+        assert!(matches!(action, TargetAction::Select(Icon::Arrow)));
+        input.selected.push(2);
+    }
+    input.selected = vec![2];
+    let tank = unit(2, SIDE_PLAYER, KIND_VEHICLE, 3, 1);
+    assert_eq!(
+        input.target_action(&tank, &session, None).icon(),
+        Icon::Blocked
+    );
 }
 
 #[test]

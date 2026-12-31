@@ -419,6 +419,43 @@ fn hunt_ignored_outside_campaign() {
 }
 
 #[test]
+fn a_house_hunt_sends_unarmed_and_rally_only_vehicles_to_a_live_base() {
+    use crate::battle::{KIND_TANK, UnitAbilityBind};
+    let mut b = Battle::new(
+        24,
+        8,
+        vec![
+            u(1, SIDE_ENEMY, KIND_TANK, 1, 1),
+            u(2, SIDE_ENEMY, KIND_TANK, 1, 3),
+            u(3, SIDE_ENEMY, KIND_TANK, 1, 5),
+            u(4, SIDE_PLAYER, KIND_BASE, 18, 3),
+        ],
+        open_map(24, 8),
+    );
+    b.set_campaign(true);
+    b.set_worker(1, true);
+    assert!(b.configure(1, gun(0, 0)));
+    assert!(b.configure(2, gun(3, 5)));
+    assert!(b.configure(3, gun(3, 5)));
+    assert!(b.configure_abilities(
+        2,
+        UnitAbilityBind {
+            stupid_hunt: true,
+            ..Default::default()
+        }
+    ));
+    b.scenario_sleep(&[1, 2]);
+    assert!(b.scenario_hunt_at(&[1, 2], None).is_empty());
+    assert!(b.order_idle(1) && b.order_idle(2));
+    assert_eq!(b.scenario_hunt_at(&[2, 1, 3, 1], Some((18, 3))), &[1]);
+    for a in &b.agents[..2] {
+        assert!(!a.sleeping && !a.hunting);
+        assert!(matches!(a.order, Order::Move { x: 17..=19, .. }));
+    }
+    assert!(b.agents[2].hunting);
+}
+
+#[test]
 fn house_hunt_reports_only_the_workers_leaving_their_jobs() {
     use crate::battle::KIND_TANK;
     let mut b = Battle::new(

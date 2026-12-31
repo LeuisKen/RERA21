@@ -256,6 +256,7 @@ fn scanner_and_approach_are_read_independently_of_the_unit_name() {
             "SENTRY",
             &[
                 ("DefaultToGuardArea", "yes"),
+                ("StupidHunt", "yes"),
                 ("CanApproachTarget", "no"),
                 ("CanRecalcApproachTarget", "no"),
                 ("Secondary", "Search"),
@@ -271,11 +272,13 @@ fn scanner_and_approach_are_read_independently_of_the_unit_name() {
     let sentry = rules.get("SENTRY").unwrap();
     let ability = rules.abilities(sentry.index).unwrap();
     assert!(ability.default_to_guard_area);
+    assert!(ability.stupid_hunt);
     assert!(!ability.can_approach_target && !ability.can_recalc_approach_target);
     let scanner = sentry.secondary.as_ref().unwrap();
     assert_eq!((scanner.targets, scanner.range_256), (0, 1280));
     let ordinary = rules.abilities(rules.get("OTHER").unwrap().index).unwrap();
     assert!(!ordinary.default_to_guard_area);
+    assert!(!ordinary.stupid_hunt);
     assert!(ordinary.can_approach_target && ordinary.can_recalc_approach_target);
 }
 

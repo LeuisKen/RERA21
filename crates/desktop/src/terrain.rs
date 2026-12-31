@@ -4,6 +4,7 @@
 //! classification. Unique TMP art is cached; draw culls by cell buckets.
 //! Missing TMP sub-slots are counted, never invented.
 
+mod banks;
 mod bounds;
 mod index;
 pub(crate) mod occlusion;
@@ -274,6 +275,7 @@ fn deck_in_column(
 
 /// Loaded isometric terrain for one map.
 pub struct Terrain {
+    banks: banks::Banks,
     pub map: Map,
     pub(crate) scenario_title: Option<String>,
     pub(crate) ground_palette: Palette,
@@ -323,6 +325,11 @@ impl Terrain {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .and_then(|i| sets.get(i))
             .or_else(|| sets.iter().find(|s| s.name.eq_ignore_ascii_case("Bridges")));
+        let wood_set = ini
+            .get("General", "WoodBridgeSet")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .and_then(|i| sets.get(i));
+        let mut banks = banks::Builder::new(&ini, bridge_set, wood_set);
         if sets.is_empty() {
             return Err(format!("{}: no tile sets", theater.ini));
         }
@@ -395,7 +402,7 @@ impl Terrain {
                     lib,
                     &base,
                     theater.ext,
-                    set.name.eq_ignore_ascii_case("Bridges"),
+                    set.name.eq_ignore_ascii_case("Bridges") || banks.contains(tile.index),
                 )?;
                 if variants.is_empty() {
                     return Err(format!("missing file: {base}{}", theater.ext));
@@ -436,6 +443,31 @@ impl Terrain {
                     Err(e) => return Err(format!("{pick}: {e}")),
                 }
             };
+            if (bridge_set.is_some_and(|b| b.first == set.first)
+                || wood_set.is_some_and(|b| b.first == set.first))
+                && banks.contains(tile.index)
+            {
+                let tmp = cached_tmp(lib, &mut tmp_cache, pick)?;
+                let size = (tmp.width, tmp.height);
+                let rubble = format!("{base}a{}", theater.ext);
+                let mut broken = None;
+                if lib.has(&rubble) {
+                    let key = format!("{rubble}\0{}", tile.sub);
+                    if let Some(&id) = art_index.get(&key) {
+                        broken = Some(id);
+                    } else if let Some(art) = load_art(
+                        cached_tmp(lib, &mut tmp_cache, &rubble)?,
+                        tile.sub,
+                        &palette,
+                        theater.radar_gain,
+                    )? {
+                        broken = Some(arts.len());
+                        art_index.insert(key, arts.len());
+                        arts.push(art);
+                    }
+                }
+                banks.record(tile, size, art_id, broken);
+            }
             let terrain = arts[art_id].terrain;
             let ramp = arts[art_id].ramp;
             let order = (tile.rx.saturating_add(tile.ry))
@@ -492,6 +524,7 @@ impl Terrain {
         let radar = Radar::new(view, radar_cells(&map, &by_cell, &cells, &arts));
 
         let out = Self {
+            banks: banks.finish(),
             map,
             scenario_title: None,
             ground_palette: palette,
@@ -1467,6 +1500,7 @@ pub(crate) fn test_terrain_with_map(
     let by_cell = CellIndex::build(&out_cells);
     let radar = Radar::new(view, radar_cells(&map, &by_cell, &out_cells, &arts));
     Terrain {
+        banks: Default::default(),
         map,
         scenario_title: None,
         ground_palette: Palette {

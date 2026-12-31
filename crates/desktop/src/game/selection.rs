@@ -2,6 +2,7 @@
 //! never becomes selectable, even when expanding a selection to the map.
 use super::{BattleResponse, CAM_ORIGIN_X, CAM_ORIGIN_Y, Game, UnitDto, clamp_cam};
 use crate::commands::Command;
+use crate::hud::SelectionNotice;
 use crate::input::{passenger_id_set, pose_by_id, unit_by_sorted_id};
 use std::collections::HashSet;
 
@@ -15,6 +16,18 @@ pub(super) struct Navigation {
     pub(super) group: Option<(u8, std::time::Instant)>,
 }
 impl Navigation {
+    /// Empty bands are observable. Keep the same cohort until a new
+    /// selection or command starts another navigation cycle.
+    fn advance(&mut self, repeated: bool, initial: impl FnOnce(&mut Vec<u32>)) {
+        if repeated {
+            self.band = (self.band + 1) % 3;
+        } else {
+            self.cohort.clear();
+            initial(&mut self.cohort);
+            self.band = 0;
+        }
+    }
+
     pub(super) fn interrupt(&mut self) {
         self.previous = None;
         self.group = None;
@@ -45,6 +58,13 @@ impl Game {
             return;
         };
         let repeated = self.nav.previous == Some(cmd);
+        let mut notify = |result| {
+            let ink = self
+                .art
+                .as_ref()
+                .map_or([255; 3], |art| art.message_color());
+            self.hud.selection_notice(result, ink);
+        };
         let view = self.views.displayed.as_ref();
         let field = self.viewport.field;
         let cam = field.camera(self.cam);
@@ -96,6 +116,10 @@ impl Game {
                 let by_type = cmd == Command::TypeSelect;
                 let mut types = HashSet::new();
                 if by_type {
+                    if self.input.selected.is_empty() {
+                        notify(SelectionNotice::Nothing);
+                        return;
+                    }
                     for id in &self.input.selected {
                         if let Some((ty, alt)) = session.selection_type(*id) {
                             types.insert(ty);
@@ -108,6 +132,11 @@ impl Game {
                             .map(|u| u.id)
                             .collect();
                         self.input.extend_by_type(units, &ids);
+                        notify(SelectionNotice::scope(
+                            self.input.selected.is_empty(),
+                            repeated,
+                        ));
+                        self.nav.previous = Some(cmd);
                         return;
                     }
                 }
@@ -150,12 +179,15 @@ impl Game {
                         .replace_selection(ready.into_iter().map(|(u, _)| u.id));
                     self.input.order_selection(units);
                 }
+                notify(SelectionNotice::scope(
+                    self.input.selected.is_empty(),
+                    global,
+                ));
             }
             Command::HealthNav | Command::VeterancyNav => {
-                if !repeated {
-                    self.nav.cohort.clear();
+                self.nav.advance(repeated, |cohort| {
                     if self.input.selected.is_empty() {
-                        self.nav.cohort.extend(
+                        cohort.extend(
                             candidates()
                                 .filter(|u| {
                                     visible(u) && session.marquee_candidate(u.id) == Some(true)
@@ -163,11 +195,13 @@ impl Game {
                                 .map(|u| u.id),
                         );
                     } else {
-                        self.nav.cohort.extend_from_slice(&self.input.selected);
+                        cohort.extend_from_slice(&self.input.selected);
                     }
-                    self.nav.band = 0;
-                } else {
-                    self.nav.band = (self.nav.band + 1) % 3;
+                });
+                if self.nav.cohort.is_empty() {
+                    notify(SelectionNotice::NoCandidates);
+                    self.nav.previous = None;
+                    return;
                 }
                 let passengers = passenger_id_set(cargo.as_deref());
                 let band_for = |id: u32| {
@@ -175,6 +209,8 @@ impl Game {
                     if u.hp <= 0
                         || !u.player_commands()
                         || u.sortie
+                        || session.unit_offline(id)
+                        || session.recruit_inside(id)
                         || passengers.as_ref().is_some_and(|p| p.contains(&id))
                     {
                         return None;
@@ -187,10 +223,6 @@ impl Game {
                             .map_or(2, |a| a.pips.health_band(u.hp, u.max_hp.unwrap_or(u.hp)))
                     })
                 };
-                if cmd == Command::VeterancyNav {
-                    let available = self.nav.cohort.iter().copied().filter_map(band_for);
-                    self.nav.band = next_rank_band(self.nav.band, available);
-                }
                 let matches = self
                     .nav
                     .cohort
@@ -208,6 +240,35 @@ impl Game {
                     self.input.replace_selection(matches);
                     self.input.order_selection(units);
                 }
+                let mixed = shifted
+                    && repeated
+                    && self
+                        .input
+                        .selected
+                        .iter()
+                        .copied()
+                        .filter_map(band_for)
+                        .any(|band| band != self.nav.band);
+                let category = match (mixed, cmd, self.nav.band) {
+                    (true, _, _) => ("msg:mixed", "Mixed"),
+                    (_, Command::VeterancyNav, 0) => ("msg:elite", "Elite"),
+                    (_, Command::VeterancyNav, 1) => ("msg:veteran", "Veteran"),
+                    (_, Command::VeterancyNav, _) => ("msg:littleexperience", "Green"),
+                    (_, _, 0) => ("msg:critical", "Critical"),
+                    (_, _, 1) => ("msg:heavilydamaged", "Heavily Damaged"),
+                    _ => ("msg:healthy", "Healthy"),
+                };
+                let worth = self
+                    .input
+                    .selected
+                    .iter()
+                    .map(|&id| u64::from(session.selection_cost(id)))
+                    .sum();
+                notify(SelectionNotice::Summary {
+                    category,
+                    count: self.input.selected.len(),
+                    worth,
+                });
             }
             _ => return,
         }
@@ -267,32 +328,24 @@ impl Game {
     }
 }
 
-/// Bands are ordered from elite (0) through veteran (1) to rookies (2). Empty ranks
-/// should never deselect a force or require repeated presses to skip.
-fn next_rank_band(start: u8, available: impl Iterator<Item = u8>) -> u8 {
-    available
-        .min_by_key(|&band| (band + 3 - start) % 3)
-        .unwrap_or(start)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::next_rank_band;
+    use super::Navigation;
 
     #[test]
-    fn veterancy_selection_skips_empty_ranks_and_wraps() {
-        for (present, expected) in [
-            (&[2][..], [2, 2, 2]),
-            (&[2, 1, 2], [1, 1, 2]),
-            (&[2, 0], [0, 2, 2]),
-            (&[2, 0, 1], [0, 1, 2]),
-        ] {
-            for start in 0..3 {
-                assert_eq!(
-                    next_rank_band(start, present.iter().copied()),
-                    expected[start as usize]
-                );
-            }
+    fn navigation_retains_the_cohort_through_empty_bands_and_wraps() {
+        let mut nav = Navigation::default();
+        let mut selected = vec![4, 7];
+        for (n, expected) in [0, 1, 2, 0].into_iter().enumerate() {
+            nav.advance(n != 0, |cohort| cohort.extend_from_slice(&selected));
+            assert_eq!(nav.band, expected);
+            assert_eq!(nav.cohort, [4, 7]);
+            selected.clear();
+            selected.extend(nav.cohort.iter().copied().filter(|_| nav.band == 2));
         }
+        nav.interrupt();
+        nav.advance(false, |cohort| cohort.push(9));
+        assert_eq!(nav.cohort, [9]);
+        assert_eq!(nav.band, 0);
     }
 }

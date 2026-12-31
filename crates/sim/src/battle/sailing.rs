@@ -75,6 +75,10 @@ pub(super) struct Sailing {
 }
 
 impl Sailing {
+    pub(super) fn at_handoff(self) -> bool {
+        self.phase == Phase::Handoff
+    }
+
     pub(super) fn at_origin(self) -> bool {
         self.underway() && self.sample == 0
     }

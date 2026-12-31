@@ -6,6 +6,7 @@ mod clocks;
 mod counter;
 mod indicators;
 mod notices;
+pub(crate) use notices::SelectionNotice;
 mod panel;
 pub(crate) use panel::{PanelCommand, PanelPage};
 mod radar;
@@ -637,7 +638,11 @@ impl Hud {
         }
         let (ppx, ppy) = side_power_pos(self.side);
         let column = (sx + ppx, first_repeater_y, power_column_h + ppy);
-        self.draw_power_column(c, column, power, input.hover, now);
+        let rated = owners.map_or_else(
+            || power.output.saturating_add(power.drain),
+            |(session, _)| session.rated_power(),
+        );
+        self.draw_power_column(c, column, power, rated, input.hover, now);
         if radar_live && !transmitting {
             self.push_hit(region(
                 window.0,
@@ -2031,6 +2036,7 @@ impl Hud {
         c: &mut Canvas,
         (x, y, height): (i32, i32, i32),
         power: &Power,
+        rated: i32,
         hover: (i32, i32),
         now: Instant,
     ) {
@@ -2045,7 +2051,8 @@ impl Hud {
         if height <= 0 || art.frames.is_empty() {
             return;
         }
-        self.power_meter.update(power, height, art.h.max(1), now);
+        let slots = (height + 1) / (art.h.max(1) + 1);
+        self.power_meter.update(power, rated, slots, now);
         self.power_meter.draw(c, art, x, y, height);
         let w = art.w;
         if point_in_box(hover, (x, y, w, height)) {

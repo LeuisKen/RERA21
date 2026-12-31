@@ -3530,17 +3530,28 @@ impl Battle {
         }
     }
 
+    /// A hovering craft parked over water or another object reserves the
+    /// flight layer before its first climb. Only lift-off makes it airborne.
+    fn left_ground(&self, ui: usize) -> bool {
+        let a = &self.agents[ui];
+        a.mobility == MOBILITY_FLY
+            && (a.motion.jet == 0 || a.motion.zone != super::MoveZone::Ground as u8)
+    }
+
     fn splash_eligible(&self, flight: &Flight, vi: usize, psychedelic: bool) -> bool {
         let victim = self.units[vi];
-        // Launch immunity does not follow a dropped payload. Its own
-        // carrier is subject to the same blast and alliance rules.
-        if (victim.id == flight.from_id
-            && !flight
+        // Launch immunity covers ground occupants only. A carrier that has
+        // left the ground is subject to the blast of its own dropped payload.
+        if victim.id == flight.from_id {
+            let dropped = flight
                 .shell
                 .and_then(|s| s.lead)
-                .is_some_and(|t| t.vertical_speed.is_some()))
-            || self.damage_immune(vi)
-        {
+                .is_some_and(|t| t.vertical_speed.is_some());
+            if !dropped || !self.left_ground(vi) {
+                return false;
+            }
+        }
+        if self.damage_immune(vi) {
             return false;
         }
         // Fire-time firer_side + Battle::allied: no FF unless affects_allies
@@ -3579,12 +3590,22 @@ impl Battle {
         };
         let sentry = &self.agents[ti];
         let idle = matches!(sentry.order, Order::Idle);
-        // An area patrol can already be closing on its attacker. Taking a
-        // hit turns that passive contact into a reply, even to the same unit.
-        let answering = matches!(sentry.order, Order::Guard { target } if target == flight.from_id)
-            && self.is_area_watch(ti)
-            && self.fixed_ground_drive(ti)
-            && sentry.maneuver == super::maneuvers::Maneuver::None;
+        // A human sentry keeps its post while engaged. Once it breaks
+        // contact the trip home is part of Guard, not a player Move.
+        let answering = (self.walking_to_post(ti)
+            && (self.is_ground_drive(ti) || self.is_walking_infantry(ti)))
+            || (matches!(sentry.order, Order::Guard { target } if target == flight.from_id)
+                && self.fixed_ground_drive(ti)
+                && !self.person_controlled(ti)
+                && sentry.maneuver == super::maneuvers::Maneuver::None
+                && (self.is_area_watch(ti)
+                    || (self.campaign
+                        && self.is_local_watch(ti)
+                        && self.mission_area_duty(ti).is_some()
+                        && self
+                            .script_members
+                            .binary_search(&self.units[ti].id)
+                            .is_err())));
         if !idle && !answering && sentry.motion.jet == 0 {
             return;
         }
@@ -3612,9 +3633,12 @@ impl Battle {
             };
         } else {
             if answering {
-                self.stop_ground_track(ti);
+                if self.is_ground_drive(ti) {
+                    self.stop_ground_track(ti);
+                    self.agents[ti].motion.track.retry = None;
+                }
+                self.agents[ti].maneuver = super::maneuvers::Maneuver::None;
                 self.agents[ti].firing_goal = None;
-                self.agents[ti].motion.track.retry = None;
             }
             self.begin_counterattack(ti, attacker_id);
         }

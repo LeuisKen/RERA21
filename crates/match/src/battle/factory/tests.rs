@@ -4161,6 +4161,7 @@ fn losing_an_expanding_generator_revokes_both_power_and_prerequisites() {
     assert!(b.begin_buildup(30, rules.buildup_ticks));
     let mut factory = Factory::new(0);
     factory.refresh(&b, &rules, &meta);
+    assert_eq!(factory.rated_power, 200);
     assert_eq!(factory.power.output, 200);
     assert!(
         factory
@@ -4171,6 +4172,7 @@ fn losing_an_expanding_generator_revokes_both_power_and_prerequisites() {
     );
     assert!(b.remove_structure(30));
     factory.refresh(&b, &rules, &meta);
+    assert_eq!(factory.rated_power, 0);
     assert_eq!(factory.power.output, 0);
     assert!(
         factory

@@ -1732,3 +1732,29 @@ fn garrison_ingress_step_commits_scaled_stride() {
     );
     assert_eq!(b.stride_age(2), 0);
 }
+
+#[test]
+fn cover_can_mean_running_or_crawling_on_the_same_route() {
+    let duration = |running, crawls, shot| {
+        let mut b = foot_at_center();
+        b.set_running_cover(running);
+        b.configure_infantry_posture(1, crawls, false);
+        if shot {
+            b.fear_on_hit(0, true);
+        }
+        b.tick();
+        b.move_to(&[1], 3, 0);
+        for tick in 1..200 {
+            b.tick();
+            if b.units[0].x == 3 {
+                return tick;
+            }
+        }
+        panic!("foot did not arrive")
+    };
+    let normal = duration(false, false, false);
+    assert_eq!(duration(false, false, true), normal);
+    assert!(duration(true, false, true) < normal);
+    assert!(duration(true, true, true) > normal);
+    assert_eq!(duration(false, true, true), duration(true, true, true));
+}

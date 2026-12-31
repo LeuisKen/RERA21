@@ -137,6 +137,23 @@ fn an_area_guard_gives_up_a_target_that_offers_no_firing_position() {
 }
 
 #[test]
+fn a_guard_line_arms_a_scripted_reinforcement_without_an_earlier_move() {
+    let mut b = patrol(1);
+    b.set_campaign(true);
+    b.set_infantry_guard_ticks(26, 40, 5, 36);
+    b.abilities.rows[0].guard_area = false;
+    b.agents[0].ground_guard = None;
+    b.set_script_members(&[1]);
+    b.scenario_sleep(&[2]);
+    b.script_guard(SIDE_PLAYER, &[1]);
+    assert!(!b.is_area_watch(0));
+    assert!((0..120).any(|_| {
+        b.tick();
+        b.units[1].hp < 100
+    }));
+}
+
+#[test]
 fn a_mission_unit_without_a_placed_guard_watches_its_surroundings() {
     for (guards, scripted, found) in [
         (true, false, true),
@@ -751,6 +768,50 @@ fn loss_of_an_escort_anchor_does_not_discard_a_combat_contact() {
     b.visit_ground_guard(0);
     assert!(b.is_area_watch(0));
     assert_eq!(b.agents[0].escorted_object(), None);
+}
+
+#[test]
+fn a_vehicle_rechecks_its_escort_distance_at_the_end_of_a_pursuit_leg() {
+    use crate::battle::KIND_TANK;
+
+    for (distance, goal, cooldown, returns) in [
+        (16, (3, 2), 0, false),
+        (16, (2, 2), 1, false),
+        (16, (2, 2), 0, true),
+        // A contact within the post's ten-cell search radius can be
+        // reacquired on the very visit that starts the trip back.
+        (7, (2, 2), 0, false),
+    ] {
+        let mut b = patrol(distance);
+        b.units[0].kind = KIND_TANK;
+        assert!(b.configure_locomotor(1, LocomotorKind::Drive));
+        assert!(b.configure_motion(1, 65));
+        assert!(b.reinforce(Unit {
+            id: 3,
+            side: SIDE_PLAYER,
+            kind: KIND_TANK,
+            x: 2,
+            y: 4,
+            hp: 100,
+        }));
+        b.set_guard_distances(256, false);
+        b.post_guard(0, (2, 4), Some(3));
+        b.agents[0].order = Order::Guard { target: 2 };
+        b.agents[0].maneuver = Maneuver::None;
+        b.agents[0].firing_goal = Some(goal);
+        b.agents[0].move_cooldown = cooldown;
+        b.visit_escort(0, 2, (2, 4), 30, &|_, _, _| true);
+        assert_eq!(b.agents[0].escorted_object(), Some(3));
+        if returns {
+            assert!(b.walking_to_post(0));
+            assert_eq!(b.agents[0].order, Order::Move { x: 2, y: 4 });
+            assert_eq!(b.agents[0].firing_goal, None);
+        } else {
+            assert_eq!(b.agents[0].order, Order::Guard { target: 2 });
+            let in_transit = goal != (2, 2) || cooldown != 0;
+            assert_eq!(b.agents[0].firing_goal, in_transit.then_some(goal));
+        }
+    }
 }
 
 #[test]

@@ -513,6 +513,12 @@ impl Battle {
             .is_some_and(|g| g.watch == Watch::Sticky)
     }
 
+    pub(in crate::battle) fn is_local_watch(&self, i: usize) -> bool {
+        self.agents[i]
+            .ground_guard
+            .is_some_and(|g| g.watch == Watch::Local)
+    }
+
     pub fn scenario_sticky(&mut self, id: u32) {
         self.scenario_watch(id, Watch::Sticky, self.sticky_ticks);
     }

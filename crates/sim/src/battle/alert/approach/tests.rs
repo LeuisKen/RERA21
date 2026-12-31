@@ -61,6 +61,49 @@ fn marching_hunter(kind: u8) -> Battle {
 }
 
 #[test]
+fn attack_exit_consults_the_current_house_without_rewriting_a_map_guard_at_spawn() {
+    for area in [false, true] {
+        let mut b = marching_hunter(KIND_TANK);
+        b.configure_mission_houses(Some(0), []);
+        b.configure_mission_guards([(1, !area), (2, area)]);
+        b.assign_mission_house(1, 2);
+        if area {
+            b.scenario_ground_guard(1, 26);
+        } else {
+            b.scenario_area_guard(1);
+        }
+        assert_eq!(b.is_area_watch(0), !area);
+        b.begin_counterattack(0, 2);
+        b.drop_attack_target(0);
+        assert_eq!(b.is_area_watch(0), area);
+        assert!(b.agents[0].ground_guard.is_some());
+    }
+}
+
+#[test]
+fn a_ground_sentry_revisits_its_post_before_taking_another_pursuit_leg() {
+    let mut b = field_pair((2, 2), (15, 2), false);
+    b.scenario_area_guard(1);
+    b.agents[0].order = Order::Guard { target: 2 };
+    b.agents[0].firing_goal = Some((4, 2));
+    b.ensure_occupancy();
+    assert_eq!(b.area_destination(0, 1), Some((4, 2)));
+    b.agents[0].firing_goal = Some((2, 2));
+    b.units[1].x = 3;
+    b.rebuild_occupancy();
+    assert!(b.fires_from_here(0, 1));
+    b.resolve_movers(0..1, false);
+    assert!(b.at_guard_firing_cell(0));
+    b.units[1].x = 15;
+    b.rebuild_occupancy();
+    assert_eq!(b.area_destination(0, 1), None);
+    b.agents[0].scan.visit = b.tick;
+    b.visit_ground_guard(0);
+    assert_eq!(b.agents[0].firing_goal, None);
+    assert!(b.area_destination(0, 1).is_some());
+}
+
+#[test]
 fn hunt_keeps_a_lost_targets_approach_and_only_completed_drives_return_to_guard() {
     use crate::battle::{KIND_INFANTRY, MOBILITY_LAND};
     for kind in [KIND_TANK, KIND_INFANTRY] {

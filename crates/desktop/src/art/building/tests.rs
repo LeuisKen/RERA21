@@ -27,6 +27,7 @@ fn building_cache_key(
         servicing: false,
         absorber: None,
         housing: None,
+        tray: None,
         steps: None,
     };
     composite_key(type_id, side, clock, pose, plan)
@@ -299,6 +300,110 @@ fn absorber_switches_active_sheet_and_keeps_idle_lights_on_their_own_clock() {
 }
 
 #[test]
+fn tray_stage_follows_four_times_ore_over_storage() {
+    assert_eq!(tray_stage(0, 200), "ActiveAnim");
+    assert_eq!(tray_stage(49, 200), "ActiveAnim");
+    assert_eq!(tray_stage(50, 200), "ActiveAnimTwo");
+    assert_eq!(tray_stage(99, 200), "ActiveAnimTwo");
+    assert_eq!(tray_stage(100, 200), "ActiveAnimThree");
+    assert_eq!(tray_stage(149, 200), "ActiveAnimThree");
+    assert_eq!(tray_stage(150, 200), "ActiveAnimFour");
+    assert_eq!(tray_stage(200, 200), "ActiveAnimFour");
+    assert_eq!(tray_stage(400, 200), "ActiveAnimFour");
+    assert_eq!(tray_stage(1, 0), "ActiveAnim");
+}
+
+#[test]
+fn refinery_tray_draws_only_the_storage_stage_and_keeps_damage() {
+    let dots: Vec<_> = (0..9)
+        .map(|i| {
+            let mut frame = [0u8; 16];
+            frame[i] = 1;
+            frame
+        })
+        .collect();
+    let (_root, lib) = bib_fixture_lib(&[
+        ("garefn.shp", &raw_shp(4, 4, &[&dots[8]])),
+        ("plant.shp", &raw_shp(4, 4, &[&dots[7]])),
+        ("l1.shp", &raw_shp(4, 4, &[&dots[0]])),
+        ("l2.shp", &raw_shp(4, 4, &[&dots[1]])),
+        ("l3.shp", &raw_shp(4, 4, &[&dots[2]])),
+        ("l4.shp", &raw_shp(4, 4, &[&dots[3]])),
+        ("l1d.shp", &raw_shp(4, 4, &[&dots[4]])),
+        ("l2d.shp", &raw_shp(4, 4, &[&dots[5]])),
+        ("lamp.shp", &raw_shp(4, 4, &[&dots[6]])),
+    ]);
+    let art_ini = Ini::parse(
+        b"[GAREFN]\nShadow=no\nIdleAnim=LAMP\n\
+              ActiveAnim=L1\nActiveAnimDamaged=L1D\n\
+              ActiveAnimTwo=L2\nActiveAnimTwoDamaged=L2D\n\
+              ActiveAnimThree=L3\nActiveAnimFour=L4\n\
+              [PLANT]\nShadow=no\nIdleAnim=LAMP\n\
+              ActiveAnim=L1\nActiveAnimTwo=L2\nActiveAnimThree=L3\nActiveAnimFour=L4\n\
+              [L1]\nShadow=no\nLoopCount=-1\nRate=900\n\
+              [L2]\nShadow=no\nLoopCount=-1\nRate=900\n\
+              [L3]\nShadow=no\nLoopCount=-1\nRate=900\n\
+              [L4]\nShadow=no\nLoopCount=-1\nRate=900\n\
+              [L1D]\nShadow=no\nLoopCount=-1\nRate=900\n\
+              [L2D]\nShadow=no\nLoopCount=-1\nRate=900\n\
+              [LAMP]\nShadow=no\nLoopCount=-1\nRate=900\n",
+    )
+    .unwrap();
+    let rules = Ini::parse(
+        b"[GAREFN]\nRefinery=yes\nStorage=200\n\
+              [PLANT]\nStrength=100\n",
+    )
+    .unwrap();
+    let mut art = test_art_with_palette(rules, art_ini);
+    assert_eq!(
+        art.building_plan(&lib, "GAREFN").unwrap().refinery,
+        Some(200)
+    );
+    assert_eq!(art.building_plan(&lib, "PLANT").unwrap().refinery, None);
+
+    let lit = |image: &crate::canvas::Image| {
+        as_pixels(&image.pixels)
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| (p[3] != 0).then_some(i))
+            .collect::<Vec<_>>()
+    };
+    let draw = |art: &mut Art, tid: &str, stored: Option<u32>, damaged: bool| {
+        let (image, _, _) = art
+            .building_sprite(
+                &lib,
+                tid,
+                0,
+                0,
+                StructurePose {
+                    stored,
+                    damage: BuildingDamage {
+                        layers: damaged,
+                        body: damaged,
+                        civilian: false,
+                    },
+                    ..StructurePose::default()
+                },
+            )
+            .unwrap();
+        lit(image)
+    };
+
+    // Empty tray (new refinery / ore converted at once): only ActiveAnim.
+    assert_eq!(draw(&mut art, "GAREFN", None, false), [0, 6, 8]);
+    assert_eq!(draw(&mut art, "GAREFN", Some(0), false), [0, 6, 8]);
+    assert_eq!(draw(&mut art, "GAREFN", Some(49), false), [0, 6, 8]);
+    assert_eq!(draw(&mut art, "GAREFN", Some(50), false), [1, 6, 8]);
+    assert_eq!(draw(&mut art, "GAREFN", Some(100), false), [2, 6, 8]);
+    assert_eq!(draw(&mut art, "GAREFN", Some(150), false), [3, 6, 8]);
+    // Damaged replacement of the selected stage only.
+    assert_eq!(draw(&mut art, "GAREFN", Some(0), true), [4, 6, 8]);
+    assert_eq!(draw(&mut art, "GAREFN", Some(50), true), [5, 6, 8]);
+    // Non-refinery keeps every ActiveAnim layer.
+    assert_eq!(draw(&mut art, "PLANT", None, false), [0, 1, 2, 3, 6, 7]);
+}
+
+#[test]
 fn normalized_slots_keep_separate_clocks_and_use_the_selected_variant() {
     let px = [1u8; 16];
     let sheet = raw_shp(4, 4, &[px.as_slice(); 16]);
@@ -331,6 +436,7 @@ fn normalized_slots_keep_separate_clocks_and_use_the_selected_variant() {
             servicing: false,
             absorber: Some((loaded, elapsed)),
             housing: None,
+            tray: None,
             steps: None,
         };
         plan.overlays
@@ -946,6 +1052,7 @@ fn sample_plan(rate: u32, count: usize) -> BuildingPlan {
         supply: Supply::Constant,
         blackout: false,
         absorbs: false,
+        refinery: None,
     }
 }
 
@@ -2231,6 +2338,7 @@ fn factory_door_cache_key_uses_frames_not_raw_time() {
             servicing: false,
             absorber: None,
             housing: None,
+            tray: None,
             steps: None,
         };
         let body = composite_key("GAWEAP", 0, clock, &StructurePose::default(), &plan);

@@ -538,6 +538,8 @@ pub struct SkirmishAiRules {
     pub iq_harvester: Option<u8>,
     /// Lowest house IQ that produces without a trigger.
     pub iq_production: Option<u8>,
+    /// Minimum house IQ for ground vehicles to take area duty after combat.
+    pub iq_guard_area: Option<u8>,
     pub iq_super_weapons: Option<u8>,
     /// Lowest house IQ that repairs and sells its buildings.
     pub iq_repair_sell: Option<u8>,
@@ -590,6 +592,7 @@ impl SkirmishAiRules {
             iq_max: iq("MaxIQLevels"),
             iq_harvester: iq("Harvester"),
             iq_production: iq("Production"),
+            iq_guard_area: iq("GuardArea"),
             iq_super_weapons: iq("SuperWeapons"),
             iq_repair_sell: iq("RepairSell"),
             // The strongest computer gets the most favorable handicap.

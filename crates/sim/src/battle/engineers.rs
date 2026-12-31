@@ -635,6 +635,7 @@ impl Battle {
             building: building_id,
             actor: spy_id,
             side: spy_side,
+            house: self.controlling_house(spy_ui),
         });
     }
 
@@ -792,6 +793,19 @@ impl Battle {
         let self_id = eng.id;
         let mode = self.agents[ui].mobility;
         let (bx, by, w, h) = self.capture_footprint(ti);
+        if mode != MOBILITY_FLY && self.terrain_grid().is_some() {
+            // Only a cell on the destination surface can end the approach.
+            // A deck over water or traffic below a bridge can be transit.
+            return self.ground_approach(
+                ui,
+                |x, y| cell_in_rect(x, y, bx, by, w, h),
+                |b, x, y, upper| {
+                    dist_to_rect(x, y, bx, by, w, h) == 1
+                        && !upper
+                        && b.capture_edge_standable(x, y, mode, self_id)
+                },
+            );
+        }
         let start = self.cell_index(eng.x, eng.y)?;
         // At a fenced entrance the only legal crossing may be diagonal.
         // The coarse movement backend only visits the four cardinal neighbours.

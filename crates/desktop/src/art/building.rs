@@ -16,7 +16,7 @@ mod rubble;
 
 pub(super) use attachments::{Attachments, SLOTS as LOOP_KEYS};
 pub(crate) use attachments::{Playback, SavedAttachments};
-use attachments::{Steps, Supply, standby_of};
+use attachments::{Steps, Supply, TrayLayout, standby_of};
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -246,6 +246,8 @@ pub struct StructurePose<'a> {
     pub head: Option<PrismHead>,
     /// Work of a facility, and the offset of the vehicle that it handles.
     pub facility: Option<(FacilityPose<'a>, (i32, i32))>,
+    /// Unconverted ore in units of rules Storage. Immediate sales leave none.
+    pub stored: Option<u32>,
 }
 
 /// Parts of a structure that move apart from the regular layers.
@@ -538,6 +540,9 @@ pub(super) struct BuildingPlan {
     blackout: bool,
     /// Loaded and empty states use different Active layers.
     absorbs: bool,
+    /// `Refinery=yes` tray capacity from rules `Storage`. The four ActiveAnim
+    /// keys are fill stages; only the stage for the current ore is drawn.
+    refinery: Option<u32>,
 }
 
 pub(super) type BuildingPlanCache = HashMap<String, Option<Rc<BuildingPlan>>>;
@@ -562,11 +567,37 @@ struct OverlayClock {
     absorber: Option<(bool, Option<u32>)>,
     /// Position of a superweapon housing without a unit clock.
     housing: Option<&'static str>,
+    /// Active layer associated with the refinery's current stock.
+    tray: Option<&'static str>,
     head: Option<PrismHead>,
 }
 
 impl OverlayClock {
+    fn tray_layout(self) -> TrayLayout {
+        self.steps.map_or(TrayLayout::Current, |s| s.tray)
+    }
+
+    // Reattaching a layer puts it last among equal-depth active layers.
+    // Use this same order for the composite key and the raster.
+    fn layers(self, plan: &BuildingPlan) -> impl Iterator<Item = &OverlayLayer> {
+        let raised = self
+            .tray
+            .filter(|_| self.tray_layout() == TrayLayout::Refreshed);
+        let last = raised.and_then(|key| plan.overlays.iter().find(|l| l.key == key));
+        plan.overlays
+            .iter()
+            .filter(move |l| Some(l.key) != raised)
+            .chain(last)
+    }
+
     fn frame(self, layer: &OverlayLayer, v: &AnimVariant) -> Option<usize> {
+        if let Some(tray) = self.tray
+            && self.tray_layout() == TrayLayout::Current
+            && ACTIVE_LAYER_KEYS.contains(&layer.key)
+            && layer.key != tray
+        {
+            return None;
+        }
         if self.steps.is_none() {
             if standby_of(layer).is_some() {
                 return None;
@@ -590,6 +621,16 @@ impl OverlayClock {
         }
         attachment_cel(layer, v, self.steps, age, self.speed)
     }
+}
+
+/// ActiveAnim…Four index for a refinery tray: `floor(4 × ore / Storage)`, capped at 3.
+fn tray_stage(ore: u32, capacity: u32) -> &'static str {
+    let tier = if ore == 0 || capacity == 0 {
+        0
+    } else {
+        ((u64::from(ore) << 2) / u64::from(capacity)).min(3) as usize
+    };
+    ACTIVE_LAYER_KEYS[tier]
 }
 
 /// `None` when the layer is currently removed from its structure.
@@ -693,14 +734,19 @@ impl Art {
             }
             _ => None,
         };
+        let steps = self.attachments.steps(at);
+        let tray = plan
+            .refinery
+            .map(|capacity| tray_stage(pose.stored.unwrap_or(0), capacity));
         let clock = OverlayClock {
             tick,
             speed: self.animation_speed,
-            steps: self.attachments.steps(at),
+            steps,
             head,
             servicing: arm.is_some(),
             absorber,
             housing,
+            tray,
         };
         let mut key = composite_key(tid, owner.side, clock, &pose, &plan);
         owner.tag_building(&mut key);
@@ -1046,7 +1092,7 @@ fn composite_key(
         key.push_str(&format!("|u{frame}"));
     } else {
         let prod_frame = playing_production_frame(plan, damaged, pose.delivery, clock.speed);
-        for layer in &plan.overlays {
+        for layer in clock.layers(plan) {
             if layer.key == "IdleAnim" && prod_frame.is_some() {
                 // Production replaces Idle for this composite — omit idle frame from key.
                 continue;
@@ -1129,7 +1175,7 @@ fn render_building(
         layer.cel(variant, frame).attach(art, lib, body_paint)
     });
 
-    for layer in &plan.overlays {
+    for layer in clock.layers(plan) {
         if layer.key == "IdleAnim"
             && let Some(blit) = prod_pending.take()
         {
@@ -1660,7 +1706,20 @@ fn load_building_plan(
         supply: power_supply(rules, raw),
         blackout: flag_yes(rules.get(raw, "PoweredSpecial")),
         absorbs: flag_yes(rules.get(raw, "InfantryAbsorb")),
+        refinery: refinery_capacity(rules, raw),
     })
+}
+
+/// `Refinery=yes` buildings map ActiveAnim…Four to tray fill stages via `Storage`.
+fn refinery_capacity(rules: &Ini, id: &str) -> Option<u32> {
+    if !flag_yes(rules.get(id, "Refinery")) {
+        return None;
+    }
+    let capacity = parse_optional_i32(rules.get(id, "Storage"))
+        .filter(|&n| n > 0)
+        .map(|n| n as u32)
+        .unwrap_or(0);
+    Some(capacity)
 }
 
 /// Only a type that depends on power and draws some follows the grid.

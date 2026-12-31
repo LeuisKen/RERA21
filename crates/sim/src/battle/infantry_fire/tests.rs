@@ -542,3 +542,28 @@ fn a_control_round_fired_at_a_cell_rearms_without_affecting_its_occupant() {
     assert!(b.shots().is_empty());
     assert!(!b.is_controlled(2));
 }
+
+#[test]
+fn ground_cover_without_crawl_depends_on_the_ruleset() {
+    for (running, crawls, takes_cover) in [
+        (true, false, true),
+        (false, false, false),
+        (true, true, true),
+        (false, true, true),
+    ] {
+        let mut b = scene();
+        b.set_running_cover(running);
+        b.configure_infantry_posture(1, crawls, false);
+        assert_eq!(b.infantry_raw_damage(0, 50, Some(700)), 50);
+        b.fear_on_hit(0, true);
+        b.visit_infantry_posture(0);
+        assert_eq!(b.agents[0].motion.posture.prone, takes_cover);
+        assert_eq!(
+            b.infantry_raw_damage(0, 50, Some(700)),
+            if takes_cover { 35 } else { 50 }
+        );
+        b.set_infantry_fear(0, 0);
+        b.visit_infantry_posture(0);
+        assert!(!b.agents[0].motion.posture.prone);
+    }
+}

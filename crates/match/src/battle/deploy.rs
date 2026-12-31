@@ -232,7 +232,8 @@ pub(super) fn finish_unfolds(
             {
                 let _ = deploy_player(battle, rules, factory, meta, id, DeployPhase::Aligned);
             }
-        } else if super::techno_for(meta, rules, id).is_some_and(|t| crew_master(t, rules))
+        } else if battle.is_campaign()
+            || super::techno_for(meta, rules, id).is_some_and(|t| crew_master(t, rules))
             || !side_has_construction_yard(battle, rules, meta, side)
         {
             deploy_ai_vehicle(battle, rules, meta, side, id);

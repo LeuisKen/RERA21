@@ -298,3 +298,42 @@ fn match_steps_drive_every_owner_and_saved_clocks_resume() {
     loaded.restore(serde_json::from_slice(&saved).unwrap());
     assert_eq!(loaded.rows, art.attachments.rows);
 }
+
+#[test]
+fn storage_layers_keep_their_initial_order_across_a_restore() {
+    use super::super::{OverlayClock, StructurePose, composite_key, tray_stage};
+    let (_root, lib, mut art) = yard();
+    let plan = art.building_plan(&lib, "DISH").unwrap();
+    let mut rows = Attachments::default();
+    let mut keys = Vec::new();
+    for (tray, expected) in [
+        (TrayLayout::Current, vec!["ActiveAnim"]),
+        (TrayLayout::Authored, vec!["ActiveAnim", "ActiveAnimTwo"]),
+        (TrayLayout::Refreshed, vec!["ActiveAnimTwo", "ActiveAnim"]),
+    ] {
+        let mut row = Row::attach(7, 1, true, Look::Normal, Some(&plan), SPEED);
+        row.traits.tray = tray;
+        rows.rows = vec![row];
+        let mut restored = Attachments::default();
+        restored.restore(rows.saved());
+        let clock = OverlayClock {
+            tick: 12,
+            speed: SPEED,
+            head: None,
+            servicing: false,
+            absorber: None,
+            housing: None,
+            tray: Some(tray_stage(0, 200)),
+            steps: restored.steps(Playback::of(12, 7)),
+        };
+        let visible: Vec<_> = clock
+            .layers(&plan)
+            .filter(|l| l.key.starts_with("Active") && clock.frame(l, &l.normal).is_some())
+            .map(|l| l.key)
+            .collect();
+        assert_eq!(visible, expected);
+        let key = composite_key("DISH", 1, clock, &StructurePose::default(), &plan);
+        assert!(!keys.contains(&key));
+        keys.push(key);
+    }
+}

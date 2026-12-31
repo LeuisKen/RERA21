@@ -681,3 +681,39 @@ fn rgb_channels_step_together_under_shared_wait() {
     assert_eq!((lit.red, lit.green, lit.blue), (500, 500, 500));
     assert!(!b.field_lighting_pending());
 }
+
+#[test]
+fn construction_clears_whole_overlapping_marks_only_on_success() {
+    let unit = Unit {
+        id: 1,
+        side: SIDE_PLAYER,
+        x: 2,
+        y: 2,
+        hp: 100,
+        kind: crate::battle::KIND_BASE,
+    };
+    let mut b = Battle::new(8, 8, vec![unit], vec![false; 64]);
+    let mark = |x, y, burn: bool| FieldSmudge {
+        x,
+        y,
+        kind: 1,
+        width: 2,
+        height: 2,
+        crater: !burn,
+        burn,
+    };
+    let marks = [mark(1, 1, false), mark(3, 3, true), mark(4, 1, false)];
+    for m in marks {
+        assert!(b.field_add_smudge(m));
+    }
+    assert!(b.reserve_starting_site(1, 2, 2));
+    assert!(!b.place_structure(1, 9, 2));
+    assert_eq!(b.field_smudges(), marks);
+    assert!(b.place_structure(1, 2, 2));
+    assert_eq!(b.field_smudges(), &marks[2..]);
+    assert!(b.remove_structure(1));
+    assert_eq!(b.field_smudges(), &marks[2..]);
+    assert!(!b.field_add_smudge(mark(5, 1, false)));
+    assert!(b.field_add_smudge(marks[0]));
+    assert!(b.field_add_smudge(marks[1]));
+}

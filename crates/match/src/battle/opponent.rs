@@ -1005,7 +1005,7 @@ impl Opponent {
             // is avoided by requiring exact anchor — keep job ready for another site.
             return;
         }
-        if !live.battle.reserve_structure(id, w, h) {
+        if !live.battle.place_structure(id, w, h) {
             return;
         }
         live.meta.insert(

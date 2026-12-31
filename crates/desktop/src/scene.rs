@@ -1616,6 +1616,8 @@ fn unit_sprite<'a>(
                 gate: session.and_then(|s| s.gate_position(unit.id)),
                 damage,
                 occupied: pose.occupied,
+                // Delivered ore is converted straight to credits at the berth.
+                stored: None,
                 delivery,
                 mount: session
                     .and_then(|s| s.turret_pose(unit.id))

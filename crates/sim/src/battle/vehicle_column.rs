@@ -147,7 +147,12 @@ impl Battle {
     fn passing_probe(&self, ui: usize) -> Option<Probe> {
         let a = &self.agents[ui];
         let u = self.units[ui];
-        if self.tick == 0 || a.motion.track.handoff_tick != self.tick || self.unit_on_bridge(u.id) {
+        let handoff = if self.is_ship_drive(ui) {
+            a.motion.sail.at_handoff()
+        } else {
+            a.motion.track.handoff_tick == self.tick
+        };
+        if self.tick == 0 || !handoff || self.unit_on_bridge(u.id) {
             return None;
         }
         let Order::Move { x, y } = a.order else {
@@ -171,9 +176,15 @@ impl Battle {
             .stride
             .saturating_sub(peer.move_cooldown)
             .saturating_sub(pending);
-        let caught = m.track_clock
-            && (peer.move_cooldown != 0 || (pending != 0 && m.track.handoff_tick == self.tick))
-            && !m.track.at_origin(elapsed);
+        // A throttle-driven stride has no fixed clock. Like the release
+        // check below, wait until the hull has paid its first sample.
+        let caught = if self.is_ship_drive(oi) {
+            m.sail.underway() && !m.sail.at_origin()
+        } else {
+            m.track_clock
+                && (peer.move_cooldown != 0 || (pending != 0 && m.track.handoff_tick == self.tick))
+                && !m.track.at_origin(elapsed)
+        };
         let ordinary = caught.then_some(Probe::Passing);
         if !caught && (peer.move_cooldown != 0 || peer.way.traffic_until.is_none()) {
             return None;
@@ -188,9 +199,7 @@ impl Battle {
         {
             return None;
         }
-        if !self.fixed_ground_drive(ui)
-            || !self.fixed_ground_drive(oi)
-            || self.unit_on_bridge(other.id)
+        if self.unit_on_bridge(other.id)
             || a.spec.map_or(0, |s| s.speed) <= peer.spec.map_or(0, |s| s.speed)
             || self.has_traffic_route(other.id)
             || self.has_passing_detour(other.id)

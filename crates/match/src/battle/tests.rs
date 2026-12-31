@@ -241,6 +241,48 @@ fn placed_flight_guard_can_fire_on_an_enemy_structure_before_lift() {
 }
 
 #[test]
+fn map_hunt_rallies_an_unarmed_harvester_only_when_the_player_has_a_yard() {
+    for yard in [false, true] {
+        let mut start = start_body();
+        start["campaign"] = json!(true);
+        start["width"] = json!(16);
+        start["blocked"] = json!([]);
+        start["units"] = json!([
+            {"id": 1, "side": 0, "kind": 2, "x": 1, "y": 2, "hp": 1000},
+            {"id": 2, "side": 1, "kind": 1, "x": 12, "y": 2, "hp": 240}
+        ]);
+        start["types"] = json!({"1":"GACNST", "2":"HAULER"});
+        start["hunting"] = json!([2]);
+        let mut rules = rules_sections();
+        rules["VehicleTypes"] = json!([["0", "HAULER"]]);
+        rules["HAULER"] = json!([
+            ["Strength", "240"],
+            ["Speed", "6"],
+            ["Harvester", "yes"],
+            ["StupidHunt", "yes"],
+            ["Primary", "none"]
+        ]);
+        if yard {
+            rules["GACNST"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(["ConstructionYard", "yes"]));
+        }
+        start["rules"] = rules;
+        let mut session = BattleSession::new();
+        assert!(matches!(
+            handle(&mut session, &start),
+            BattleResponse::State { .. }
+        ));
+        let battle = session.battle.as_mut().unwrap();
+        for _ in 0..90 {
+            battle.tick();
+        }
+        assert_eq!(battle.units()[1].x < 12, yard);
+    }
+}
+
+#[test]
 fn map_hunt_reaches_the_target_and_guard_only_engages_in_range() {
     let mut start = start_body();
     start["campaign"] = json!(true);
@@ -13135,5 +13177,75 @@ fn armed_civilian_guard_and_retaliation_follow_the_mission_target_flag() {
             "{insignificant} {distance} {:?}",
             b.units()
         );
+    }
+}
+
+#[test]
+fn a_spy_takes_the_map_share_from_the_refinery_house_only() {
+    for profile in ["ra2", "yuri"] {
+        let mut body = start_body();
+        body["blocked"] = json!([]);
+        body["profileId"] = json!(profile);
+        body["campaign"] = json!(true);
+        body["scenario"] = json!({
+            "Basic":[["Player","Blue"]],
+            "Houses":[["0","Blue"],["1","Amber"],["2","Gold"]],
+            "Blue":[["Country","North"]],
+            "Amber":[["Country","South"],["Credits","500"]],
+            "Gold":[["Country","South"],["Credits","250"]]
+        });
+        body["rules"] = json!({
+            "Countries":[["0","North"],["1","South"]],
+            "North":[["Side","GDI"]],
+            "South":[["Side","Nod"]],
+            "General":[["SpyMoneyStealPercent",".05"]],
+            "BuildingTypes":[["0","STORE"]],
+            "InfantryTypes":[["0","AGENT"]],
+            "STORE":[["Strength","800"],["Storage","200"],["Spyable","yes"]],
+            "AGENT":[["Strength","100"],["Infiltrate","yes"],["Speed","4"]]
+        });
+        body["types"] = json!({"1":"STORE","2":"STORE","3":"STORE","4":"AGENT"});
+        body["owners"] = json!({"1":"Blue","2":"Amber","3":"Gold","4":"Blue"});
+        body["units"] = json!([
+            {"id":1,"side":0,"kind":2,"x":1,"y":1,"hp":800},
+            {"id":2,"side":1,"kind":2,"x":4,"y":3,"hp":800},
+            {"id":3,"side":1,"kind":2,"x":7,"y":1,"hp":800},
+            {"id":4,"side":0,"kind":0,"x":3,"y":3,"hp":100}
+        ]);
+        let mut session = BattleSession::new();
+        let open = handle(&mut session, &body);
+        assert!(matches!(open, BattleResponse::State { .. }), "{open:?}");
+        let amber = session.campaign_house_slot("Amber").unwrap();
+        let gold = session.campaign_house_slot("Gold").unwrap();
+        session.step(1, &[]);
+        let balance = session.battle.as_ref().unwrap().credits();
+        let order = session.contextual_order(&[4], 2).unwrap();
+        session.dispatch(order);
+        session.step(1, &[]);
+        assert_eq!(session.battle.as_ref().unwrap().credits(), balance + 2500);
+        let mission = session.mission.as_mut().unwrap();
+        assert_eq!(*mission.house_balance_mut(amber).unwrap(), 47500);
+        assert_eq!(*mission.house_balance_mut(gold).unwrap(), 25000);
+
+        // A scripted visit between rival houses on the same tactical side
+        // must still settle after the visiting unit leaves the roster.
+        body["owners"]["4"] = json!("Gold");
+        body["units"][3]["side"] = json!(1);
+        let mut session = BattleSession::new();
+        assert!(matches!(
+            handle(&mut session, &body),
+            BattleResponse::State { .. }
+        ));
+        session.step(1, &[]);
+        let battle = session.battle.as_mut().unwrap();
+        let player = battle.credits();
+        assert!(battle.script_engage_structure(1, &[4], 2));
+        session.step(1, &[]);
+        let battle = session.battle.as_ref().unwrap();
+        assert!(battle.units().iter().all(|unit| unit.id != 4));
+        assert_eq!(battle.credits(), player);
+        let mission = session.mission.as_mut().unwrap();
+        assert_eq!(*mission.house_balance_mut(amber).unwrap(), 47500);
+        assert_eq!(*mission.house_balance_mut(gold).unwrap(), 27500);
     }
 }

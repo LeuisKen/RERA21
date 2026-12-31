@@ -312,7 +312,7 @@ fn load_with_roster(
     let terrain = collect_terrain_bytes(&land, width, height);
     let overlays = collect_overlay_seed(&land.map, width, height);
     let smudges = smudges::authored(&map_ini, &hud_rules, width, height);
-    let response = session.start_native(
+    let response = session.start_native_with_spans(
         req,
         NativeOpening {
             playable,
@@ -325,6 +325,7 @@ fn load_with_roster(
             smudges,
             bridges: Vec::new(),
         },
+        land.bridge_spans(),
     );
     if matches!(&response, BattleResponse::Error { .. }) {
         return Err(format!("start rejected: {response:?}"));

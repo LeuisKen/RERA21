@@ -228,3 +228,18 @@ fn traffic_changes_the_route_without_restarting_the_harvest_wait() {
         }
     }
 }
+
+#[test]
+fn request_berth_leaves_a_post_unload_restart_in_place() {
+    let mut s = Scene::new("HARV", SIDE_PLAYER, 5, 3);
+    s.h.set_map_ore(&[[9, 3, 2, 25]]);
+    let due = 20;
+    s.h.miners.get_mut(&1).unwrap().clock = WorkClock::Restart(due);
+    s.h.request_berth(&mut s.b, 1, 2, 5);
+    assert_eq!(s.h.miners[&1].clock, WorkClock::Restart(due));
+    assert_eq!((s.b.units()[0].x, s.b.units()[0].y), (5, 3));
+    assert!(!s.b.worker_order_active(1));
+    s.advance(due, false);
+    assert_eq!(s.h.miners[&1].target_ore, Some((9, 3)));
+    assert_ne!(s.h.miners[&1].phase, Phase::Stationed);
+}

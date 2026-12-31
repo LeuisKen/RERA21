@@ -908,3 +908,46 @@ fn drive_rechecks_the_exit_after_turning_toward_a_free_corner() {
         assert!(b.agents[0].way.arrival_turn.is_none());
     }
 }
+
+#[test]
+fn faster_drive_passes_throttle_and_fixed_leaders_without_sharing_a_cell() {
+    use crate::battle::{NavalProfile, ShipRules};
+    for (fast, slow) in [
+        (None, Some(true)),
+        (None, Some(false)),
+        (Some(true), None),
+        (Some(true), Some(true)),
+    ] {
+        let mut b = squad(&[(KIND_TANK, 10, 18), (KIND_TANK, 14, 18)]);
+        b.set_path_delays(8, 60);
+        for (id, speed, throttle) in [(1, 10, fast), (2, 4, slow)] {
+            let i = b.index_of(id).unwrap();
+            b.agents[i].spec.as_mut().unwrap().speed = speed;
+            assert!(b.configure_body_turn(id, 225));
+            assert!(b.seed_body_yaw(id, 64));
+            if let Some(accelerates) = throttle {
+                assert!(b.configure_naval(
+                    id,
+                    NavalProfile {
+                        ship: Some(ShipRules::new(accelerates, 30_000, 2_000, 500)),
+                        ..Default::default()
+                    }
+                ));
+            }
+        }
+        assert_eq!(b.order_move(&[1], 42, 18, false), 1);
+        assert_eq!(b.order_move(&[2], 65, 18, false), 1);
+        let mut passed = false;
+        for _ in 0..600 {
+            b.tick();
+            let [rear, front] = [b.units[0], b.units[1]];
+            assert_ne!((rear.x, rear.y), (front.x, front.y));
+            passed |= rear.x > front.x;
+            if (rear.x, rear.y) == (42, 18) {
+                break;
+            }
+        }
+        assert!(passed, "fast={fast:?} slow={slow:?}");
+        assert_eq!((b.units[0].x, b.units[0].y), (42, 18));
+    }
+}
