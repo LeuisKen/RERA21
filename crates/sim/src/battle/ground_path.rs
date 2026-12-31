@@ -1768,7 +1768,10 @@ impl Battle {
                         );
                     }
                 } else {
-                    let Some(ng) = g.checked_add(CELL_COST + bias) else {
+                    // The floor is uniform, but a projected vehicle lane still
+                    // costs more to traverse than a free neighbouring cell.
+                    let cost = self.traffic_cost(ni, (nx, ny), false, CELL_COST);
+                    let Some(ng) = g.checked_add(cost + bias) else {
                         continue;
                     };
                     if self.bfs_seen[ni] == stamp && self.ground_path.g[ni] <= ng {
