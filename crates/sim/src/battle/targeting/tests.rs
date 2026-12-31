@@ -1737,13 +1737,27 @@ fn projected_grid_preserves_roster_rows_and_bucket_order_across_rebuilds() {
         let state = b.targeting.as_ref().unwrap();
         assert!(state.ready);
         assert_eq!(state.outside, outside);
-        for (x, y, r) in [(0, 0, 0), (31, 32, 1), (72, 66, 12), (32, 32, u16::MAX)] {
+        for (x, y, r) in [
+            (0, 0, 0),
+            (31, 32, 1),
+            (72, 66, 12),
+            (32, 33, 32),
+            (u16::MAX, 0, 12),
+            (32, 32, u16::MAX),
+        ] {
             assert!(
                 state
                     .grid
                     .candidates(x, y, r)
                     .eq(expected.candidates(x, y, r))
             );
+            if let Some(buckets) = state.grid.local_buckets(x, y, r) {
+                assert!(
+                    buckets
+                        .flat_map(|(_, slice)| slice)
+                        .eq(expected.candidates(x, y, r))
+                );
+            }
         }
     }
 }
@@ -1987,6 +2001,60 @@ fn with_team_searches_air_and_oob_match_full_scan() {
     let state = b.targeting.as_ref().unwrap();
     assert!(!state.team_phase);
     assert!(!state.ready);
+}
+
+#[test]
+fn defense_only_reuses_verified_buckets_for_the_same_owner() {
+    let mut b = Battle::new(
+        544,
+        16,
+        vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 28, 4),
+            u(2, SIDE_PLAYER, KIND_TANK, 31, 4),
+            u(3, SIDE_ENEMY, KIND_TANK, 35, 4),
+            u(4, SIDE_PLAYER, KIND_TANK, 58, 4),
+            u(5, SIDE_PLAYER, KIND_TANK, 30, 3),
+            u(6, SIDE_PLAYER, KIND_TANK, 515, 4),
+            u(7, SIDE_ENEMY, KIND_TANK, 513, 4),
+        ],
+        open_map(544, 16),
+    );
+    assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (SIDE_ENEMY, 0)]));
+    for id in 1..=7 {
+        assert!(b.configure(id, range_spec(4)));
+    }
+    b.abilities.rows[4].attack_friendlies = true;
+    b.prepare_targeting_index();
+    let mut cache = defense::FriendlyBuckets::default();
+    let scan = |b: &Battle, i: usize, source: ContactSource<'_>| {
+        let mut contacts = Vec::new();
+        let target = b.scan_guard_contacts(i, b.hostile_side_hint(i), &mut contacts, source, None);
+        let ids: Vec<_> = contacts.iter().map(|c| b.units[c.index].id).collect();
+        (target, ids)
+    };
+    // The first guard sees no enemies. The mixed bucket still has one
+    // in reach of the next guard. The last pair collides with slot zero.
+    for i in [0, 1, 2, 4, 5, 0, 1] {
+        let expected = scan(&b, i, ContactSource::Spatial);
+        let actual = scan(&b, i, ContactSource::Defense(&mut cache));
+        assert_eq!(actual, expected, "guard={i}");
+        match i {
+            0 => {
+                assert_eq!(cache[0], Some((0, SIDE_PLAYER)));
+                assert_eq!(cache[1], None);
+            }
+            1 => assert!(actual.1.contains(&3)),
+            2 => assert!(actual.1.contains(&2)),
+            4 => assert!(actual.1.contains(&1)),
+            5 => assert!(actual.1.contains(&7)),
+            _ => unreachable!(),
+        }
+    }
+    // A subsequent observation cannot trust the previous snapshot.
+    b.test_set_unit_xy(2, 32, 4);
+    let mut fresh = defense::FriendlyBuckets::default();
+    assert_eq!(scan(&b, 0, ContactSource::Defense(&mut fresh)).0, None);
+    assert_eq!(fresh[0], None);
 }
 
 #[test]

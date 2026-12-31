@@ -245,7 +245,8 @@ fn building_cursor_tracks_insertions_removals_and_captures_in_one_visit() {
     ]));
     let plan = rules.ai_plan.as_ref().unwrap();
     let mut base = BaseArea::default();
-    let update = |base: &mut BaseArea, rows: &[(u32, u8, i32)], indexed: bool| {
+    let mut full = area(plan.spacing, &[]);
+    let mut update = |base: &mut BaseArea, rows: &[(u32, u8, i32)], indexed: bool| {
         let units = rows
             .iter()
             .map(|&(id, side, x)| Unit {
@@ -268,6 +269,34 @@ fn building_cursor_tracks_insertions_removals_and_captures_in_one_visit() {
             .map(|h| (h.id, h.side, h.rect.0))
             .collect();
         assert_eq!(current, rows);
+
+        // Compare against a full set difference, independent of sorted-prefix
+        // matching. Ownership alone neither raises nor removes a foundation.
+        let old = std::mem::take(&mut full.holdings);
+        full.holdings = rows
+            .iter()
+            .map(|&(id, side, x)| Holding {
+                id,
+                side,
+                rect: (x, 20, 1, 1),
+                claims: true,
+            })
+            .collect();
+        let contains =
+            |set: &[Holding], h: Holding| set.iter().any(|v| (v.id, v.rect) == (h.id, h.rect));
+        for &h in &old {
+            if h.side == SIDE_ENEMY && !contains(&full.holdings, h) {
+                full.release(h.rect, SIDE_ENEMY);
+            }
+        }
+        for i in 0..full.holdings.len() {
+            let h = full.holdings[i];
+            if h.side == SIDE_ENEMY && !contains(&old, h) {
+                full.claim(h.rect);
+            }
+        }
+        assert_eq!(base.claimed, full.claimed);
+        assert_eq!(base.rim, full.rim);
     };
     update(
         &mut base,
@@ -286,6 +315,20 @@ fn building_cursor_tracks_insertions_removals_and_captures_in_one_visit() {
     let rim = base.rim.clone();
     update(&mut base, &changed, false);
     assert_eq!(base.rim, rim);
+    let mut tail = changed.to_vec();
+    tail.push((10, 1, 56));
+    update(&mut base, &tail, true);
+    tail[4].1 = 0;
+    update(&mut base, &tail, false);
+    tail[4].1 = 1;
+    update(&mut base, &tail, true);
+    tail[4].2 = 46;
+    tail[5].2 = 54;
+    update(&mut base, &tail, true);
+    tail.insert(4, (7, 1, 38));
+    update(&mut base, &tail, true);
+    tail.truncate(4);
+    update(&mut base, &tail, false);
     update(&mut base, &[], true);
     assert!(base.rim.is_empty());
 }

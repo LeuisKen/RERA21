@@ -73,13 +73,270 @@ fn impact_marks_follow_flat_morphable_tiles_inside_the_map_diamond() {
         assert!(!land.accepts_impact_mark(x, y));
     }
     for (x, y) in [(50, 50), (50, 51)] {
-        let i = land.by_cell[&(x, y)];
+        let i = land.by_cell.get(&(x, y)).unwrap();
         land.cells[i].morphable = false;
         assert!(!land.accepts_impact_mark(x, y));
         land.cells[i].morphable = true;
         land.cells[i].ramp = 1;
         assert!(!land.accepts_impact_mark(x, y));
     }
+}
+
+/// The ground without any cache or index: all cells in painter order through
+/// the ordinary blit, and one test per depth sample.
+fn draw_reference(
+    land: &Terrain,
+    c: &mut Canvas,
+    cam: (i32, i32),
+    gain: impl Fn(&Cell) -> Gain,
+) -> occlusion::Surface {
+    let (width, height) = c.field_size();
+    let mut surface = occlusion::Surface::default();
+    surface.reset_for(width as usize, c.h);
+    c.clear([0, 0, 0, 255]);
+    for cell in &land.cells {
+        let art = &land.arts[cell.art];
+        let (wx, wy) = world_point(cell.rx, cell.ry, i32::from(cell.z));
+        let x = wx - cam.0 + ORIGIN_X - (art.ox + art.bw / 2);
+        let y = wy - cam.1 + ORIGIN_Y - (art.oy + art.bh / 2);
+        // A tile that starts beyond the field does not reach the sidebar.
+        if x > width || y > height {
+            continue;
+        }
+        c.blit_gain(&art.image, x, y, gain(cell));
+        surface.tile_reference(art, x, y, cell.z);
+    }
+    surface.finish();
+    surface
+}
+
+/// Composed theater art: a plain diamond without depth, one with holes, and
+/// one with an irregular extension above and beside its diamond.
+fn composed_arts() -> [Art; 3] {
+    let mut colors = [[0u8; 3]; 256];
+    for (i, color) in colors.iter_mut().enumerate() {
+        *color = [i as u8, (i * 7) as u8, (255 - i) as u8];
+    }
+    let palette = Palette { colors };
+    [0usize, 1, 2].map(|kind| {
+        let (bw, bh) = (60usize, 30usize);
+        let mut pixels = vec![0u8; bw * bh];
+        let mut z = vec![0u8; bw * bh];
+        for (i, (pixel, z)) in pixels.iter_mut().zip(&mut z).enumerate() {
+            let (col, row) = (i % bw, i / bw);
+            let reach = 2 * (row.min(bh - 1 - row) + 1);
+            let inside = (bw / 2 - reach..bw / 2 + reach).contains(&col);
+            if inside && (kind != 1 || !(col * 3 + row * 5).is_multiple_of(11)) {
+                *pixel = (1 + (i * 13 + kind * 71) % 255) as u8;
+            }
+            *z = (bh - 1 - row + kind) as u8;
+        }
+        let (ew, eh) = if kind == 2 { (48, 37) } else { (0, 0) };
+        let extra: Vec<u8> = (0..ew * eh)
+            .map(|i| if i % 7 < 2 { 0 } else { (i % 251) as u8 })
+            .collect();
+        let tile = TmpTile {
+            x: 0,
+            y: 0,
+            extra_x: 21,
+            extra_y: -24,
+            extra_width: ew,
+            extra_height: eh,
+            height: 0,
+            terrain: kind as u8,
+            ramp: 0,
+            breakable: false,
+            radar_left: [0; 3],
+            radar_right: [0; 3],
+            pixels,
+            extra_z: (0..ew * eh).map(|i| (i / ew + i % 5) as u8).collect(),
+            extra,
+            z: if kind == 0 { Vec::new() } else { z },
+        };
+        compose_art(bw, bh, &tile, &palette, 1.0).unwrap()
+    })
+}
+
+fn composed_land() -> Terrain {
+    let mut land = terrain_with_cells(
+        (6..=44)
+            .flat_map(|x| {
+                (7..=43).map(move |y| (x, y, ((x * 7 + y * 3) % 4) as u8, ((x + 2 * y) % 3) as u8))
+            })
+            .collect(),
+    );
+    let mut arts = composed_arts();
+    // The fixture numbers its art in order of appearance.
+    arts.sort_by_key(|art| land.arts.iter().position(|old| old.terrain == art.terrain));
+    land.arts = arts.into();
+    // Cells of a loaded map are in painter order.
+    land.cells
+        .sort_by_key(|cell| (cell.order, cell.rx, cell.ry));
+    land.by_cell = CellIndex::build(&land.cells);
+    land.buckets.clear();
+    for (i, cell) in land.cells.iter().enumerate() {
+        let bucket = land.buckets.entry(bucket_key(cell.rx, cell.ry));
+        bucket.or_default().push(i);
+    }
+    land
+}
+
+#[test]
+fn opaque_runs_and_depth_spans_match_the_plain_loops_at_every_edge() {
+    let mut arts = Vec::from(composed_arts());
+    assert!(arts.iter().all(|art| !art.runs.is_empty()));
+    // A translucent pixel sends the whole tile through the ordinary blit.
+    let mut glass = composed_arts().into_iter().nth(1).unwrap();
+    let mut alphas = glass.image.pixels.iter().skip(3).step_by(4);
+    let at = alphas.position(|&a| a == 255).unwrap();
+    glass.image.pixels[at * 4 + 3] = 140;
+    glass.runs = raster::Runs::index(&glass.image);
+    assert!(glass.runs.is_empty());
+    arts.push(glass);
+
+    let (w, h) = (168 + 70, 50);
+    let mut before = Canvas::new();
+    before.resize(w, h);
+    for (i, byte) in before.pixels.iter_mut().enumerate() {
+        *byte = if i % 4 == 3 { 255 } else { (i * 31) as u8 };
+    }
+    let field = before.field_width();
+    for art in &arts {
+        let (iw, ih) = (art.image.w as i32, art.image.h as i32);
+        let xs = [-iw, 1 - iw, -13, 0, 5, field - 9, w as i32 - 1, w as i32];
+        let ys = [-ih, 1 - ih, -11, 0, 3, h as i32 - 1, h as i32];
+        for (x, y) in xs.into_iter().flat_map(|x| ys.map(|y| (x, y))) {
+            for gain in [
+                [4096; 3],
+                [4095, 4096, 4097],
+                [0; 3],
+                [787, 8192, 2048],
+                [65535; 3],
+            ] {
+                let (mut actual, mut expected) = (before.clone(), before.clone());
+                art.runs.blit(&mut actual, &art.image, (x, y), gain);
+                expected.blit_gain(&art.image, x, y, gain);
+                assert!(actual.pixels == expected.pixels, "{gain:?} at {x},{y}");
+            }
+            let mut actual = occlusion::Surface::default();
+            actual.reset_for(field as usize, h);
+            let mut expected = actual.clone();
+            // The second pass meets samples both above and below its own.
+            for (shift, level) in [(0, 2), (7, 1), (-4, 3)] {
+                actual.tile(art, x + shift, y, level);
+                expected.tile_reference(art, x + shift, y, level);
+            }
+            actual.finish();
+            expected.finish();
+            assert!(actual == expected, "depth at {x},{y}");
+        }
+    }
+}
+
+#[test]
+fn local_light_and_scrolling_match_an_uncached_ground_pixel_for_pixel() {
+    let land = composed_land();
+    let mut cache = GroundFrame::default();
+    let (mut actual, mut expected) = (Canvas::new(), Canvas::new());
+    let plain = [4096; 3];
+    let dusk = [2900, 3100, 4300];
+    // Cell (25, 25) is close to the centre of this small field.
+    let steps = [
+        (436, 1140, plain, None::<(i32, i32)>),
+        (436, 1140, plain, Some((25, 25))),
+        (436, 1140, plain, Some((26, 23))),
+        // A lamp out of view, then the same while the view moves.
+        (436, 1140, plain, Some((8, 40))),
+        (436, 1140, plain, Some((40, 8))),
+        (439, 1133, plain, Some((8, 40))),
+        (430, 1138, plain, None),
+        // A lamp in view while the view moves, and after it stopped.
+        (433, 1141, plain, Some((25, 25))),
+        (433, 1141, plain, Some((24, 26))),
+        (433, 1141, dusk, Some((24, 26))),
+        (420, 1150, dusk, Some((24, 26))),
+        (420, 1150, dusk, None),
+        // Tiles across the sidebar edge and the corners of the field.
+        (420, 1150, dusk, Some((27, 23))),
+        (420, 1150, dusk, Some((28, 27))),
+        (420, 1150, dusk, Some((22, 22))),
+        (421, 1150, dusk, Some((22, 28))),
+        (421, 1149, plain, Some((22, 28))),
+        // Beyond the map and back.
+        (4000, 1149, plain, None),
+        (421, 1149, plain, Some((25, 25))),
+    ];
+    for (w, h) in [(168 + 240, 180), (168 + 201, 143)] {
+        actual.resize(w, h);
+        expected.resize(w, h);
+        for (step, &(x, y, ambient, lamp)) in steps.iter().enumerate() {
+            let gain = |cell: &Cell| match lamp {
+                Some((lx, ly)) if (cell.rx - lx).abs() + (cell.ry - ly).abs() <= 1 => {
+                    [6100, 2500, 4096 + 300 * u32::from(cell.z)]
+                }
+                _ => ambient,
+            };
+            // Nothing of the previous contents may show through.
+            actual.clear([255, 0, 255, 7]);
+            cache.paint_lit(
+                &mut actual,
+                &land,
+                (x, y),
+                (None, step as u64, w as u64),
+                gain,
+            );
+            let surface = draw_reference(&land, &mut expected, (x, y), gain);
+            assert!(
+                actual.pixels == expected.pixels,
+                "ground diverged in step {step} at width {w}"
+            );
+            assert!(*cache.surface == surface, "depth diverged in step {step}");
+            // The cache itself has to hold the same frame.
+            actual.clear([255, 0, 255, 7]);
+            cache.paint_lit(
+                &mut actual,
+                &land,
+                (x, y),
+                (None, step as u64, w as u64),
+                gain,
+            );
+            assert!(
+                actual.pixels == expected.pixels,
+                "stale cache in step {step}"
+            );
+        }
+    }
+}
+
+#[test]
+fn only_tiles_with_another_light_are_drawn_again() {
+    let land = composed_land();
+    let (cam, field) = ((436, 1140), (240, 180));
+    let size = (168 + 240, 180);
+    let lit = |x: i32, y: i32| {
+        move |cell: &Cell| -> Gain {
+            if (cell.rx, cell.ry) == (x, y) {
+                [5000; 3]
+            } else {
+                [4096; 3]
+            }
+        }
+    };
+    let tiles = |x: i32, y: i32| land.tiles(field, cam, None, &lit(x, y)).collect::<Vec<_>>();
+    let mut gains = vec![[0; 3]; land.cells.len()];
+    let dark = tiles(-1, -1);
+    assert!(relit_area(&dark, &gains, size).is_some());
+    record(&mut gains, &dark);
+    assert_eq!(relit_area(&dark, &gains, size), None);
+    // Out of view.
+    assert_eq!(relit_area(&tiles(8, 40), &gains, size), None);
+    let area = |x: i32, y: i32| {
+        let index = land.by_cell.get(&(x, y)).unwrap();
+        let tile = dark.iter().find(|tile| tile.cell == index).unwrap();
+        raster::meet(tile.area, (0, 0, size.0, size.1))
+    };
+    assert!(area(25, 25).is_some());
+    assert_eq!(relit_area(&tiles(25, 25), &gains, size), area(25, 25));
 }
 
 #[test]
@@ -142,9 +399,9 @@ fn scrolling_ground_matches_clean_redraw_over_edges_and_jumps() {
         prev = Some(cam);
         prior_gain = Some(gain);
         expected.clear([0, 0, 0, 255]);
-        let mut surface = occlusion::Surface::default();
-        surface.reset();
-        land.draw(&mut expected, cam, None, light, Some(&mut surface));
+        let surface = draw_reference(&land, &mut expected, cam, |cell| {
+            light.at(cell.rx, cell.ry, cell.z, crate::lighting::Mode::Full, 0)
+        });
         assert!(
             *cache.surface == surface,
             "cached terrain depth drifted at {cam:?}"
@@ -160,7 +417,7 @@ fn scrolling_ground_matches_clean_redraw_over_edges_and_jumps() {
 #[test]
 fn airborne_body_and_shadow_follow_the_subcell_on_a_slope() {
     let mut land = test_terrain_with_map(12, 12, [0, 0, 12, 12], vec![(5, 5, 2, 0)]);
-    let i = land.by_cell[&(5, 5)];
+    let i = land.by_cell.get(&(5, 5)).unwrap();
     land.cells[i].ramp = 17;
     let ((x, y), drop) = crate::motion::infantry_projection(&land, (5, 5), 0., (0., 0.), 500);
     assert_eq!((x, y), (0, 150 - 110));
@@ -178,7 +435,7 @@ fn airborne_body_and_shadow_follow_the_subcell_on_a_slope() {
 #[test]
 fn cell_corners_follow_the_ramp_direction_and_height() {
     let mut land = test_terrain_with_map(12, 12, [0, 0, 12, 12], vec![(5, 5, 2, 0)]);
-    let i = land.by_cell[&(5, 5)];
+    let i = land.by_cell.get(&(5, 5)).unwrap();
     let base = (0, (10 - 2) * HALF_H);
     for (ramp, lifts) in [
         (0, [0, 0, 0, 0]),
@@ -324,7 +581,7 @@ fn slope_centres_pick_and_deck_projection_filters_the_front_bank() {
         land.pick_where(wx, wy, |x, y| (x, y) == (5, 5)),
         Some((5, 5))
     );
-    let i = land.by_cell[&(9, 6)];
+    let i = land.by_cell.get(&(9, 6)).unwrap();
     land.cells[i].ramp = 3;
     assert_eq!(land.rise(9, 6, 0, 0), 52);
     let (sx, sy) = land.world(9, 6);
@@ -554,7 +811,7 @@ fn load_row(general: &str, cells: &[(usize, usize, u8)]) -> Terrain {
 
 /// Terrain byte, ramp, height, craters, ore spread.
 fn ground(land: &Terrain, x: i32) -> (u8, u8, u8, bool, bool) {
-    let cell = &land.cells[land.by_cell[&(x, 9 - x)]];
+    let cell = &land.cells[land.by_cell.get(&(x, 9 - x)).unwrap()];
     (
         cell.terrain,
         cell.ramp,
@@ -765,4 +1022,27 @@ fn mark_site_records_anchor_size_without_touching_surface() {
     // Extreme but positive sizes store without overflow panic.
     land.mark_site(1, 1, i32::MAX, i32::MAX);
     assert_eq!(land.site_size(1, 1), Some((i32::MAX, i32::MAX)));
+}
+
+#[test]
+fn projection_index_matches_last_cell_in_painter_order() {
+    let mut land = terrain_with_cells(vec![(2, 3, 0, 1), (3, 3, 1, 1), (3, 4, 2, 1)]);
+    for gap in [1, 2000] {
+        land.cells[0].rx = -1;
+        land.cells[1].rx = -1;
+        land.cells[2].rx = gap;
+        land.by_cell = CellIndex::build(&land.cells);
+        assert_eq!(matches!(land.by_cell, CellIndex::Grid { .. }), gap == 1);
+        for x in [i32::MIN, -2, -1, 0, 1, gap, gap + 1, i32::MAX] {
+            for y in [i32::MIN, 2, 3, 4, 5, i32::MAX] {
+                let expected = land.cells.iter().rposition(|c| (c.rx, c.ry) == (x, y));
+                assert_eq!(land.by_cell.get(&(x, y)), expected);
+            }
+        }
+    }
+    assert_eq!(CellIndex::build(&[]).get(&(0, 0)), None);
+    land.cells[0].rx = i32::MIN;
+    land.cells[1].rx = i32::MAX;
+    let extreme = CellIndex::build(&land.cells);
+    assert_eq!(extreme.get(&(i32::MAX, 3)), Some(1));
 }

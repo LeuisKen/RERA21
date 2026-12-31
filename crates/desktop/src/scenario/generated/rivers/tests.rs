@@ -92,9 +92,10 @@ fn random_river_writes_complete_cross_sections_and_pairs_the_huts() {
     assert_eq!(plan.spans, repeat.spans);
     assert_eq!(plan.huts, repeat.huts);
     assert!(plan.huts.len() >= 4);
-    assert_eq!(plan.spans.len() % 3, 0);
+    let (spans, remainder) = plan.spans.as_chunks::<3>();
+    assert!(remainder.is_empty());
     let mut ends = plan.huts.iter();
-    for lanes in plan.spans.chunks_exact(3) {
+    for lanes in spans {
         let middle = &lanes[1];
         let along_x = matches!(middle.id, 74..=77 | 92 | 94);
         assert!(along_x || matches!(middle.id, 83..=86 | 96 | 98));

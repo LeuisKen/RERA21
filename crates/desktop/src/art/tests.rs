@@ -1482,6 +1482,7 @@ fn test_art(rules: Ini, art_ini: Ini) -> Art {
         animation_speed: 3,
         building_relief: None,
         cache: HashMap::new(),
+        mobile_raster: Default::default(),
         order: VecDeque::new(),
         cache_bytes: 0,
         key_buf: String::new(),

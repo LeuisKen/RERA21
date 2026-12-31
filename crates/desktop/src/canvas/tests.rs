@@ -11,6 +11,103 @@ fn px(c: &Canvas, x: usize, y: usize) -> [u8; 4] {
 }
 
 #[test]
+fn mobile_normals_match_scalar_blits_under_clipping_fades_and_changing_light() {
+    let mut rgba = Vec::new();
+    let mut material = Vec::new();
+    for alpha in [255, 173, 128, 0, 255] {
+        for m in 0..=255u8 {
+            material.push(m);
+            if alpha == SHADOW_A {
+                rgba.extend([0, 0, 0, alpha]);
+            } else {
+                rgba.extend([m, 255 - m, m.wrapping_mul(53), alpha]);
+            }
+        }
+    }
+    let mut img = Image::new(256, 5, rgba).with_normals(material);
+    img.model_bottom = Some(5);
+    img.index_coverage();
+    let mut direct = Canvas {
+        labels: Default::default(),
+        w: 268,
+        h: 8,
+        pixels: [79, 32, 161, 255].repeat(268 * 8),
+    };
+    let mut cached = direct.clone();
+    let mut cache = MobileRaster::default();
+    let plain = crate::lighting::BodyLight::from([3157, 4789, 4096]);
+    let mut dim = plain;
+    dim.emissive = Some(3989);
+    dim.designation = Some([0, 140, 63]);
+    dim.modulate(137);
+    for light in [plain, dim, plain] {
+        for (x, y, opacity) in [
+            (266, 0, 255),
+            (0, 0, 255),
+            (-23, -1, 255),
+            (72, 4, 83),
+            (8, 0, 0),
+        ] {
+            direct.blit_faded(&img, x, y, light, opacity);
+            cached.blit_mobile(&img, (x, y), light, opacity, &mut cache);
+            assert_eq!(direct.pixels, cached.pixels);
+        }
+    }
+}
+
+#[test]
+fn mobile_raster_reuses_only_exact_planes_and_blends_over_live_backgrounds() {
+    let mut img = Image::new(9, 4, [112, 29, 221, 255].repeat(36)).with_normals(vec![104; 36]);
+    for (i, pixel) in as_pixels_mut(&mut img.pixels).iter_mut().enumerate() {
+        match i % 6 {
+            0 => pixel[3] = 0,
+            2 => *pixel = [0, 0, 0, 128],
+            3 => pixel[3] = 87,
+            _ => {}
+        }
+    }
+    img.model_bottom = Some(3);
+    let mut raster = MobileRaster::default();
+    let mut light = crate::lighting::BodyLight::from([3157, 4789, 4096]);
+    for step in 0..5 {
+        match step {
+            1 => img.pixels[4] ^= 123,
+            2 => img.material[1] = EMISSIVE,
+            3 => light.designation = Some([110, 42, 0]),
+            4 => light.modulate(194),
+            _ => {}
+        }
+        let mut expected = Canvas {
+            labels: Default::default(),
+            w: 10,
+            h: 5,
+            pixels: [14, 180, 255, 130].repeat(50),
+        };
+        let mut actual = expected.clone();
+        assert!(!raster.try_blit(&mut actual, &img, (0, 0), light));
+        for (x, y) in [(0, 0), (-3, -1), (5, 2), (1, 1)] {
+            expected.blit_gain(&img, x, y, light);
+            assert!(raster.try_blit(&mut actual, &img, (x, y), light));
+            assert_eq!(expected.pixels, actual.pixels);
+        }
+    }
+}
+
+#[test]
+fn mobile_raster_declines_oversized_or_incomplete_material_planes() {
+    let mut c = Canvas::new();
+    let mut raster = MobileRaster::default();
+    let light = crate::lighting::BodyLight::from([4096; 3]);
+    let large = Image::new(129, 64, vec![]).with_normals(vec![1; 129 * 64]);
+    assert!(!raster.try_blit(&mut c, &large, (0, 0), light));
+    assert!(!raster.try_blit(&mut c, &large, (0, 0), light));
+    let mut partial = Image::new(8, 8, vec![]).with_normals(vec![1; 64]);
+    partial.material.pop();
+    assert!(!raster.try_blit(&mut c, &partial, (0, 0), light));
+    assert!(!raster.try_blit(&mut c, &partial, (0, 0), light));
+}
+
+#[test]
 fn indexed_opaque_rows_resample_light_after_clipping_and_palette_changes() {
     let mut rgba = vec![];
     for v in 0..=255u8 {

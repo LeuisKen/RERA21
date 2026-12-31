@@ -726,6 +726,7 @@ fn draw_units<'a>(
         }
     };
     let mut fields_pending = true;
+    let mut mobile_raster = std::mem::take(&mut art.mobile_raster);
     for (index, (pose, unit)) in order.iter().enumerate() {
         let key = (index >= first_above, pose.y, pose.x);
         while let Some(((upper, y, x), form)) =
@@ -928,6 +929,7 @@ fn draw_units<'a>(
                         hover.ground_from(index, order, size, anchor);
                     }
                 }
+                let original = matches!(visible, Cow::Borrowed(_));
                 let img = visible.as_ref();
                 // Sprite already embeds soft shadow + real shape for SHP/VXL.
                 // Target-click flash lights body pixels only (shadows untouched).
@@ -960,6 +962,8 @@ fn draw_units<'a>(
                     walls.begin_structure();
                     walls.blit_structure(c, img, at, lift, gain, opacity);
                     walls.register(img, at, lift);
+                } else if original {
+                    c.blit_mobile(img, at, gain, opacity, &mut mobile_raster);
                 } else {
                     c.blit_faded(img, at.0, at.1, gain, opacity);
                 }
@@ -1012,6 +1016,7 @@ fn draw_units<'a>(
     if air_pending {
         art.paint_air_impacts(c, view);
     }
+    art.mobile_raster = mobile_raster;
     art.paint_debris(c, lib, cam, true);
     art.paint_behind_wrecks(c, view, &walls);
     paint_wrecks(c, lib, art, view, Some(&walls));

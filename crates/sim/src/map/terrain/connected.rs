@@ -57,7 +57,36 @@ impl Grid {
         for y in 0..usize::from(self.height) {
             for x in 0..width {
                 let cell = y * width + x;
+                if nodes[cell] == [0, 0] {
+                    continue;
+                }
                 let here = (x as i32, y as i32);
+                // Inside a single ground component the west edge supplies
+                // the label, and all three preceding neighbours on the row
+                // above would skip the join. Require the exact provisional
+                // label on every floor and no passable upper layer.
+                if x > 0 && x + 1 < width && y > 0 && nodes[cell][1] == 0 {
+                    let west = nodes[cell - 1];
+                    let above = cell - width;
+                    if west[0] != 0
+                        && west[1] == 0
+                        && nodes[above - 1..=above + 1] == [west; 3]
+                        && matches!(
+                            Self::cell_edge(
+                                &self.cells[cell],
+                                here,
+                                false,
+                                &self.cells[cell - 1],
+                                (here.0 - 1, here.1),
+                                false,
+                            ),
+                            EdgeLink::Open { .. }
+                        )
+                    {
+                        nodes[cell] = west;
+                        continue;
+                    }
+                }
                 for upper in [false, true] {
                     if nodes[cell][usize::from(upper)] == 0 {
                         continue;
@@ -201,6 +230,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn uniform_runs_preserve_labels_at_cliffs_gaps_and_deck_changes() {
+        let mut grid = Grid::default();
+        grid.resize(87, 29);
+        for y in 0..29 {
+            grid.get_mut(33, y).unwrap().land = LandKind::Rock;
+        }
+        let check = |grid: &Grid| {
+            compare(grid, SpeedClass::Track, false, WallPass::Blocked);
+            compare(grid, SpeedClass::Foot, true, WallPass::Blocked);
+        };
+        check(&grid);
+        // The four preceding labels agree, but the west edge to this
+        // isolated plateau is closed. The last row joins the two banks.
+        grid.get_mut(16, 8).unwrap().z = 3;
+        grid.get_mut(33, 28).unwrap().land = LandKind::Clear;
+        check(&grid);
+        // A second layer can connect two elevated islands even though
+        // the ground under it belongs to a different component.
+        grid.get_mut(24, 8).unwrap().z = 3;
+        for x in 17..24 {
+            let cell = grid.get_mut(x, 8).unwrap();
+            cell.bridge = BridgeDeck::High;
+            cell.bridge_elev = 3;
+            cell.bridge_land = Some(LandKind::Road);
+            cell.bridge_along_x = Some(true);
+        }
+        check(&grid);
+        *grid.get_mut(20, 8).unwrap() = Default::default();
+        check(&grid);
     }
 
     #[test]

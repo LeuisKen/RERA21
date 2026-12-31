@@ -101,6 +101,23 @@ impl BaseArea {
         let mut buildings = b
             .building_rows()
             .filter_map(|(_, u)| (u.hp > 0).then_some(u));
+        // Most planning visits see the same buildings, or just new ones at
+        // the end. Compare the shared prefix before entering the merge. The
+        // first differing live row must still participate in the merge.
+        let mut prefix = 0;
+        let mut current = buildings.find(|u| {
+            let Some(h) = self.holdings.get(prefix) else {
+                return true;
+            };
+            if (h.id, h.side, h.rect.0, h.rect.1) != (u.id, u.side, u.x, u.y) {
+                return true;
+            }
+            prefix += 1;
+            false
+        });
+        if current.is_none() && prefix == self.holdings.len() {
+            return;
+        }
         let mut lost = Vec::new();
         let mut raised = Vec::new();
         let mut incoming = |unit: &rera21_sim::battle::Unit| {
@@ -133,9 +150,8 @@ impl BaseArea {
         let mut inserted = Vec::new();
         // Both lists are sorted by id. Advance the live cursor just once per
         // building and leave unchanged rows in place until a gap opens.
-        let mut current = buildings.next();
-        let mut kept = 0;
-        for read in 0..self.holdings.len() {
+        let mut kept = prefix;
+        for read in prefix..self.holdings.len() {
             let known = self.holdings[read];
             while let Some(u) = current
                 && u.id < known.id

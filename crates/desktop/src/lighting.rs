@@ -170,7 +170,7 @@ impl<'a> FrameLight<'a> {
 }
 
 /// Sprite and voxel coefficients are calculated once per object, outside the pixel loop.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BodyLight {
     pub(crate) sprite: [u32; 3],
     pub(crate) designation: Option<[u8; 3]>,

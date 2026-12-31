@@ -40,6 +40,16 @@ fn timer_rechecks_converge_without_spinning_or_rebasing_the_deadline() {
     let end = start + Duration::from_millis(16);
     assert_eq!(timer_wake(start, end, false), end);
     assert_eq!(timer_wake(end, end, true), end);
+    if cfg!(target_os = "macos") {
+        let wake = timer_wake(start, end, true);
+        let sleep = wake - start;
+        assert_eq!(wake + sleep / 4, end);
+        // A late timer must never create a catch-up wait.
+        let late = end + Duration::from_millis(2);
+        assert_eq!(timer_wake(late, end, true), end);
+        let short = end - Duration::from_micros(200);
+        assert_eq!(timer_wake(short, end, true), end);
+    }
     let mut time = start;
     let mut wakes = 0;
     while time < end {

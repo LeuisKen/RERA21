@@ -5,11 +5,14 @@
 //! Missing TMP sub-slots are counted, never invented.
 
 mod bounds;
+mod index;
 pub(crate) mod occlusion;
 pub(crate) mod radar;
+mod raster;
 
 use crate::canvas::{Canvas, Image};
 use crate::library::Library;
+use index::CellIndex;
 use radar::Radar;
 use rera21_assets::ini::{Ini, TileSet};
 use rera21_assets::map::{Map, MapTile};
@@ -45,6 +48,12 @@ pub const SURFACE_WATER: u8 = 2;
 /// Rock / cliff / tunnel (impassable solid).
 pub const SURFACE_BLOCKED: u8 = 3;
 
+/// Left, top, right and bottom in canvas pixels, the last two exclusive.
+type Rect = (i32, i32, i32, i32);
+/// Diffuse multiplier per channel in Q12.
+type Gain = [u32; 3];
+type LightKey = (Option<rera21_match::battle::SceneLight>, u64, u64);
+
 struct TheaterSpec {
     ini: &'static str,
     pal: &'static str,
@@ -55,6 +64,7 @@ struct TheaterSpec {
 
 struct Art {
     image: Image,
+    runs: raster::Runs,
     /// Per-pixel TMP depth, in the same coordinates as the composed image.
     depth: Box<[u8]>,
     ox: i32,
@@ -83,15 +93,26 @@ struct Cell {
     order: i32,
 }
 
+/// One cell of the ground raster, placed and lit for the current frame.
+struct Tile {
+    cell: usize,
+    area: Rect,
+    gain: Gain,
+}
+
 /// Reuse only immutable terrain pixels. Decorations, lights, shroud and units
 /// are drawn afterwards, so changes to them never invalidate this cache.
 #[derive(Default)]
 pub(crate) struct GroundFrame {
     size: (usize, usize),
-    lighting: (Option<rera21_match::battle::SceneLight>, u64, u64),
+    lighting: LightKey,
     frame: Option<((i32, i32), Vec<u8>)>,
     /// Byte offset of the viewport origin in the circular RGBA buffer.
     start: usize,
+    /// Light of every cell when it was last drawn. Valid for all tiles with
+    /// pixels in `frame`.
+    gains: Vec<Gain>,
+    tiles: Vec<Tile>,
     pub(crate) surface: std::sync::Arc<occlusion::Surface>,
 }
 
@@ -103,35 +124,64 @@ impl GroundFrame {
         cam: (i32, i32),
         light: crate::lighting::FrameLight<'_>,
     ) {
-        if self.size != (c.w, c.h) {
+        self.paint_lit(c, land, cam, light.key(), |cell| {
+            light.at(cell.rx, cell.ry, cell.z, crate::lighting::Mode::Full, 0)
+        });
+    }
+
+    /// `gain` may only give a cell another light when `key` changes.
+    fn paint_lit(
+        &mut self,
+        c: &mut Canvas,
+        land: &Terrain,
+        cam: (i32, i32),
+        key: LightKey,
+        gain: impl Fn(&Cell) -> Gain,
+    ) {
+        if self.size != (c.w, c.h) || self.gains.len() != land.cells.len() {
             self.size = (c.w, c.h);
             self.frame = None;
             self.start = 0;
+            self.gains.clear();
+            self.gains.resize(land.cells.len(), [0; 3]);
         }
-        let key = light.key();
         let relight = self.lighting != key;
         self.lighting = key;
         let Some((origin, pixels)) = &mut self.frame else {
             c.clear([0, 0, 0, 255]);
             let surface = std::sync::Arc::make_mut(&mut self.surface);
             surface.reset_for(c.field_width() as usize, c.h);
-            land.draw(c, cam, None, light, Some(surface));
+            land.draw(c, cam, None, &gain, surface, &mut self.tiles);
+            record(&mut self.gains, &self.tiles);
             self.frame = Some((cam, c.pixels.clone()));
             return;
         };
+        let stride = c.w * 4;
         if *origin == cam {
             if relight {
+                c.labels.clear();
                 // Only the colours changed. Depth is a property of the terrain.
-                c.clear([0, 0, 0, 255]);
-                land.draw(c, cam, None, light, None);
-                pixels.copy_from_slice(&c.pixels);
-                self.start = 0;
-            } else {
-                let (end, begin) = pixels.split_at(self.start);
-                let (head, tail) = c.pixels.split_at_mut(begin.len());
-                head.copy_from_slice(begin);
-                tail.copy_from_slice(end);
+                // A local light, or one out of view, leaves most tiles alone.
+                let tiles = &mut self.tiles;
+                tiles.clear();
+                tiles.extend(land.tiles(c.field_size(), cam, None, &gain));
+                let dirty = relit_area(tiles, &self.gains, (c.w as i32, c.h as i32));
+                record(&mut self.gains, tiles);
+                if let Some(dirty) = dirty {
+                    // Everything that shows in the area, in the usual order.
+                    // Pixels beyond it come back from the cache afterwards.
+                    tiles.retain(|tile| raster::meet(tile.area, dirty).is_some());
+                    tiles.sort_unstable_by_key(|tile| tile.cell);
+                    raster::blank(c, dirty);
+                    land.raster(c, tiles, None);
+                    raster::settle(&mut c.pixels, pixels, self.start, stride, dirty, true);
+                    return;
+                }
             }
+            let (end, begin) = pixels.split_at(self.start);
+            let (head, tail) = c.pixels.split_at_mut(begin.len());
+            head.copy_from_slice(begin);
+            tail.copy_from_slice(end);
             return;
         }
         let surface = std::sync::Arc::make_mut(&mut self.surface);
@@ -139,68 +189,64 @@ impl GroundFrame {
         let dy = cam.1.saturating_sub(origin.1);
         let w = c.field_width();
         let h = c.h as i32;
-        if !relight && dx.unsigned_abs() < w as u32 && dy.unsigned_abs() < h as u32 {
-            let left = (-dx).max(0);
-            let top = (-dy).max(0);
-            let right = w - dx.max(0);
-            let bottom = h - dy.max(0);
+        let left = dx.saturating_neg().max(0);
+        let top = dy.saturating_neg().max(0);
+        let right = w - dx.max(0);
+        let bottom = h - dy.max(0);
+        let retained = (left, top, right, bottom);
+        // The retained pixels stay valid while their own tiles keep their light.
+        let scrolls = dx.unsigned_abs() < w as u32
+            && dy.unsigned_abs() < h as u32
+            && !(relight
+                && land.tiles((w, h), cam, None, &gain).any(|tile| {
+                    self.gains[tile.cell] != tile.gain
+                        && raster::meet(tile.area, retained).is_some()
+                }));
+        if scrolls {
             // Only the exposed edges and the sidebar need a fresh background.
             // Pixels in the retained rectangle get overwritten after the draw.
             c.labels.clear();
-            let black = [0, 0, 0, 255];
-            c.rect(0, 0, c.w as i32, top, black);
-            c.rect(0, bottom, c.w as i32, c.h as i32 - bottom, black);
-            c.rect(0, top, left, bottom - top, black);
-            c.rect(right, top, c.w as i32 - right, bottom - top, black);
+            let full = c.w as i32;
+            raster::blank(c, (0, 0, full, top));
+            raster::blank(c, (0, bottom, full, h));
+            raster::blank(c, (0, top, left, bottom));
+            raster::blank(c, (right, top, full, bottom));
             // Render only tiles intersecting an exposed edge, then overwrite
             // the retained rectangle to avoid double blending clipped edges.
             surface.scroll(dx, dy);
-            land.draw(
-                c,
-                cam,
-                Some((left, top, right, bottom)),
-                light,
-                Some(surface),
-            );
+            land.draw(c, cam, Some(retained), &gain, surface, &mut self.tiles);
+            record(&mut self.gains, &self.tiles);
 
-            // Scroll the origin, leaving retained texels in place. Split once
-            // at the wrap point, then update only the newly exposed margins.
-            let stride = c.w * 4;
+            // Scroll the origin, leaving retained texels in place. Then
+            // update only the newly exposed margins.
             let delta = dy as isize * stride as isize + dx as isize * 4;
             self.start = (self.start as isize + delta).rem_euclid(pixels.len() as isize) as usize;
-            let (end, begin) = pixels.split_at_mut(self.start);
-            let (head, tail) = c.pixels.split_at_mut(begin.len());
-            let mut offset = 0;
-            for (dst, src) in [(head, begin), (tail, end)] {
-                let mut at = 0;
-                while at < dst.len() {
-                    let row = offset / stride;
-                    let x = offset % stride;
-                    let n = (stride - x).min(dst.len() - at);
-                    let target = &mut dst[at..at + n];
-                    let cache = &mut src[at..at + n];
-                    if (top as usize..bottom as usize).contains(&row) {
-                        let l = (left as usize * 4).saturating_sub(x).min(n);
-                        let r = (right as usize * 4).saturating_sub(x).min(n);
-                        cache[..l].copy_from_slice(&target[..l]);
-                        target[l..r].copy_from_slice(&cache[l..r]);
-                        cache[r..].copy_from_slice(&target[r..]);
-                    } else {
-                        cache.copy_from_slice(target);
-                    }
-                    at += n;
-                    offset += n;
-                }
-            }
+            raster::settle(&mut c.pixels, pixels, self.start, stride, retained, false);
         } else {
             c.clear([0, 0, 0, 255]);
             surface.reset_for(c.field_width() as usize, c.h);
-            land.draw(c, cam, None, light, Some(surface));
+            land.draw(c, cam, None, &gain, surface, &mut self.tiles);
+            record(&mut self.gains, &self.tiles);
             pixels.copy_from_slice(&c.pixels);
             self.start = 0;
         }
         *origin = cam;
     }
+}
+
+fn record(gains: &mut [Gain], tiles: &[Tile]) {
+    for tile in tiles {
+        gains[tile.cell] = tile.gain;
+    }
+}
+
+/// Bounds on the canvas of the tiles that no longer have their recorded light.
+fn relit_area(tiles: &[Tile], gains: &[Gain], (width, height): (i32, i32)) -> Option<Rect> {
+    tiles
+        .iter()
+        .filter(|tile| gains[tile.cell] != tile.gain)
+        .filter_map(|tile| raster::meet(tile.area, (0, 0, width, height)))
+        .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))
 }
 
 /// Ground or deck tile beneath the pointer or occupied by a displayed unit.
@@ -234,7 +280,7 @@ pub struct Terrain {
     /// Empty TMP sub-slots and similar soft misses (never fabricated).
     pub missing: u32,
     cells: Vec<Cell>,
-    by_cell: HashMap<(i32, i32), usize>,
+    by_cell: CellIndex,
     buckets: HashMap<(i32, i32), Vec<usize>>,
     arts: Vec<Art>,
     max_z: u8,
@@ -288,7 +334,6 @@ impl Terrain {
         let mut art_index: HashMap<String, usize> = HashMap::new();
         let mut arts: Vec<Art> = Vec::new();
         let mut cells: Vec<Cell> = Vec::with_capacity(map.tiles.len());
-        let mut by_cell: HashMap<(i32, i32), usize> = HashMap::new();
         let mut missing: u32 = 0;
         let mut max_z: u8 = 0;
 
@@ -417,8 +462,6 @@ impl Terrain {
             if tile.z > max_z {
                 max_z = tile.z;
             }
-            let idx = cells.len();
-            by_cell.insert((tile.rx, tile.ry), idx);
             cells.push(cell);
         }
 
@@ -437,11 +480,7 @@ impl Terrain {
                 .then(a.rx.cmp(&b.rx))
                 .then(a.ry.cmp(&b.ry))
         });
-        // Rebuild by_cell after sort.
-        by_cell.clear();
-        for (i, cell) in cells.iter().enumerate() {
-            by_cell.insert((cell.rx, cell.ry), i);
-        }
+        let by_cell = CellIndex::build(&cells);
 
         let mut buckets: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
         for (i, cell) in cells.iter().enumerate() {
@@ -498,19 +537,19 @@ impl Terrain {
     pub(crate) fn terrain_byte(&self, x: i32, y: i32) -> u8 {
         self.by_cell
             .get(&(x, y))
-            .map_or(0, |&i| self.cells[i].terrain)
+            .map_or(0, |i| self.cells[i].terrain)
     }
 
     pub(crate) fn faces_bridge_column(&self, x: i32, y: i32) -> bool {
         [(x + 1, y), (x, y + 1), (x + 1, y + 1)].iter().any(|p| {
             self.by_cell
                 .get(p)
-                .is_some_and(|&i| self.cells[i].bridge_column)
+                .is_some_and(|i| self.cells[i].bridge_column)
         })
     }
 
     pub(crate) fn ramp_at(&self, x: i32, y: i32) -> u8 {
-        self.by_cell.get(&(x, y)).map_or(0, |&i| self.cells[i].ramp)
+        self.by_cell.get(&(x, y)).map_or(0, |i| self.cells[i].ramp)
     }
 
     pub(crate) fn ramps(&self) -> Vec<(i32, i32, u8)> {
@@ -522,7 +561,7 @@ impl Terrain {
     }
 
     pub(crate) fn rise(&self, x: i32, y: i32, dx: i32, dy: i32) -> i32 {
-        self.by_cell.get(&(x, y)).map_or(0, |&i| {
+        self.by_cell.get(&(x, y)).map_or(0, |i| {
             rera21_match::battle::ramp_rise(self.cells[i].ramp, dx, dy)
         })
     }
@@ -575,7 +614,7 @@ impl Terrain {
             let y = (2 * row - wx + HALF_W).div_euclid(2 * HALF_W);
             let dx = (wx - (x - y) * HALF_W).abs();
             let first = (x + y - 1) * HALF_H + (dx + 1) / 2;
-            if let Some(&index) = self.by_cell.get(&(x, y)) {
+            if let Some(index) = self.by_cell.get(&(x, y)) {
                 let z = i32::from(self.cells[index].z);
                 let below = (wx - (x - y) * HALF_W, wy - (x + y - z - 1) * HALF_H);
                 let span = bridge(x, y);
@@ -626,8 +665,13 @@ impl Terrain {
 
     /// A bridge and the ground below it share a map cell.
     pub(crate) fn world_lifted(&self, x: i32, y: i32, lift: u8) -> (i32, i32) {
-        let (wx, wy) = world_point(x, y, i32::from(self.z_at(x, y)) + i32::from(lift));
-        (wx, wy - (self.rise(x, y, 0, 0) * HALF_H + 52) / 104)
+        let Some(index) = self.by_cell.get(&(x, y)) else {
+            return world_point(x, y, i32::from(lift));
+        };
+        let cell = &self.cells[index];
+        let (wx, wy) = world_point(x, y, i32::from(cell.z) + i32::from(lift));
+        let rise = rera21_match::battle::ramp_rise(cell.ramp, 0, 0);
+        (wx, wy - (rise * HALF_H + 52) / 104)
     }
 
     /// Inverse pick in world pixels → cell, or `None`.
@@ -652,7 +696,7 @@ impl Terrain {
         let mut best_depth = i64::MAX;
         for ry in ry0.saturating_sub(radius)..=ry0.saturating_add(radius) {
             for rx in rx0.saturating_sub(radius)..=rx0.saturating_add(radius) {
-                let Some(&idx) = self.by_cell.get(&(rx, ry)) else {
+                let Some(idx) = self.by_cell.get(&(rx, ry)) else {
                     continue;
                 };
                 let cell = &self.cells[idx];
@@ -708,7 +752,7 @@ impl Terrain {
     }
 
     pub(crate) fn surface_tile(&self, x: i32, y: i32) -> (u8, bool) {
-        let Some(&idx) = self.by_cell.get(&(x, y)) else {
+        let Some(idx) = self.by_cell.get(&(x, y)) else {
             return (SURFACE_VOID, false);
         };
         let cell = &self.cells[idx];
@@ -745,7 +789,7 @@ impl Terrain {
     }
 
     pub(crate) fn accepts_impact_mark(&self, x: i32, y: i32) -> bool {
-        self.by_cell.get(&(x, y)).is_some_and(|&i| {
+        self.by_cell.get(&(x, y)).is_some_and(|i| {
             let cell = &self.cells[i];
             // Ground damage uses the full map diamond. The camera crop,
             // elevation projection and vehicle passability do not define it.
@@ -758,7 +802,7 @@ impl Terrain {
 
     /// Whether the cell lies in the open part of the map (O(1)).
     pub fn in_playable(&self, x: i32, y: i32) -> bool {
-        self.by_cell.get(&(x, y)).is_some_and(|&i| {
+        self.by_cell.get(&(x, y)).is_some_and(|i| {
             let cell = &self.cells[i];
             self.view.contains(x, y, cell.z, cell.ramp)
         })
@@ -813,20 +857,19 @@ impl Terrain {
     pub fn cell_dx_dy(&self, rx: i32, ry: i32) -> Option<(i32, i32)> {
         self.by_cell
             .get(&(rx, ry))
-            .map(|&i| (self.cells[i].dx, self.cells[i].dy))
+            .map(|i| (self.cells[i].dx, self.cells[i].dy))
     }
 
-    /// Draw visible tiles onto `c`. `cam` is battlefield-center world pixels;
+    /// Visible tiles in no particular order, without those that lie entirely
+    /// in the `retained` rectangle. `cam` is battlefield-center world pixels;
     /// screen = world − cam + (556, 480).
-    fn draw(
+    fn tiles<G: Fn(&Cell) -> Gain>(
         &self,
-        c: &mut Canvas,
+        (width, height): (i32, i32),
         cam: (i32, i32),
-        retained: Option<(i32, i32, i32, i32)>,
-        light: crate::lighting::FrameLight<'_>,
-        mut surface: Option<&mut occlusion::Surface>,
-    ) {
-        let (width, height) = (c.field_width(), c.h as i32);
+        retained: Option<Rect>,
+        gain: &G,
+    ) -> impl Iterator<Item = Tile> {
         let range = cell_range_for_view(cam, self.max_z, (width, height));
         let left = -VIEW_PAD;
         let right = width + VIEW_PAD;
@@ -837,53 +880,67 @@ impl Terrain {
         let by0 = floor_div(range.2, CELL_BUCKET);
         let by1 = floor_div(range.3, CELL_BUCKET);
 
-        let mut visible = Vec::new();
-        for by in by0..=by1 {
-            for bx in bx0..=bx1 {
-                let Some(bucket) = self.buckets.get(&(bx, by)) else {
-                    continue;
-                };
-                for &idx in bucket {
-                    let cell = &self.cells[idx];
-                    if cell.rx < range.0
-                        || cell.rx > range.1
-                        || cell.ry < range.2
-                        || cell.ry > range.3
-                    {
-                        continue;
-                    }
-                    let (wx, wy) = world_point(cell.rx, cell.ry, i32::from(cell.z));
-                    let sx = wx - cam.0 + ORIGIN_X;
-                    let sy = wy - cam.1 + ORIGIN_Y;
-                    if sx < left || sx > right || sy < top || sy > bottom {
-                        continue;
-                    }
-                    // Reject retained tiles before sorting. The original
-                    // cell indices are already in painter order at load time.
-                    let art = &self.arts[cell.art];
-                    let dx = sx - (art.ox + art.bw / 2);
-                    let dy = sy - (art.oy + art.bh / 2);
-                    let (iw, ih) = (art.image.w as i32, art.image.h as i32);
-                    if dx + iw <= 0 || dy + ih <= 0 || dx > width || dy > height {
-                        continue;
-                    }
-                    if retained.is_some_and(|(l, t, r, b)| {
-                        dx >= l && dy >= t && dx + iw <= r && dy + ih <= b
-                    }) {
-                        continue;
-                    }
-                    visible.push((idx, dx, dy));
+        (by0..=by1)
+            .flat_map(move |by| (bx0..=bx1).filter_map(move |bx| self.buckets.get(&(bx, by))))
+            .flatten()
+            .filter_map(move |&idx| {
+                let cell = &self.cells[idx];
+                if cell.rx < range.0 || cell.rx > range.1 || cell.ry < range.2 || cell.ry > range.3
+                {
+                    return None;
                 }
-            }
-        }
-        visible.sort_unstable_by_key(|&(idx, _, _)| idx);
-        for (idx, dx, dy) in visible {
-            let cell = &self.cells[idx];
+                let (wx, wy) = world_point(cell.rx, cell.ry, i32::from(cell.z));
+                let sx = wx - cam.0 + ORIGIN_X;
+                let sy = wy - cam.1 + ORIGIN_Y;
+                if sx < left || sx > right || sy < top || sy > bottom {
+                    return None;
+                }
+                let art = &self.arts[cell.art];
+                let dx = sx - (art.ox + art.bw / 2);
+                let dy = sy - (art.oy + art.bh / 2);
+                let (iw, ih) = (art.image.w as i32, art.image.h as i32);
+                if dx + iw <= 0 || dy + ih <= 0 || dx > width || dy > height {
+                    return None;
+                }
+                // Reject retained tiles before lighting and sorting.
+                if retained
+                    .is_some_and(|(l, t, r, b)| dx >= l && dy >= t && dx + iw <= r && dy + ih <= b)
+                {
+                    return None;
+                }
+                Some(Tile {
+                    cell: idx,
+                    area: (dx, dy, dx + iw, dy + ih),
+                    gain: gain(cell),
+                })
+            })
+    }
+
+    /// Keep the sorted tiles in the scratch buffer for light tracking.
+    fn draw(
+        &self,
+        c: &mut Canvas,
+        cam: (i32, i32),
+        retained: Option<Rect>,
+        gain: &impl Fn(&Cell) -> Gain,
+        surface: &mut occlusion::Surface,
+        tiles: &mut Vec<Tile>,
+    ) {
+        tiles.clear();
+        tiles.extend(self.tiles(c.field_size(), cam, retained, gain));
+        // The original cell indices are already in painter order at load time.
+        tiles.sort_unstable_by_key(|tile| tile.cell);
+        self.raster(c, tiles, Some(surface));
+    }
+
+    fn raster(&self, c: &mut Canvas, tiles: &[Tile], mut surface: Option<&mut occlusion::Surface>) {
+        for tile in tiles {
+            let cell = &self.cells[tile.cell];
             let art = &self.arts[cell.art];
-            let gain = light.at(cell.rx, cell.ry, cell.z, crate::lighting::Mode::Full, 0);
-            c.blit_gain(&art.image, dx, dy, gain);
+            let (x, y, ..) = tile.area;
+            art.runs.blit(c, &art.image, (x, y), tile.gain);
             if let Some(depth) = surface.as_deref_mut() {
-                depth.tile(art, dx, dy, cell.z);
+                depth.tile(art, x, y, cell.z);
             }
         }
         if let Some(depth) = surface {
@@ -894,7 +951,7 @@ impl Terrain {
     pub(crate) fn z_at(&self, x: i32, y: i32) -> u8 {
         self.by_cell
             .get(&(x, y))
-            .map(|&i| self.cells[i].z)
+            .map(|i| self.cells[i].z)
             .unwrap_or(0)
     }
 }
@@ -1171,6 +1228,7 @@ fn compose_art(
     let mut image = Image::new(cw, ch, pixels);
     image.index_coverage();
     Ok(Art {
+        runs: raster::Runs::index(&image),
         image,
         depth: depth.into_boxed_slice(),
         ox,
@@ -1193,12 +1251,12 @@ fn radar_ink(tile: &TmpTile, gain: f32) -> [u8; 3] {
 /// Ground colours for the small map, in map order.
 fn radar_cells<'a>(
     map: &'a Map,
-    by_cell: &'a HashMap<(i32, i32), usize>,
+    by_cell: &'a CellIndex,
     cells: &'a [Cell],
     arts: &'a [Art],
 ) -> impl Iterator<Item = (i32, i32, u8, u8, Option<[u8; 3]>)> + 'a {
     map.tiles.iter().map(|tile| {
-        let cell = by_cell.get(&(tile.rx, tile.ry)).map(|&i| &cells[i]);
+        let cell = by_cell.get(&(tile.rx, tile.ry)).map(|i| &cells[i]);
         let (ramp, ink) = cell.map_or((0, None), |c| (c.ramp, Some(arts[c.art].radar)));
         (tile.rx, tile.ry, tile.z, ramp, ink)
     })
@@ -1335,7 +1393,6 @@ pub(crate) fn test_terrain_with_map(
         overlays: Vec::new(),
     };
     let mut out_cells = Vec::new();
-    let mut by_cell: HashMap<(i32, i32), usize> = HashMap::new();
     let mut buckets: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
     let mut by_dxdy: HashMap<(i32, i32), (i32, i32)> = HashMap::new();
     let mut max_z = 0u8;
@@ -1359,6 +1416,7 @@ pub(crate) fn test_terrain_with_map(
             let color = synthetic_radar_color(terrain);
             arts.push(Art {
                 depth: Box::default(),
+                runs: Default::default(),
                 image: Image::new(1, 1, vec![color[0], color[1], color[2], 255]),
                 ox: 0,
                 oy: 0,
@@ -1387,7 +1445,6 @@ pub(crate) fn test_terrain_with_map(
             art,
             order,
         });
-        by_cell.insert((rx, ry), idx);
         by_dxdy.insert((dx, dy), (rx, ry));
         buckets.entry(bucket_key(rx, ry)).or_default().push(idx);
         max_z = max_z.max(z);
@@ -1395,6 +1452,7 @@ pub(crate) fn test_terrain_with_map(
     if arts.is_empty() {
         arts.push(Art {
             depth: Box::default(),
+            runs: Default::default(),
             image: Image::new(1, 1, vec![0, 0, 0, 0]),
             ox: 0,
             oy: 0,
@@ -1406,6 +1464,7 @@ pub(crate) fn test_terrain_with_map(
         });
     }
     let view = MapView::new((width, height), local);
+    let by_cell = CellIndex::build(&out_cells);
     let radar = Radar::new(view, radar_cells(&map, &by_cell, &out_cells, &arts));
     Terrain {
         map,
