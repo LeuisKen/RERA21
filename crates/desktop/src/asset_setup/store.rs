@@ -84,7 +84,7 @@ impl Entry {
     fn files(&self) -> Result<Vec<&str>> {
         let mut names = self.profile.required().to_vec();
         if let Source::Import { additional, .. } = &self.source {
-            let packs = self.profile.import_archives();
+            let packs = self.profile.import_archives(true);
             for name in additional.keys() {
                 if name.contains(['/', '\\', ':', '\0'])
                     || !(name.ends_with(".map") || packs.contains(&name.as_str()))
@@ -477,20 +477,14 @@ fn stage(
             progress.bytes.store(0, Relaxed);
             progress.add(0)?;
             // A combined ZIP may supply both slots. Extract the base files
-            // once and keep each mode's campaign archives in its own slot.
+            // once and keep each mode's optional archives in its own slot.
             let mut remaining = paired_budget.unwrap_or(LIMIT);
-            let optional;
-            let archives = if paired_budget.is_some() {
-                profile.campaign_archives()
-            } else {
-                optional = profile.import_archives();
-                &optional
-            };
+            let archives = profile.import_archives(paired_budget.is_none());
             let installed = install::install_package(
                 input,
                 &dir.path().join("data"),
                 names,
-                archives,
+                &archives,
                 |staged| {
                     let roots = roots_for(base, list, profile, staged.to_owned(), None)?;
                     let lib = Library::open(&roots, profile.name())?;
@@ -578,7 +572,7 @@ fn fetch(agent: &ureq::Agent, url: &str, progress: &Progress) -> Result<NamedTem
     let mut target = url.to_owned();
     for _ in 0..6 {
         progress.add(0)?;
-        let mut response = agent
+        let response = agent
             .get(&target)
             .call()
             .map_err(|_| "Download failed. Check the HTTPS link and connection.")?;
@@ -597,20 +591,23 @@ fn fetch(agent: &ureq::Agent, url: &str, progress: &Progress) -> Result<NamedTem
         if response.status() != 200 {
             return Err("The server did not return a ZIP file".into());
         }
-        if response.body().content_length().is_some_and(|n| n > LIMIT) {
-            return Err("ZIP exceeds 1 GiB".into());
-        }
-        let mut temp = NamedTempFile::new()?;
-        install::stream(
-            response.body_mut().as_reader(),
-            temp.as_file_mut(),
-            LIMIT,
-            |n| progress.add(n),
-        )
-        .map_err(|_| "Download failed or exceeded 1 GiB")?;
-        return Ok(temp);
+        return save_download(response.into_body(), progress);
     }
     Err("Too many redirects".into())
+}
+
+pub(super) fn save_download(mut body: ureq::Body, progress: &Progress) -> Result<NamedTempFile> {
+    progress.add(0)?;
+    if body.content_length().is_some_and(|n| n > LIMIT) {
+        return Err("ZIP exceeds 1 GiB".into());
+    }
+    let mut temp = tempfile::Builder::new().suffix(".zip").tempfile()?;
+    install::stream(body.as_reader(), temp.as_file_mut(), LIMIT, |n| {
+        progress.add(n)
+    })
+    .map_err(|_| "Download failed or exceeded 1 GiB")?;
+    progress.add(0)?;
+    Ok(temp)
 }
 
 /// Local TLS fixture served by tools/test-asset-https.py. The generated

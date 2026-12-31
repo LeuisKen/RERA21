@@ -17,7 +17,7 @@ pub(super) fn source(path: &Path, profile: ProfileId) {
     }
 }
 
-fn page(base: &Path) -> Page {
+pub(super) fn page(base: &Path) -> Page {
     let mut page = Page::new(ProfileId::Ra2, &[], true, None);
     page.base = Some(base.to_owned());
     page.entries = store::entries(base).unwrap();
@@ -29,7 +29,7 @@ fn click(page: &mut Page, x: i32, y: i32) {
     page.pointer("up", x, y);
 }
 
-fn wait(page: &mut Page) -> Option<Outcome> {
+pub(super) fn wait(page: &mut Page) -> Option<Outcome> {
     let mut canvas = Canvas::new();
     let start = Instant::now();
     while page.job.is_some() {
@@ -308,7 +308,7 @@ fn setup_opens_without_mounting_assets_and_rejects_direct_play() {
     assert!(crate::config::parse_from(conflict, None).is_err());
 }
 
-fn wait_for_scan(page: &mut Page) {
+pub(super) fn wait_for_scan(page: &mut Page) {
     let start = Instant::now();
     while matches!(
         page.discovery,
@@ -973,6 +973,76 @@ fn loopback_signed_catalog_from_first_run() {
         !fs::read_to_string(base.join("sources.json"))
             .unwrap()
             .contains("https://")
+    );
+}
+
+#[test]
+#[ignore = "run with tools/test-resource-catalog.py"]
+fn loopback_signed_catalog_custom_download() {
+    use ProfileId::Ra2;
+
+    fn center(p: &Page, action: Action) -> (i32, i32) {
+        let (x, y, w, h) = p.buttons().iter().find(|b| b.id == action).unwrap().rect;
+        (x + w / 2, y + h / 2)
+    }
+    fn press(p: &mut Page, action: Action) {
+        let (x, y) = center(p, action);
+        click(p, x, y);
+    }
+
+    let origin = std::env::var("RERA21_TEST_HTTPS").unwrap();
+    let default_url = format!("{origin}/ra2-corrupt.zip");
+    let custom_url = format!("{origin}/custom.zip");
+    let dir = tempdir().unwrap();
+    let base = dir.path().join("settings");
+    let mut p = page(&base);
+    p.guide.first_run = true;
+    p.open_guide();
+    press(&mut p, Action::GetFiles);
+    wait_for_scan(&mut p);
+    press(&mut p, Action::PickDownload(Ra2));
+    assert_eq!(p.guide.download_url(Ra2), default_url);
+    assert!(
+        p.buttons()
+            .iter()
+            .any(|b| b.id == Action::PasteDownload(Ra2))
+    );
+    let (x, y) = center(&p, Action::Download);
+
+    press(&mut p, Action::DownloadField(Ra2));
+    assert!(p.text_area().is_some());
+    p.key("Ctrl+KeyA");
+    p.input("http://invalid/");
+    p.key("Backspace");
+    assert_eq!(p.guide.download_url(Ra2), "http://invalid");
+    p.key("Escape");
+    assert!(p.text_area().is_none());
+    p.input("unfocused");
+    assert_eq!(p.guide.download_url(Ra2), "http://invalid");
+    click(&mut p, x, y);
+    assert!(p.job.is_none() && !base.exists());
+
+    press(&mut p, Action::ResetDownload(Ra2));
+    assert_eq!(p.guide.download_url(Ra2), default_url);
+    press(&mut p, Action::DownloadField(Ra2));
+    p.key("Ctrl+KeyA");
+    // Exercise the same text input path as paste without accessing the system clipboard.
+    p.input(&custom_url);
+    assert_eq!(p.guide.download_url(Ra2), custom_url);
+    assert!(p.job.is_none());
+    press(&mut p, Action::Download);
+    assert!(
+        matches!(wait(&mut p), Some(Outcome::Start(Ra2, _, _))),
+        "{:?}",
+        p.status
+    );
+    let (_, paths) = store::saved_in(&base, Some("ra2")).unwrap();
+    assert!(paths[0].join("maps01.mix").is_file());
+    assert_eq!(store::entries(&base).unwrap().len(), 1);
+    assert!(
+        !fs::read_to_string(base.join("sources.json"))
+            .unwrap()
+            .contains(&custom_url)
     );
 }
 

@@ -444,8 +444,8 @@ impl Page {
             Discovery::Online(_, Some(_)) => (
                 self.t("确认下载", "Review download"),
                 self.t(
-                    "只下载你有权使用的文件。下载完成后会自动校验并导入。",
-                    "Only download files you may use. Files are verified before import.",
+                    "可使用默认地址，也可输入自己的 HTTPS 直链。请只下载你有权使用的 ZIP 文件。",
+                    "Use the default link or enter a direct HTTPS link to a ZIP you have the right to use.",
                 ),
             ),
             Discovery::Idle if self.confirm => {
@@ -789,7 +789,8 @@ impl Page {
         let primary = primary
             || matches!(b.id, Action::Play(id) if id == self.profile || self.guide.selected(ProfileId::Yuri).is_none());
         let kind = match b.id {
-            Action::Field => Key::Field,
+            Action::Field | Action::DownloadField(_) => Key::Field,
+            Action::ResetDownload(_) => Key::Secondary,
             Action::Remove | Action::Confirm | Action::Mod(Mod::Remove | Mod::Confirm) => {
                 Key::Destructive
             }
@@ -827,23 +828,32 @@ impl Page {
                 c.rect(x + 22 + i, y + h / 2 - 10 + i, 1, 21 - 2 * i, ink);
             }
         }
-        if b.id == Action::Field {
+        if matches!(b.id, Action::Field | Action::DownloadField(_)) {
             let width = w - 40;
-            let value = self.text();
+            let editing = self.editing && focus;
+            let value = match b.id {
+                Action::DownloadField(id) => self.guide.download_url(id),
+                _ => self.text(),
+            };
             let mut tail = value;
-            if let Some((i, _)) = tail.char_indices().rev().nth(120) {
-                tail = &tail[i..];
+            if editing || b.id == Action::Field {
+                if let Some((i, _)) = tail.char_indices().rev().nth(120) {
+                    tail = &tail[i..];
+                }
+                while line_width(tail, 22) > width - 6 && !tail.is_empty() {
+                    tail = &tail[tail.chars().next().unwrap().len_utf8()..];
+                }
+            } else if let Some((i, _)) = value.char_indices().nth(120) {
+                // Keep the origin visible when reviewing a long URL.
+                tail = &value[..i];
             }
-            while line_width(tail, 22) > width - 6 && !tail.is_empty() {
-                tail = &tail[tail.chars().next().unwrap().len_utf8()..];
-            }
-            let used = line_width(tail, 22);
-            if self.select_all {
+            let used = if editing { line_width(tail, 22) } else { 0 };
+            if editing && self.select_all {
                 c.rect(x + 17, y + 15, used + 6, 38, [134, 36, 15, 255]);
             }
             let shown = if !value.is_empty() {
                 tail
-            } else if self.tab == Tab::Web {
+            } else if self.tab == Tab::Web || matches!(b.id, Action::DownloadField(_)) {
                 "https://…/assets.zip"
             } else {
                 self.t(
@@ -861,7 +871,7 @@ impl Page {
                 false,
                 if value.is_empty() { DIM } else { GOLD },
             );
-            if self.editing {
+            if editing {
                 c.rect(x + 20 + used, y + 18, 2, 32, GOLD);
             }
             return;
