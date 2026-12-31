@@ -199,7 +199,8 @@ impl Drop for Movie {
 impl Clip {
     /// Open a player-local BIK and start a single-pass decoder (non-blocking).
     pub fn open(lib: &Library, name: &str) -> Result<Self, String> {
-        let source = lib.movie_region(clip_asset_name(name)?)?;
+        let name = clip_asset_name(name)?;
+        let source = lib.movie_region(name)?;
         let decoder = movie::open(source.open()?, source.len, lib.movie_audio.is_some())?;
         let info = decoder.info();
         let subtitles = subtitles::Track::load(lib, name, info.fps_num, info.fps_den);

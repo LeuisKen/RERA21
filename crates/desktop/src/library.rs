@@ -141,8 +141,7 @@ impl ProfileId {
         }
     }
 
-    pub(crate) const MOVIE_PACKS: &'static [&'static str] =
-        &["movies01.mix", "movies02.mix", "movmd03.mix"];
+    pub(crate) const MOVIE_PACKS: &'static [&'static str] = rera21_profiles::classic::MOVIE_PACKS;
 
     fn subtitle_file(self) -> &'static str {
         match self {
@@ -162,6 +161,7 @@ impl ProfileId {
             .copied()
             .chain((self == Self::Yuri).then_some(YURI_PATCH))
             .chain(std::iter::once(self.subtitle_file()))
+            .chain((!base.is_empty()).then_some(Self::Ra2.subtitle_file()))
             .collect()
     }
 
@@ -626,6 +626,15 @@ impl Library {
         let hit = self
             .resolve(&key)
             .ok_or_else(|| format!("missing movie {name}"))?;
+        // A shared install can expose base discs through generic asset reads.
+        // They cannot stand in for an absent expansion cutscene.
+        if self.profile() == ProfileId::Yuri
+            && ProfileId::MOVIE_PACKS.iter().any(|pack| {
+                !is_md_pack(pack) && self.base.file(pack).is_some_and(|f| f.path == hit.path)
+            })
+        {
+            return Err(format!("missing expansion movie {name}"));
+        }
         if hit.campaign.is_some() || hit.len > MAX_BYTES as u64 {
             return Err("invalid movie entry".into());
         }

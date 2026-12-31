@@ -150,7 +150,7 @@ mod tests {
                 .map(|(meta, _)| meta["sources"].clone())
         };
         assert_eq!(order("ra2").unwrap(), json!([1, 3, 0]));
-        assert_eq!(order("yuri").unwrap(), json!([5, 2, 1, 4, 3, 0]));
+        assert_eq!(order("yuri").unwrap(), json!([5, 2, 1, 4]));
         assert!(order("other").is_err());
     }
 

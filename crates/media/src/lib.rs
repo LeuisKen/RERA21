@@ -85,7 +85,10 @@ impl Media {
                 .ok_or("invalid archive name")?
                 .to_ascii_lowercase();
             let md = is_md_pack(&name);
-            if !name.ends_with(".mix") || (!yuri && md) {
+            if !name.ends_with(".mix")
+                || (!yuri && md)
+                || (yuri && !md && classic::MOVIE_PACKS.contains(&name.as_str()))
+            {
                 continue;
             }
             let rank = priority

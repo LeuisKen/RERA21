@@ -778,6 +778,13 @@ fn both_modes_share_one_source_without_duplicating_its_receipt() {
         let base = tmp.path().join("saved");
         source(&root, ProfileId::Ra2);
         source(&root, ProfileId::Yuri);
+        for (file, text) in [("subtitle.txt", "ra2"), ("subtitlemd.txt", "yuri")] {
+            let bytes: Vec<_> = format!("\u{feff}{text}")
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            fs::write(root.join(file), bytes).unwrap();
+        }
         let req = match id {
             ProfileId::Ra2 => Request::Link(root),
             ProfileId::Yuri => Request::Import(root),
@@ -797,6 +804,7 @@ fn both_modes_share_one_source_without_duplicating_its_receipt() {
             };
             assert_eq!(profile, target);
             assert_eq!(lib.profile(), target);
+            assert_eq!(lib.movie_subtitles(), Some(target.name()));
             assert_eq!(roots.len(), 1);
             assert_eq!(
                 store::saved_in(&base, Some(target.name())).unwrap().1,

@@ -284,6 +284,12 @@ fn an_expansion_reads_its_own_film_before_the_one_of_the_same_name() {
         movie.read_exact(&mut bytes).unwrap();
         assert_eq!(bytes, expected);
     }
+    fs::remove_file(root.join("movmd03.mix")).unwrap();
+    let yuri = Library::open(std::slice::from_ref(&root), "yuri").unwrap();
+    assert!(yuri.movie_region(film).is_err());
+    write_bytes(&root.join(film), b"custom");
+    let yuri = Library::open(std::slice::from_ref(&root), "yuri").unwrap();
+    assert_eq!(yuri.movie_region(film).unwrap().len, 6);
     let _ = fs::remove_dir_all(&root);
 }
 
