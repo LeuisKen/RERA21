@@ -32,6 +32,8 @@ def check_catalog():
     public_key = os.environ.get("RERA21_RESOURCE_PUBLIC_KEY", "")
     channel = os.environ.get("RERA21_RESOURCE_CHANNEL", "") or "stable"
     if not url and not public_key:
+        if release_tag() and os.environ.get("GITHUB_REPOSITORY", "").lower() == "ra2web/rera21":
+            sys.exit("Official releases require a resource catalog URL and public key.")
         return
     try:
         parsed = urlsplit(url)
@@ -52,7 +54,17 @@ def check_catalog():
         sys.exit("Invalid RERA21_RESOURCE_CHANNEL.")
 
 
+def release_tag():
+    tag = os.environ.get("RERA21_RELEASE_VERSION", "")
+    if tag and not re.fullmatch(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", tag):
+        raise ValueError("RERA21_RELEASE_VERSION must be a vX.Y.Z tag")
+    return tag
+
+
 def version():
+    tag = release_tag()
+    if tag:
+        return tag[1:]
     metadata = command("cargo", "metadata", "--locked", "--no-deps", "--format-version", "1",
                        cwd=ROOT, stdout=subprocess.PIPE)
     packages = json.loads(metadata.stdout)["packages"]
@@ -63,17 +75,36 @@ def version():
 
 
 def build_id():
-    release = os.environ.get("RERA21_RELEASE_VERSION")
-    if release:
-        expected = "v" + version()
-        if release != expected:
-            raise ValueError(f"Release tag must match {expected}")
-        return release
+    tag = release_tag()
+    if tag:
+        return tag
     commit = os.environ.get("GITHUB_SHA") or subprocess.check_output(
         ["git", "rev-parse", "--verify", "HEAD"], cwd=ROOT, text=True).strip()
     if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
         raise ValueError("Expected a full Git commit ID")
     return commit[:8]
+
+
+def check_tag(runs):
+    """Bind the pushed tag and the most recent main check to this checkout."""
+    tag = release_tag()
+    if not tag:
+        raise ValueError("Missing release tag")
+    commit = os.environ["GITHUB_SHA"]
+
+    def resolve(ref):
+        return command("git", "rev-parse", "--verify", ref + "^{commit}",
+                       stdout=subprocess.PIPE, text=True).stdout.strip()
+
+    if resolve("HEAD") != commit or resolve(f"refs/tags/{tag}") != commit:
+        raise ValueError("Release tag and checkout must match the workflow commit")
+    if subprocess.run(["git", "merge-base", "--is-ancestor", commit, "refs/remotes/origin/main"]).returncode:
+        raise ValueError("Tag a commit that is already on main")
+    run = next(iter(runs["workflow_runs"]), {})
+    if (run.get("event") != "push" or run.get("head_branch") != "main"
+            or run.get("head_sha") != commit or run.get("status") != "completed"
+            or run.get("conclusion") != "success"):
+        raise ValueError("Repository checks for this commit on main must pass before release")
 
 
 def mac_icon(work):
@@ -173,6 +204,9 @@ def smoke(folder, work, label):
 
 
 def main():
+    if sys.argv[1:] == ["--check-tag"]:
+        check_tag(json.load(sys.stdin))
+        return
     if sys.argv[1:] == ["--check-catalog"]:
         check_catalog()
         return

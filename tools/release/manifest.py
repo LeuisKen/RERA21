@@ -80,7 +80,7 @@ def assemble():
         (dist / (algorithm.upper() + "SUMS")).write_text("".join(lines), encoding="utf-8")
 
     if tag:
-        notes = Path("tools/release/NOTES.md").read_text(encoding="utf-8")
+        notes = f"# RERA21 {tag}\n\n" + Path("tools/release/NOTES.md").read_text(encoding="utf-8")
     else:
         notes = f"RERA21 development build `{label}`\n\n"
         notes += "| File | Packaged (UTC) | MD5 |\n| --- | --- | --- |\n"

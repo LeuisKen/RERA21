@@ -131,7 +131,7 @@ The HTTPS response is JSON up to 64 KiB with two fields, `payload` (standard Bas
 | `sha256` | 64 hexadecimal digits for that ZIP |
 | `mirrors` | 1–8 direct HTTPS URLs for identical bytes, tried in order |
 
-Keep base and expansion downloads separate. A player who has one set of files can supply it locally. The client verifies the signature, channel and expiration before presenting options. It downloads only after confirmation, rejects redirects, and verifies both length and digest before importing either package. The existing manual URL importer remains separate.
+The optional boolean `includes_ra2` defaults to `false`. Set it to `true` only on a `yuri` entry whose ZIP contains both games. In a fresh setup the client downloads that ZIP once and registers both games. A selected local base takes precedence over the bundled base. Separate expansion archives still require a local or downloadable base. The client verifies the signature, channel and expiration before presenting options. Players can use the prefilled link, type or paste their own direct HTTPS ZIP link, or restore the default. Downloads start only after confirmation and reject redirects. For catalog mirrors, the client verifies the signed length and SHA-256 before import. Custom links are labeled separately and checked for size limits and compatible game files. Only use sources you trust. The manual URL importer is also available without a catalog.
 
 Run `python3 tools/test-resource-catalog.py` with Node.js and OpenSSL for a working loopback example using temporary keys and synthetic archives.
 
@@ -175,7 +175,9 @@ Tell us the name or handle you want us to use in the PR or issue. If your contri
 
 Development builds show the first eight characters of the Git commit in the main menu and in `rera21-desktop --version`. This includes local `cargo build --release` and manual Actions runs. Without Git metadata the menu leaves the label blank.
 
-The Desktop packages workflow sets `RERA21_RELEASE_VERSION` only for a pushed tag matching the workspace version (`vX.Y.Z`). Both games, the CLI and the archive names use that tag. To test a release locally, set the variable for both the Cargo build and the packaging command. Changing it at launch has no effect.
+Merge release changes and `tools/release/NOTES.md` into `main` by pull request. Once **Repository checks** passes for that push, tag the verified commit with `vX.Y.Z` and push the tag. The **Desktop packages** workflow checks that the commit is on `main` and has passed those checks before packaging. No separate release branch or Cargo version bump is required. Official releases require the [catalog URL and public key](#optional-download-catalog) and recheck the tag before publication.
+
+The workflow injects the pushed tag as `RERA21_RELEASE_VERSION`. Both games, the CLI, archive names and release notes use that tag. To test locally, set the variable for both the Cargo build and the packaging command. Changing it at launch has no effect. Run `python3 -B tools/release/test_release.py` to check version labels, release eligibility and archive manifests without publishing.
 
 ### How do I check Rust changes quickly?
 
