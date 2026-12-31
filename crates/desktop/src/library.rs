@@ -11,17 +11,19 @@ mod layers;
 mod player;
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) use browser::read_file_range;
+use browser::BrowserReader as File;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use browser::{BrowserReader, read_file_range};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use classify::asset_name;
 pub(crate) use classify::is_setting;
 use rera21_assets::archive::Archive;
 use rera21_assets::ini::Ini;
+use rera21_profiles::classic::is_md_pack;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs::{self, File};
-#[cfg(not(target_arch = "wasm32"))]
 use std::io::{Read, Seek, SeekFrom};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
@@ -36,7 +38,6 @@ pub(crate) const MAX_ENTRIES: usize = 10_000;
 pub(crate) const MAX_READ: usize = 64 * 1024 * 1024;
 const MAX_CAMPAIGN_JSON: usize = 1024 * 1024;
 const MAX_CAMPAIGN_ENTRIES: usize = 4096;
-const YURI_PATCH: &str = "expandmd01.mix";
 
 const LOOSE_EXT: &[&str] = &[
     "map", "mpr", "yrm", "ini", "pal", "shp", "sha", "vxl", "hva", "tem", "sno", "urb", "ubn",
@@ -154,20 +155,36 @@ impl ProfileId {
         }
     }
 
+    pub(crate) const MOVIE_PACKS: &'static [&'static str] = rera21_profiles::classic::MOVIE_PACKS;
+
+    fn subtitle_file(self) -> &'static str {
+        match self {
+            Self::Ra2 => "subtitle.txt",
+            Self::Yuri => "subtitlemd.txt",
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn import_archives(self, include_base: bool) -> Vec<&'static str> {
+    pub(crate) fn optional_import_files(self, include_base: bool) -> Vec<&'static str> {
+        const YURI_PATCH: &str = "expandmd01.mix";
         let base = if include_base { self.base() } else { &[] };
         base.iter()
             .chain(self.campaign_archives())
+            .chain(Self::MOVIE_PACKS.iter().filter(|name| match self {
+                Self::Ra2 => !is_md_pack(name),
+                Self::Yuri => include_base || is_md_pack(name),
+            }))
             .copied()
             .chain((self == Self::Yuri).then_some(YURI_PATCH))
+            .chain(std::iter::once(self.subtitle_file()))
+            .chain((!base.is_empty()).then_some(Self::Ra2.subtitle_file()))
             .collect()
     }
 
     fn prefer(self) -> &'static [&'static str] {
         match self {
             Self::Ra2 => &[],
-            Self::Yuri => &[YURI_PATCH, "localmd.mix", "loadmd.mix"],
+            Self::Yuri => rera21_profiles::classic::YURI.module.prefer_local_archives,
         }
     }
 
@@ -309,8 +326,8 @@ struct Source {
 /// different layer's source, even when both supply the same MIX filename.
 #[derive(Debug)]
 pub struct Library {
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) movie_audio: Option<crate::audio::MoviePort>,
+    subtitles: std::sync::OnceLock<Option<String>>,
     player_name: std::sync::OnceLock<String>,
     #[cfg(not(target_arch = "wasm32"))]
     digest: std::sync::OnceLock<[u8; 32]>,
@@ -366,8 +383,8 @@ impl Library {
     /// Unmounted shell used only while choosing data. No filesystem access.
     pub(crate) fn empty(profile: ProfileId) -> Self {
         Self {
-            #[cfg(not(target_arch = "wasm32"))]
             movie_audio: None,
+            subtitles: Default::default(),
             player_name: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             digest: Default::default(),
@@ -591,6 +608,77 @@ impl Library {
             }
         }
         self.base.by_name.contains_key(normalized)
+    }
+
+    /// Both campaigns reuse film names. Resolve one table per library, never
+    /// a different game's section when a translation is incomplete.
+    pub(crate) fn movie_subtitles(&self) -> Option<&str> {
+        self.subtitles
+            .get_or_init(|| {
+                let bytes = self.read_subtitle_table()?;
+                let data = bytes.strip_prefix(&[0xff, 0xfe])?;
+                let (units, tail) = data.as_chunks::<2>();
+                if !tail.is_empty() {
+                    return None;
+                }
+                Some(
+                    char::decode_utf16(units.iter().copied().map(u16::from_le_bytes))
+                        .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+                        .collect(),
+                )
+            })
+            .as_deref()
+    }
+
+    fn read_subtitle_table(&self) -> Option<Vec<u8>> {
+        use rera21_assets::mix::MAX_SUBTITLE_BYTES;
+        if let Some(hit) = self.resolve(self.profile().subtitle_file()) {
+            if hit.len > MAX_SUBTITLE_BYTES {
+                return None;
+            }
+            return read_file_range(hit.path, hit.offset, hit.len).ok();
+        }
+        if self.profile() != ProfileId::Ra2 {
+            return None;
+        }
+        // Some combined translations put the base game's table in the
+        // expansion language archive. Expose just that record, never mount it.
+        let pack = self.base.file("langmd.mix")?;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            rera21_assets::install::read_ra2_subtitles(&pack.path)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let prefix =
+                read_file_range(&pack.path, 0, pack.size.min(HEADER_PREFIX as u64)).ok()?;
+            let entry = rera21_assets::mix::ra2_subtitle_entry(&prefix, pack.size as usize)?;
+            read_file_range(&pack.path, entry.offset as u64, entry.len as u64).ok()
+        }
+    }
+
+    pub(crate) fn movie_region(&self, name: &str) -> Result<MovieRegion, String> {
+        let key = normalize_logical_path(name).ok_or("invalid movie name")?;
+        let hit = self
+            .resolve(&key)
+            .ok_or_else(|| format!("missing movie {name}"))?;
+        // A shared install can expose base discs through generic asset reads.
+        // They cannot stand in for an absent expansion cutscene.
+        if self.profile() == ProfileId::Yuri
+            && ProfileId::MOVIE_PACKS.iter().any(|pack| {
+                !is_md_pack(pack) && self.base.file(pack).is_some_and(|f| f.path == hit.path)
+            })
+        {
+            return Err(format!("missing expansion movie {name}"));
+        }
+        if hit.campaign.is_some() || hit.len > MAX_BYTES as u64 {
+            return Err("invalid movie entry".into());
+        }
+        Ok(MovieRegion {
+            path: hit.path.to_owned(),
+            offset: hit.offset,
+            len: hit.len,
+        })
     }
 
     pub(crate) fn audio_region(&self, name: &str) -> Option<(PathBuf, u64, u64)> {
@@ -1233,20 +1321,6 @@ fn file_extension(name: &str) -> Option<&str> {
     Some(ext)
 }
 
-fn is_md_pack(name: &str) -> bool {
-    // MD pack stems end with "md" or "md" plus digits before ".mix".
-    let lower = name.to_ascii_lowercase();
-    if !lower.ends_with(".mix") {
-        return false;
-    }
-    let stem = &lower[..lower.len() - 4];
-    if stem.ends_with("md") {
-        return true;
-    }
-    let trimmed = stem.trim_end_matches(|c: char| c.is_ascii_digit());
-    trimmed.len() < stem.len() && trimmed.ends_with("md")
-}
-
 fn is_side_mix(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.starts_with("sidec") && lower.ends_with(".mix")
@@ -1381,11 +1455,59 @@ fn basename_key(key: &str) -> String {
     key.rsplit('/').next().unwrap_or(key).to_string()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn read_file_range(path: &Path, offset: u64, len: u64) -> Result<Vec<u8>, String> {
-    if len > MAX_READ as u64 || len as usize > MAX_BYTES {
-        return Err("read exceeds size limit".into());
+/// Stream one resolved entry without loading a complete movie or exposing the
+/// neighbouring data in the same MIX file. Offsets are relative to the movie.
+pub(crate) struct MovieRegion {
+    path: PathBuf,
+    offset: u64,
+    pub len: u64,
+}
+
+impl MovieRegion {
+    pub fn open(&self) -> Result<MovieStream, String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let file = open_range(&self.path, self.offset, self.len)?;
+        #[cfg(target_arch = "wasm32")]
+        let file = BrowserReader::open(self.path.clone().into(), self.offset, self.len)?;
+        Ok(MovieStream {
+            file: file.take(self.len),
+            start: self.offset,
+            len: self.len,
+        })
     }
+}
+
+pub(crate) struct MovieStream {
+    file: std::io::Take<File>,
+    start: u64,
+    len: u64,
+}
+
+impl Read for MovieStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.file.read(buf)
+    }
+}
+
+impl Seek for MovieStream {
+    fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+        let offset = match from {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(n) => self.len.checked_add_signed(n),
+            SeekFrom::Current(n) => (self.len - self.file.limit()).checked_add_signed(n),
+        }
+        .filter(|&pos| pos <= self.len)
+        .ok_or(std::io::ErrorKind::InvalidInput)?;
+        self.file
+            .get_mut()
+            .seek(SeekFrom::Start(self.start + offset))?;
+        self.file.set_limit(self.len - offset);
+        Ok(offset)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn open_range(path: &Path, offset: u64, len: u64) -> Result<File, String> {
     if path_has_traversal_component(path) {
         return Err("path traversal rejected".into());
     }
@@ -1403,6 +1525,15 @@ fn read_file_range(path: &Path, offset: u64, len: u64) -> Result<Vec<u8>, String
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     file.seek(SeekFrom::Start(offset))
         .map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_file_range(path: &Path, offset: u64, len: u64) -> Result<Vec<u8>, String> {
+    if len > MAX_READ as u64 || len as usize > MAX_BYTES {
+        return Err("read exceeds size limit".into());
+    }
+    let mut file = open_range(path, offset, len)?;
     let mut buf = vec![0u8; len as usize];
     if len > 0 {
         file.read_exact(&mut buf).map_err(|e| e.to_string())?;

@@ -12,7 +12,6 @@ use crate::game::saves::SaveInfo;
 use dialogs::{Channel, Pick, SHELL_BARS, SHELL_LIST, ShellAssets, Slots, Storage};
 pub(crate) mod loading;
 mod maps;
-#[cfg_attr(target_arch = "wasm32", path = "menu/movie/browser.rs")]
 mod movie;
 pub(crate) mod results;
 mod setup;

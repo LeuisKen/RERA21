@@ -2,6 +2,7 @@
 const MAX_FILES = 10_000;
 const MAX_FILE = 1 << 30;
 const MAX_READ = 64 << 20;
+const MAX_SUBTITLE = 4 << 20;
 const PAGE = 256 << 10;
 const MAX_PAGES = 96;
 const encoder = new TextEncoder();
@@ -19,14 +20,19 @@ function checkFile(file, maxSize) {
 export function mountFiles(files, font) {
   if (!Array.isArray(files) || files.length > MAX_FILES) throw RangeError('Invalid file count');
   const mounted = new Map();
+  let hasArchive = false;
   for (const file of files) {
     // A trimmed installation may contain empty MIX placeholders.
-    if (!/\.mix$/i.test(file.name) || file.size === 0) continue;
-    checkFile(file, MAX_FILE);
-    if (mounted.has(file.name)) throw Error('Duplicate MIX file ' + file.name);
+    if (file.size === 0) continue;
+    const archive = /\.mix$/i.test(file.name);
+    const caption = /^subtitle(md)?\.txt$/i.test(file.name);
+    if (!archive && !caption && !/\.bik$/i.test(file.name)) continue;
+    checkFile(file, caption ? MAX_SUBTITLE : MAX_FILE);
+    if (mounted.has(file.name)) throw Error('Duplicate game file ' + file.name);
     mounted.set(file.name, file);
+    hasArchive ||= archive;
   }
-  if (!mounted.size) throw Error('Select local MIX files');
+  if (!hasArchive) throw Error('Select local MIX files');
   if (font != null) {
     checkFile(font, MAX_READ);
     if (!/\.(ttf|ttc|otf|otc)$/i.test(font.name)) throw Error('Expected a TrueType or OpenType font');
@@ -46,7 +52,7 @@ export function mountFiles(files, font) {
   globalThis.fontData = () => font ? read(font, 0, font.size) : new Uint8Array();
   globalThis.mixRead = (name, offset, count) => {
     const file = mounted.get(name);
-    if (!file) throw Error('Unknown MIX file ' + name);
+    if (!file) throw Error('Unknown game file ' + name);
     if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(count)
         || count < 0 || count > MAX_READ || offset > file.size - count) {
       throw RangeError('Invalid read range for ' + name);

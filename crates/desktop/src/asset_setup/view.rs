@@ -695,13 +695,13 @@ impl Page {
                     GOLD,
                 );
                 self.t(
-                    "仅在点击下载时联网。不会保存网址。压缩包和导入文件各限 1 GiB。",
-                    "The URL is never saved. The ZIP and extracted files are each limited to 1 GiB.",
+                    "仅在点击下载时联网，不保存网址。ZIP、基础及战役资源、影片包各限 1 GiB。",
+                    "The URL is never saved. Separate 1 GiB limits apply to the ZIP, game data and movie packs.",
                 )
             } else if self.copy || self.is_zip() {
                 self.t(
-                    "复制基础资源和可用的战役包、已登记的关卡。若 game 与 maps 同级，请选择它们的上级目录。导入上限 1 GiB。",
-                    "Copies game data and available campaigns. For separate game and maps folders, select their parent. Limit 1 GiB.",
+                    "复制基础及战役资源和影片包，两类各限 1 GiB。若 game 与 maps 同级，请选择它们的上级目录。",
+                    "Copies game data and movie packs, up to 1 GiB each. For separate game and maps folders, select their parent.",
                 )
             } else {
                 self.t(

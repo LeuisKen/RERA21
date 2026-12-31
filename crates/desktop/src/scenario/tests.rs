@@ -631,6 +631,66 @@ fn selection_order_uses_the_current_slot_but_preceding_weapon_pass() {
 }
 
 #[test]
+fn map_overrides_match_identical_type_bytes_across_mixed_encodings() {
+    // C3 A9 is valid in both GBK and UTF-8. A GBK comment in either file
+    // must not change which section the type list refers to.
+    let sections = |bytes: &[u8]| ini_to_sections(&Ini::parse(bytes).unwrap());
+    let base = b"[BuildingTypes]\n0=\xc3\xa9\n[\xc3\xa9]\nStrength=100\n";
+    let map = b"[\xc3\xa9]\nStrength=200\n";
+    let comment = b";\xd6\xd0\xce\xc4\n".as_slice();
+    for (rules_note, map_note) in [(comment, &[][..]), (&[][..], comment)] {
+        let rules = sections(&[rules_note, base].concat());
+        let overlay = sections(&[map_note, map].concat());
+        let merged = apply_map_rules_overlay(rules, &overlay);
+        let id = &merged["BuildingTypes"][0].1;
+        assert_eq!(section_field(Some(&merged), id, "Strength"), Some("200"));
+    }
+}
+
+#[test]
+fn legacy_byte_ids_survive_type_registration_and_strength_lookup() {
+    let ini = Ini::parse(
+        b"[VehicleTypes]\n0=X\x80\n1=X\x9f\n[X\x80]\nStrength=175\n[X\x9f]\nStrength=400\n",
+    )
+    .unwrap();
+    let rules = rera21_match::rules::Rules::new(&ini_to_sections(&ini));
+    for (key, hp) in [("0", 175), ("1", 400)] {
+        let id = ini.get("VehicleTypes", key).unwrap();
+        assert_eq!(rules.get(id).unwrap().strength, hp);
+    }
+}
+
+#[test]
+fn map_can_supply_the_first_audio_visual_section() {
+    let map = ini_to_sections(&Ini::parse(b"[AUDIOvisual]\nConditionYellow=37.5%\n").unwrap());
+    let merged = apply_map_rules_overlay(Sections::new(), &map);
+    assert_eq!(
+        section_field(Some(&merged), "AudioVisual", "ConditionYellow"),
+        Some("37.5%")
+    );
+    assert_eq!(
+        section_field(Some(&merged), "AudioVisual", "ConditionRed"),
+        None
+    );
+}
+
+#[test]
+fn blank_condition_overrides_keep_the_previous_layer() {
+    let sections = |bytes: &[u8]| ini_to_sections(&Ini::parse(bytes).unwrap());
+    let rules = sections(b"[AudioVisual]\nConditionYellow=60%\nConditionRed=25%\n");
+    let map = sections(b"[AudioVisual]\nConditionYellow=\nConditionRed=30%\n");
+    let merged = apply_map_rules_overlay(rules, &map);
+    assert_eq!(
+        section_field(Some(&merged), "AudioVisual", "ConditionYellow"),
+        Some("60%")
+    );
+    assert_eq!(
+        section_field(Some(&merged), "AudioVisual", "ConditionRed"),
+        Some("30%")
+    );
+}
+
+#[test]
 fn map_rules_overlay_merges_existing_and_new_types() {
     let mut base = Sections::new();
     base.insert("BuildingTypes".into(), vec![("0".into(), "GACNST".into())]);

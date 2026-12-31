@@ -54,6 +54,48 @@ fn subtitle_tables_are_loose_assets_but_unrelated_text_files_are_not() {
 }
 
 #[test]
+fn captions_follow_the_game_even_when_localization_archives_are_cross_packed() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let table = |s: &str| {
+        format!("\u{feff}{s}")
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    let open = |profile| Library::open(&[dir.to_owned()], profile).unwrap();
+    let base = table("base");
+    let expansion = table("expansion");
+    for name in ProfileId::Yuri.runtime_archives() {
+        write_bytes(&dir.join(name), &td_mix(&[("dummy", b"1")]));
+    }
+    write_bytes(
+        &dir.join("language.mix"),
+        &td_mix(&[("subtitlemd.txt", &expansion)]),
+    );
+    assert_eq!(open("ra2").movie_subtitles(), None);
+    write_bytes(
+        &dir.join("langmd.mix"),
+        &td_mix(&[("subtitle.txt", &base), ("rulesmd.ini", b"expansion-only")]),
+    );
+    let classic = open("ra2");
+    assert_eq!(classic.movie_subtitles(), Some("base"));
+    assert!(!classic.has("rulesmd.ini"));
+    assert_eq!(open("yuri").movie_subtitles(), Some("expansion"));
+
+    write_bytes(
+        &dir.join("language.mix"),
+        &td_mix(&[("subtitle.txt", &table("local"))]),
+    );
+    assert_eq!(open("ra2").movie_subtitles(), Some("local"));
+    assert_eq!(open("yuri").movie_subtitles(), None);
+    write_bytes(&dir.join("SUBTITLE.TXT"), &table("override"));
+    assert_eq!(open("ra2").movie_subtitles(), Some("override"));
+    write_bytes(&dir.join("SUBTITLE.TXT"), b"broken");
+    assert_eq!(open("ra2").movie_subtitles(), None);
+}
+
+#[test]
 fn normalize_rejects_traversal_and_absolute() {
     assert!(normalize_logical_path("ok.map").is_some());
     assert!(normalize_logical_path("../secret").is_none());
@@ -222,6 +264,32 @@ fn an_expansion_reads_its_own_film_before_the_one_of_the_same_name() {
     assert_eq!(read("yuri", film), b"expansion");
     assert_eq!(read("yuri", "b.bik"), b"only");
     assert_eq!(read("ra2", film), b"base");
+
+    for profile in ["ra2", "yuri"] {
+        let lib = Library::open(std::slice::from_ref(&root), profile).unwrap();
+        let mut movie = lib.movie_region(film).unwrap().open().unwrap();
+        let expected = lib.read(film).unwrap();
+        let mut bytes = Vec::new();
+        movie.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, expected);
+        assert!(movie.seek(SeekFrom::End(1)).is_err());
+        movie.seek(SeekFrom::End(-1)).unwrap();
+        assert_eq!(
+            movie.seek(SeekFrom::Current(1)).unwrap(),
+            expected.len() as u64
+        );
+        assert_eq!(movie.read(&mut [0]).unwrap(), 0);
+        movie.rewind().unwrap();
+        assert!(movie.seek(SeekFrom::Current(-1)).is_err());
+        movie.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, expected);
+    }
+    fs::remove_file(root.join("movmd03.mix")).unwrap();
+    let yuri = Library::open(std::slice::from_ref(&root), "yuri").unwrap();
+    assert!(yuri.movie_region(film).is_err());
+    write_bytes(&root.join(film), b"custom");
+    let yuri = Library::open(std::slice::from_ref(&root), "yuri").unwrap();
+    assert_eq!(yuri.movie_region(film).unwrap().len, 6);
     let _ = fs::remove_dir_all(&root);
 }
 

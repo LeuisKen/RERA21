@@ -25,9 +25,9 @@
     <canvas width="1280" height="960" tabindex="0" aria-label="RERA21 游戏画面"></canvas>
     <form>
       <h1>选择本机游戏文件</h1>
-      <p>请选择同一套游戏的 MIX 文件。尤里的复仇还需包含红警 2 基础文件。文件仅在浏览器内读取。</p>
+      <p>请选择同一套游戏的 MIX 文件。尤里的复仇还需包含红警 2 基础文件。可同时选择 BIK 影片和 subtitle.txt、subtitlemd.txt 字幕。文件仅在浏览器内读取。</p>
       <p id="mount-error" role="alert" hidden></p>
-      <label>游戏资源 <input type="file" id="files" accept=".mix" multiple required></label>
+      <label>游戏资源 <input type="file" id="files" accept=".mix,.bik,.txt" multiple required></label>
       <label>界面字体（请选择支持中文的字体） <input type="file" id="font" accept=".ttf,.ttc,.otf,.otc" required></label>
       <button type="submit">开始游戏</button>
     </form>

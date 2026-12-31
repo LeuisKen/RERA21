@@ -23,6 +23,8 @@ python3 -m http.server 8080 --bind 127.0.0.1 --directory "${CARGO_TARGET_DIR:-ta
 Open `http://127.0.0.1:8080/?game=ra2&start=battle` or use
 `?game=yuri&start=menu`. Choose the MIX files from an installation you own
 (including base files for Yuri) and a local font with the required glyphs.
+For movies, include the optional movie archives or individual BIK files.
+You can also select subtitle.txt and subtitlemd.txt for the respective modes.
 The worker reads the files locally. Changing mode or reloading the page starts
 a new session and requires a fresh selection.
 
@@ -34,10 +36,11 @@ pausing releases capture. Click again in the battlefield to reacquire.
 The toolbar lock preference, touch input and browsers without Pointer Lock
 all support absolute input. Sound is opt-in.
 
-The interactive worker uses a single simulation and rendering thread. It
-does not run desktop installers, MOD management, file-based saves, external
-map management or the desktop movie player. Use the native executable for
-these features. The headless workers below remain a separate API.
+The interactive worker decodes movies on demand with the same Rust decoder,
+mixer and caption timing as the desktop client. Desktop playback uses a
+separate decoding thread. Installers, MOD management, file-based saves and
+external map management require the native executable. The headless workers
+below remain a separate API.
 
 # Battle workers
 
@@ -117,3 +120,49 @@ helper activity and tests dense combat, oversized replies, rejected requests
 and startup fallback paths.
 Timing covers request handling and response serialization inside Rust.
 It excludes browser messaging, presentation and network latency.
+
+## Bink movies
+
+The web build also produces `media.wasm` and `rera21-movie.mjs`. Both battle
+modes can use the same independent movie client. The host supplies a dedicated 2D canvas
+and either individual BIK bytes or a list of top-level MIX files from the
+user's installation.
+Start the audio context during a user gesture before playing a clip.
+
+```js
+import { createMovieClient, playMovie } from '/pkg/rera21-movie.mjs';
+
+const wasm = await (await fetch('/pkg/media.wasm')).arrayBuffer();
+const movie = await createMovieClient(wasm);
+const controller = new AbortController();
+skipButton.onclick = () => controller.abort();
+await movie.mount(mixFiles, 'yuri'); // File[] from the host, profile 'ra2' or 'yuri'
+movie.open(await movie.readAsset('a01_f00e.bik'));
+const finished = await playMovie(movie, canvas, {
+  audioContext, signal: controller.signal,
+});
+```
+
+Mounting reads only archive indexes. RA2 ignores expansion packs, while Yuri
+prefers its own movies before looking up shared ones. Close a playing clip
+before reading the next entry. If the host already resolves game assets, omit
+the mount and use `movie.open(clipBytes)` directly.
+
+Playback owns the client until the promise settles. It sizes the backing
+canvas to the movie. Use CSS to fit the display area. Natural completion
+returns `true`, skipping returns `false`, and errors reject the promise.
+All three close the clip. The host retains the audio context. Pass a
+`destination` node for mixing or omit `audioContext` for silent playback.
+Use `movie.open(clipBytes, { audio: false })` and `loop: true` in the playback
+options for a silent backdrop.
+
+For custom presentation, `open` accepts an ArrayBuffer or Uint8Array of up to
+64,000,000 bytes and returns `{ width, height, frames, fpsNum, fpsDen, channels,
+sampleRate }`. The same metadata is available as `movie.info`. Use
+`movie.seek(zeroBasedFrame)` to reposition the next read. Each `movie.next()`
+returns `{ index, rgba, pcm }` or `null` at the end. RGBA is a Uint8ClampedArray
+and PCM is interleaved signed 16-bit audio for this picture at its original
+sample rate. To feed a device directly, `movie.next(audioContext.sampleRate)`
+returns stereo PCM converted to that rate, with continuous filter history
+until a seek or a change of output format. Both views expire on the next client call. Copy any data you
+need to keep. Release the decoder with `movie.close()`.

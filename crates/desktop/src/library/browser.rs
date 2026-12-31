@@ -2,7 +2,9 @@
 //! relative to the original host file, including entries in nested archives.
 use super::{DiskFile, MAX_BYTES, MAX_ENTRIES, MAX_LOGICAL_PATH, MAX_READ, is_game_data_name};
 use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const ROOT: &str = "/game";
 
@@ -80,9 +82,81 @@ fn read_range(
     Ok(bytes)
 }
 
+/// Keep absolute archive offsets like a native File, but expose only the
+/// selected MIX region to music and movie decoders.
+pub(crate) struct BrowserReader {
+    path: Arc<PathBuf>,
+    start: u64,
+    cursor: u64,
+    end: u64,
+}
+
+impl BrowserReader {
+    pub(crate) fn open(path: Arc<PathBuf>, start: u64, len: u64) -> Result<Self, String> {
+        let end = start
+            .checked_add(len)
+            .filter(|&x| x <= MAX_BYTES as u64)
+            .ok_or("Invalid browser stream range")?;
+        Ok(Self {
+            path,
+            start,
+            cursor: start,
+            end,
+        })
+    }
+}
+
+impl Read for BrowserReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let n = (self.end - self.cursor).min(out.len().min(MAX_READ) as u64) as usize;
+        if n == 0 {
+            return Ok(0);
+        }
+        let data = super::read_file_range(&self.path, self.cursor, n as u64)
+            .map_err(std::io::Error::other)?;
+        out[..n].copy_from_slice(&data);
+        self.cursor += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for BrowserReader {
+    fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+        let at = match from {
+            SeekFrom::Start(at) => Some(at),
+            SeekFrom::Current(by) => self.cursor.checked_add_signed(by),
+            SeekFrom::End(by) => self.end.checked_add_signed(by),
+        }
+        .filter(|at| (self.start..=self.end).contains(at))
+        .ok_or(std::io::ErrorKind::InvalidInput)?;
+        self.cursor = at;
+        Ok(at)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_seeks_in_archive_coordinates_but_exposes_only_the_selected_region() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = Arc::new(dir.path().join("pack.mix"));
+        std::fs::write(&*path, b"xxfilmzz").unwrap();
+        let mut f = BrowserReader::open(path.clone(), 2, 4).unwrap();
+        assert_eq!(f.stream_position().unwrap(), 2);
+        let mut bytes = [0; 8];
+        assert_eq!(f.read(&mut bytes).unwrap(), 4);
+        assert_eq!(&bytes[..4], b"film");
+        assert_eq!(f.read(&mut bytes).unwrap(), 0);
+        assert!(f.seek(SeekFrom::Start(1)).is_err());
+        assert!(f.seek(SeekFrom::Current(1)).is_err());
+        assert_eq!(f.seek(SeekFrom::End(-2)).unwrap(), 4);
+        assert_eq!(f.read(&mut bytes).unwrap(), 2);
+        assert_eq!(&bytes[..2], b"lm");
+        assert!(BrowserReader::open(path.clone(), u64::MAX, 1).is_err());
+        assert!(BrowserReader::open(path, MAX_BYTES as u64, 1).is_err());
+    }
 
     #[test]
     fn flat_mount_keeps_original_names_and_first_valid_hit() {

@@ -31,6 +31,23 @@ test('mounts only nonempty MIX files, preserving names and reading lazily', () =
   assert.deepEqual(reads, []);
 });
 
+test('streams optional movies and mounts only the two known subtitle override names', () => {
+  const game = local('game.mix', 32);
+  const video = local('A01_F00E.BIK', 2 ** 30, 2);
+  const ra2 = local('SUBTITLE.TXT', 16, 3);
+  const yuri = local('subtitlemd.txt', 12, 4);
+  mountFiles([game, video, ra2, yuri, local('subtitle-user.txt', 1), local('empty.bik', 0)]);
+  assert.deepEqual(JSON.parse(mixList()), [game, video, ra2, yuri].map(f => [f.name, f.size]));
+  assert.deepEqual(reads, []);
+  assert.deepEqual(mixRead(video.name, video.size - 2, 2), Uint8Array.of(0, 1));
+  assert.deepEqual(reads, [[video.name, video.size - (256 << 10), video.size]]);
+  assert.deepEqual(mixRead(ra2.name, 0, 2), Uint8Array.of(3, 4));
+  assert.deepEqual(mixRead(yuri.name, 0, 2), Uint8Array.of(4, 5));
+  assert.throws(() => mountFiles([video, ra2, yuri]), /Select/);
+  assert.throws(() => mountFiles([game, local('subtitle.txt', (4 << 20) + 1)]), /size/);
+  assert.throws(() => mountFiles([game, local('bad.bik', 2 ** 30 + 1)]), /size/);
+});
+
 test('rejects invalid mounts and oversized or mislabeled fonts', () => {
   const file = local('test.mix', 10);
   for (const name of ['../bad.mix', 'sub\\bad.mix', 'C:bad.mix', 'a\0b.mix', '字'.repeat(700) + '.mix']) {

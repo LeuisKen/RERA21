@@ -86,6 +86,26 @@ fn wrapped_zip_uses_metadata_excludes_settings_and_keeps_extensions_as_warnings(
 }
 
 #[test]
+fn mod_metadata_rejects_invalid_fields_without_losing_valid_utf8() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().join("game");
+    let path = root.path().join("Example.zip");
+    let mut data = b";\xff\n[General]\nName= ".to_vec();
+    data.extend_from_slice("雪山 \nVersion=".as_bytes());
+    data.extend_from_slice(b"\xd6\xd0\xce\xc4\n");
+    wrap(&path, &[("rules.ini", RULES), ("modcd.ini", &data)]);
+    let valid_name = preview(&base, &path, false).unwrap();
+    assert_eq!(valid_name.entry.name, "雪山");
+    assert!(valid_name.entry.version.is_empty());
+
+    let data = b"[General]\nName=\xd6\xd0\xce\xc4\nVersion= 1.2 \n";
+    wrap(&path, &[("rules.ini", RULES), ("modcd.ini", data)]);
+    let invalid_name = preview(&base, &path, false).unwrap();
+    assert_eq!(invalid_name.entry.name, "Example");
+    assert_eq!(invalid_name.entry.version, "1.2");
+}
+
+#[test]
 fn digest_ignores_location_order_wrapper_and_case_and_refuses_duplicates() {
     let root = tempfile::tempdir().unwrap();
     let base = root.path().join("game");

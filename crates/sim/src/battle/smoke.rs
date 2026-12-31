@@ -183,9 +183,23 @@ pub struct DamageSource {
 pub struct DamageVent {
     pub offset: [i32; 3],
     pub sources: Vec<Arc<DamageSource>>,
-    /// Damage transitions, in thousandths of maximum health.
-    pub yellow: u16,
-    pub red: u16,
+    /// Highest hit point total at which an emitter can run.
+    pub yellow_max: i32,
+    /// A strict crossing starts above the floor and ends below the ceiling.
+    /// Keeping both avoids treating a fractional boundary as an exact hit.
+    pub red_floor: i32,
+    pub red_ceil: i32,
+}
+
+impl DamageVent {
+    fn starts_smoke(&self, before: i32, after: i32, max: i32) -> bool {
+        // Yellow gates emission. The damage events are an integer half-health
+        // crossing and a strict crossing of the configured critical ratio.
+        let half = max / 2;
+        after <= self.yellow_max
+            && ((before >= half && after < half)
+                || (before > self.red_floor && after < self.red_ceil))
+    }
 }
 
 pub struct DamageSample<'a> {
@@ -319,12 +333,7 @@ impl Battle {
         let Some(vent) = self.damage_smoke.vents.get(&kind) else {
             return;
         };
-        let max = i64::from(self.unit_max_hp(ui));
-        let crosses = |level: u16| {
-            let limit = i64::from(level) * max;
-            i64::from(before) * 1000 > limit && i64::from(after) * 1000 <= limit
-        };
-        if !(crosses(vent.yellow) || crosses(vent.red)) || self.is_submerged(unit.id) {
+        if !vent.starts_smoke(before, after, self.unit_max_hp(ui)) || self.is_submerged(unit.id) {
             return;
         }
         let index = self.scenario_rng.range(0..=(vent.sources.len() - 1) as u32);
@@ -358,8 +367,7 @@ impl Battle {
                 let unit = self.units[ui];
                 unit.has_combat_position()
                     && matches!(unit.kind, KIND_TANK | KIND_BASE)
-                    && i64::from(unit.hp) * 1000
-                        <= i64::from(vent.yellow) * i64::from(self.unit_max_hp(ui))
+                    && unit.hp <= vent.yellow_max
                     && self
                         .abilities
                         .rows

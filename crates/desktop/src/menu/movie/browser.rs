@@ -1,56 +1,39 @@
-//! The browser has no external video decoder. The menu uses the same
-//! player-provided static background shown by the desktop fallback.
-use super::loading::load_shp_frame;
-use crate::canvas::{Canvas, Image};
-use crate::library::Library;
+//! The interactive WebAssembly client already runs in a dedicated worker.
+//! Pull frames on demand there, without spawning threads or polling a channel.
+use super::{Picture, Pictures, TryRecvError};
 
-pub struct Movie {
-    backdrop: Option<Image>,
+pub(super) struct Playback {
+    pictures: Option<Box<Pictures>>,
+    recycled: Option<Vec<u8>>,
+    error: Option<String>,
 }
 
-impl Movie {
-    pub fn new(lib: &Library) -> Self {
-        Self {
-            backdrop: load_shp_frame(lib, "mnscrnl.shp", "shell.pal", 0),
+impl Playback {
+    pub(super) fn new(pictures: Pictures) -> Result<Self, String> {
+        Ok(Self {
+            pictures: Some(Box::new(pictures)),
+            recycled: None,
+            error: None,
+        })
+    }
+
+    pub(super) fn receive(&mut self, _capture: bool) -> Result<Picture, TryRecvError> {
+        let pictures = self.pictures.as_mut().ok_or(TryRecvError::Disconnected)?;
+        match pictures.next(self.recycled.take()) {
+            Ok(Some(frame)) => return Ok(frame),
+            Ok(None) => {}
+            Err(error) => self.error = Some(error),
         }
+        // A lookahead read can discover EOF before the final frame expires.
+        self.pictures = None;
+        Err(TryRecvError::Disconnected)
     }
 
-    pub fn draw(&mut self, c: &mut Canvas, _now_ms: u128, _capture: bool) {
-        self.draw_current(c);
+    pub(super) fn recycle(&mut self, pixels: Vec<u8>) {
+        self.recycled = Some(pixels);
     }
 
-    pub(super) fn draw_current(&self, c: &mut Canvas) {
-        if let Some(img) = &self.backdrop {
-            c.blit(img, 0, 0);
-        }
-    }
-
-    // Static images have no player or worker to stop.
-    pub fn stop(&mut self) {}
-}
-
-/// No clip is constructed. Campaign and radar callers can handle a missing
-/// video without waiting for a frame that cannot arrive.
-pub struct Clip {
-    _private: (),
-}
-
-impl Clip {
-    pub fn open(_lib: &Library, _name: &str) -> Result<Self, String> {
-        Err("Video playback requires the desktop client".into())
-    }
-
-    pub fn draw(&mut self, _c: &mut Canvas, _now_ms: u128) -> bool {
-        false
-    }
-
-    pub(crate) fn draw_radar(
-        &mut self,
-        _c: &mut Canvas,
-        _now_ms: u128,
-        _rect: (i32, i32, i32, i32),
-        _post: impl FnMut(&str, u32),
-    ) -> bool {
-        false
+    pub(super) fn finish(self) -> Option<String> {
+        self.error
     }
 }

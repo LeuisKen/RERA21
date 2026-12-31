@@ -327,6 +327,22 @@ fn uiname_beats_plaintext_name_then_csf_fallback() {
 }
 
 #[test]
+fn cameo_labels_validate_each_field_before_plaintext_or_csf_lookup() {
+    let mut bytes = b";\xff\n[A]\nUIName=\xd6\xd0\xce\xc4\n".to_vec();
+    bytes.extend_from_slice("Name=雪山\n[B]\nUIName=\u{3000}$Name:战车\u{3000}\n".as_bytes());
+    bytes.extend_from_slice(b"[C]\nUIName=none\nName=\xd6\xd0\xce\xc4\n");
+    let rules = Ini::parse(&bytes).unwrap();
+    let csf = HashMap::from([
+        ("name:战车".to_owned(), "Tank".to_owned()),
+        ("name:c".to_owned(), "Fallback".to_owned()),
+    ]);
+    let label = |id| techno_display_name(Some(&rules), Some(&csf), id);
+    assert_eq!(label("A"), "雪山");
+    assert_eq!(label("B"), "Tank");
+    assert_eq!(label("C"), "Fallback");
+}
+
+#[test]
 fn hold_offset_top_left_with_quantity() {
     let (ox, oy) = status_label_offset(60, 48, 32, 10, None);
     assert_eq!((ox, oy), ((60 - 32) / 2, 1));

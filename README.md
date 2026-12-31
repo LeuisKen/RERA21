@@ -25,6 +25,8 @@ Both games now support **160-player offline skirmishes** on random maps. Play al
 
 Use game files you own or have permission to use. The WebAssembly (Wasm) adapter supports match setup and [serial or parallel battle simulation in Web Workers](web/README.md).
 
+The native client and [web movie player](web/README.md#bink-movies) use [bik-rs](https://github.com/ra2web/bik-rs) to play Bink 1 video and audio. Keep the movie archives with your game files. No external decoder is required.
+
 [中文简介](README.zh-CN.md) · 《红警2》和《尤里的复仇》双模式均已实现，两版的盟军、苏军战役共 38 关已全部支持。联机功能也在逐步完善中，欢迎您的体验～
 
 ## How to test tank movement in a clean-room exercise
@@ -91,7 +93,9 @@ The optional, read-only search checks these locations in order.
 
 The search skips directory links and limits folder traversal to three levels with a separate budget for each personal folder. It can continue when an index is unavailable. Cancel any time. No search results are uploaded. When several copies are available, the guide prefers a complete installation and lets you change the selection.
 
-**More options** opens the full setup screen, including storage and MOD management. **Local files** lets you choose a profile and link or copy a source. **Download from URL** accepts a direct HTTPS link to a ZIP. Use only files you are authorized to access. The 1 GiB limit applies separately to the ZIP and its extracted contents.
+**More options** opens the full setup screen, including storage and MOD management. **Local files** lets you choose a profile and link or copy a source. **Download from URL** accepts a direct HTTPS link to a ZIP. Use only files you are authorized to access. The ZIP, installed game data and optional movie packs each have a separate 1 GiB limit. Keep `movies01.mix` and `movies02.mix` for RA2 and `movmd03.mix` for Yuri. For larger sets, unpack and link the folder in place.
+
+Campaign captions use `subtitle.txt` for RA2 and `subtitlemd.txt` for Yuri. Keep any loose subtitle files in the game folder. If a movie has no translation for the selected game, it plays without subtitles.
 
 The client remembers the verified local source for offline play. It never saves the download URL. Open **遊戲資源** on the main menu or run with `--manage-assets` to switch sources, verify files or remove an import. Unlinking a folder leaves the original files in place. Imports are stored under `~/.config/rera21/game-data/packs` or `$RERA21_CONFIG_DIR/game-data/packs`.
 

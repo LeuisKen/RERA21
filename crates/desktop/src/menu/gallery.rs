@@ -1,7 +1,7 @@
 //! Local media gallery: trailer / intro clips via [`super::movie::Clip`], plus
 //! profile credits text that scrolls on a black field.
 //!
-//! Availability uses [`Library::has`] only. Playback borrows the same Library.
+//! Availability and playback resolve the same movie regions.
 //! Missing assets stay disabled. Abort / natural end return to the list so the
 //! same item can be opened again.
 //!
@@ -271,9 +271,8 @@ impl Gallery {
 
     /// Re-read which assets the Library can resolve.
     pub fn refresh(&mut self, lib: &Library) {
-        let can_play_video = cfg!(not(target_arch = "wasm32"));
-        self.trailer = can_play_video && lib.has(TRAILER);
-        self.intro = can_play_video && lib.has(INTRO);
+        self.trailer = lib.movie_region(TRAILER).is_ok();
+        self.intro = lib.movie_region(INTRO).is_ok();
         self.credits = lib.has(self.credits_file);
     }
 

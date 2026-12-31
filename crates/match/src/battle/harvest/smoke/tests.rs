@@ -73,14 +73,14 @@ fn vehicle_rules_filter_sparks_and_share_smoke_profiles_with_map_overrides() {
     let vents = session.harvest.read_smoke(
         Some(&map),
         Some(&rules),
-        ["Tank", "Scout", "Gun"].into_iter(),
+        [("Tank", 400), ("Scout", 175), ("Gun", 100)].into_iter(),
         None,
     );
     assert_eq!(vents.len(), 2);
     let tank = &vents[0].1;
     assert_eq!(
-        (tank.yellow, tank.red, tank.offset),
-        (450, 200, [128, 128, 0])
+        (tank.yellow_max, tank.red_floor, tank.red_ceil, tank.offset),
+        (180, 80, 81, [128, 128, 0])
     );
     assert_eq!(tank.sources.len(), 1);
     assert_eq!(&*tank.sources[0].image, "SGRYSMK1");
@@ -108,13 +108,44 @@ fn vehicle_rules_filter_sparks_and_share_smoke_profiles_with_map_overrides() {
             ("HoldsWhat", "SmallGreySmoke"),
         ],
     )]);
-    let mut reload = |map| {
+    let mut reload = |map: &MissionSections| {
         session
             .harvest
-            .read_smoke(Some(map), Some(&rules), ["Tank"].into_iter(), None)
+            .read_smoke(Some(map), Some(&rules), [("Tank", 400)].into_iter(), None)
     };
+    // Each condition inherits independently. 30% scales after parsing,
+    // whereas .30 has already rounded to a slightly larger scalar.
+    for (key, literal, expected) in [
+        ("ConditionYellow", "37.5%", (150, 80, 81)),
+        ("ConditionYellow", "0.3749", (149, 80, 81)),
+        ("ConditionYellow", "0", (0, 80, 81)),
+        ("ConditionRed", "30%", (180, 120, 120)),
+        ("ConditionRed", ".30", (180, 120, 121)),
+        ("ConditionRed", "", (180, 80, 81)),
+    ] {
+        let overlay = sections(&[("AudioVisual", &[(key, literal)])]);
+        let loaded = reload(&overlay);
+        let vent = &loaded[0].1;
+        assert_eq!(
+            (vent.yellow_max, vent.red_floor, vent.red_ceil),
+            expected,
+            "{literal}"
+        );
+    }
     assert!(reload(&partial).is_empty());
     assert_eq!(reload(&full)[0].1.sources[0].profile.interval, 10);
+
+    let mut minimal = rules;
+    minimal.remove("AudioVisual");
+    let loaded =
+        session
+            .harvest
+            .read_smoke(None, Some(&minimal), [("Tank", 401)].into_iter(), None);
+    let vent = &loaded[0].1;
+    assert_eq!(
+        (vent.yellow_max, vent.red_floor, vent.red_ceil),
+        (200, 200, 201)
+    );
 }
 
 #[test]

@@ -2,7 +2,7 @@
 //! are decoded on demand. A music stream only retains the current packet.
 use crate::library::Library;
 #[cfg(target_arch = "wasm32")]
-use crate::library::read_file_range;
+use crate::library::{BrowserReader as Reader, read_file_range};
 use rera21_assets::audio::{AudioEntry, decode_pcm, decode_wav};
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs::File as Reader;
@@ -46,12 +46,7 @@ impl Region {
 
     #[cfg(target_arch = "wasm32")]
     fn open(&self) -> Option<Reader> {
-        Some(Reader {
-            path: self.path.clone(),
-            start: self.offset,
-            cursor: self.offset,
-            end: self.offset.checked_add(self.len)?,
-        })
+        Reader::open(self.path.clone(), self.offset, self.len).ok()
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -65,46 +60,6 @@ impl Region {
         let mut bytes = vec![0; usize::try_from(self.len).ok()?];
         self.open()?.read_exact(&mut bytes).ok()?;
         Some(bytes)
-    }
-}
-
-/// Keep absolute archive offsets like a native File, but expose only the
-/// selected MIX region. Header scans and music packets use the same decoder.
-#[cfg(target_arch = "wasm32")]
-struct Reader {
-    path: Arc<PathBuf>,
-    start: u64,
-    cursor: u64,
-    end: u64,
-}
-
-#[cfg(target_arch = "wasm32")]
-impl Read for Reader {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        let n = (self.end - self.cursor).min(out.len() as u64) as usize;
-        if n == 0 {
-            return Ok(0);
-        }
-        let data =
-            read_file_range(&self.path, self.cursor, n as u64).map_err(std::io::Error::other)?;
-        out[..n].copy_from_slice(&data);
-        self.cursor += n as u64;
-        Ok(n)
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-impl Seek for Reader {
-    fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
-        let at = match from {
-            SeekFrom::Start(at) => Some(at),
-            SeekFrom::Current(by) => self.cursor.checked_add_signed(by),
-            SeekFrom::End(by) => self.end.checked_add_signed(by),
-        }
-        .filter(|at| (self.start..=self.end).contains(at))
-        .ok_or(std::io::ErrorKind::InvalidInput)?;
-        self.cursor = at;
-        Ok(at)
     }
 }
 

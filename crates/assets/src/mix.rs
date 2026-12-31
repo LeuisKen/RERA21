@@ -28,6 +28,18 @@ pub struct Entry {
     pub len: usize,
 }
 
+pub const MAX_SUBTITLE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Some localized bundles store the base subtitle table in the expansion's
+/// language pack. Only this one entry belongs to the base game.
+pub fn ra2_subtitle_entry(prefix: &[u8], total_len: usize) -> Option<Entry> {
+    let id = hash_filename("subtitle.txt");
+    parse_index(prefix, total_len)
+        .ok()?
+        .into_iter()
+        .find(|e| e.id == id && (1..=MAX_SUBTITLE_BYTES).contains(&(e.len as u64)))
+}
+
 /// Zero-copy MIX view over borrowed archive bytes.
 #[derive(Debug)]
 pub struct Mix<'a> {

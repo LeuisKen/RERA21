@@ -3481,7 +3481,7 @@ impl BattleSession {
                 .iter()
                 .flat_map(|r| r.iter())
                 .filter(|unit| matches!(unit.kind, rera21_sim::battle::KIND_TANK | KIND_BASE))
-                .map(|unit| unit.id.as_str()),
+                .map(|unit| (unit.id.as_str(), unit.strength.max(1))),
             req.campaign.then_some(&mut prepared),
         );
 
