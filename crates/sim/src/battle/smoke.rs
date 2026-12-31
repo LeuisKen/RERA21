@@ -320,11 +320,21 @@ impl Battle {
             return;
         };
         let max = i64::from(self.unit_max_hp(ui));
+        let before = i64::from(before) * 1000;
+        let after = i64::from(after) * 1000;
         let crosses = |level: u16| {
             let limit = i64::from(level) * max;
-            i64::from(before) * 1000 > limit && i64::from(after) * 1000 <= limit
+            before > limit && after <= limit
         };
-        if !(crosses(vent.yellow) || crosses(vent.red)) || self.is_submerged(unit.id) {
+        // A vehicle hit ending exactly at the yellow threshold does not
+        // start smoke. Keep the building and red thresholds unchanged.
+        let crosses_yellow = if unit.kind == KIND_TANK {
+            let limit = i64::from(vent.yellow) * max;
+            before >= limit && after < limit
+        } else {
+            crosses(vent.yellow)
+        };
+        if !(crosses_yellow || crosses(vent.red)) || self.is_submerged(unit.id) {
             return;
         }
         let index = self.scenario_rng.range(0..=(vent.sources.len() - 1) as u32);
