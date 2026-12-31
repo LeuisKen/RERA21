@@ -8,11 +8,20 @@
 
 **RERA21 is an independent, open-source real-time strategy (RTS) engine written in Rust by RA2WEB.** The engine code is MIT-licensed.
 
-160 players
-
-<img width="2074" height="1574" alt="d8758eecc52d2d4c1883d430a6a0d712" src="https://github.com/user-attachments/assets/df975a44-d82d-459d-8c49-9022189b74cc" />
-
 **Both Command & Conquer: Red Alert 2 and Yuri’s Revenge are playable in the native client.** Switch between the two modes for skirmishes or the complete Allied and Soviet campaigns. The client supports **all 38 campaign missions** (24 in Red Alert 2 and 14 in Yuri’s Revenge) and two training missions. We’re continuing to improve online multiplayer.
+
+Both games now support **160-player offline skirmishes** on random maps. Play alongside or against up to **159 AI players**. In a separate stress test, the client displayed **20,000 units on screen at once**. We selected all 20,000 Conscripts in one drag and moved them with a single order.
+
+<table>
+  <tr>
+    <th width="43%">Yuri’s Revenge · 160-seat skirmish lobby</th>
+    <th width="57%">Red Alert 2 · 20,000 Conscripts on the move</th>
+  </tr>
+  <tr>
+    <td><a href="https://github.com/user-attachments/assets/3bd5fd26-2f2b-40e5-b023-14515c9f0e2a"><img src="https://github.com/user-attachments/assets/3bd5fd26-2f2b-40e5-b023-14515c9f0e2a" alt="Full skirmish lobby with one human and 159 AI players in 20 teams"></a></td>
+    <td><a href="https://github.com/user-attachments/assets/e8fa39a6-7e53-4d0b-9986-92a5f98a75a3"><img src="https://github.com/user-attachments/assets/e8fa39a6-7e53-4d0b-9986-92a5f98a75a3" alt="20,000 Conscripts converging on one destination after a single move order"></a></td>
+  </tr>
+</table>
 
 Use game files you own or have permission to use. The WebAssembly (Wasm) adapter supports match setup and [serial or parallel battle simulation in Web Workers](web/README.md).
 
@@ -102,7 +111,7 @@ The library uses `maps/ra2` and `maps/yuri` inside the settings directory. Both 
 {"items":[{"path":"map/valley.map","title":"Valley","playerCount":4}]}
 ```
 
-**160-seat skirmish test.** In either game profile, open Single Player → Skirmish → Select Map → Random Map, choose 160 seats and confirm. The generated map starts with 20 teams of eight. Existing maps keep their own capacity. Scroll through the roster or enter a seat number and press Enter. Select or lock seats before applying a batch edit, or undo the last batch. The first 30 colors are named. Other swatches show `#RRGGBB`.
+**Start a 160-player offline skirmish.** In either game profile, open Single Player → Skirmish → Select Map → Random Map, choose 160 seats and confirm. [View the Red Alert 2 lobby](https://github.com/user-attachments/assets/df975a44-d82d-459d-8c49-9022189b74cc). The generated map starts with 20 teams of eight. Existing maps keep their own capacity. Scroll through the roster or enter a seat number and press Enter. Select or lock seats before applying a batch edit, or undo the last batch. The first 30 colors are named. Other swatches show `#RRGGBB`.
 
 Append `--map rmg-v3-160-13-0111000.rmg --seed 71 --direct` to the desktop command to reproduce an opening with map seed 13 and match seed 71. Online session validation currently accepts up to 12 seats including AI. Public matchmaking is still in development.
 
@@ -141,13 +150,17 @@ Run `python3 tools/test-resource-catalog.py` with Node.js and OpenSSL for a work
 
 The game files are supplied separately. The screenshots illustrate behavior during testing. Third-party code and game content retain their own terms.
 
-## How large are the battles we’re designing for?
+## Tested battle sizes and future targets
 
-These **design targets** still need validation, both separately and together.
+| Workload | Supported today | What we tested |
+| --- | --- | --- |
+| Offline skirmish | **160 players** including one human and 159 AI players | We filled 20 teams of eight and started a match on a random map. |
+| Units on screen | **20,000 units** | On a separate test map, the client drew all 20,000 Conscripts in each of 502 consecutive frames at 3840 × 2160 and 50% zoom. All units received the same move order after a single drag selection. |
+
+We’re still testing the following targets.
 
 | Workload | Target | How we’ll test it |
 | --- | --- | --- |
-| Skirmish AI | Up to **160 seats** in solo play, including one player and 159 AI opponents or allies | Measure simulation time and command latency while many AI players make decisions at once. |
 | Large maps | Up to **1,000 × 1,000 cells** (one million cells) | Track memory use, pathfinding time, and frame-time spikes while moving groups and scrolling across the map. |
 | Online multiplayer | Stable matches with **around 30 human players** | Run full matches on separate clients, introduce delay and packet loss, and check for stalls, desyncs, and inconsistent results. |
 
