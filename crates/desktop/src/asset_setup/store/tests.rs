@@ -96,6 +96,7 @@ fn one_zip_can_supply_two_slots_without_extracting_the_base_twice() {
     source(&md, ProfileId::Yuri);
     fs::copy(ra.join("RA2.MIX"), ra.join("maps01.mix")).unwrap();
     fs::copy(md.join("RA2MD.MIX"), md.join("mapsmd03.mix")).unwrap();
+    fs::copy(md.join("RA2MD.MIX"), md.join("EXPANDMD01.MIX")).unwrap();
     pack(&zip, &[("game", &ra), ("game", &md)]);
     let progress = Progress::default();
     let req = Request::Import(zip);
@@ -104,13 +105,49 @@ fn one_zip_can_supply_two_slots_without_extracting_the_base_twice() {
     assert_eq!(roots.len(), 2);
     assert!(!roots[0].join("ra2.mix").exists());
     assert!(roots[0].join("mapsmd03.mix").is_file());
+    assert!(roots[0].join("expandmd01.mix").is_file());
+    assert!(!roots[1].join("expandmd01.mix").exists());
     assert!(roots[1].join("maps01.mix").is_file());
     assert_eq!(saved_in(&base, Some("ra2")).unwrap().1, roots[1..]);
     let saved = entries(&base).unwrap();
     assert_eq!(saved.len(), 2);
+    saved[0].verify(&base, &progress).unwrap();
     remove(&base, &saved[0]).unwrap();
     assert!(saved_in(&base, Some("yuri")).is_none());
     assert!(saved_in(&base, Some("ra2")).is_some());
+}
+
+#[test]
+fn standalone_yuri_import_preserves_patch_priority_and_checks_its_receipt() {
+    let tmp = tempdir().unwrap();
+    let base = tmp.path().join("saved");
+    let game = tmp.path().join("game");
+    source(&game, ProfileId::Ra2);
+    source(&game, ProfileId::Yuri);
+    let original = game.join("RA2MD.MIX");
+    let mut data = fs::read(&original).unwrap();
+    data[6..10].copy_from_slice(&rera21_assets::mix::hash_filename("patch.ini").to_le_bytes());
+    fs::write(original, &data).unwrap();
+    data[18..].copy_from_slice(b"fixed");
+    fs::write(game.join("ExpandMD01.mix"), &data).unwrap();
+    fs::write(game.join("expandmd02.mix"), &data).unwrap();
+    let zip = tmp.path().join("game.zip");
+    pack(&zip, &[("game", &game)]);
+    let progress = Progress::default();
+    for path in [game, zip] {
+        let staged = prepare(&base, ProfileId::Yuri, Request::Import(path), &progress).unwrap();
+        let (_, roots, library) = staged.commit(&base).unwrap();
+        assert_eq!(library.read("patch.ini").unwrap(), b"fixed");
+        assert!(!roots[0].join("expandmd02.mix").exists());
+        let saved = entries(&base).unwrap();
+        let entry = &saved[0];
+        entry.verify(&base, &progress).unwrap();
+        let patch = roots[0].join("expandmd01.mix");
+        fs::write(&patch, b"damaged").unwrap();
+        assert!(entry.verify(&base, &progress).is_err());
+        remove(&base, entry).unwrap();
+        assert!(!patch.exists());
+    }
 }
 
 #[test]
