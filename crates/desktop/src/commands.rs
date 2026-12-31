@@ -2,6 +2,7 @@
 //! submit a command directly without reverse-mapping it to a physical key.
 use crate::library::Library;
 use rera21_assets::ini::Ini;
+#[cfg(not(target_arch = "wasm32"))]
 use winit::keyboard::{KeyCode, ModifiersState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,6 +176,7 @@ const RELEASE: u16 = 2048;
 macro_rules! codes {
     ($($name:ident=$vk:literal),* $(,)?) => {
         impl Chord {
+            #[cfg(not(target_arch = "wasm32"))]
             pub fn physical(code:KeyCode, m:ModifiersState)->Option<Self>{
                 let vk=match code { $(KeyCode::$name=>$vk,)* _=>return None };
                 Some(Self(vk | flags(m.shift_key(),m.control_key(),m.alt_key())))
@@ -190,6 +192,7 @@ macro_rules! codes {
         }
     }
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn flags(shift: bool, ctrl: bool, alt: bool) -> u16 {
     (u16::from(shift) * SHIFT) | (u16::from(ctrl) * CTRL) | (u16::from(alt) * ALT)
 }
@@ -354,6 +357,7 @@ impl Bindings {
     }
 }
 
+#[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) fn save_screenshot(canvas: &crate::canvas::Canvas) -> Result<(), String> {
     use std::io::{BufWriter, ErrorKind, Write};
     for n in 0..=9999 {
@@ -370,6 +374,7 @@ pub(crate) fn save_screenshot(canvas: &crate::canvas::Canvas) -> Result<(), Stri
     }
     Err("No free screenshot name".to_owned())
 }
+#[cfg(any(test, not(target_arch = "wasm32")))]
 fn encode_pcx(w: &mut impl std::io::Write, c: &crate::canvas::Canvas) -> std::io::Result<()> {
     let mut header = [0u8; 128];
     header[..4].copy_from_slice(&[10, 5, 1, 8]);

@@ -2,6 +2,7 @@
 //! determine the stable map key used by the room, the simulation and saves.
 
 mod bundle;
+#[cfg(not(target_arch = "wasm32"))]
 mod remote;
 #[cfg(test)]
 mod tests;
@@ -23,6 +24,7 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use remote::remote;
 
 // The scenario loader consumes the same bytes as both a map and a rules INI.
@@ -46,7 +48,11 @@ pub(crate) struct Item {
 enum Source {
     Installed(PathBuf),
     Disk(PathBuf),
-    Member { path: PathBuf, offset: u64 },
+    Member {
+        path: PathBuf,
+        offset: u64,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
     Download(String),
 }
 
@@ -54,6 +60,7 @@ impl Item {
     /// Lists never retain expanded terrain, image buffers, or map payloads.
     /// Browsing a remote row must not start an implicit download.
     pub fn preview(&self) -> Option<map::Preview> {
+        #[cfg(not(target_arch = "wasm32"))]
         if matches!(self.source, Source::Download(_)) {
             return None;
         }
@@ -225,6 +232,7 @@ impl Metadata {
             Source::Installed(path) | Source::Disk(path) | Source::Member { path, .. } => {
                 path.to_string_lossy().into_owned()
             }
+            #[cfg(not(target_arch = "wasm32"))]
             Source::Download(url) => url.clone(),
         };
         Item {
@@ -395,6 +403,7 @@ fn save_to(
     Ok(info.item(name, Source::Installed(path), digest))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn install(profile: ProfileId, filename: &str, data: &[u8]) -> Result<Item, String> {
     save_to(&directory(profile)?, profile, filename, data, "")
 }
@@ -532,6 +541,7 @@ fn materialize(item: &Item) -> Result<Vec<u8>, String> {
     let bytes = match &item.source {
         Source::Installed(path) | Source::Disk(path) => read_file(path, MAX_BYTES)?,
         Source::Member { path, offset } => bundle::read_member(path, *offset, item.size)?,
+        #[cfg(not(target_arch = "wasm32"))]
         Source::Download(url) => remote::download(url)?,
     };
     item.verify(&bytes)?;

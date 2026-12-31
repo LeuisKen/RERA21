@@ -270,7 +270,7 @@ pub(crate) fn draw(
     let scenery = list
         .profile
         .as_mut()
-        .map(|p| (&mut p.scenery, std::time::Instant::now()));
+        .map(|p| (&mut p.scenery, web_time::Instant::now()));
     let mut decks = decor.paint_items(c, view, state, Some(scene.surface), fog.visible_rows());
     if let Some((total, start)) = scenery {
         *total += start.elapsed();
@@ -335,7 +335,7 @@ pub(crate) fn draw(
             );
         }
     }
-    let bodies = list.profile.as_ref().map(|_| std::time::Instant::now());
+    let bodies = list.profile.as_ref().map(|_| web_time::Instant::now());
     let shrouded = shrouded_structures(view, art, fog.visible_rows(), c.field_size());
     let scene = &Scene {
         shrouded: &shrouded,

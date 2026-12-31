@@ -1,13 +1,14 @@
 //! Local display identity belongs to the player, outside mounted game data
 //! and the synchronized battle state.
-use super::{Ini, Library};
+#[cfg(not(target_arch = "wasm32"))]
+use super::Ini;
+use super::Library;
+use std::{collections::hash_map::RandomState, hash::BuildHasher, io, sync::LazyLock};
+#[cfg(not(target_arch = "wasm32"))]
 use std::{
-    collections::hash_map::RandomState,
     fs::{self, File},
-    hash::BuildHasher,
-    io::{self, Write},
+    io::Write,
     path::Path,
-    sync::LazyLock,
 };
 
 // Keep the same name across library reloads even on a read-only system.
@@ -20,8 +21,13 @@ fn format_name(entropy: u64) -> String {
 
 impl Library {
     pub(crate) fn set_player_name(&mut self, name: String) -> io::Result<()> {
-        let dir = Self::settings_directory()?;
-        let name = save_override(&dir, self.settings_file(), &name)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let name = save_override(&Self::settings_directory()?, self.settings_file(), &name)?;
+        // Browser preferences belong to the session, outside the selected files.
+        #[cfg(target_arch = "wasm32")]
+        let name = normalize_override(&name)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid player name"))?
+            .to_owned();
         // A blank edit restores the inherited profile or shared name.
         if name.is_empty() {
             self.player_name.take();
@@ -33,16 +39,18 @@ impl Library {
 
     pub(crate) fn local_player_name(&self) -> &str {
         self.player_name.get_or_init(|| {
-            let Ok(dir) = Self::settings_directory() else {
-                return SESSION_NAME.clone();
-            };
-            resolve(&dir, self.settings_file())
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Ok(dir) = Self::settings_directory() {
+                return resolve(&dir, self.settings_file());
+            }
+            SESSION_NAME.clone()
         })
     }
 }
 
 // A separate, plain UTF-8 file avoids rewriting imported INI files or
 // interpreting literal names such as "ABC,DEF" as legacy UTF-16 handles.
+#[cfg(not(target_arch = "wasm32"))]
 fn save_override(dir: &Path, profile: &str, name: &str) -> io::Result<String> {
     let name = normalize_override(name)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid player name"))?;
@@ -66,6 +74,7 @@ fn normalize_override(name: &str) -> Option<&str> {
     (!name.chars().any(char::is_control)).then_some(name)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn resolve(dir: &Path, profile: &str) -> String {
     if let Ok(text) = fs::read_to_string(dir.join(profile).with_extension("player-name.txt"))
         && let Some(name) = normalize_override(&text)
@@ -85,6 +94,7 @@ fn resolve(dir: &Path, profile: &str) -> String {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn read_name(path: &Path) -> Option<String> {
     let ini = Ini::parse(&fs::read(path).ok()?).ok()?;
     let raw = ini.get("MultiPlayer", "Handle")?.trim();
@@ -114,6 +124,7 @@ fn read_name(path: &Path) -> Option<String> {
     .then(|| name.to_owned())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn save_default(path: &Path, name: &str) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;

@@ -4,9 +4,12 @@
 mod sampling;
 pub(crate) use sampling::composite;
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::{canvas::Canvas, menu::font::Overlay};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
+#[cfg(not(target_arch = "wasm32"))]
 use winit::window::Window;
 
 /// Fixed content width in logical canvas pixels.
@@ -14,6 +17,7 @@ pub const CONTENT_WIDTH: u32 = 1280;
 /// Fixed content height in logical canvas pixels.
 pub const CONTENT_HEIGHT: u32 = 960;
 
+#[cfg(not(target_arch = "wasm32"))]
 const SHADER: &str = r#"
 struct VOut {
     @builtin(position) clip: vec4f,
@@ -70,6 +74,7 @@ fn fs(in: VOut) -> @location(0) vec4f {
 /// Choose the limiting axis exactly. A floating-point scale multiplied back
 /// by the canvas extent can put the viewport just outside a resized surface.
 /// The viewport, scissor and pointer all share these physical pixel edges.
+#[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) fn fit(width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
     fit_for(width, height, (CONTENT_WIDTH, CONTENT_HEIGHT))
 }
@@ -122,6 +127,7 @@ pub(crate) fn logical_for(
 }
 
 /// Metal / Vulkan / DX12 presenter for the fixed-size game canvas.
+#[cfg(not(target_arch = "wasm32"))]
 pub struct Presenter {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -138,6 +144,7 @@ pub struct Presenter {
     height: u32,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Presenter {
     /// Synchronously initialize a safe `'static` surface for `window`.
     pub fn new(window: Arc<Window>) -> Result<Self, String> {

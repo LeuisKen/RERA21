@@ -3,7 +3,7 @@ use super::{
 };
 use rera21_match::battle::{BattleSession, PlanBlock, PlannedOrder, Request};
 use std::collections::HashMap;
-use std::time::Instant;
+use web_time::Instant;
 
 use crate::canvas::Image;
 

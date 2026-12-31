@@ -1,4 +1,4 @@
-//! CLI / environment configuration for the native desktop binary.
+//! Shared launch options. Only the native executable discovers local directories.
 
 use rera21_match::battle::Random;
 use rera21_profiles::{
@@ -7,10 +7,9 @@ use rera21_profiles::{
         CLASSIC_COLORS, CLASSIC_MAX_SEATS, COLOR_COUNT, SIDE_SLOTS, SOLO_MAX_SEATS, side_for_row,
     },
 };
-use std::env;
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::process;
+#[cfg(not(target_arch = "wasm32"))]
+use std::{env, fs, process};
 
 const DEFAULT_PROFILE: &str = "yuri";
 const DEFAULT_MAP_YURI: &str = "XMP29U2.map";
@@ -404,6 +403,7 @@ impl Config {
     }
 
     /// Parse process arguments and asset roots (`--assets` / `RERA21_ASSETS` / defaults).
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn parse() -> Result<Self, String> {
         parse_with_profile(
             env::args().skip(1).chain(
@@ -506,7 +506,7 @@ impl Config {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) fn parse_from(
     args: impl IntoIterator<Item = String>,
     assets_env: Option<std::ffi::OsString>,
@@ -543,6 +543,9 @@ pub(crate) fn parse_with_profile(
     while i < args.len() {
         let arg = args[i].as_str();
         match arg {
+            #[cfg(target_arch = "wasm32")]
+            "-h" | "--help" => return Err("Command-line help requires the desktop client".into()),
+            #[cfg(not(target_arch = "wasm32"))]
             "-h" | "--help" => {
                 print_help();
                 process::exit(0);
@@ -765,6 +768,20 @@ pub(crate) fn parse_with_profile(
     Ok(cfg)
 }
 
+// The browser supplies one logical mount. Library::open validates the file
+// list and all required archives before the game can use it.
+#[cfg(target_arch = "wasm32")]
+fn resolve_roots(
+    cli_assets: &[PathBuf],
+    _assets_env: Option<std::ffi::OsString>,
+) -> Result<Vec<PathBuf>, String> {
+    match cli_assets {
+        [root] if is_existing_dir(root) => Ok(cli_assets.to_vec()),
+        _ => Err("The browser requires one /game mount".into()),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn resolve_roots(
     cli_assets: &[PathBuf],
     assets_env: Option<std::ffi::OsString>,
@@ -789,6 +806,7 @@ fn resolve_roots(
 }
 
 // Packaged launchers share the same binary. CLI and environment take precedence.
+#[cfg(not(target_arch = "wasm32"))]
 fn launcher_profile(exe: &Path) -> Option<&'static str> {
     let stem = exe.file_stem()?.to_str()?;
     if stem.eq_ignore_ascii_case("RERA21-RA2") {
@@ -800,6 +818,7 @@ fn launcher_profile(exe: &Path) -> Option<&'static str> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn default_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     let mut push = |path: PathBuf| {
@@ -828,6 +847,12 @@ pub(crate) fn default_roots() -> Vec<PathBuf> {
     roots
 }
 
+#[cfg(target_arch = "wasm32")]
+fn is_existing_dir(path: &Path) -> bool {
+    path == Path::new("/game")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn is_existing_dir(path: &Path) -> bool {
     match fs::metadata(path) {
         Ok(meta) => meta.is_dir(),
@@ -896,6 +921,7 @@ fn parse_path_value(value: &str, flag: &str) -> Result<PathBuf, String> {
     Ok(PathBuf::from(value))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn print_help() {
     let yuri_map = default_map_for_profile("yuri");
     let ra2_map = default_map_for_profile("ra2");

@@ -1,23 +1,36 @@
-//! Native resource library: mount player-selected directories, seek MIX fragments.
+//! Resource library for native directories and browser-selected files.
 //!
 //! Each layer checks loose files before its own archive hits. MIX indexes use
 //! [`rera21_assets::archive::Archive`] with bounded header reads only — packages
 //! are never loaded whole into memory.
 
+#[cfg(any(target_arch = "wasm32", test))]
+mod browser;
+mod classify;
 mod layers;
 mod player;
 
+#[cfg(target_arch = "wasm32")]
+pub(crate) use browser::read_file_range;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use classify::asset_name;
+pub(crate) use classify::is_setting;
 use rera21_assets::archive::Archive;
 use rera21_assets::ini::Ini;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::{self, File};
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
+use std::path::PathBuf;
 
 const HEADER_PREFIX: usize = 787_000;
 pub(crate) const MAX_BYTES: usize = 1 << 30;
 pub(crate) const MAX_LOGICAL_PATH: usize = 2048;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const MAX_DEPTH: usize = 6;
 pub(crate) const MAX_ENTRIES: usize = 10_000;
 pub(crate) const MAX_READ: usize = 64 * 1024 * 1024;
@@ -125,6 +138,7 @@ impl ProfileId {
 
     /// Only archives with readable indexes in the selected installation
     /// count as a complete set. Loose add-ons cannot satisfy a dependency.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn complete_in(self, root: &Path) -> bool {
         use rera21_assets::install;
         let names = self.required();
@@ -140,6 +154,7 @@ impl ProfileId {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn import_archives(self, include_base: bool) -> Vec<&'static str> {
         let base = if include_base { self.base() } else { &[] };
         base.iter()
@@ -294,8 +309,10 @@ struct Source {
 /// different layer's source, even when both supply the same MIX filename.
 #[derive(Debug)]
 pub struct Library {
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) movie_audio: Option<crate::audio::MoviePort>,
     player_name: std::sync::OnceLock<String>,
+    #[cfg(not(target_arch = "wasm32"))]
     digest: std::sync::OnceLock<[u8; 32]>,
     base: Layer,
     overlays: Vec<Layer>,
@@ -349,8 +366,10 @@ impl Library {
     /// Unmounted shell used only while choosing data. No filesystem access.
     pub(crate) fn empty(profile: ProfileId) -> Self {
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
             movie_audio: None,
             player_name: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             digest: Default::default(),
             base: Layer::empty(profile),
             overlays: Vec::new(),
@@ -367,6 +386,7 @@ impl Library {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn open_with_mod(
         roots: &[PathBuf],
         profile: &str,
@@ -436,6 +456,12 @@ impl Library {
         self.base.profile.uses_yuri_radar_events()
     }
 
+    #[cfg(target_arch = "wasm32")]
+    fn settings_directory() -> std::io::Result<PathBuf> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn settings_directory() -> std::io::Result<PathBuf> {
         crate::settings::directory().ok_or_else(|| std::io::Error::other("Missing settings folder"))
     }
@@ -504,6 +530,7 @@ impl Library {
     /// Resolve one asset across all layers. A found but unreadable override
     /// must fail the read rather than quietly substituting the stock asset.
     pub fn read(&self, name: &str) -> Result<Vec<u8>, String> {
+        #[cfg(not(target_arch = "wasm32"))]
         if crate::map_store::is_managed(name) {
             return crate::map_store::read(self.profile(), name);
         }
@@ -577,6 +604,7 @@ impl Library {
     }
 
     pub fn has(&self, name: &str) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
         if crate::map_store::is_managed(name) {
             return crate::map_store::directory(self.profile())
                 .is_ok_and(|dir| dir.join(name).is_file());
@@ -675,7 +703,13 @@ impl Layer {
             return Err("no resource roots".into());
         }
         let mut lib = Self::empty(profile);
+        #[cfg(target_arch = "wasm32")]
+        {
+            lib.by_name = browser::index(roots, crate::host_files()?)?;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         let mut limits = WalkLimits::default();
+        #[cfg(not(target_arch = "wasm32"))]
         for (index, root) in roots.iter().enumerate() {
             let paired = index == 1
                 && profile == ProfileId::Yuri
@@ -1010,15 +1044,18 @@ impl Layer {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct WalkLimits {
     entries_seen: usize,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn has_packs(files: &HashMap<String, DiskFile>, names: &[&str]) -> bool {
     names.iter().all(|&name| files.contains_key(name))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn walk_root(
     root: &Path,
     profile: ProfileId,
@@ -1042,6 +1079,7 @@ fn walk_root(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn resolve_root(root: &Path) -> Result<PathBuf, String> {
     let meta = fs::symlink_metadata(root)
         .map_err(|_| format!("resource root not a directory: {}", root.display()))?;
@@ -1063,6 +1101,7 @@ fn resolve_root(root: &Path) -> Result<PathBuf, String> {
     Ok(root.to_path_buf())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn walk_dir(
     dir: &Path,
     depth: usize,
@@ -1147,6 +1186,7 @@ fn walk_dir(
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn is_scannable_dir(path: &Path) -> bool {
     match fs::symlink_metadata(path) {
         Ok(meta) => meta.is_dir() && !meta.file_type().is_symlink(),
@@ -1154,6 +1194,7 @@ fn is_scannable_dir(path: &Path) -> bool {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn path_has_traversal_component(path: &Path) -> bool {
     path.components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
@@ -1340,6 +1381,7 @@ fn basename_key(key: &str) -> String {
     key.rsplit('/').next().unwrap_or(key).to_string()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn read_file_range(path: &Path, offset: u64, len: u64) -> Result<Vec<u8>, String> {
     if len > MAX_READ as u64 || len as usize > MAX_BYTES {
         return Err("read exceeds size limit".into());

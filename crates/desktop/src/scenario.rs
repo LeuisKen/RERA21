@@ -80,6 +80,7 @@ pub(crate) fn generated_capacity(profile: &str, name: &str) -> Option<usize> {
     rera21_assets::map::exported_seats(&bytes).filter(|&n| n <= SOLO_MAX_SEATS)
 }
 
+#[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) fn generate(lib: &Library, id: &str) -> Result<generated::Generated, String> {
     let profile = lib.profile().name();
     generated::materialize(id, lib, profile, &load_rules_sections(lib, profile)?)

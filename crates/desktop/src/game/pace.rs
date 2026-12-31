@@ -1,7 +1,7 @@
 //! Single-player simulation deadlines. A paint, a simulation step and an
 //! operating-system wakeup are independent events. Network turns stay external.
 use crate::config::{DEFAULT_SPEED, MAX_SPEED, SPEED_SIX_HZ};
-use std::time::{Duration, Instant};
+use web_time::{Duration, Instant};
 
 const QUANTUM: Duration = Duration::from_millis(16);
 const UNIT: u128 = 1_000_000_000;
@@ -101,6 +101,7 @@ impl LocalPace {
 
     /// Present each turn near the normal surface rate. Slow gears allow extra
     /// paints for input. Fast forwarding and free run pace the surface separately.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(super) fn presentation_period(&self, frame: Duration) -> Option<Duration> {
         match rate(self.level) {
             Rate::Buckets(n) => {

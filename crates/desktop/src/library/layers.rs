@@ -1,17 +1,20 @@
 //! A logical name resolves to exactly one region for reads, header probes and streaming.
 
+use super::{CampaignMeta, DiskFile, Layer, Library};
+#[cfg(not(target_arch = "wasm32"))]
 use super::{
-    CampaignMeta, DiskFile, Layer, Library, MAX_BYTES, MAX_DEPTH, MAX_ENTRIES, ProfileId,
-    is_md_pack, is_side_mix, normalize_logical_path, path_has_traversal_component,
+    MAX_BYTES, MAX_DEPTH, MAX_ENTRIES, ProfileId, is_md_pack, is_side_mix, normalize_logical_path,
+    path_has_traversal_component,
 };
 use rera21_assets::mix::hash_filename;
+#[cfg(not(target_arch = "wasm32"))]
 use sha2::{Digest, Sha256};
+use std::{cell::OnceCell, path::Path};
+#[cfg(not(target_arch = "wasm32"))]
 use std::{
-    cell::OnceCell,
     collections::BTreeSet,
     fs::{self, File},
     io::Read,
-    path::Path,
 };
 
 pub(super) struct Region<'a> {
@@ -31,9 +34,16 @@ impl Library {
         self.layers().find_map(|layer| layer.resolve(key, &id))
     }
 
+    /// Only desktop MOD saves use a full installation fingerprint.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn content_digest(&self) -> Result<[u8; 32], String> {
+        Err("The browser build does not support MOD saves".into())
+    }
+
     /// One fingerprint per mounted session, independent of absolute paths,
     /// filesystem iteration order, current side and the user's preferences.
     /// Hash sources lazily so a normal launch does not read the entire install.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn content_digest(&self) -> Result<[u8; 32], String> {
         if let Some(digest) = self.digest.get() {
             return Ok(*digest);
@@ -134,6 +144,7 @@ impl Layer {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn open_mod(root: &Path, profile: ProfileId) -> Result<Self, String> {
         let mut layer = Self::empty(profile);
         if path_has_traversal_component(root)
@@ -156,6 +167,7 @@ impl Layer {
         Ok(layer)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn index_directory(
         &mut self,
         root: &Path,
@@ -226,6 +238,7 @@ impl Layer {
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn mount_mod_archives(&mut self) -> Result<(), String> {
         // Numbered expansions register from 99 down to 00. Cache and local
         // archives follow the masters. Wildcard groups use stable name order.

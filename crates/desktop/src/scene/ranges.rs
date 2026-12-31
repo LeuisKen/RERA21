@@ -2,7 +2,7 @@
 //! placed, sample its real weapon and foundation instead of the build card.
 use super::*;
 use rera21_match::battle::RadialIndicator;
-use std::time::Instant;
+use web_time::Instant;
 
 #[derive(Default)]
 pub(crate) struct RangeClock {

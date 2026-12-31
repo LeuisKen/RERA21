@@ -30,6 +30,9 @@ const ROWS: [(Field, i32, &str); 6] = [
 impl Field {
     fn enabled(self, display: &DisplayState, next: bool) -> bool {
         match self {
+            // The page owns fullscreen and scales a fixed logical canvas.
+            #[cfg(target_arch = "wasm32")]
+            Self::Mode | Self::Resolution | Self::Aspect => false,
             Self::Monitor => display.monitor_count() > 1,
             Self::Zoom if next => display.draft().zoom_percent < MAX_ZOOM,
             Self::Zoom => display.draft().zoom_percent > MIN_ZOOM,

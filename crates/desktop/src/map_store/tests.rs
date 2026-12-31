@@ -1,5 +1,6 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
+#[cfg(not(target_arch = "wasm32"))]
 use std::{
     io::{BufRead, BufReader},
     net::TcpListener,
@@ -264,6 +265,7 @@ fn links_in_sources_and_managed_folders_are_not_followed() {
     assert!(map.is_file());
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn loopback_manifest_and_download_preserve_the_origin_and_verify_content() {
     let map = sample("Local");

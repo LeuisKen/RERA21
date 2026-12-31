@@ -5,7 +5,7 @@ use crate::menu::font;
 use rera21_match::battle::{BattleSession, support::TacticalClock};
 use rera21_match::mission::MissionStatus;
 use std::fmt::Write;
-use std::time::{Duration, Instant};
+use web_time::{Duration, Instant};
 
 /// The countdown is written in the local player's color.
 const LOCAL_SIDE: u8 = 0;

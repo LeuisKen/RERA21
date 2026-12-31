@@ -1,6 +1,6 @@
 use super::{BattleResponse, CAM_KEY_STEP, Game};
 use crate::commands::{Chord, Command, Direction};
-use std::time::{Duration, Instant};
+use web_time::{Duration, Instant};
 
 #[derive(Clone, Copy)]
 struct Stroke {
@@ -23,6 +23,7 @@ impl Default for Held {
     }
 }
 impl Game {
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn has_battle_binding(&self, chord: Chord) -> bool {
         self.session.is_some() && !self.hud.menu && self.bindings.lookup(chord).is_some()
     }

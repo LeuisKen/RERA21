@@ -18,8 +18,8 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU8, Ordering},
 };
 use std::thread::JoinHandle;
-use std::time::{SystemTime, UNIX_EPOCH};
 use storage::{Source, Store};
+use web_time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SaveInfo {

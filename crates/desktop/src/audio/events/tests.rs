@@ -1,6 +1,8 @@
 use super::*;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::audio::{Settings, mix, output};
 use rera21_match::battle::debris::BuildingBurst;
+#[cfg(not(target_arch = "wasm32"))]
 use std::{fs, path::PathBuf, sync::atomic::AtomicUsize};
 
 fn actor(id: u32, name: &str) -> UnitDto {
@@ -304,6 +306,7 @@ fn unit_and_animation_share_pan_and_falloff_at_each_zoom() {
     );
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 #[ignore = "requires standard Yuri audio archives in RERA21_ASSETS"]
 fn mounted_promotion_bursts_and_transfers_reach_the_silent_mixer() {
@@ -667,6 +670,7 @@ fn overload_warning_accepts_a_map_replacement_or_explicit_silence() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 #[ignore = "requires both profiles in RERA21_ASSETS"]
 fn mounted_contact_production_and_interface_sounds_reach_the_silent_mixer() {
@@ -789,6 +793,7 @@ fn mounted_contact_production_and_interface_sounds_reach_the_silent_mixer() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 #[ignore = "requires the player's RA2 archives in RERA21_ASSETS"]
 fn mounted_ra2_skirmish_defeat() {

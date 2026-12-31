@@ -196,6 +196,7 @@ impl Viewport {
         c.resize((w + SIDE) as usize, (h + FOOT) as usize);
         Some(c)
     }
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(super) fn restore(&mut self, c: Option<Canvas>) {
         self.scratch = c;
     }

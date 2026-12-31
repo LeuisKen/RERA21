@@ -3,8 +3,9 @@ use super::catalog::{Bank, Bus, Catalog, Spec};
 use super::source::{Music, Pcm};
 use super::{Command, EmblemTicket, Origin, Play, Settings, TrackMode};
 use speech::Speech;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::VecDeque;
 use std::{
-    collections::VecDeque,
     io::Write,
     sync::{
         Arc,
@@ -150,7 +151,9 @@ pub(super) struct Mixer {
     /// An announcement is playing or waiting for its turn.
     pub speaking: Arc<AtomicBool>,
     music_gain: f32,
+    #[cfg(not(target_arch = "wasm32"))]
     movie: Option<(u64, VecDeque<[i16; 2]>)>,
+    #[cfg(not(target_arch = "wasm32"))]
     movie_gain: f32,
     clock: u64,
     pub log: Option<std::io::BufWriter<std::fs::File>>,
@@ -179,7 +182,9 @@ impl Mixer {
             mode: TrackMode::Stop,
             song: None,
             music_gain: volume(settings.music, 1.),
+            #[cfg(not(target_arch = "wasm32"))]
             movie: None,
+            #[cfg(not(target_arch = "wasm32"))]
             movie_gain: volume(settings.effects, 1.),
             clock: 0,
             log: None,
@@ -494,14 +499,20 @@ impl Mixer {
                 self.active.clear();
                 self.emblem = None;
                 self.speech.clear();
-                self.movie = None;
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.movie = None;
+                }
                 self.song(TrackMode::Stop);
             }
             Command::Music(mode) => self.song(mode),
             Command::Adjust(s) => {
                 self.settings = s;
                 self.music_gain = volume(s.music, 1.);
-                self.movie_gain = volume(s.effects, 1.);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.movie_gain = volume(s.effects, 1.);
+                }
                 for v in &mut self.active {
                     v.gain = gains(
                         s,
@@ -536,7 +547,9 @@ impl Mixer {
                     }
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
             Command::Movie(id) => self.movie = Some((id, VecDeque::new())),
+            #[cfg(not(target_arch = "wasm32"))]
             Command::MovieData(id, chunk) => {
                 if let Some((active, queue)) = &mut self.movie
                     && *active == id
@@ -544,23 +557,27 @@ impl Mixer {
                     queue.extend(chunk);
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
             Command::MovieEnd(id) => {
                 if self.movie.as_ref().is_some_and(|(key, _)| *key == id) {
                     self.movie = None;
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
             Command::Quit => {}
         }
     }
-    pub fn mix(&mut self, out: &mut [[f32; 2]]) {
-        out.fill([0.; 2]);
+    fn mix_background(&mut self, out: &mut [[f32; 2]]) {
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some((_, queue)) = &mut self.movie {
             for frame in out.iter_mut() {
                 if let Some([l, r]) = queue.pop_front() {
                     *frame = [l as f32 * self.movie_gain, r as f32 * self.movie_gain];
                 }
             }
-        } else if let Some(song) = &mut self.music {
+            return;
+        }
+        if let Some(song) = &mut self.music {
             let n = song.render(out, self.rate, self.music_gain);
             if n < out.len() {
                 self.advance_song();
@@ -569,6 +586,10 @@ impl Mixer {
                 }
             }
         }
+    }
+    pub fn mix(&mut self, out: &mut [[f32; 2]]) {
+        out.fill([0.; 2]);
+        self.mix_background(out);
         let mut i = 0;
         while i < self.active.len() || self.dispatch_speech(out.len()) {
             let mut n = 0;
@@ -618,5 +639,5 @@ impl Mixer {
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod mounted;

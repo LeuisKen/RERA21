@@ -1,6 +1,7 @@
 //! Display preferences live outside the simulation and the mounted game data.
 //! The options page edits a draft. Only an accepted choice reaches the window.
 use serde::{Deserialize, Serialize};
+#[cfg(any(test, not(target_arch = "wasm32")))]
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -151,10 +152,24 @@ impl DisplayState {
     /// Offscreen sessions never receive native monitor events. Validate the
     /// stored choice before the first frame, just as for a newly attached screen.
     pub(crate) fn use_virtual_screen(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let surface = (
+                crate::present::CONTENT_WIDTH,
+                crate::present::CONTENT_HEIGHT,
+            );
+            self.screens = vec![Screen {
+                name: "Web".into(),
+                resolutions: vec![surface],
+            }];
+            self.applied.resolution = Some(surface);
+            self.applied.widescreen = false;
+        }
         self.applied = self.valid(self.applied);
         self.draft = self.applied;
     }
 
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     fn write(&self, dir: &Path) -> io::Result<()> {
         std::fs::create_dir_all(dir)?;
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
@@ -171,6 +186,7 @@ impl DisplayState {
         Ok(())
     }
 
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn save(&self) {
         if let Some(dir) = crate::settings::directory()
             && let Err(error) = self.write(&dir)
@@ -199,6 +215,7 @@ impl DisplayState {
 
     /// Keep a monitor by name when another display is disconnected or reordered.
     /// If the selected screen is gone, fall back to the primary desktop.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn install(&mut self, screens: Vec<Screen>, primary: usize) {
         if screens.is_empty() {
             return;
@@ -280,18 +297,21 @@ impl DisplayState {
     }
 
     /// A keyboard shortcut only commits the window mode, even while a menu is open.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn shortcut(&mut self) {
         self.pending.get_or_insert(self.applied);
         self.applied.fullscreen = !self.applied.fullscreen;
         self.draft.fullscreen = self.applied.fullscreen;
     }
 
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn take_change(&mut self) -> Option<DisplayChoice> {
         self.pending.take()
     }
 
     /// Native window controls and dragging between monitors can update the
     /// active mode independently of any unsaved changes in the dialog.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn observe(&mut self, fullscreen: bool, monitor: Option<usize>) -> bool {
         if self.pending.is_some() {
             return false;

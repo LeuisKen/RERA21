@@ -3,8 +3,11 @@
 use super::{Body, Header, SaveInfo};
 use serde::Serialize;
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read};
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAGIC: &[u8; 8] = b"R21SAVE\0";
@@ -17,7 +20,10 @@ const MAX_HEADER: u32 = 32 * 1024;
 const MAX_BODY: u64 = 256 * 1024 * 1024;
 const BAD: &str = "存档文件损坏。";
 const VERSION_MISMATCH: &str = "存档版本不兼容。";
+#[cfg(not(target_arch = "wasm32"))]
 static SERIAL: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_arch = "wasm32")]
+const UNAVAILABLE: &str = "浏览器试玩暂不支持本地存档。";
 
 pub(super) struct Store {
     root: PathBuf,
@@ -42,6 +48,12 @@ impl Store {
         }
         Ok(store)
     }
+    #[cfg(target_arch = "wasm32")]
+    pub fn open(_profile: &str) -> Result<Self, String> {
+        Err(UNAVAILABLE.into())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn open(profile: &str) -> Result<Self, String> {
         let root = if let Some(dir) = std::env::var_os("RERA21_SAVE_DIR").filter(|d| !d.is_empty())
         {
@@ -146,6 +158,17 @@ impl Store {
         fs::remove_file(self.path(id)?).map_err(|e| e.to_string())
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub fn write(
+        &self,
+        _header: &Header,
+        _body: &impl Serialize,
+        _replace: Option<&str>,
+    ) -> Result<String, String> {
+        Err(UNAVAILABLE.into())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn write(
         &self,
         header: &Header,
@@ -218,19 +241,23 @@ impl Source {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct Temp(PathBuf);
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for Temp {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct BodyWriter<'a> {
     file: &'a mut File,
     crc: crc32fast::Hasher,
     len: u64,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Write for BodyWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() as u64 > MAX_BODY - self.len {
@@ -246,6 +273,7 @@ impl Write for BodyWriter<'_> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn write_record(file: &mut File, header: &Header, body: &impl Serialize) -> io::Result<()> {
     let meta = serde_json::to_vec(header)?;
     if meta.len() as u64 > u64::from(MAX_HEADER) {

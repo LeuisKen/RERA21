@@ -1,10 +1,18 @@
 //! Folder for the settings the player changes in the client. It is separate from the mounted game data.
 use crate::config::{Config, MAX_SPEED, Seat};
 use rera21_match::battle::SkirmishAssists;
+#[cfg(not(target_arch = "wasm32"))]
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+/// The browser only grants read access to the selected game files.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn directory() -> Option<PathBuf> {
+    None
+}
+
 /// `None` when the system names no home folder. Settings then last for the session only.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn directory() -> Option<PathBuf> {
     locate(|key| {
         // Tests must not read or change the settings of the person who runs them.
@@ -16,6 +24,7 @@ pub(crate) fn directory() -> Option<PathBuf> {
 
 /// Windows sets `USERPROFILE` for every process. Only Unix-style shells such as
 /// Git Bash add `HOME`, normally with the same folder.
+#[cfg(not(target_arch = "wasm32"))]
 fn locate(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     let folder = |key| var(key).filter(|v| !v.is_empty()).map(PathBuf::from);
     folder("RERA21_CONFIG_DIR").or_else(|| {
@@ -108,6 +117,16 @@ fn write_assists(folder: &Path, value: SkirmishAssists) -> std::io::Result<()> {
     write_json(folder, ASSISTS_FILE, &value)
 }
 
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn write_json(
+    _folder: &Path,
+    _name: &str,
+    _value: &impl serde::Serialize,
+) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn write_json(
     folder: &Path,
     name: &str,

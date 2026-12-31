@@ -1,9 +1,12 @@
 //! Logical sources never read past their owning MIX entry. One-shot samples
 //! are decoded on demand. A music stream only retains the current packet.
 use crate::library::Library;
+#[cfg(target_arch = "wasm32")]
+use crate::library::read_file_range;
 use rera21_assets::audio::{AudioEntry, decode_pcm, decode_wav};
+#[cfg(not(target_arch = "wasm32"))]
+use std::fs::File as Reader;
 use std::{
-    fs::File,
     io::{Read, Seek, SeekFrom},
     path::PathBuf,
     sync::Arc,
@@ -18,6 +21,7 @@ pub(super) struct Region {
 impl Region {
     pub fn find(lib: &Library, name: &str) -> Option<Self> {
         let (path, offset, len) = lib.audio_region(name)?;
+        offset.checked_add(len)?;
         Some(Self {
             path: Arc::new(path),
             offset,
@@ -33,10 +37,74 @@ impl Region {
             len,
         })
     }
-    fn open(&self) -> Option<File> {
-        let mut f = File::open(&*self.path).ok()?;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open(&self) -> Option<Reader> {
+        let mut f = Reader::open(&*self.path).ok()?;
         f.seek(SeekFrom::Start(self.offset)).ok()?;
         Some(f)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn open(&self) -> Option<Reader> {
+        Some(Reader {
+            path: self.path.clone(),
+            start: self.offset,
+            cursor: self.offset,
+            end: self.offset.checked_add(self.len)?,
+        })
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn bytes(&self) -> Option<Vec<u8>> {
+        // Use the host buffer directly for large one-shot samples.
+        read_file_range(&self.path, self.offset, self.len).ok()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn bytes(&self) -> Option<Vec<u8>> {
+        let mut bytes = vec![0; usize::try_from(self.len).ok()?];
+        self.open()?.read_exact(&mut bytes).ok()?;
+        Some(bytes)
+    }
+}
+
+/// Keep absolute archive offsets like a native File, but expose only the
+/// selected MIX region. Header scans and music packets use the same decoder.
+#[cfg(target_arch = "wasm32")]
+struct Reader {
+    path: Arc<PathBuf>,
+    start: u64,
+    cursor: u64,
+    end: u64,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Read for Reader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let n = (self.end - self.cursor).min(out.len() as u64) as usize;
+        if n == 0 {
+            return Ok(0);
+        }
+        let data =
+            read_file_range(&self.path, self.cursor, n as u64).map_err(std::io::Error::other)?;
+        out[..n].copy_from_slice(&data);
+        self.cursor += n as u64;
+        Ok(n)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Seek for Reader {
+    fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+        let at = match from {
+            SeekFrom::Start(at) => Some(at),
+            SeekFrom::Current(by) => self.cursor.checked_add_signed(by),
+            SeekFrom::End(by) => self.end.checked_add_signed(by),
+        }
+        .filter(|at| (self.start..=self.end).contains(at))
+        .ok_or(std::io::ErrorKind::InvalidInput)?;
+        self.cursor = at;
+        Ok(at)
     }
 }
 
@@ -78,8 +146,7 @@ impl Clip {
         if self.data.len > 64 * 1024 * 1024 {
             return None;
         }
-        let mut bytes = vec![0; self.data.len as usize];
-        self.data.open()?.read_exact(&mut bytes).ok()?;
+        let bytes = self.data.bytes()?;
         let (hz, channels, samples) = match &self.index {
             Some(e) => (
                 e.sample_rate,
@@ -234,7 +301,7 @@ impl Track {
 }
 pub(super) struct Music {
     track: Track,
-    file: File,
+    file: Reader,
     read: u64,
     start: u64,
     at: f64,

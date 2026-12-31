@@ -1,7 +1,7 @@
 //! Optional battlefield measurements for scripted runs. A prepared view may
 //! be invalidated before display, so paints and submissions have separate counts.
 
-use std::time::{Duration, Instant};
+use web_time::{Duration, Instant};
 
 #[derive(Default)]
 pub(crate) struct Profile {
@@ -11,8 +11,10 @@ pub(crate) struct Profile {
     pub scenery: Duration,
     pub bodies: Duration,
     pub scale: Duration,
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub submit: Duration,
     pub paints: u64,
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub presented: u64,
     pub sampled: u64,
     pub candidates: u64,
@@ -28,6 +30,7 @@ impl Profile {
         }
     }
 
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub fn report(&self, offscreen: bool) {
         if self.paints == 0 {
             return;

@@ -1,7 +1,7 @@
 //! Presentation-only detail selection. Count completed logic steps, including
 //! multiple steps per paint. Repeated presentations never count as extra steps.
 use super::{Art, Ini};
-use std::time::Instant;
+use web_time::Instant;
 
 #[derive(Default)]
 pub(super) struct ParticleDetail {
@@ -88,7 +88,7 @@ impl Art {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use web_time::Duration;
 
     #[test]
     fn draw_count_does_not_drive_effect_detail() {

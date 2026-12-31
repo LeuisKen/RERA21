@@ -1,0 +1,343 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { attachInput } from './input.mjs';
+
+const preference = 'rera21.pointerLock';
+const escape = { key: 'Escape', code: 'Escape' };
+
+function dispatch(target, type, props = {}) {
+  const event = Object.assign(new Event(type, { cancelable: true }), props);
+  target.dispatchEvent(event);
+  return event;
+}
+
+// Exercise the real attachInput and createLock listeners. As in a browser, a
+// request, the document's lock change and the worker's next frame are separate.
+function setup(t, { supported = true, off = false } = {}) {
+  const packets = [], captures = [], requests = [];
+  const state = { focused: true, exits: 0 };
+  const rect = { left: 20, top: 10, width: 640, height: 320 };
+  const classes = new Set();
+  const button = { setAttribute(name, value) { this[name] = value; } };
+  const values = new Map(off ? [[preference, 'off']] : []);
+  const localStorage = {
+    getItem: name => values.get(name) ?? null,
+    setItem: (name, value) => values.set(name, value)
+  };
+  const window = new EventTarget();
+  const document = Object.assign(new EventTarget(), {
+    hidden: false,
+    pointerLockElement: null,
+    hasFocus: () => state.focused,
+    exitPointerLock() { state.exits++; }
+  });
+  const canvas = Object.assign(new EventTarget(), {
+    ownerDocument: document, width: 1280, height: 960,
+    getBoundingClientRect: () => rect,
+    setPointerCapture: id => captures.push(id),
+    focus() { document.activeElement = canvas; },
+    classList: {
+      remove: name => classes.delete(name),
+      toggle: (name, on) => on ? classes.add(name) : classes.delete(name)
+    }
+  });
+  if (supported) {
+    canvas.requestPointerLock = () => new Promise((resolve, reject) => {
+      requests.push({ resolve, reject, firstPacket: packets.at(-1) });
+    });
+  }
+  const previous = new Map();
+  for (const [name, value] of Object.entries({ window, document, localStorage })) {
+    previous.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+    Object.defineProperty(globalThis, name, { configurable: true, value });
+  }
+  let input;
+  t.after(() => {
+    input?.dispose();
+    for (const [name, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else delete globalThis[name];
+    }
+  });
+  input = attachInput(canvas, button, packet => packets.push(packet));
+  const fire = (type, props) => dispatch(canvas, type, {
+    pointerId: 7, pointerType: 'mouse', isPrimary: true, button: 0,
+    clientX: 120, clientY: 60, movementX: 0, movementY: 0,
+    shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, ...props
+  });
+  const frame = (eligible = true, painted = true) => input.sync({ eligible, painted });
+  const change = element => {
+    document.pointerLockElement = element;
+    dispatch(document, 'pointerlockchange');
+  };
+  const grant = async () => {
+    change(canvas);
+    requests.at(-1).resolve();
+    await Promise.resolve();
+  };
+  return {
+    input, fire, frame, grant, packets, captures, requests, state, rect, classes,
+    button, values, window, document, canvas, unlocked: () => change(null),
+    async lock() {
+      frame();
+      fire('pointerdown');
+      await grant();
+      fire('pointerup');
+      packets.length = 0;
+    }
+  };
+}
+
+test('absolute motion follows the canvas offset, independent CSS scales and live resize', t => {
+  const b = setup(t);
+  b.frame(false);
+  b.fire('pointermove', { clientX: 96.25, clientY: 29.5, shiftKey: true });
+  b.fire('mousemove'); // compatibility event must not duplicate absolute motion
+  assert.ok(b.fire('pointerdown', { button: 2, altKey: true }).defaultPrevented);
+  b.fire('pointerleave'); // a captured drag can cross the canvas edge
+  b.fire('pointerup', { button: 2, ctrlKey: true });
+  Object.assign(b.rect, { left: 80, top: 0, width: 800, height: 600 });
+  b.fire('pointermove');
+  b.fire('pointerleave');
+  assert.deepEqual(b.packets, [
+    { pointer: ['move', 152.5, 58.5, false, 1] },
+    { pointer: ['rightdown', 200, 150, false, 4] },
+    { pointer: ['rightup', 200, 150, false, 2] },
+    { pointer: ['move', 64, 96, false, 0] },
+    { leave: true }
+  ]);
+  assert.equal(b.requests.length, 0);
+  assert.deepEqual(b.captures, [7]);
+  assert.ok(!b.classes.has('playing'));
+});
+
+test('the activating click lands before lock, then only mousemove supplies scaled deltas', async t => {
+  const b = setup(t);
+  b.frame(true, false); // first click before a virtual cursor has been painted
+  assert.equal(b.requests.length, 0);
+  b.fire('pointerdown', { shiftKey: true, ctrlKey: true, altKey: true });
+  const down = { pointer: ['down', 200, 150, false, 7] };
+  assert.deepEqual(b.requests[0].firstPacket, down);
+  assert.equal(b.document.activeElement, b.canvas);
+  await b.grant();
+  b.fire('pointerleave');
+  const motion = { clientX: 600, clientY: 310, movementX: -1.25, movementY: 0.5 };
+  b.fire('pointermove', motion);
+  b.fire('mousemove', motion);
+  b.fire('pointerup', motion);
+  b.fire('pointerdown', { ...motion, button: 2 });
+  b.fire('pointerup', { ...motion, button: 2 });
+  assert.deepEqual(b.packets, [
+    down,
+    { pointer: ['move', -2.5, 1.5, true, 0] },
+    { pointer: ['up', 0, 0, true, 0] },
+    { pointer: ['rightdown', 0, 0, true, 0] },
+    { pointer: ['rightup', 0, 0, true, 0] }
+  ]);
+  assert.deepEqual(b.captures, [7]);
+  assert.equal(b.requests.length, 1);
+});
+
+test('keyboard chords, printable text, wheel units and browser shortcuts stay distinct', t => {
+  const b = setup(t);
+  const chord = { code: 'KeyQ', key: 'Q', ctrlKey: true, shiftKey: true, altKey: true };
+  assert.ok(b.fire('keydown', chord).defaultPrevented);
+  b.fire('keydown', { ...chord, repeat: true });
+  b.fire('keyup', chord);
+  b.fire('keydown', { code: 'KeyA', key: 'A', shiftKey: true });
+  assert.ok(!b.fire('keydown', { code: 'KeyR', key: 'r', metaKey: true }).defaultPrevented);
+  assert.ok(b.fire('contextmenu').defaultPrevented);
+  assert.ok(b.fire('wheel', { deltaY: -150, deltaMode: 0 }).defaultPrevented);
+  b.fire('wheel', { deltaY: 3, deltaMode: 1, ctrlKey: true });
+  assert.deepEqual(b.packets, [
+    { key: ['Ctrl+Shift+Alt+KeyQ', true] }, { key: ['Ctrl+Shift+Alt+KeyQ', false] },
+    { key: ['Shift+KeyA', true] }, { text: 'A' },
+    { wheel: [2, false] }, { wheel: [-3, true] }
+  ]);
+});
+
+for (const first of ['keydown', 'pointerlockchange']) {
+  test('Escape opens the panel once when ' + first + ' arrives first', async t => {
+    const b = setup(t);
+    await b.lock();
+    if (first === 'pointerlockchange') b.unlocked();
+    b.fire('keydown', escape);
+    b.unlocked();
+    b.fire('keyup', escape);
+    b.frame(true); // stale battlefield reply
+    b.fire('pointermove');
+    b.fire('pointerdown');
+    b.fire('wheel', { deltaY: 2, deltaMode: 1 });
+    assert.equal(b.state.exits, first === 'keydown' ? 1 : 0);
+    b.frame(false);
+    b.fire('pointerup'); // the ignored down must not leave a held menu button
+    assert.deepEqual(b.packets.filter(m => !m.leave), [{ unlock: true }]);
+    b.fire('keydown', escape); // a new press in the menu must work normally
+    assert.deepEqual(b.packets.at(-1), { key: ['Escape', true] });
+  });
+}
+
+test('blur and visibility changes cancel a drag without pausing twice or auto-locking', async t => {
+  const b = setup(t);
+  await b.lock();
+  b.fire('pointerdown');
+  b.packets.length = 0;
+  b.state.focused = false;
+  dispatch(b.window, 'blur');
+  b.document.hidden = true;
+  dispatch(b.document, 'visibilitychange');
+  b.unlocked();
+  b.fire('pointerup');
+  b.fire('pointermove');
+  b.fire('keydown', escape);
+  b.frame();
+  assert.ok(!b.classes.has('playing'));
+  b.state.focused = true;
+  dispatch(b.window, 'focus');
+  b.document.hidden = false;
+  dispatch(b.document, 'visibilitychange');
+  b.frame();
+  assert.deepEqual(b.packets.filter(m => !m.leave), [{ focus: false }, { focus: true }]);
+  assert.equal(b.state.exits, 1);
+  assert.equal(b.requests.length, 1);
+  b.fire('pointerdown');
+  assert.equal(b.requests.length, 2);
+});
+
+test('an unfocused battlefield ignores scroll and zoom input', t => {
+  const b = setup(t);
+  dispatch(b.window, 'blur');
+  b.fire('wheel', { deltaY: -75, deltaMode: 0 });
+  b.fire('wheel', { deltaY: 1, deltaMode: 1, ctrlKey: true });
+  assert.deepEqual(b.packets, [{ focus: false }]);
+});
+
+test('touch and pen stay absolute and a secondary touch cannot cancel the primary drag', t => {
+  const b = setup(t);
+  b.frame();
+  const touch = { pointerType: 'touch', pointerId: 23 };
+  const second = { ...touch, pointerId: 24, isPrimary: false };
+  b.fire('pointerdown', touch);
+  b.fire('pointerdown', second);
+  b.fire('pointermove', second);
+  b.fire('pointercancel', second);
+  b.fire('pointerleave', second);
+  b.fire('pointerup', touch);
+  b.fire('pointerdown', { pointerType: 'pen', pointerId: 31 });
+  b.fire('pointercancel', { pointerType: 'pen', pointerId: 31 });
+  b.fire('pointerup', { pointerType: 'pen', pointerId: 31 });
+  assert.equal(b.requests.length, 0);
+  assert.deepEqual(b.captures, [23, 31]);
+  assert.deepEqual(b.packets, [
+    { pointer: ['down', 200, 150, false, 0] }, { pointer: ['up', 200, 150, false, 0] },
+    { pointer: ['down', 200, 150, false, 0] }, { leave: true }
+  ]);
+});
+
+test('a saved opt-out persists until enabled, and disabling a lock never acts like Escape', async t => {
+  const b = setup(t, { off: true });
+  b.frame();
+  assert.equal(b.button['aria-pressed'], 'false');
+  b.fire('pointerdown');
+  b.fire('pointerup');
+  assert.equal(b.requests.length, 0);
+  b.button.onclick();
+  assert.equal(b.values.get(preference), 'on');
+  assert.equal(b.requests.length, 0);
+  await b.lock();
+  b.button.onclick();
+  assert.equal(b.values.get(preference), 'off');
+  assert.equal(b.state.exits, 1);
+  b.unlocked();
+  assert.deepEqual(b.packets, [{ leave: true }]);
+});
+
+test('rejection leaves the first drag intact and the next click can lock', async t => {
+  const b = setup(t);
+  b.frame();
+  b.fire('pointerdown');
+  b.requests[0].reject(new Error('denied'));
+  await Promise.resolve();
+  b.fire('pointermove', { clientX: 32 });
+  b.fire('pointerup', { clientX: 32 });
+  assert.deepEqual(b.packets, [
+    { pointer: ['down', 200, 150, false, 0] }, { pointer: ['move', 24, 150, false, 0] },
+    { pointer: ['up', 24, 150, false, 0] }
+  ]);
+  b.fire('pointerdown');
+  assert.equal(b.requests.length, 2);
+  await b.grant();
+  b.fire('pointerup');
+  assert.deepEqual(b.packets.at(-1), { pointer: ['up', 0, 0, true, 0] });
+});
+
+test('without Pointer Lock, clicks remain usable and disposing removes all input handlers', t => {
+  const b = setup(t, { supported: false });
+  b.frame();
+  assert.equal(b.button.disabled, true);
+  b.fire('pointerdown');
+  b.fire('pointerup');
+  b.input.dispose();
+  b.fire('pointerdown');
+  b.fire('keydown', escape);
+  dispatch(b.window, 'blur');
+  assert.equal(b.button.onclick, null);
+  assert.ok(!b.classes.has('playing'));
+  assert.deepEqual(b.packets, [
+    { pointer: ['down', 200, 150, false, 0] }, { pointer: ['up', 200, 150, false, 0] }
+  ]);
+});
+
+test('release the initiating button even while another mouse button is held', async t => {
+  const b = setup(t);
+  await b.lock();
+  for (const [button, buttons, release] of [[0, 2, 'up'], [2, 1, 'rightup']]) {
+    b.fire('pointerdown', { button });
+    b.fire('pointermove', { button, buttons });
+    assert.deepEqual(b.packets.at(-1), { pointer: [release, 0, 0, true, 0] });
+    const count = b.packets.length;
+    b.fire('pointerup', { button: 2 - button });
+    assert.equal(b.packets.length, count);
+  }
+});
+
+test('a different primary device cannot end a mouse drag', t => {
+  const b = setup(t);
+  b.fire('pointerdown');
+  const pen = { pointerId: 60, pointerType: 'pen' };
+  for (const type of ['pointermove', 'pointerup', 'pointercancel']) b.fire(type, pen);
+  b.fire('pointerup');
+  assert.deepEqual(b.packets.map(m => m.pointer?.[0]), ['down', 'up']);
+});
+
+test('losing canvas focus clears held input without waiting for window blur', async t => {
+  const b = setup(t);
+  await b.lock();
+  b.fire('keydown', { code: 'ArrowDown', key: 'ArrowDown' });
+  b.fire('blur');
+  assert.deepEqual(b.packets.at(-1), { reset: true });
+  assert.equal(b.state.exits, 1);
+  b.unlocked();
+  assert.equal(b.packets.some(m => m.unlock), false);
+});
+
+test('key releases survive Cmd and modifier changes reach a stationary cursor', t => {
+  const b = setup(t);
+  b.fire('keyup', { code: 'ArrowDown', key: 'ArrowDown', metaKey: true });
+  b.fire('keydown', { code: 'ControlLeft', key: 'Control', ctrlKey: true });
+  b.fire('keyup', { code: 'ControlLeft', key: 'Control' });
+  assert.deepEqual(b.packets[0], { key: ['ArrowDown', false] });
+  assert.deepEqual(b.packets.filter(m => 'modifiers' in m), [{ modifiers: 2 }, { modifiers: 0 }]);
+});
+
+test('cancelling a special cursor accepts the next gesture only after worker acknowledgement', async t => {
+  const b = setup(t);
+  await b.lock();
+  b.unlocked();
+  b.frame(true);
+  b.fire('pointerdown');
+  assert.equal(b.requests.length, 1);
+  b.input.sync({ eligible: true, painted: false, unlockHandled: true });
+  b.fire('pointerdown');
+  assert.equal(b.requests.length, 2);
+});

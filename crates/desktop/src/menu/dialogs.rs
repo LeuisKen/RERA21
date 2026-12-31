@@ -5,7 +5,10 @@ use crate::canvas::Image;
 use crate::game::saves::SaveInfo;
 use crate::library::ProfileId;
 use chrono::{DateTime, Local, Utc};
-use std::time::{Duration, Instant};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(target_arch = "wasm32")]
+use web_time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) type Rect = (i32, i32, i32, i32);
 pub(crate) const INK: [u8; 4] = [255, 255, 0, 255];
@@ -508,8 +511,8 @@ impl Slots {
         self.list = List::default();
         if mode == Storage::Save {
             self.new_time = timestamp(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs(),
             );

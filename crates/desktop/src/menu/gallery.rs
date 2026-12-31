@@ -271,8 +271,9 @@ impl Gallery {
 
     /// Re-read which assets the Library can resolve.
     pub fn refresh(&mut self, lib: &Library) {
-        self.trailer = lib.has(TRAILER);
-        self.intro = lib.has(INTRO);
+        let can_play_video = cfg!(not(target_arch = "wasm32"));
+        self.trailer = can_play_video && lib.has(TRAILER);
+        self.intro = can_play_video && lib.has(INTRO);
         self.credits = lib.has(self.credits_file);
     }
 

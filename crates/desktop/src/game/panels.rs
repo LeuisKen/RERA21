@@ -82,7 +82,9 @@ impl Game {
     }
 
     pub(super) fn prepare_options(&mut self) {
-        if self.hud.needs_slots() {
+        // Browsers have no local slot directory. Report this only when
+        // the player explicitly asks to load or save a game.
+        if !cfg!(target_arch = "wasm32") && self.hud.needs_slots() {
             self.refresh_slots();
         }
     }
@@ -128,6 +130,7 @@ impl Game {
         }
     }
 
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn select_all_text(&mut self) {
         if self.text_input_area().is_none() {
             return;
