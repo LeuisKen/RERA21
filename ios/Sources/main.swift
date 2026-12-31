@@ -8,10 +8,88 @@ guard let documentsURL = fileManager.urls(for: .documentDirectory, in: .userDoma
 }
 
 let dataURL = documentsURL.appendingPathComponent("RERA21", isDirectory: true)
-do {
-    try fileManager.createDirectory(at: dataURL, withIntermediateDirectories: true)
-} catch {
-    NSLog("RERA21 warning: failed to create data dir \(dataURL.path): \(error.localizedDescription)")
+let savesURL = dataURL.appendingPathComponent("saves", isDirectory: true)
+for dirURL in [dataURL, savesURL] {
+    do {
+        try fileManager.createDirectory(at: dirURL, withIntermediateDirectories: true)
+    } catch {
+        NSLog("RERA21 warning: failed to create dir \(dirURL.path): \(error.localizedDescription)")
+    }
+}
+
+/// Move `.sav` files created by earlier iOS builds directly under
+/// `Documents/RERA21/{ra2,yuri}` (and `mods/<digest>/`) into the standard
+/// `Documents/RERA21/saves/{ra2,yuri}` layout without overwriting existing files.
+private func migrateLegacySavesIfNeeded(in dataURL: URL, to savesURL: URL) {
+    let fm = FileManager.default
+
+    func isDirectory(_ url: URL) -> Bool {
+        var isDir: ObjCBool = false
+        return fm.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
+    }
+
+    func moveSavFiles(from srcDir: URL, to dstDir: URL) {
+        guard let entries = try? fm.contentsOfDirectory(
+            at: srcDir,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: []
+        ) else {
+            return
+        }
+        for item in entries where item.pathExtension.lowercased() == "sav" {
+            guard (try? item.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
+                continue
+            }
+            let target = dstDir.appendingPathComponent(item.lastPathComponent, isDirectory: false)
+            if fm.fileExists(atPath: target.path) {
+                continue
+            }
+            do {
+                try fm.createDirectory(at: dstDir, withIntermediateDirectories: true)
+                try fm.moveItem(at: item, to: target)
+                NSLog("RERA21: migrated legacy save \(item.lastPathComponent) to \(dstDir.path)")
+            } catch {
+                NSLog("RERA21 warning: failed to migrate save \(item.path): \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func removeIfEmpty(_ url: URL) {
+        guard isDirectory(url),
+              let remaining = try? fm.contentsOfDirectory(atPath: url.path),
+              remaining.isEmpty
+        else {
+            return
+        }
+        try? fm.removeItem(at: url)
+    }
+
+    for profile in ["ra2", "yuri"] {
+        let legacyProfileURL = dataURL.appendingPathComponent(profile, isDirectory: true)
+        guard isDirectory(legacyProfileURL) else {
+            continue
+        }
+        let targetProfileURL = savesURL.appendingPathComponent(profile, isDirectory: true)
+        moveSavFiles(from: legacyProfileURL, to: targetProfileURL)
+
+        let legacyModsURL = legacyProfileURL.appendingPathComponent("mods", isDirectory: true)
+        if isDirectory(legacyModsURL),
+           let modDirs = try? fm.contentsOfDirectory(
+               at: legacyModsURL,
+               includingPropertiesForKeys: nil,
+               options: []
+           )
+        {
+            let targetModsURL = targetProfileURL.appendingPathComponent("mods", isDirectory: true)
+            for modDir in modDirs where isDirectory(modDir) {
+                let targetModDir = targetModsURL.appendingPathComponent(modDir.lastPathComponent, isDirectory: true)
+                moveSavFiles(from: modDir, to: targetModDir)
+                removeIfEmpty(modDir)
+            }
+            removeIfEmpty(legacyModsURL)
+        }
+        removeIfEmpty(legacyProfileURL)
+    }
 }
 
 /// Rewrite any stale app-container UUIDs inside `game-data/sources.json` to
@@ -41,9 +119,10 @@ private func relocateSandboxContainerPaths(in dataURL: URL, liveDocumentsPath: S
 }
 
 setenv("RERA21_CONFIG_DIR", dataURL.path, 1)
-setenv("RERA21_SAVE_DIR", dataURL.path, 1)
-NSLog("RERA21 sandbox data dir: \(dataURL.path)")
+setenv("RERA21_SAVE_DIR", savesURL.path, 1)
+NSLog("RERA21 sandbox data dir: \(dataURL.path), saves dir: \(savesURL.path)")
 
+migrateLegacySavesIfNeeded(in: dataURL, to: savesURL)
 relocateSandboxContainerPaths(in: dataURL, liveDocumentsPath: documentsURL.resolvingSymlinksInPath().path)
 PlatformBridge.restoreSecurityScopedBookmarks()
 FontResolver.configureEnvironment()
