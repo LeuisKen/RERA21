@@ -652,9 +652,9 @@ impl Page {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-fn open_folder(path: PathBuf) -> Result<(), String> {
+pub(crate) fn open_folder(path: PathBuf) -> Result<(), String> {
     if !path.is_absolute() || !mods::metadata(&path).is_ok_and(|m| m.is_dir()) {
-        return Err("The mod folder is unavailable.".into());
+        return Err("The folder is unavailable.".into());
     }
     #[cfg(target_os = "macos")]
     let app = "/usr/bin/open";
@@ -668,7 +668,7 @@ fn open_folder(path: PathBuf) -> Result<(), String> {
     command.arg("-R");
     let mut child = command.arg(path).spawn().map_err(|e| e.to_string())?;
     std::thread::Builder::new()
-        .name("mod-folder".into())
+        .name("reveal-folder".into())
         .spawn(move || {
             let _ = child.wait();
         })
@@ -677,6 +677,6 @@ fn open_folder(path: PathBuf) -> Result<(), String> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-fn open_folder(_: PathBuf) -> Result<(), String> {
+pub(crate) fn open_folder(_: PathBuf) -> Result<(), String> {
     Err("Open folder is unavailable on this platform.".into())
 }

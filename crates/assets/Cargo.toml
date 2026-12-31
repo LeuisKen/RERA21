@@ -19,7 +19,7 @@ base64 = "0.22"
 crc32fast = "1.5"
 blowfish = "0.9.1"
 num-bigint = "0.4"
-lzokay = { version = "2.0.1", default-features = false, features = ["decompress"] }
+lzokay = { version = "2.0.1", default-features = false, features = ["decompress", "compress", "alloc"] }
 png = "0.18"
 zip = { version = "6.0", optional = true, default-features = false, features = ["deflate-flate2"] }
 

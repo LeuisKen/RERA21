@@ -1860,3 +1860,64 @@ fn mineral_rate_follows_live_presence_without_routing_around_it() {
     assert!(b.field_clear_overlay(0, 1));
     assert_eq!(b.tile_speed_permille(0), 1000);
 }
+
+#[test]
+fn archipelago_uses_open_sea_and_respects_a_restored_land_link() {
+    use crate::battle::{MOBILITY_WATER, TARGETS_GROUND, UnitSpec};
+    use crate::map::terrain::{BridgeDeck, Grid, LandKind, LandSpeeds, SpeedClass};
+    let mut b = Battle::new(
+        48,
+        22,
+        vec![
+            u(1, SIDE_PLAYER, KIND_BASE, 41, 10),
+            u(2, SIDE_ENEMY, KIND_TANK, 25, 10),
+            u(3, SIDE_PLAYER, KIND_BASE, 32, 6),
+        ],
+        open_map(48, 22),
+    );
+    let mut water = vec![false; 48 * 22];
+    let mut grid = Grid::default();
+    grid.resize(48, 22);
+    let mut speeds = LandSpeeds::default();
+    speeds.set(LandKind::Clear, SpeedClass::Float, 0);
+    grid.set_land_speeds(speeds);
+    for y in 0..22usize {
+        for x in 0..48usize {
+            if (20..32).contains(&x) || ((4..10).contains(&x) && (7..14).contains(&y)) {
+                grid.cells_mut()[y * 48 + x].land = LandKind::Water;
+                water[y * 48 + x] = true;
+            }
+        }
+    }
+    b.set_surfaces(water, vec![false; 48 * 22]);
+    assert!(b.bind_terrain(grid));
+    let home = (12, 10);
+    let rival = (41, 10);
+    assert!(b.needs_sea_crossing(home, rival));
+    assert!(b.dock_site(12, 10, 2, 2).unwrap().0 < 10);
+    let dock = b.overseas_dock(home, rival, (2, 2), (27, 21), 15).unwrap();
+    assert!((20..29).contains(&dock.0));
+    assert!(b.overseas_dock(home, rival, (2, 2), (27, 21), 5).is_none());
+    assert!(b.set_mobility(2, MOBILITY_WATER));
+    assert!(b.configure(
+        2,
+        UnitSpec {
+            max_hp: 100,
+            targets: TARGETS_GROUND,
+            range_256: 5 * 256,
+            damage: 10,
+            rof: 10,
+            speed: 6,
+            armor: 0,
+            verses: [1000; 11],
+            secondary: None,
+        }
+    ));
+    assert!(b.chart_ships(&[2]));
+    assert!(b.ships_can_bombard(&[2], 3));
+    assert!(!b.ships_can_bombard(&[2], 1));
+    for x in 20..32 {
+        assert!(b.set_terrain_bridge(x, 17, BridgeDeck::Low, 0, Some(LandKind::Road)));
+    }
+    assert!(!b.needs_sea_crossing(home, rival));
+}

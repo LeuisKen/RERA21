@@ -18,32 +18,16 @@ Use game files you own or have permission to use. The WebAssembly (Wasm) adapter
 
 [中文简介](README.zh-CN.md) · 《红警2》和《尤里的复仇》双模式均已实现，两版的盟军、苏军战役共 38 关已全部支持。联机功能也在逐步完善中，欢迎您的体验～
 
-## Skirmishes in the native client
-
-| Red Alert 2 · Arctic Circle | Yuri’s Revenge · A Little Piece of Dune |
-| :---: | :---: |
-| [![Soviet infantry and tanks attack an Allied base in the snow on Arctic Circle](.github/screenshots/ra2-arctic-circle.png)](.github/screenshots/ra2-arctic-circle.png) | [![Yuri’s tanks and Initiates attack a Soviet base on A Little Piece of Dune](.github/screenshots/yuri-a-little-piece-of-dune.png)](.github/screenshots/yuri-a-little-piece-of-dune.png) |
-
 ## How to test tank movement in a clean-room exercise
 
 **Why does a tank look airborne on a slope?** Try this black-box test. Keep the map, camera, heading and move order fixed. Give the implementer only the steps, screenshots and expected behavior. After each change, replay the order and compare when the tracks meet the slope and when the barrel levels out.
 
-| Reference client | RERA21 before | RERA21 after |
-| :---: | :---: | :---: |
-| <img width="180" alt="Reference · Tank tracks follow the incline and the barrel points downhill" src=".github/screenshots/tank-slope-reference.png"> | <img width="180" alt="RERA21 before · The tank rises but its hull stays level" src=".github/screenshots/tank-slope-before.png"> | <img width="180" alt="RERA21 after · Tracks, turret and barrel tilt with the slope" src=".github/screenshots/tank-slope-after.png"> |
-
-The middle image shows the bug. The tank’s center rose but the hull stayed level. Now the [hull, turret and barrel share the terrain tilt](crates/desktop/src/art/incline.rs). Across 34 slope samples, mean absolute RGB error in a 50 × 50 pixel crop around the tank fell from **33.74 to 23.28**. That measures local appearance. Checking motion also requires consecutive frames.
+In the earlier build, the tank’s center rose while the hull stayed level. Now the [hull, turret and barrel share the terrain tilt](crates/desktop/src/art/incline.rs). Across 34 slope samples, mean absolute RGB error in a 50 × 50 pixel crop around the tank fell from **33.74 to 23.28**. That measures local appearance. Checking motion also requires consecutive frames.
 
 This clean-room exercise uses only inputs and visible results.
 
 <details>
 <summary>Compare three more cases · vehicle rocking, bridge repair and wall occlusion</summary>
-
-| Reference client | RERA21 before | RERA21 after |
-| :---: | :---: | :---: |
-| <img width="194" alt="Reference · Battle Fortress lifts its front tracks on contact" src=".github/screenshots/vehicle-rock-reference.png"> | <img width="194" alt="RERA21 before · The hull stays flat during the crush" src=".github/screenshots/vehicle-rock-before.png"> | <img width="194" alt="RERA21 after · The front lifts as the tracks pass over the target" src=".github/screenshots/vehicle-rock-after.png"> |
-| <img width="194" alt="Reference · An engineer has restored the bridge deck" src=".github/screenshots/bridge-repair-reference.png"> | <img width="194" alt="RERA21 before · A gap remains visible even though vehicles can cross" src=".github/screenshots/bridge-repair-before.png"> | <img width="194" alt="RERA21 after · The deck and rails reconnect after repair" src=".github/screenshots/bridge-repair-after.png"> |
-| <img width="96" alt="Reference · A wall cap is visible in front of the barracks" src=".github/screenshots/wall-depth-reference.png"> | <img width="96" alt="RERA21 before · The foundation covers the wall cap" src=".github/screenshots/wall-depth-before.png"> | <img width="96" alt="RERA21 after · The post correctly hides part of the foundation" src=".github/screenshots/wall-depth-after.png"> |
 
 - **Vehicle rocking.** Align both runs at the first movement. Watch the Battle Fortress lift its front tracks on contact, then check when they settle in the following frames.
 - **Bridge repair.** A tank could drive across a visible gap. The [bridge deck and railings](crates/desktop/src/decor/bridges.rs) now reappear when the engineer restores the crossing.
@@ -54,7 +38,7 @@ This clean-room exercise uses only inputs and visible results.
 <details>
 <summary>Pixel measurements and a fixed-step capture command</summary>
 
-The three columns show a reference client and two RERA21 builds running the same scene. We aligned the slope crops by up to one pixel horizontally and two vertically. We matched frames by map position and elevation, excluding two spawn points that shifted to neighboring cells. Frame numbers can differ between clients.
+We compared the same scene across a reference client and two RERA21 builds. We aligned the slope crops by up to one pixel horizontally and two vertically. We matched frames by map position and elevation, excluding two spawn points that shifted to neighboring cells. Frame numbers can differ between clients.
 
 After [setting up the client](#run-on-macos), this example runs 120 steps with a fixed seed and saves a local screenshot. To reproduce a specific scene, also match the map, starting positions and input sequence.
 
@@ -106,9 +90,21 @@ Add `--direct` to start a skirmish without the lobby. You can also set `RERA21_A
 
 The skirmish lobby remembers the confirmed map, mode, player and computer slots, speed, credits, unit count and game options across launches. Each game profile and mod has its own settings. Cancelling map selection keeps the previous map. Random choices stay random.
 
-**160-seat skirmish test.** In either game profile, open Single Player → Skirmish → Select Map → Random Map, choose 160 seats and confirm. The generated inland map starts with 20 teams of eight. Existing maps keep their own capacity. Scroll through the roster or enter a seat number and press Enter. Select or lock seats before applying a batch edit, or undo the last batch. The first 30 colors are named. Other swatches show `#RRGGBB`.
+**Random maps and map management** are available in both profiles under Single Player → Skirmish → Select Map.
 
-Append `--map rmg-v1-160-13.rmg --seed 71 --direct` to the desktop command to reproduce an opening with map seed 13 and match seed 71. Online session validation currently accepts up to 12 seats including AI. Public matchmaking is still in development.
+- **Random Map** generates a field for 2–160 seats. Choose inland, islands, a continent or a river valley. Adjust climate, water, relief, trees, ore, settlements and neutral technology buildings. Adding pedestrians and vehicles also enables settlements. Each starting area has two gold fields, each with an ore source at its center. Earlier map recipes keep their original layout. Press Random Map again to reroll, or click the seed field, type a decimal seed and press Enter. Use Map confirms the selection.
+- **Save to Library** stores the generated field locally. **Export Map** writes a standalone `.map` file. Choose a new filename. Maps with more than eight starts or minerals outside the classic overlay grid require an extension-aware RERA21 client. Import them via Map Management to retain their full capacity.
+- **Map Management** opens the local folder, scans a chosen directory recursively or lists maps from an HTTPS server or JSON manifest. Filter by name, import the selection, then confirm with Use Map. Copies are deduplicated by content. Removing a copy moves it to the library’s `Trash` and leaves the source intact. Choose trusted maps because they can include custom rules.
+
+The library uses `maps/ra2` and `maps/yuri` inside the settings directory. Both games accept `.map`, `.mpr` and local `.mmx` packs. Yuri also accepts `.yrm`. A server root defaults to `maps/manifest.json`. Use direct same-origin paths relative to the manifest directory. Each map is limited to 8 MiB. Include `bytes` and `sha256` in each entry for verification when available.
+
+```json
+{"items":[{"path":"map/valley.map","title":"Valley","playerCount":4}]}
+```
+
+**160-seat skirmish test.** In either game profile, open Single Player → Skirmish → Select Map → Random Map, choose 160 seats and confirm. The generated map starts with 20 teams of eight. Existing maps keep their own capacity. Scroll through the roster or enter a seat number and press Enter. Select or lock seats before applying a batch edit, or undo the last batch. The first 30 colors are named. Other swatches show `#RRGGBB`.
+
+Append `--map rmg-v3-160-13-0111000.rmg --seed 71 --direct` to the desktop command to reproduce an opening with map seed 13 and match seed 71. Online session validation currently accepts up to 12 seats including AI. Public matchmaking is still in development.
 
 Loading a saved game leaves your usual lobby settings intact. Launching with `--map` or `--campaign` keeps lobby edits for that session only. An explicit `--speed` takes precedence over the saved speed, even after importing game files.
 

@@ -36,6 +36,10 @@ mod input;
 mod library;
 mod lighting;
 #[cfg(not(target_arch = "wasm32"))]
+mod map_export;
+#[cfg(not(target_arch = "wasm32"))]
+mod map_store;
+#[cfg(not(target_arch = "wasm32"))]
 mod menu;
 #[cfg(not(target_arch = "wasm32"))]
 mod mod_session;

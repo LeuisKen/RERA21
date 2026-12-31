@@ -2274,3 +2274,20 @@ fn eq_id(a: &str, b: &str) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(feature = "skirmish-probe")]
+impl super::BattleSession {
+    /// Inspect a running skirmish without lifting the fog or changing ownership.
+    pub fn skirmish_roster(
+        &self,
+        side: u8,
+    ) -> impl Iterator<Item = (&Unit, &Techno, impl Iterator<Item = &Unit>)> {
+        self.battle.iter().flat_map(move |b| {
+            b.units_on_side(side).filter_map(move |(_, u)| {
+                let t = super::techno_for(&self.unit_meta, self.rules.as_ref()?, u.id)?;
+                u.has_combat_position()
+                    .then(|| (u, t, b.passengers_of(u.id)))
+            })
+        })
+    }
+}

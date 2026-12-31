@@ -58,6 +58,7 @@ impl Ini {
         };
         let mut current: Option<usize> = None;
         let mut entry_total = 0usize;
+        let mut numeric = NumericKeys::new(true);
 
         for raw_line in split_lines(&text) {
             if raw_line.len() > MAX_LINE {
@@ -77,7 +78,9 @@ impl Ini {
                 if name.len() > MAX_LINE {
                     return Err("ini section name too long".into());
                 }
-                current = Some(ini.find_or_create_section(&name)?);
+                let index = ini.find_or_create_section(&name)?;
+                numeric = NumericKeys::new(ini.sections[index].entries.is_empty());
+                current = Some(index);
                 continue;
             }
 
@@ -121,7 +124,7 @@ impl Ini {
             }
 
             let section = &mut ini.sections[section_idx];
-            if is_array {
+            if numeric.unseen(&key) || is_array {
                 section.entries.push((key, value));
             } else if is_plus {
                 match find_entry_index(&section.entries, &key) {
@@ -369,6 +372,28 @@ fn find_entry_index(entries: &[(String, String)], key: &str) -> Option<usize> {
     entries.iter().position(|(k, _)| eq_key(k, key))
 }
 
+/// Numbered pack sections can contain tens of thousands of consecutive rows.
+/// Track every numeric key, including array entries, and bypass the duplicate
+/// search only above that high-water mark. Reopened sections always search.
+pub(crate) struct NumericKeys(u32);
+
+impl NumericKeys {
+    pub(crate) fn new(empty: bool) -> Self {
+        Self(if empty { 0 } else { u32::MAX })
+    }
+
+    pub(crate) fn unseen(&mut self, key: &str) -> bool {
+        let Ok(n) = key.parse::<u32>() else {
+            return false;
+        };
+        if n <= self.0 {
+            return false;
+        }
+        self.0 = n;
+        true
+    }
+}
+
 fn entry_get<'a>(sec: &'a Section, key: &str) -> Option<&'a str> {
     sec.entries
         .iter()
@@ -407,6 +432,32 @@ fn parse_usize_saturating(raw: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbered_sections_keep_duplicates_overrides_and_reopens_in_order() {
+        let ini = Ini::parse(
+            b"[A]\n0=a\n1=b\nMode=first\n4=c\n2=d\n4+=e\n2=f\n05=g\n5=h\n6[]=i\n6=j\n6[]=k\n7=l\nmode=last\n[B]\n8=m\n[a]\n7=n\n1=o\n",
+        ).unwrap();
+        assert_eq!(
+            ini.section("a")
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("0", "a"),
+                ("1", "o"),
+                ("Mode", "last"),
+                ("4", "c,e"),
+                ("2", "f"),
+                ("05", "g"),
+                ("5", "h"),
+                ("6", "j"),
+                ("6", "k"),
+                ("7", "n")
+            ]
+        );
+    }
 
     #[test]
     fn from_sections_preserves_order_and_supports_case_insensitive_lookup() {

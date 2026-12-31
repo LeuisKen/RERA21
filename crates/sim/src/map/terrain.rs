@@ -369,6 +369,15 @@ impl IslandBank {
         )
     }
 
+    /// Borrow a plane for a read-only query over a live roster. A terrain
+    /// change must never expose stale labels, even within one logic step.
+    pub(crate) fn ready_plane(&self, grid: &Grid, key: IslandKey<WallPass>) -> Option<&[u16]> {
+        self.slots
+            .iter()
+            .find(|s| s.ready && s.key == key && s.generation == grid.generation())
+            .map(|s| s.ids.as_slice())
+    }
+
     pub(crate) fn islands_for(&mut self, grid: &Grid, key: IslandKey<WallPass>) -> &[u16] {
         let generation = grid.generation();
         if let Some(i) = self

@@ -81,6 +81,12 @@ impl Battle {
         !ids.iter().any(|&id| self.lift_carrier_has_cargo(id))
     }
 
+    /// For a ferry service, vehicles equipped with empty passenger seats
+    /// are still riders. Only the designated vessel may take reservations.
+    pub fn ai_team_embark(&mut self, side: u8, riders: &[u32], ferry: u32) -> bool {
+        self.ai_team_active(side) && self.approach_carriers(side, riders, &[ferry])
+    }
+
     /// Campaign script gate: active campaign, no winner, side in {0,1,2}.
     fn lift_script_ok(&self, side: u8) -> bool {
         self.campaign

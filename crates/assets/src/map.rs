@@ -1,14 +1,17 @@
-//! Map scenario decoder: INI sections, IsoMapPack5 (LZO), overlay packs (Format80),
-//! and lightweight map preview RGB extraction.
+//! Scenario maps, generated skirmish export and lightweight preview RGB extraction.
 
 use base64::Engine;
 use std::collections::BTreeMap;
+
+mod export;
+pub use export::{NeutralRoster, encode_populated_map, encode_skirmish, exported_seats};
 
 const MAX_INPUT: usize = 32 * 1024 * 1024;
 const MAX_DIM: usize = 1000;
 const MAX_PREVIEW_DIM: usize = 4096;
 const MAX_PREVIEW_PIXELS: usize = 4 * 1024 * 1024;
-const OVERLAY_PLANE: usize = 1 << 18;
+const OVERLAY_EDGE: usize = 512;
+const OVERLAY_PLANE: usize = OVERLAY_EDGE * OVERLAY_EDGE;
 const TILE_RECORD: usize = 11;
 const MAX_FORMAT5_CHUNK: usize = 65535;
 
@@ -134,21 +137,24 @@ impl Map {
         let iso = section_entries(&sections, "IsoMapPack5")
             .ok_or_else(|| "map missing [IsoMapPack5]".to_string())?;
         let iso_bytes = decode_pack_section(iso)?;
-        let tiles = decode_tiles(&iso_bytes, width, height)?;
+        let exported = export::has_header(&sections);
+        let tiles = decode_tiles(&iso_bytes, width, height, exported)?;
 
         let waypoints = match section_entries(&sections, "Waypoints") {
             Some(entries) => decode_waypoints(entries)?,
             None => BTreeMap::new(),
         };
 
-        let overlays = match section_entries(&sections, "OverlayPack") {
+        let mut overlays = match section_entries(&sections, "OverlayPack") {
+            None if exported => return Err("skirmish map missing overlays".into()),
             None => Vec::new(),
             Some(pack) => {
                 let data_pack = section_entries(&sections, "OverlayDataPack")
                     .ok_or_else(|| "map OverlayPack without OverlayDataPack".to_string())?;
-                decode_overlays(pack, data_pack, width, height)?
+                decode_overlays(pack, data_pack, width, height, exported)?
             }
         };
+        export::decode_extra_overlays(&sections, width, height, &waypoints, &mut overlays)?;
 
         let map = Self {
             width,
@@ -242,7 +248,12 @@ fn decode_preview_image(
     Ok((width, height, rgb))
 }
 
-fn decode_tiles(compressed: &[u8], width: usize, height: usize) -> Result<Vec<MapTile>, String> {
+fn decode_tiles(
+    compressed: &[u8],
+    width: usize,
+    height: usize,
+    complete: bool,
+) -> Result<Vec<MapTile>, String> {
     let grid_w = width
         .checked_mul(2)
         .and_then(|w| w.checked_sub(1))
@@ -255,13 +266,16 @@ fn decode_tiles(compressed: &[u8], width: usize, height: usize) -> Result<Vec<Ma
         .and_then(|n| n.checked_add(4))
         .ok_or_else(|| "map tile buffer overflow".to_string())?;
     let mut raw = vec![0u8; raw_len];
-    let _ = format5_decode(compressed, &mut raw, PackCodec::Lzo)?;
+    let written = format5_decode(compressed, &mut raw, PackCodec::Lzo)?;
+    if written < TILE_RECORD || (complete && written != raw_len) {
+        return Err("map tile pack incomplete".into());
+    }
 
     let mut slots: Vec<Option<MapTile>> = vec![None; tile_count];
     let width_i = i32::try_from(width).map_err(|_| "map width cast".to_string())?;
     let height_i = i32::try_from(height).map_err(|_| "map height cast".to_string())?;
 
-    for index in 0..tile_count {
+    for index in 0..written / TILE_RECORD {
         let at = index * TILE_RECORD;
         let rx = i32::from(read_u16(&raw, at)?);
         let ry = i32::from(read_u16(&raw, at + 2)?);
@@ -304,6 +318,9 @@ fn decode_tiles(compressed: &[u8], width: usize, height: usize) -> Result<Vec<Ma
             let slot = index_of(x, y, grid_w)?;
             if slots[slot].is_some() {
                 continue;
+            }
+            if complete {
+                return Err("skirmish map missing a tile".into());
             }
             let dy = 2 * y + (x % 2);
             let rx = (x + dy) / 2 + 1;
@@ -361,13 +378,17 @@ fn decode_overlays(
     data_pack: &[(String, String)],
     width: usize,
     height: usize,
+    complete: bool,
 ) -> Result<Vec<Overlay>, String> {
     let ids_bytes = decode_pack_section(pack)?;
     let data_bytes = decode_pack_section(data_pack)?;
     let mut ids = vec![255u8; OVERLAY_PLANE];
     let mut values = vec![0u8; OVERLAY_PLANE];
-    let _ = format5_decode(&ids_bytes, &mut ids, PackCodec::Format80)?;
-    let _ = format5_decode(&data_bytes, &mut values, PackCodec::Format80)?;
+    let id_count = format5_decode(&ids_bytes, &mut ids, PackCodec::Format80)?;
+    let data_count = format5_decode(&data_bytes, &mut values, PackCodec::Format80)?;
+    if complete && (id_count != OVERLAY_PLANE || data_count != OVERLAY_PLANE) {
+        return Err("map overlay pack incomplete".into());
+    }
 
     let grid_w = width
         .checked_mul(2)
@@ -379,15 +400,11 @@ fn decode_overlays(
             let dy = 2 * y + (x % 2);
             let rx = (x + dy) / 2 + 1;
             let ry = dy + width + 1 - rx;
-            let plane = rx
-                .checked_add(
-                    ry.checked_mul(512)
-                        .ok_or_else(|| "map overlay index overflow".to_string())?,
-                )
-                .ok_or_else(|| "map overlay index overflow".to_string())?;
-            if plane >= OVERLAY_PLANE {
+            // A large x would otherwise wrap onto a different row.
+            if rx >= OVERLAY_EDGE || ry >= OVERLAY_EDGE {
                 continue;
             }
+            let plane = rx + ry * OVERLAY_EDGE;
             let id = ids[plane];
             if id == 255 {
                 continue;
@@ -602,15 +619,25 @@ fn index_of(dx: usize, row: usize, grid_w: usize) -> Result<usize, String> {
         .ok_or_else(|| "map tile index overflow".to_string())
 }
 
-fn parse_ini_sections(data: &[u8]) -> Result<BTreeMap<String, Vec<(String, String)>>, String> {
+type MapSections = BTreeMap<String, Vec<(String, String)>>;
+
+fn parse_ini_sections(data: &[u8]) -> Result<MapSections, String> {
+    parse_selected_sections(data, |_| true)
+}
+
+fn parse_selected_sections(
+    data: &[u8],
+    include: impl Fn(&str) -> bool,
+) -> Result<MapSections, String> {
     let text = latin1_ascii_preserve(data);
-    let mut sections: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    let mut current: Option<String> = None;
+    let mut sections = MapSections::new();
+    let mut current: Option<&mut Vec<(String, String)>> = None;
+    let mut numeric = crate::ini::NumericKeys::new(true);
 
     for raw_line in text.split('\n') {
         // Each character still represents a byte here. In particular 0x85
         // and 0xA0 may be the last byte of a UTF-8 title, not whitespace.
-        let line = strip_inline_section_comment(raw_line.trim_ascii());
+        let line = raw_line.trim_ascii();
         if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
             continue;
         }
@@ -620,21 +647,26 @@ fn parse_ini_sections(data: &[u8]) -> Result<BTreeMap<String, Vec<(String, Strin
                 if name.is_empty() {
                     continue;
                 }
-                sections.entry(name.clone()).or_default();
-                current = Some(name);
+                current = if include(&name) {
+                    let entries = sections.entry(name).or_default();
+                    numeric = crate::ini::NumericKeys::new(entries.is_empty());
+                    Some(entries)
+                } else {
+                    None
+                };
             }
             continue;
         }
-        let Some(section) = current.as_ref() else {
+        let Some(entries) = current.as_mut() else {
             continue;
         };
-        let Some((key, value)) = split_key_value(line) else {
+        let Some((key, value)) = split_key_value(strip_inline_section_comment(line)) else {
             continue;
         };
-        let entries = sections.entry(section.clone()).or_default();
-        if let Some(existing) = entries
-            .iter_mut()
-            .find(|(k, _)| k.eq_ignore_ascii_case(&key))
+        if !numeric.unseen(&key)
+            && let Some(existing) = entries
+                .iter_mut()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&key))
         {
             existing.1 = value;
         } else {

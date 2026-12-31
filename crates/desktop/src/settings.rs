@@ -59,8 +59,8 @@ impl Skirmish {
     pub(crate) fn load(folder: &Path, cfg: &Config) -> Option<Self> {
         let bytes = std::fs::read(folder.join(Self::filename(cfg).ok()?)).ok()?;
         let mut saved: Self = serde_json::from_slice(&bytes).ok()?;
-        let capacity = crate::scenario::generated::parse(&saved.map.name)
-            .map_or(rera21_profiles::seats::CLASSIC_MAX_SEATS, |(n, _)| n);
+        let capacity = crate::scenario::generated_capacity(&cfg.profile, &saved.map.name)
+            .unwrap_or(rera21_profiles::seats::CLASSIC_MAX_SEATS);
         if capacity <= rera21_profiles::seats::CLASSIC_MAX_SEATS {
             for seat in &mut saved.rows {
                 if seat.color as usize == rera21_profiles::seats::CLASSIC_COLORS {
@@ -108,7 +108,11 @@ fn write_assists(folder: &Path, value: SkirmishAssists) -> std::io::Result<()> {
     write_json(folder, ASSISTS_FILE, &value)
 }
 
-fn write_json(folder: &Path, name: &str, value: &impl serde::Serialize) -> std::io::Result<()> {
+pub(crate) fn write_json(
+    folder: &Path,
+    name: &str,
+    value: &impl serde::Serialize,
+) -> std::io::Result<()> {
     use std::io::Write;
     std::fs::create_dir_all(folder)?;
     let path = folder.join(name);

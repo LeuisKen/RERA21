@@ -502,6 +502,9 @@ impl Library {
     /// Resolve one asset across all layers. A found but unreadable override
     /// must fail the read rather than quietly substituting the stock asset.
     pub fn read(&self, name: &str) -> Result<Vec<u8>, String> {
+        if crate::map_store::is_managed(name) {
+            return crate::map_store::read(self.profile(), name);
+        }
         let key =
             normalize_logical_path(name).ok_or_else(|| format!("invalid asset name: {name}"))?;
         let hit = self
@@ -572,6 +575,10 @@ impl Library {
     }
 
     pub fn has(&self, name: &str) -> bool {
+        if crate::map_store::is_managed(name) {
+            return crate::map_store::directory(self.profile())
+                .is_ok_and(|dir| dir.join(name).is_file());
+        }
         normalize_logical_path(name).is_some_and(|key| self.resolve(&key).is_some())
     }
 

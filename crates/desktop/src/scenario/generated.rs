@@ -1,13 +1,31 @@
-//! Versioned inland skirmish layouts. Keep the recipe independent of lobby
+//! Versioned regional skirmish layouts. Keep the recipe independent of lobby
 //! ordering and the simulation's random stream. Projection, ore and starts
 //! are shared by the preview and the native battlefield.
-use super::{Map, Overlay, SURFACE_LAND, Sections, Terrain, mineral_image};
+use super::{Ini, Library, Map, Overlay, SURFACE_LAND, Sections, Terrain, mineral_image};
+use rera21_profiles::seats::RandomMap;
+mod civic;
+mod coasts;
+mod landscape;
+#[cfg(test)]
+mod peer_tests;
+#[cfg(test)]
+mod ports_test;
+#[cfg(test)]
+mod regions_test;
+mod relief;
+mod rivers;
+#[cfg(test)]
+mod sea_ai;
+mod towns;
+pub(crate) use landscape::Budget;
 use rera21_assets::map::{MapTile, Preview};
 use rera21_match::battle::{MapView, Random, mineral_image_range};
+use rera21_profiles::seats::Geography;
 use rera21_profiles::seats::SOLO_MAX_SEATS;
 use std::collections::BTreeMap;
 
 pub(crate) use rera21_profiles::seats::inland_recipe as parse;
+#[cfg(test)]
 use rera21_profiles::seats::{INLAND_PREFIX as PREFIX, INLAND_SUFFIX as SUFFIX};
 const THEATER: &str = "TEMPERATE";
 // Each estate is measured in full isometric columns/rows. The map border
@@ -19,6 +37,7 @@ const MINE_RADIUS: i32 = 3;
 const MINE_OFFSET: i32 = 10;
 type Cell = (i32, i32);
 
+#[cfg(test)]
 pub(crate) fn name(players: usize, seed: u32) -> String {
     format!("{PREFIX}{players}-{seed}{SUFFIX}")
 }
@@ -32,11 +51,20 @@ struct Layout {
 
 impl Layout {
     fn new(players: usize, seed: u32) -> Self {
+        Self::plots(players, seed, true)
+    }
+
+    fn plots(players: usize, seed: u32, classic: bool) -> Self {
         debug_assert!((2..=SOLO_MAX_SEATS).contains(&players));
+        Self::districts(players, seed, classic, PLOT)
+    }
+
+    fn districts(players: usize, seed: u32, classic: bool, pitch: i32) -> Self {
         let cols = (players - 1).isqrt() + 1;
         let rows = players.div_ceil(cols);
-        let width = cols as i32 * PLOT + 2 * BORDER;
-        let height = rows as i32 * PLOT + 2 * BORDER;
+        let (min_w, min_h) = if classic { (0, 0) } else { (72, 60) };
+        let width = (cols as i32 * pitch).max(min_w) + 2 * BORDER;
+        let height = (rows as i32 * pitch).max(min_h) + 2 * BORDER;
         let mut layout = Self {
             width: width as usize,
             height: height as usize,
@@ -58,6 +86,9 @@ impl Layout {
                 let v = middle(row, rows, height) + positions.range_i32(-JITTER, JITTER);
                 let (x, y) = (1 + u + v, width + v - u);
                 candidates.push(((x, y), i32::MAX));
+                if !classic {
+                    continue;
+                }
                 // Two equally valuable fields. Every cell of each field lies
                 // inside its own plot and outside the central construction pad.
                 let (dx, dy) = if veins.range_inclusive(0, 1) == 0 {
@@ -118,7 +149,7 @@ impl Layout {
                     ry: dy + self.width as i32 + 1 - rx,
                     dx,
                     dy,
-                    // Resolved to the theater's ClearTile by Terrain::load_inland.
+                    // Resolved against the selected theater on materialization.
                     index: 0,
                     sub: 0,
                     z: 0,
@@ -189,13 +220,59 @@ pub(super) fn build(players: usize, seed: u32, rules: &Sections) -> Result<Map, 
     Layout::new(players, seed).map(seed, rules)
 }
 
-pub(crate) fn preview(id: &str) -> Option<Preview> {
+pub(crate) struct Generated {
+    pub map: Map,
+    pub preview: Preview,
+    pub terrain: Vec<(Cell, String)>,
+    pub occupants: rera21_assets::map::NeutralRoster,
+}
+
+/// The same resolved map is used for a match and for writing a standalone map.
+pub(crate) fn materialize(
+    id: &str,
+    lib: &Library,
+    profile: &str,
+    rules: &Sections,
+) -> Result<Generated, String> {
+    if let Some(recipe) = RandomMap::parse(id) {
+        let plan = landscape::Plan::new(recipe, landscape::Budget::read(lib, profile));
+        return plan.finish(lib, profile, rules);
+    }
+    let (players, seed) = parse(id).ok_or("invalid random map recipe")?;
+    let mut map = build(players, seed, rules)?;
+    let ini = theater_ini(lib, profile, THEATER)?;
+    let clear = landscape::tiles(&ini, &ini.tile_sets(), "ClearTile", 1)?;
+    for cell in &mut map.tiles {
+        cell.index = clear;
+    }
+    Ok(Generated {
+        map,
+        preview: Layout::new(players, seed).preview(),
+        terrain: Vec::new(),
+        occupants: Default::default(),
+    })
+}
+
+fn theater_ini(lib: &Library, profile: &str, theater: &str) -> Result<Ini, String> {
+    let name = crate::terrain::theater_ini_name(theater, profile)?;
+    Ini::parse(&lib.read(name)?).map_err(|error| format!("{name}: {error}"))
+}
+
+pub(crate) fn configured_preview(id: &str, budget: Budget) -> Option<Preview> {
+    if let Some(recipe) = RandomMap::parse(id) {
+        return Some(landscape::Plan::new(recipe, budget).preview());
+    }
     let (players, seed) = parse(id)?;
     Some(Layout::new(players, seed).preview())
 }
 
+#[cfg(test)]
+pub(crate) fn preview(id: &str) -> Option<Preview> {
+    configured_preview(id, Budget::STOCK)
+}
+
 /// Check the real TMP classification, before any fight, against the
-/// generator's assumption that every plot is flat, walkable and connected.
+/// protected deployment pads and mineral fields.
 pub(super) fn validate_land(land: &Terrain) -> Result<(), String> {
     let open = |x, y| land.in_playable(x, y) && land.surface(x, y) == SURFACE_LAND;
     for (&id, &(x, y)) in &land.map.waypoints {
@@ -208,7 +285,9 @@ pub(super) fn validate_land(land: &Terrain) -> Result<(), String> {
             }
         }
     }
-    if land.map.overlays.iter().any(|ore| !open(ore.rx, ore.ry)) {
+    if land.map.overlays.iter().any(|ore| {
+        rera21_match::battle::mineral_base_for_id(ore.id).is_some() && !open(ore.rx, ore.ry)
+    }) {
         return Err("generated mineral patch is outside the playable area".into());
     }
     Ok(())
@@ -216,3 +295,6 @@ pub(super) fn validate_land(land: &Terrain) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod wells_test;

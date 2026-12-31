@@ -11,7 +11,7 @@ use rera21_match::battle::{MapMarker, UnitDto};
 use rera21_match::mission::Sections;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-const SIDE_NEUTRAL: u8 = 3;
+pub(super) const SIDE_NEUTRAL: u8 = 3;
 const KIND_BASE: u8 = 2;
 const MAX_OCCUPANTS: i32 = u8::MAX as i32;
 const FOUNDATION_MIN: i32 = 1;

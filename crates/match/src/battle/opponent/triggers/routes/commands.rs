@@ -70,6 +70,17 @@ impl ScriptContext<'_> {
         kind: u32,
         param: i32,
     ) -> Option<(u32, i32, i32)> {
+        self.objective_for(team, anchor, kind, param, &[])
+    }
+
+    fn objective_for(
+        &self,
+        team: usize,
+        anchor: (i32, i32),
+        kind: u32,
+        param: i32,
+        ships: &[u32],
+    ) -> Option<(u32, i32, i32)> {
         let own = kind == 58;
         let owner = if own {
             Some(self.side)
@@ -119,7 +130,10 @@ impl ScriptContext<'_> {
                 }
                 None => self.matches(u.id, u.kind, param),
             };
-            if accepts && (own || self.b.ai_team_target(self.side, u.id)) {
+            if accepts
+                && (own || self.b.ai_team_target(self.side, u.id))
+                && (ships.is_empty() || self.b.ships_can_bombard(ships, u.id))
+            {
                 best = Some((rank, (u.id, u.x, u.y)));
             }
         };
@@ -250,7 +264,7 @@ impl ScriptContext<'_> {
         self.b.team_assembly_cell(leader, x, y)
     }
 
-    fn enter(&mut self, ids: &mut Vec<u32>, kind: BuildingUse) {
+    pub(super) fn enter(&mut self, ids: &mut Vec<u32>, kind: BuildingUse) {
         let roster = self.share.roster.for_side(self.side);
         let buildings = roster.iter().filter(|u| u.kind == KIND_BASE).map(|u| u.id);
         ids.retain(|&id| !self.b.ai_team_enter(self.side, id, kind, buildings.clone()));
@@ -266,6 +280,7 @@ impl Route {
     ) -> bool {
         let now = c.b.tick_count();
         match self.phase {
+            Phase::Sail(trip) => return self.sail(c, ids, trip),
             Phase::Moving(goal) if c.coordinate(*team, ids, goal, false) => return true,
             Phase::Attacking(target)
                 if c.b.ai_team_target(c.side, target)
@@ -314,14 +329,22 @@ impl Route {
                     return false;
                 };
                 let anchor = (leader.x, leader.y);
+                let leader = leader.id;
+                let ships = if matches!(action.kind, 0 | 46) && c.b.chart_ships(ids) {
+                    ids.as_slice()
+                } else {
+                    &[]
+                };
                 if matches!(action.kind, 53 | 54) {
-                    if let Some((x, y)) = c.assembly(leader.id, anchor, action.kind == 53) {
+                    if let Some((x, y)) = c.assembly(leader, anchor, action.kind == 53) {
                         let goal = TeamDestination::Gather(x, y);
                         if c.coordinate(*team, ids, goal, true) {
                             self.phase = Phase::Moving(goal);
                         }
                     }
-                } else if let Some((target, _, _)) = c.objective(*team, anchor, action.kind, arg) {
+                } else if let Some((target, _, _)) =
+                    c.objective_for(*team, anchor, action.kind, arg, ships)
+                {
                     if matches!(action.kind, 47 | 58) {
                         let goal = TeamDestination::Building(target);
                         if c.coordinate(*team, ids, goal, true) {

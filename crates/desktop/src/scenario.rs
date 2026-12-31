@@ -69,6 +69,24 @@ pub struct LoadedScenario {
 /// follows seat country, starts use seat locations (random fills unused
 /// slots without reuse), and escorts follow match opening budgets from
 /// UnitCount + country-owned costs (MCV always separate; still present at 0).
+/// Capacity can only be extended by a versioned recipe or a validated map
+/// export. Ordinary scenarios may have many waypoints reserved for scripts.
+pub(crate) fn generated_capacity(profile: &str, name: &str) -> Option<usize> {
+    if let Some((seats, _)) = generated::parse(name) {
+        return Some(seats);
+    }
+    if !crate::map_store::is_managed(name) {
+        return None;
+    }
+    let bytes = crate::map_store::read(crate::library::ProfileId::parse(profile)?, name).ok()?;
+    rera21_assets::map::exported_seats(&bytes).filter(|&n| n <= SOLO_MAX_SEATS)
+}
+
+pub(crate) fn generate(lib: &Library, id: &str) -> Result<generated::Generated, String> {
+    let profile = lib.profile().name();
+    generated::materialize(id, lib, profile, &load_rules_sections(lib, profile)?)
+}
+
 /// Every enabled seat opens as a faction MCV on its map start cell (waypoint is
 /// the MCV cell, not yard top-left). Each seat keeps its country kit and raw
 /// [`Setup::side_for_row`] owner. Opening funds use `setup.credits` via
@@ -77,6 +95,14 @@ pub struct LoadedScenario {
 /// `skirmish_seats` from enabled rows; same-team setups with no hostile opponent
 /// are rejected. Campaign paths leave seats empty.
 pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, String> {
+    load_with_roster(lib, cfg, |_| {})
+}
+
+fn load_with_roster(
+    lib: &mut Library,
+    cfg: &mut Config,
+    configure: impl FnOnce(&mut StartRequest),
+) -> Result<LoadedScenario, String> {
     let profile = normalize_profile(&cfg.profile);
     let map_name = cfg.map.trim();
     if map_name.is_empty() {
@@ -89,11 +115,16 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
         if cfg.campaign {
             return Err("generated maps are for skirmishes only".into());
         }
-        (
-            generated::build(players, seed, &rules)?,
-            Some(format!("Inland · {players} · {seed}")),
-            Ini::default(),
-        )
+        let scene = generated::materialize(map_name, lib, profile, &rules)?;
+        let trees = scene
+            .terrain
+            .into_iter()
+            .map(|((x, y), kind)| ((y * 1000 + x).to_string(), kind))
+            .collect();
+        let mut sections = scene.occupants.placements(&scene.map)?;
+        sections.insert("Terrain".into(), trees);
+        let ini = Ini::from_sections(&sections);
+        (scene.map, Some(format!("Random · {players} · {seed}")), ini)
     } else {
         let bytes = lib.read(map_name)?;
         let (map, title) = Map::parse_with_name(&bytes).map_err(|e| format!("{map_name}: {e}"))?;
@@ -113,13 +144,15 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
         cfg.faction = side;
     }
     lib.select_theater(&map.theater)?;
-    let mut land = if recipe.is_some() {
-        let land = Terrain::load_inland(lib, profile, map)?;
+    let mut land =
+        if recipe.is_some() && rera21_profiles::seats::RandomMap::parse(map_name).is_none() {
+            Terrain::load_inland(lib, profile, map)?
+        } else {
+            Terrain::load(lib, profile, map)?
+        };
+    if recipe.is_some() {
         generated::validate_land(&land)?;
-        land
-    } else {
-        Terrain::load(lib, profile, map)?
-    };
+    }
     land.scenario_title = title;
     let cliff_back = section_field(Some(&rules), "General", "CliffBackImpassability")
         .and_then(|s| s.trim().parse::<u8>().ok())
@@ -216,6 +249,7 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
         req.skirmish_ai = req.rules.is_some();
         req.skirmish_assists = setup.assists;
         bind_skirmish_seats(&mut req, setup)?;
+        configure(&mut req);
         req.mcv_redeploys = Some(setup.flags[1]);
         site_facings
     };
@@ -2313,7 +2347,7 @@ fn skirmish_units_with_sites(
     seed: u32,
 ) -> Result<(HashMap<u32, u8>, OpeningPlan), String> {
     let mut seats = active_skirmish_seats(setup)?;
-    let capacity = generated::parse(map_id).map(|(players, _)| players);
+    let capacity = generated_capacity(profile, map_id);
     let origins = assign_start_origins(&land.map, &mut seats, capacity)?;
     let mut ground = origins.iter().copied().collect();
     let (mut facings, mut order) = campaign::populate_neutral(req, map_ini, land, &mut ground)?;
