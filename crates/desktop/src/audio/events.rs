@@ -16,6 +16,10 @@ use rera21_match::battle::{
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(target_arch = "wasm32")]
+use web_time::{SystemTime, UNIX_EPOCH};
 
 // Bind once per weapon. Missing clips keep their slot so a partial install
 // cannot change which variation belongs to the other shooters.
@@ -812,8 +816,8 @@ impl Audio {
         }
         if self.music_enabled && !self.catalog.list.is_empty() {
             let n = if self.settings.shuffle {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .subsec_nanos() as usize
                     % self.catalog.list.len()

@@ -96,6 +96,7 @@ pub(super) fn load_scheme(battle: &Ini, map: &str) -> &'static str {
 }
 /// Managed base imports take the list from the profile's own BATTLE registry.
 /// A neighbouring loose INI cannot extend the set of copied scenarios.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn loose_missions(lib: &Library) -> Vec<String> {
     scenarios(&battle_ini(lib, lib.profile().name()))
         .into_iter()

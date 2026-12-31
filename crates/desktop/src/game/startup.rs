@@ -16,7 +16,7 @@ use crate::scenario::{self, ClientRules, LoadedScenario};
 use crate::terrain::Terrain;
 use rera21_assets::ini::Ini;
 use rera21_match::battle::{BattleResponse, BattleSession};
-use std::time::{Duration, Instant};
+use web_time::{Duration, Instant};
 
 /// Skirmish first paint; campaign starts at 3 (verified loading API).
 pub(super) fn initial_percent(campaign: bool) -> u8 {

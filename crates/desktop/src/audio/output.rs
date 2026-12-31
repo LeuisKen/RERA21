@@ -1,6 +1,10 @@
 //! The device consumes interleaved PCM from a single producer. No allocation,
 //! file I/O, event polling or locks on the driver thread.
-use super::{Command, mix::Mixer};
+use super::{
+    Command,
+    clock::{EffectClock, SampleClock},
+    mix::Mixer,
+};
 use cpal::{
     FromSample, SizedSample,
     traits::{DeviceTrait, HostTrait, StreamTrait},
@@ -139,7 +143,7 @@ struct Capture {
     mixer: Box<Mixer>,
     rx: Receiver<Command>,
     file: BufWriter<File>,
-    remainder: f64,
+    samples: SampleClock,
 }
 impl Capture {
     fn open(mut mixer: Mixer, rx: Receiver<Command>, dir: &Path) -> std::io::Result<Self> {
@@ -150,16 +154,14 @@ impl Capture {
             mixer: Box::new(mixer),
             rx,
             file,
-            remainder: 0.,
+            samples: SampleClock::default(),
         })
     }
     fn step(&mut self, dt: f64) {
         for cmd in self.rx.try_iter() {
             self.mixer.handle(cmd);
         }
-        self.remainder += dt.max(0.) * f64::from(self.mixer.rate) / 1000.;
-        let mut todo = self.remainder as usize;
-        self.remainder -= todo as f64;
+        let mut todo = self.samples.frames(dt, self.mixer.rate);
         let mut block = [[0.; 2]; 512];
         let mut bytes = [0; 2048];
         while todo > 0 {
@@ -175,29 +177,6 @@ impl Capture {
             }
             todo -= n;
         }
-    }
-}
-
-/// One presentation poll per frame. Keep the millisecond clock's fractional
-/// part across polls, but never replay missed polls after a stalled frame.
-#[derive(Default)]
-struct EffectClock {
-    fraction_ms: f64,
-    elapsed_ms: u32,
-    started: bool,
-}
-
-impl EffectClock {
-    fn due(&mut self, dt: f64) -> bool {
-        let ms = self.fraction_ms + dt.max(0.);
-        self.fraction_ms = ms.fract();
-        self.elapsed_ms = self.elapsed_ms.saturating_add(ms as u32);
-        if self.started && self.elapsed_ms <= 1000 / 30 {
-            return false;
-        }
-        self.started = true;
-        self.elapsed_ms = 0;
-        true
     }
 }
 

@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RERA21 · Web</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <header>
+    <strong>RERA<span>21</span> <small>Web</small></strong>
+    <nav aria-label="游戏版本">
+      <a id="ra2">红警 2</a><a id="yuri">尤里的复仇</a>
+    </nav>
+    <nav aria-label="启动方式">
+      <a id="menu">主菜单</a><a id="battle">快速开局</a>
+    </nav>
+    <div>
+      <button id="lock" aria-pressed="true" title="点击战场锁定，按 Esc 释放并取消当前操作或暂停">锁定鼠标</button>
+      <button id="audio" aria-pressed="false">开启声音</button>
+      <button id="full">全屏</button>
+    </div>
+  </header>
+  <main>
+    <canvas width="1280" height="960" tabindex="0" aria-label="RERA21 游戏画面"></canvas>
+    <form>
+      <h1>选择本机游戏文件</h1>
+      <p>请选择同一套游戏的 MIX 文件。尤里的复仇还需包含红警 2 基础文件。可同时选择 BIK 影片和 subtitle.txt、subtitlemd.txt 字幕。文件仅在浏览器内读取。</p>
+      <p id="mount-error" role="alert" hidden></p>
+      <label>游戏资源 <input type="file" id="files" accept=".mix,.bik,.txt" multiple required></label>
+      <label>界面字体（请选择支持中文的字体） <input type="file" id="font" accept=".ttf,.ttc,.otf,.otc" required></label>
+      <button type="submit">开始游戏</button>
+    </form>
+    <output role="status" hidden></output>
+  </main>
+  <script type="module" src="./page.mjs"></script>
+</body>
+</html>

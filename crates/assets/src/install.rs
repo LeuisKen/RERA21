@@ -1,6 +1,7 @@
 //! Native installation of player-supplied MIX sets. Only names from the profile
 //! are written. Neither ZIP paths nor unrelated files become part of an import.
-use crate::mix;
+pub use crate::mix::MAX_SUBTITLE_BYTES;
+use crate::mix::{self, ra2_subtitle_entry};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
@@ -8,22 +9,11 @@ use std::path::{Path, PathBuf};
 use zip::ZipArchive;
 
 pub const LIMIT: u64 = 1 << 30;
-pub const MAX_SUBTITLE_BYTES: u64 = 4 * 1024 * 1024;
 const MIX_HEADER_BYTES: u64 = 787_000;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 fn subtitle(name: &str) -> bool {
     matches!(name, "subtitle.txt" | "subtitlemd.txt")
-}
-
-/// Some localized bundles store the base subtitle table in the expansion's
-/// language pack. Only this one entry belongs to the base game.
-fn ra2_subtitle_entry(prefix: &[u8], total_len: usize) -> Option<mix::Entry> {
-    let id = mix::hash_filename("subtitle.txt");
-    mix::parse_index(prefix, total_len)
-        .ok()?
-        .into_iter()
-        .find(|e| e.id == id && (1..=MAX_SUBTITLE_BYTES).contains(&(e.len as u64)))
 }
 
 fn subtitle_record(file: &mut File) -> Option<mix::Entry> {

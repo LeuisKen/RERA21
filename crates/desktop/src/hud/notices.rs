@@ -7,7 +7,7 @@ const ROWS: usize = 6;
 const SIZE: u32 = 16;
 
 use rera21_match::battle::PowerPhase;
-use std::time::{Duration, Instant};
+use web_time::{Duration, Instant};
 
 const CHARACTER_MS: u32 = 16;
 const LIFETIME: Duration = Duration::from_millis(150 * CHARACTER_MS as u64);

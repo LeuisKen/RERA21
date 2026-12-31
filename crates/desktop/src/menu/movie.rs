@@ -1,6 +1,10 @@
-//! Player-local video. Decoding runs on a bounded worker independent of battle
-//! time. Only fixed captures wait for the next backdrop picture.
+//! Player-local video. Both hosts use the same decoder, presentation clock,
+//! subtitles and sound bus. Only the scheduling of frame reads is platform specific.
+#[cfg_attr(target_arch = "wasm32", path = "movie/browser.rs")]
+mod playback;
 mod subtitles;
+
+use playback::Playback;
 
 use crate::audio::MoviePort;
 use crate::canvas::{Canvas, Image};
@@ -9,13 +13,13 @@ use rera21_assets::pal::Palette;
 use rera21_assets::shp::Shp;
 use rera21_media::movie::{self, Decoder};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
-use std::thread::{self, JoinHandle};
+use std::sync::mpsc::TryRecvError;
+#[cfg(test)]
+use std::sync::mpsc::{self, Receiver};
 
 const MOVIE_NAME: &str = "ra2ts_l.bik";
 const MOVIE_W: usize = 632;
 const MOVIE_H: usize = 570;
-const FRAME_QUEUE: usize = 3;
 const FALLBACK_SHP: &str = "mnscrnl.shp";
 const FALLBACK_PAL: &str = "shell.pal";
 
@@ -90,12 +94,46 @@ struct Picture {
     pcm: Vec<[i16; 2]>,
 }
 
+struct Pictures {
+    decoder: Decoder<MovieStream>,
+    converter: Option<movie::Resampler>,
+    looping: bool,
+}
+
+impl Pictures {
+    fn next(&mut self, mut recycled: Option<Vec<u8>>) -> Result<Option<Picture>, String> {
+        if let Some(picture) = self.decode(&mut recycled)? {
+            return Ok(Some(picture));
+        }
+        if !self.looping {
+            return Ok(None);
+        }
+        self.decoder.seek_frame(0).map_err(|e| e.to_string())?;
+        self.decode(&mut recycled)
+    }
+
+    fn decode(&mut self, recycled: &mut Option<Vec<u8>>) -> Result<Option<Picture>, String> {
+        let Some(frame) = self.decoder.next_frame().map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        let (w, h) = (frame.info.width, frame.info.height);
+        let mut pixels = recycled.take().unwrap_or_else(|| vec![0; w * h * 4]);
+        frame.rgba(&mut pixels).map_err(|e| e.to_string())?;
+        let pcm = match (&mut self.converter, frame.timed_pcm) {
+            (Some(c), Some(samples)) => c.convert(samples),
+            _ => Vec::new(),
+        };
+        Ok(Some(Picture {
+            image: Image::new(w, h, pixels),
+            pcm,
+        }))
+    }
+}
+
 struct Session {
     fps: f64,
     audio: Option<(MoviePort, u64)>,
-    worker: JoinHandle<Result<(), String>>,
-    rx: Receiver<Picture>,
-    recycle: SyncSender<Vec<u8>>,
+    playback: Playback,
     queued: Option<Image>,
 }
 
@@ -204,7 +242,7 @@ impl Clip {
         let decoder = movie::open(source.open()?, source.len, lib.movie_audio.is_some())?;
         let info = decoder.info();
         let subtitles = subtitles::Track::load(lib, name, info.fps_num, info.fps_den);
-        let session = Session::spawn(decoder, false, lib.movie_audio.clone())?;
+        let session = Session::start(decoder, false, lib.movie_audio.clone())?;
         Ok(Self {
             subtitles,
             current: None,
@@ -290,65 +328,37 @@ impl Session {
         if (decoder.info().width, decoder.info().height) != (MOVIE_W, MOVIE_H) {
             return Err("menu movie: invalid backdrop dimensions".into());
         }
-        Self::spawn(decoder, true, None)
+        Self::start(decoder, true, None)
     }
 
-    fn spawn(
-        mut decoder: Decoder<MovieStream>,
+    fn start(
+        decoder: Decoder<MovieStream>,
         looping: bool,
         port: Option<MoviePort>,
     ) -> Result<Self, String> {
         static SERIAL: AtomicU64 = AtomicU64::new(1);
         let info = decoder.info();
-        let (w, h) = (info.width, info.height);
         let fps = f64::from(info.fps_num) / f64::from(info.fps_den);
         let audio = port
             .filter(|_| decoder.track().is_some())
             .map(|port| (port, SERIAL.fetch_add(1, Ordering::Relaxed)));
         let rate = audio.as_ref().map(|(port, _)| port.rate);
-        let (tx, rx) = mpsc::sync_channel(FRAME_QUEUE);
-        let (recycle, pool) = mpsc::sync_channel(FRAME_QUEUE + 1);
-        let worker = thread::Builder::new()
-            .name("movie".into())
-            .spawn(move || {
-                let mut converter = decoder
-                    .track()
-                    .zip(rate)
-                    .map(|(t, rate)| movie::Resampler::new(t.rate, usize::from(t.channels), rate));
-                loop {
-                    while let Some(frame) = decoder.next_frame().map_err(|e| e.to_string())? {
-                        let mut pixels = pool.try_recv().unwrap_or_else(|_| vec![0; w * h * 4]);
-                        frame.rgba(&mut pixels).map_err(|e| e.to_string())?;
-                        let pcm = match (&mut converter, frame.timed_pcm) {
-                            (Some(c), Some(samples)) => c.convert(samples),
-                            _ => Vec::new(),
-                        };
-                        if tx
-                            .send(Picture {
-                                image: Image::new(w, h, pixels),
-                                pcm,
-                            })
-                            .is_err()
-                        {
-                            return Ok(());
-                        }
-                    }
-                    if !looping {
-                        return Ok(());
-                    }
-                    decoder.seek_frame(0).map_err(|e| e.to_string())?;
-                }
-            })
-            .map_err(|e| e.to_string())?;
+        let converter = decoder
+            .track()
+            .zip(rate)
+            .map(|(t, rate)| movie::Resampler::new(t.rate, usize::from(t.channels), rate));
+        let playback = Playback::new(Pictures {
+            decoder,
+            converter,
+            looping,
+        })?;
         if let Some((port, id)) = &audio {
             port.begin(*id);
         }
         Ok(Self {
             fps,
             audio,
-            worker,
-            rx,
-            recycle,
+            playback,
             queued: None,
         })
     }
@@ -357,44 +367,27 @@ impl Session {
         if let Some(next) = self.queued.take() {
             return Ok(next);
         }
-        let picture = if capture {
-            self.rx
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .map_err(|e| match e {
-                    mpsc::RecvTimeoutError::Timeout => TryRecvError::Empty,
-                    mpsc::RecvTimeoutError::Disconnected => TryRecvError::Disconnected,
-                })?
-        } else {
-            self.rx.try_recv()?
-        };
+        let picture = self.playback.receive(capture)?;
         if let Some((port, id)) = &self.audio {
             port.send(*id, picture.pcm);
         }
         Ok(picture.image)
     }
 
-    fn present(&self, current: &mut Option<Image>, image: Image) {
+    fn present(&mut self, current: &mut Option<Image>, image: Image) {
         if let Some(old) = current.replace(image) {
-            let _ = self.recycle.try_send(old.pixels);
+            self.playback.recycle(old.pixels);
         }
     }
 
     fn shutdown(self, eof: bool) -> Option<String> {
-        // Disconnect first: the worker may be blocked sending into a full queue.
-        drop(self.rx);
         if !eof {
             if let Some((port, id)) = self.audio {
                 port.end(id);
             }
-            // No worker holds a sound port. If the last read is still in
-            // flight its next send will fail, without stalling the UI.
             return None;
         }
-        let error = self
-            .worker
-            .join()
-            .unwrap_or_else(|_| Err("movie worker failed".into()))
-            .err();
+        let error = self.playback.finish();
         if let Some((port, id)) = self.audio {
             if error.is_none() {
                 port.finish(id)

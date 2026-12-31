@@ -578,6 +578,7 @@ impl Mixer {
                     self.movie = None;
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
             Command::Quit => {}
         }
     }
@@ -657,5 +658,5 @@ impl Mixer {
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod mounted;

@@ -1,9 +1,12 @@
 //! Logical sources never read past their owning MIX entry. One-shot samples
 //! are decoded on demand. A music stream only retains the current packet.
 use crate::library::Library;
+#[cfg(target_arch = "wasm32")]
+use crate::library::{BrowserReader as Reader, read_file_range};
 use rera21_assets::audio::{AudioEntry, decode_pcm, decode_wav};
+#[cfg(not(target_arch = "wasm32"))]
+use std::fs::File as Reader;
 use std::{
-    fs::File,
     io::{Read, Seek, SeekFrom},
     path::PathBuf,
     sync::Arc,
@@ -18,6 +21,7 @@ pub(super) struct Region {
 impl Region {
     pub fn find(lib: &Library, name: &str) -> Option<Self> {
         let (path, offset, len) = lib.audio_region(name)?;
+        offset.checked_add(len)?;
         Some(Self {
             path: Arc::new(path),
             offset,
@@ -33,10 +37,29 @@ impl Region {
             len,
         })
     }
-    fn open(&self) -> Option<File> {
-        let mut f = File::open(&*self.path).ok()?;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open(&self) -> Option<Reader> {
+        let mut f = Reader::open(&*self.path).ok()?;
         f.seek(SeekFrom::Start(self.offset)).ok()?;
         Some(f)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn open(&self) -> Option<Reader> {
+        Reader::open(self.path.clone(), self.offset, self.len).ok()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn bytes(&self) -> Option<Vec<u8>> {
+        // Use the host buffer directly for large one-shot samples.
+        read_file_range(&self.path, self.offset, self.len).ok()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn bytes(&self) -> Option<Vec<u8>> {
+        let mut bytes = vec![0; usize::try_from(self.len).ok()?];
+        self.open()?.read_exact(&mut bytes).ok()?;
+        Some(bytes)
     }
 }
 
@@ -78,8 +101,7 @@ impl Clip {
         if self.data.len > 64 * 1024 * 1024 {
             return None;
         }
-        let mut bytes = vec![0; self.data.len as usize];
-        self.data.open()?.read_exact(&mut bytes).ok()?;
+        let bytes = self.data.bytes()?;
         let (hz, channels, samples) = match &self.index {
             Some(e) => (
                 e.sample_rate,
@@ -234,7 +256,7 @@ impl Track {
 }
 pub(super) struct Music {
     track: Track,
-    file: File,
+    file: Reader,
     read: u64,
     start: u64,
     at: f64,

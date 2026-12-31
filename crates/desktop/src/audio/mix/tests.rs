@@ -158,3 +158,55 @@ fn stopped_device_cannot_accumulate_an_entire_soundtrack() {
     mixer.handle(Command::Clear);
     assert!(mixer.movie.is_none());
 }
+
+#[test]
+fn movie_volume_changes_do_not_pause_or_replay_queued_audio() {
+    use crate::audio::{MoviePort, clock::SampleClock};
+    let (tx, rx) = std::sync::mpsc::channel();
+    let port = MoviePort { rate: 44100, tx };
+    let mut mixer = Mixer::new(
+        port.rate,
+        Arc::default(),
+        Bank::default(),
+        Settings::default(),
+        Arc::default(),
+    );
+    let mut clock = SampleClock::default();
+    // Four display polls per movie picture. Alternate the signal each second
+    // to detect stale samples crossing the mute boundary.
+    let mut buf = [[0.; 2]; 256];
+    let mut played = 0;
+    port.begin(1);
+    for poll in 0..60 * 60 {
+        let muted = poll / 60 % 2 == 0;
+        if poll % 60 == 0 {
+            mixer.handle(Command::Adjust(Settings {
+                effects: if muted { 0 } else { 100 },
+                ..Settings::default()
+            }));
+        }
+        if poll % 4 == 0 {
+            let sample = if muted { -16384 } else { 16384 };
+            port.send(1, vec![[sample; 2]; port.rate as usize / 15]);
+        }
+        for cmd in rx.try_iter() {
+            mixer.handle(cmd);
+        }
+        let dt = (poll + 1) * 1000 / 60 - poll * 1000 / 60;
+        let mut remaining = clock.frames(f64::from(dt), port.rate);
+        while remaining > 0 {
+            let n = remaining.min(buf.len());
+            mixer.mix(&mut buf[..n]);
+            let expected = if muted { 0. } else { 0.5 };
+            assert!(buf[..n].iter().all(|s| *s == [expected; 2]));
+            remaining -= n;
+            played += n;
+        }
+    }
+    assert_eq!(played, 60 * port.rate as usize);
+    port.finish(1);
+    mixer.handle(rx.try_recv().unwrap());
+    mixer.mix(&mut buf);
+    assert!(mixer.movie.is_none());
+    assert_eq!(buf, [[0.; 2]; 256]);
+}

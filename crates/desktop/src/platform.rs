@@ -1142,7 +1142,7 @@ impl ApplicationHandler for App {
             && !self.mouse.releasing()
             && self.live_input()
             && let (Some(window), Some(at)) = (&self.window, self.cursor_physical)
-            && let Some((x, y)) = mac_mouse::advance(
+            && let Some((x, y)) = crate::pointer::advance(
                 (self.surface_w, self.surface_h),
                 self.canvas_size(),
                 window.scale_factor(),

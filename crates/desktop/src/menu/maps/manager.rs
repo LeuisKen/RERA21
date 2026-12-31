@@ -5,7 +5,12 @@ use super::super::{dialogs::Rect, setup};
 use super::{Entry, Image, Library, ProfileId, parse_modes, preview_to_image};
 use crate::map_store::{self as store, Item};
 use std::path::Path;
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+#[cfg(any(test, not(target_arch = "wasm32")))]
+use std::sync::mpsc::channel;
+use std::sync::mpsc::{Receiver, TryRecvError};
+
+#[cfg(target_arch = "wasm32")]
+const MAP_STORE_UNAVAILABLE: &str = "瀏覽器版不支援桌面地圖匯入與匯出。";
 
 pub(super) struct Installed {
     pub entry: Entry,
@@ -48,6 +53,7 @@ enum Tab {
 enum Outcome {
     Rows(Vec<Item>),
     Update(Change),
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     Saved(String),
 }
 
@@ -161,11 +167,24 @@ impl Manager {
     fn switch(&mut self, tab: Tab) {
         self.clear_results();
         self.tab = tab;
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.notice = MAP_STORE_UNAVAILABLE.into();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         if tab == Tab::Library {
             self.search();
         }
     }
 
+    // Built-in maps come from the mounted library. The desktop map store
+    // needs local directories and background workers unavailable in a browser.
+    #[cfg(target_arch = "wasm32")]
+    fn start(&mut self, _message: &str, _task: impl FnOnce(ProfileId) -> Result<Outcome, String>) {
+        self.notice = MAP_STORE_UNAVAILABLE.into();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn start(
         &mut self,
         message: &str,
@@ -218,7 +237,10 @@ impl Manager {
             let rows = match tab {
                 Tab::Library => store::list(profile)?,
                 Tab::Disk => store::scan(profile, Path::new(&source))?,
+                #[cfg(not(target_arch = "wasm32"))]
                 Tab::Web => store::remote(profile, &source)?,
+                #[cfg(target_arch = "wasm32")]
+                Tab::Web => return Err(MAP_STORE_UNAVAILABLE.into()),
             };
             if tab != Tab::Library {
                 Sources::remember(profile, tab, source);
@@ -260,6 +282,12 @@ impl Manager {
         });
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub fn save(&mut self, _lib: &Library, _id: &str, _external: bool) {
+        self.notice = MAP_STORE_UNAVAILABLE.into();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn save(&mut self, lib: &Library, id: &str, external: bool) {
         if self.busy() || self.open {
             return;
@@ -326,7 +354,9 @@ impl Manager {
                     self.notice = "沒有找到適用於此版本的遭遇戰地圖".into();
                 }
             }
-            Ok(Outcome::Saved(message)) | Err(message) => self.notice = message,
+            #[cfg(any(test, not(target_arch = "wasm32")))]
+            Ok(Outcome::Saved(message)) => self.notice = message,
+            Err(message) => self.notice = message,
             Ok(Outcome::Update(change)) => {
                 if let Change::Removed(name) = &change {
                     self.items.retain(|item| &item.name != name);

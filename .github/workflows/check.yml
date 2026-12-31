@@ -114,6 +114,11 @@ jobs:
         run: |
           version=$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("Cargo.lock","rb"))["package"] if p["name"]=="wasm-bindgen"))')
           cargo install --locked --bin wasm-bindgen --version "=$version" wasm-bindgen-cli
+      - name: Build interactive client and check browser input
+        run: |
+          rustup target add wasm32-unknown-unknown
+          ./tools/build-play.sh
+          node --test web/play/*.test.mjs
       - run: ./tools/check.sh compare-parallel
 
   windows:

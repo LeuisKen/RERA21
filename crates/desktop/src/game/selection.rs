@@ -13,7 +13,7 @@ pub(super) struct Navigation {
     band: u8,
     pub(super) follow: Option<u32>,
     pub(super) views: [Option<(i32, i32)>; 4],
-    pub(super) group: Option<(u8, std::time::Instant)>,
+    pub(super) group: Option<(u8, web_time::Instant)>,
 }
 impl Navigation {
     /// Empty bands are observable. Keep the same cohort until a new

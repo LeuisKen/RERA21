@@ -222,6 +222,7 @@ pub(super) fn build(players: usize, seed: u32, rules: &Sections) -> Result<Map, 
 
 pub(crate) struct Generated {
     pub map: Map,
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub preview: Preview,
     pub terrain: Vec<(Cell, String)>,
     pub occupants: rera21_assets::map::NeutralRoster,
@@ -247,6 +248,7 @@ pub(crate) fn materialize(
     }
     Ok(Generated {
         map,
+        #[cfg(any(test, not(target_arch = "wasm32")))]
         preview: Layout::new(players, seed).preview(),
         terrain: Vec::new(),
         occupants: Default::default(),

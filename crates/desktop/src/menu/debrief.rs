@@ -9,7 +9,8 @@ use super::{
     skin, to_logic, ui_ticks,
 };
 use crate::canvas::Image;
-use std::{collections::HashMap, time::Instant};
+use std::collections::HashMap;
+use web_time::Instant;
 
 const INK: [u8; 3] = [255, 255, 0];
 const SIZE: u32 = 15;

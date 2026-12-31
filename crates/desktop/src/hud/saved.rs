@@ -5,7 +5,7 @@ use super::radar_events::ActiveRadarEvent;
 use super::tabs::Tabs;
 use super::{CameoStripOrder, Hud, TAB_VEHICLE};
 use std::collections::HashMap;
-use std::time::Instant;
+use web_time::Instant;
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]

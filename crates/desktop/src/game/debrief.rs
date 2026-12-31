@@ -9,7 +9,7 @@ use crate::menu::{
     results::Stage,
 };
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use web_time::{Duration, Instant};
 
 /// The announcer may finish, but not for ever. The battlefield goes dark first.
 const LAST_LOOK: Duration = Duration::from_secs(2);

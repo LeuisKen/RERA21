@@ -572,6 +572,7 @@ impl Plan {
             map,
             occupants,
             terrain,
+            #[cfg(any(test, not(target_arch = "wasm32")))]
             preview,
         })
     }

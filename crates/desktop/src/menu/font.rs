@@ -1,4 +1,4 @@
-//! Desktop text for menus, in-game controls and messages. Glyphs use system font outlines.
+//! Text for menus, in-game controls and messages, drawn from native or browser font data.
 
 use crate::canvas::Canvas;
 use std::collections::HashMap;
@@ -138,6 +138,7 @@ pub(crate) fn fill_bitmap_cell(
     .unwrap_or(false)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn bold_line_width(s: &str, size: u32) -> i32 {
     measured_width(s, size, Weight::Bold)
 }
@@ -281,6 +282,7 @@ enum Op {
 enum Weight {
     #[default]
     Regular,
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     Bold,
 }
 
@@ -326,6 +328,7 @@ impl Labels {
         self.active = true;
         self.clear();
     }
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(super) fn begin_bold(&mut self) {
         self.begin();
         self.weight = Weight::Bold;
@@ -510,6 +513,7 @@ impl Overlay {
         });
         true
     }
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn upload(&self, queue: &wgpu::Queue, texture: &wgpu::Texture) {
         let c = &self.pixels;
         for (row, bits) in self.dirty.chunks(c.w.div_ceil(TILE)).enumerate() {
@@ -549,6 +553,7 @@ impl Overlay {
         }
     }
     /// Compose the same art and native label coverage as the window shader.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub fn capture(&self, base: &Canvas) -> Canvas {
         let mut out = self.pixels.clone();
         crate::present::composite(base, &mut out);
@@ -578,6 +583,7 @@ enum EngineSlot {
     Missing,
     Ready {
         regular: Box<FontEngine>,
+        #[cfg(any(test, not(target_arch = "wasm32")))]
         bold: Option<Box<FontEngine>>,
     },
 }
@@ -600,15 +606,21 @@ fn with_weight<R>(weight: Weight, f: impl FnOnce(&mut FontEngine) -> R) -> Optio
         *guard = Some(match FontEngine::load() {
             Some(eng) => EngineSlot::Ready {
                 regular: Box::new(eng),
+                #[cfg(any(test, not(target_arch = "wasm32")))]
                 bold: None,
             },
             None => EngineSlot::Missing,
         });
     }
     match guard.as_mut() {
-        Some(EngineSlot::Ready { regular, bold }) => {
+        Some(EngineSlot::Ready {
+            regular,
+            #[cfg(any(test, not(target_arch = "wasm32")))]
+            bold,
+        }) => {
             let face = match weight {
                 Weight::Regular => regular,
+                #[cfg(any(test, not(target_arch = "wasm32")))]
                 Weight::Bold => bold.get_or_insert_with(|| Box::new(regular.bold_face())),
             };
             Some(f(face))
@@ -638,6 +650,7 @@ impl FontEngine {
     }
 
     // Keep separate advances and glyph caches, but share a collection's font bytes.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     fn bold_face(&self) -> Self {
         if let Some(font) = FontDataRef::new(&self.data).and_then(|faces| {
             faces.fonts().find(|face| {
@@ -648,6 +661,7 @@ impl FontEngine {
         }) {
             return Self::new(Arc::clone(&self.data), font.offset, font.key);
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if std::env::var_os("RERA21_FONT").is_none() {
             for path in bold_paths() {
                 if let Some((data, index)) = read_face(path)
@@ -1085,6 +1099,15 @@ fn blend_pixel(c: &mut Canvas, x: usize, y: usize, color: [u8; 4], cover: u8) {
     dst[3] = (a + (u32::from(dst[3]) * inv + 127) / 255) as u8;
 }
 
+/// The browser supplies the font before the first label is measured.
+#[cfg(target_arch = "wasm32")]
+fn load_font_bytes() -> Option<(Vec<u8>, usize)> {
+    let data = crate::host_font()?;
+    let index = pick_index(&data)?;
+    Some((data, index))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn load_font_bytes() -> Option<(Vec<u8>, usize)> {
     if let Ok(path) = std::env::var("RERA21_FONT")
         && let Some(pair) = read_face(&path)
@@ -1156,6 +1179,7 @@ fn regular_face(data: &[u8]) -> Option<usize> {
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn bold_paths() -> &'static [&'static str] {
     &[
         "/System/Library/Fonts/STHeiti Medium.ttc",
@@ -1166,6 +1190,7 @@ fn bold_paths() -> &'static [&'static str] {
     ]
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn candidate_paths() -> &'static [&'static str] {
     &[
         "/System/Library/Fonts/STHeiti Light.ttc",
@@ -1184,6 +1209,7 @@ fn candidate_paths() -> &'static [&'static str] {
     ]
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn read_face(path: &str) -> Option<(Vec<u8>, usize)> {
     let data = std::fs::read(path).ok()?;
     let index = pick_index(&data)?;

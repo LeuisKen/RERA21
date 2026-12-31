@@ -18,6 +18,7 @@ mod setup;
 pub(crate) use maps::{battlefield_label, load_csf};
 pub(crate) use setup::{COUNTRY_NAMES, FLAG_FILES, load_pcx};
 mod skin;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod title;
 
 use crate::canvas::{Canvas, as_pixels_mut};
@@ -31,7 +32,7 @@ pub(crate) use movie::Clip as MovieClip;
 use movie::Movie;
 use setup::Panel;
 use skin::{BTN_ROWS, RailNav, Skin};
-use std::time::Instant;
+use web_time::Instant;
 
 const LOGIC_W: i32 = 800;
 const LOGIC_H: i32 = 600;
@@ -1306,6 +1307,7 @@ impl Menu {
         }
     }
 
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn set_capture_time(&mut self, now: Instant) {
         if self.capture_time.replace(now).is_none() {
             self.ui_origin = now;

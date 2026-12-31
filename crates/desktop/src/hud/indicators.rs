@@ -1,7 +1,7 @@
 //! Sidebar presentation uses elapsed UI time, independent of match speed.
 
 use super::{Canvas, Power, ShpArt};
-use std::time::{Duration, Instant};
+use web_time::{Duration, Instant};
 
 const COVER_TICK_MS: u128 = 16;
 const COVER_INTERVAL: u128 = 4;

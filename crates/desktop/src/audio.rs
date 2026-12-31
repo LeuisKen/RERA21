@@ -1,22 +1,22 @@
 //! Local presentation only. Sound variation never advances the match RNG.
 mod catalog;
+mod clock;
 mod events;
 mod mix;
+#[cfg_attr(target_arch = "wasm32", path = "audio/web_output.rs")]
 mod output;
 mod source;
 
 use crate::library::Library;
 use catalog::{Catalog, Id, yes};
 use rera21_assets::ini::Ini;
-use std::{
-    io::Write,
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc::Sender,
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    mpsc::Sender,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use std::{io::Write, path::PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Settings {
@@ -56,6 +56,7 @@ impl Settings {
             self.repeat = yes(v);
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
     fn save(self, path: &std::path::Path) -> Result<(), String> {
         let dir = path.parent().ok_or("Audio settings folder unavailable")?;
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -139,7 +140,10 @@ impl Drop for EmblemTicket {
 enum Command {
     ServiceEffects,
     Play(Play),
-    SkirmishResult { verdict: Id, defeat: Option<Id> },
+    SkirmishResult {
+        verdict: Id,
+        defeat: Option<Id>,
+    },
     CampaignEmblem(Id, EmblemTicket),
     Position(Play),
     StopAt(Origin),
@@ -150,6 +154,7 @@ enum Command {
     MovieFinish(u64),
     MovieEnd(u64),
     Clear,
+    #[cfg(not(target_arch = "wasm32"))]
     Quit,
 }
 #[derive(Clone, Debug)]
@@ -174,9 +179,20 @@ impl MoviePort {
     }
 }
 
+// A browser mount is read-only. Keep volume and playlist choices for each
+// profile in this page, including when a save load recreates the mixer.
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static SESSION_AUDIO: std::cell::Cell<[Option<Settings>; 2]> =
+        const { std::cell::Cell::new([None; 2]) };
+}
+
 pub(crate) struct Audio {
     settings: Settings,
+    #[cfg(not(target_arch = "wasm32"))]
     path: Option<PathBuf>,
+    #[cfg(target_arch = "wasm32")]
+    profile_slot: usize,
     music_enabled: bool,
     catalog: Arc<Catalog>,
     current: Arc<AtomicUsize>,
@@ -186,7 +202,8 @@ pub(crate) struct Audio {
     cues: events::Cues,
 }
 impl Audio {
-    pub(crate) fn open(lib: &mut Library, profile: &str, offscreen: bool) -> Self {
+    pub(crate) fn open(lib: &mut Library, profile: &str, _offscreen: bool) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
         let path = crate::settings::directory().map(|d| {
             d.join(if profile == "ra2" {
                 "audio.ini"
@@ -200,6 +217,13 @@ impl Audio {
             settings.overlay(&ini);
             music_enabled = ini.get("Audio", "InGameMusic").is_none_or(yes);
         }
+        #[cfg(target_arch = "wasm32")]
+        let profile_slot = usize::from(profile != "ra2");
+        #[cfg(target_arch = "wasm32")]
+        if let Some(saved) = SESSION_AUDIO.get()[profile_slot] {
+            settings = saved;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = &path
             && let Ok(bytes) = std::fs::read(path)
             && let Ok(ini) = Ini::parse(&bytes)
@@ -207,29 +231,39 @@ impl Audio {
             settings.overlay(&ini);
         }
         let (catalog, bank) = Catalog::load(lib, profile);
-        let capture = std::env::var_os("RERA21_AUDIO_CAPTURE").map(PathBuf::from);
-        let silent = offscreen
-            || cfg!(test)
-            || capture.is_some()
-            || std::env::var_os("RERA21_AUDIO").is_some_and(|s| s == "silent");
-        let device = if silent {
-            None
-        } else {
-            output::Device::open()
-                .map_err(|e| eprintln!("Using silent audio: {e}"))
-                .ok()
+        #[cfg(not(target_arch = "wasm32"))]
+        let (rate, audible, device, capture) = {
+            let capture = std::env::var_os("RERA21_AUDIO_CAPTURE").map(PathBuf::from);
+            let silent = _offscreen
+                || cfg!(test)
+                || capture.is_some()
+                || std::env::var_os("RERA21_AUDIO").is_some_and(|s| s == "silent");
+            let device = if silent {
+                None
+            } else {
+                output::Device::open()
+                    .map_err(|e| eprintln!("Using silent audio: {e}"))
+                    .ok()
+            };
+            let rate = device.as_ref().map_or(44100, |d| d.rate);
+            let audible = device.is_some() || capture.is_some();
+            (rate, audible, device, capture)
         };
-        let rate = device.as_ref().map_or(44100, |d| d.rate);
+        // The browser host handles muting, including offscreen rendering.
+        #[cfg(target_arch = "wasm32")]
+        let (rate, audible) = (44_100, true);
         let current = Arc::new(AtomicUsize::new(usize::MAX));
         let mixer = mix::Mixer::new(rate, catalog.clone(), bank, settings, current.clone());
         // Nobody waits for a mixer that nobody hears.
-        let audible = device.is_some() || capture.is_some();
         let speaking = if audible {
             mixer.speaking.clone()
         } else {
             Default::default()
         };
+        #[cfg(not(target_arch = "wasm32"))]
         let out = output::Output::new(mixer, device, capture.as_deref());
+        #[cfg(target_arch = "wasm32")]
+        let out = output::Output::new(mixer);
         lib.movie_audio = Some(MoviePort {
             rate,
             tx: out.tx.clone(),
@@ -237,7 +271,10 @@ impl Audio {
         let cues = events::Cues::new(&catalog, lib);
         Self {
             settings,
+            #[cfg(not(target_arch = "wasm32"))]
             path,
+            #[cfg(target_arch = "wasm32")]
+            profile_slot,
             music_enabled,
             catalog,
             current,
@@ -269,6 +306,14 @@ impl Audio {
             self.send(Command::Adjust(s));
         }
     }
+    #[cfg(target_arch = "wasm32")]
+    pub fn persist(&self) -> Result<(), String> {
+        let mut slots = SESSION_AUDIO.get();
+        slots[self.profile_slot] = Some(self.settings);
+        SESSION_AUDIO.set(slots);
+        Ok(())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn persist(&self) -> Result<(), String> {
         self.settings.save(
             self.path
@@ -361,7 +406,7 @@ impl Audio {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 
@@ -513,7 +558,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 #[test]
 #[ignore = "requires mounted movies in RERA21_ASSETS"]
 fn mounted_clip_sends_pcm_and_stops_with_video() {

@@ -18,7 +18,7 @@ pub(crate) use saved::SavedSidebar;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
+use web_time::{Duration, Instant};
 
 use cameo::{
     CameoRulesMeta, CameoStripOrder, TAB_DEFENSE, TAB_INFANTRY, TAB_STRUCTURES, TAB_VEHICLE,
@@ -1350,6 +1350,7 @@ impl Hud {
         self.hits.push(hit);
     }
 
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn set_capture_time(&mut self, time: Instant) {
         self.ui_clock = Some(time);
     }

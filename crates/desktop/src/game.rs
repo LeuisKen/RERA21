@@ -41,9 +41,11 @@ use rera21_match::battle::{
 };
 use startup::{Parts, Startup};
 use std::collections::BTreeMap;
-use std::time::Instant;
-use target_lines::{DrawView, MoveStamp, TargetLines};
+#[cfg(any(test, not(target_arch = "wasm32")))]
+use target_lines::MoveStamp;
+use target_lines::{DrawView, TargetLines};
 pub(crate) use viewport::Field;
+use web_time::Instant;
 
 pub(crate) const BATTLE_W: i32 = 1112;
 const BATTLE_H: i32 = 960;
@@ -107,6 +109,7 @@ pub struct Game {
     pointer: Option<crate::cursor::Pointer>,
     pub(crate) timing_ms: (f64, f64),
     /// Only allocated for scripted measurement runs.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     move_inputs: Option<Box<MoveInputs>>,
     last_field_action: Option<FieldAction>,
     pointer_icon: crate::cursor::Icon,
@@ -251,9 +254,11 @@ impl BattleViews {
 
 /// Information about the submitted scene, independent of the next tick.
 pub(crate) struct BattleFrame {
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) new_move: bool,
 }
 
+#[cfg(any(test, not(target_arch = "wasm32")))]
 #[derive(Clone, Copy)]
 struct MoveInput {
     stamp: MoveStamp,
@@ -263,11 +268,13 @@ struct MoveInput {
 
 /// Fixed measurement storage for one line window. Overflow drops a stale
 /// sample. A slot is never reused to time an unrelated visible command.
+#[cfg(any(test, not(target_arch = "wasm32")))]
 #[derive(Default)]
 struct MoveInputs {
     slots: [Option<MoveInput>; target_lines::SHOW_TICKS as usize],
 }
 
+#[cfg(any(test, not(target_arch = "wasm32")))]
 impl MoveInputs {
     fn record(&mut self, stamp: MoveStamp, released: Instant) {
         let index = stamp.serial as usize % self.slots.len();
@@ -362,6 +369,7 @@ impl Game {
             pointer: crate::cursor::Pointer::load(&lib, cfg.profile.eq_ignore_ascii_case("yuri")),
             timing_ms: (0.0, 0.0),
             last_field_action: None,
+            #[cfg(any(test, not(target_arch = "wasm32")))]
             move_inputs: cfg.frames.map(|_| Box::<MoveInputs>::default()),
             pointer_icon: Default::default(),
             body_hit: None,
@@ -420,6 +428,7 @@ impl Game {
         Ok(game)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn draw_title(
         &self,
         c: &mut Canvas,
@@ -455,6 +464,7 @@ impl Game {
         );
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn dropped_file(&mut self, path: &std::path::Path) {
         if self.asset_page.is_none()
             && self
@@ -530,6 +540,7 @@ impl Game {
 
     /// A scripted right click is a complete down/up pair. Live input sends
     /// those edges separately so a held drag can pan without deselecting.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub fn pointer(&mut self, action: &str, x: i32, y: i32, shift: bool, ctrl: bool) {
         self.pointer_with_alt(action, x, y, shift, ctrl, false);
     }
@@ -740,7 +751,8 @@ impl Game {
         }
     }
 
-    pub(crate) fn set_capture_time(&mut self, time: std::time::Instant) {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_capture_time(&mut self, time: web_time::Instant) {
         self.hud.set_capture_time(time);
         if let Some(menu) = self.menu.as_mut() {
             menu.set_capture_time(time);
@@ -841,7 +853,7 @@ impl Game {
             self.follow_camera();
         }
 
-        let draw_start = self.cfg.frames.map(|_| std::time::Instant::now());
+        let draw_start = self.cfg.frames.map(|_| web_time::Instant::now());
         let tick = self.tick();
         let active = self.running() && dt_ms > 0.0;
         if let Some(art) = &mut self.art {
@@ -861,7 +873,7 @@ impl Game {
                 self.audio.charges(session, land, self.cam);
             }
         }
-        let new_move = self.draw_battle(c);
+        let _new_move = self.draw_battle(c);
         if !self.hud.menu
             && let Some(art) = &self.art
         {
@@ -876,7 +888,10 @@ impl Game {
         if let Some(start) = draw_start {
             self.timing_ms.1 = start.elapsed().as_secs_f64() * 1000.0;
         }
-        Some(BattleFrame { new_move })
+        Some(BattleFrame {
+            #[cfg(any(test, not(target_arch = "wasm32")))]
+            new_move: _new_move,
+        })
     }
 
     pub(crate) fn running(&self) -> bool {
@@ -919,10 +934,11 @@ impl Game {
         }
     }
 
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn presentation_period(
         &self,
-        frame: std::time::Duration,
-    ) -> Option<std::time::Duration> {
+        frame: web_time::Duration,
+    ) -> Option<web_time::Duration> {
         self.clock
             .presentation_period(frame)
             .filter(|_| self.running())
@@ -938,6 +954,7 @@ impl Game {
         self.pending_order_tick == Some(self.tick()) && self.free_running()
     }
 
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn order_needs_paint(&self) -> bool {
         self.pending_order_tick.is_some() && self.step_budget() == 0 && self.running()
     }
@@ -982,12 +999,14 @@ impl Game {
     }
 
     /// Explicit, frame-indexed playback for deterministic capture scripts.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn capture_step(&mut self) {
         if self.running() {
             self.run_steps(1);
         }
     }
 
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn drain_move_inputs(&mut self, submit: impl FnMut(Instant)) {
         if let Some(inputs) = self.move_inputs.as_mut() {
             inputs.drain_painted(submit);
@@ -1001,6 +1020,7 @@ impl Game {
         }
     }
 
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn drew_effect(&self, name: &str, first: usize) -> bool {
         !self.in_shell()
             && !self.is_loading()
@@ -1560,6 +1580,7 @@ impl Game {
         self.message = None;
         self.startup = None;
         self.target_lines = TargetLines::default();
+        #[cfg(any(test, not(target_arch = "wasm32")))]
         if let Some(inputs) = self.move_inputs.as_mut() {
             inputs.slots.fill(None);
         }
@@ -1745,7 +1766,7 @@ impl Game {
     }
 
     /// Open the in-battle overlay; remember pause so leave can restore it.
-    fn open_battle_menu(&mut self) {
+    pub(crate) fn open_battle_menu(&mut self) {
         if self.hud.menu {
             return;
         }
@@ -2137,7 +2158,7 @@ impl Game {
 
     fn field_up(&mut self, x: i32, y: i32, shift: bool, ctrl: bool) {
         self.nav.interrupt();
-        let input_at = self.cfg.frames.map(|_| std::time::Instant::now());
+        let input_at = self.cfg.frames.map(|_| web_time::Instant::now());
         let displayed = self.views.displayed.as_ref();
         let cam = displayed.map_or(self.viewport.field.camera(self.cam), |view| view.camera);
         let (px, py) = (x, y);
@@ -2267,7 +2288,7 @@ impl Game {
         self.dispatch_at(request, None);
     }
 
-    fn dispatch_at(&mut self, mut request: Request, input_at: Option<Instant>) {
+    fn dispatch_at(&mut self, mut request: Request, _input_at: Option<Instant>) {
         // Filter before queuing, recording a replay, drawing paths or playing
         // acknowledgements. Keep the actual selection intact for the next D.
         if let Request::Move { ids, .. } | Request::AttackMove { ids, .. } = &mut request
@@ -2591,8 +2612,9 @@ impl Game {
                     if stamp.is_some() {
                         self.pending_order_tick = Some(tick);
                     }
+                    #[cfg(any(test, not(target_arch = "wasm32")))]
                     if let (Some(inputs), Some(stamp), Some(released)) =
-                        (self.move_inputs.as_mut(), stamp, input_at)
+                        (self.move_inputs.as_mut(), stamp, _input_at)
                     {
                         inputs.record(stamp, released);
                     }
@@ -2632,6 +2654,11 @@ impl Game {
                 self.message = Some(error.to_string());
             }
         }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn has_pointer(&self) -> bool {
+        self.pointer.is_some()
     }
 
     pub fn draw_pointer(&mut self, c: &mut Canvas, pos: (i32, i32), elapsed_ms: f64) -> bool {
@@ -2842,6 +2869,7 @@ impl Game {
 
     /// Consume transient feedback at the usual frame boundary, without
     /// publishing unshown poses for mouse picking after the window returns.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn finish_hidden_frame(&mut self) {
         if self.views.ready.is_some() {
             self.discard_prepared_view();
@@ -2872,6 +2900,7 @@ impl Game {
 
     /// Only compose the world during an intermediate turn. Input, HUD,
     /// camera integration and acknowledgements belong to the shown frame.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn prepare_world(&mut self, c: &mut Canvas) {
         // Project the scripted view without consuming cues or changing picking.
         // A different camera after input still invalidates this frame.
@@ -2888,6 +2917,7 @@ impl Game {
         self.viewport.restore(buffer);
     }
 
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn render_profile(&mut self) -> Option<&mut scene::Profile> {
         self.views.list.profile.as_deref_mut()
     }
@@ -3041,9 +3071,10 @@ impl Game {
                         show_action_lines: self.show_action_lines,
                     },
                     &self.input.selected,
-                    |stamp| {
+                    |_stamp| {
+                        #[cfg(any(test, not(target_arch = "wasm32")))]
                         if let Some(inputs) = self.move_inputs.as_mut() {
-                            inputs.mark_painted(stamp);
+                            inputs.mark_painted(_stamp);
                         }
                     },
                 )

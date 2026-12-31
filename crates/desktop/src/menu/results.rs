@@ -9,7 +9,7 @@ use crate::{canvas::Image, library::ProfileId};
 use pager::Pager;
 use rera21_match::battle::SkirmishResult;
 use rera21_profiles::seats::{COMPACT_ROWS, row_for_side};
-use std::time::Instant;
+use web_time::Instant;
 
 const YELLOW: [u8; 4] = [255, 255, 0, 255];
 const COL_RIGHT: [i32; 4] = [288, 370, 452, 530];
@@ -426,7 +426,7 @@ mod tests {
 
     #[test]
     fn score_rail_runs_both_slides_and_consumes_one_complete_press() {
-        use std::time::Duration;
+        use web_time::Duration;
         let now = Instant::now();
         let full = Duration::from_millis(
             (u128::from(super::super::NAV_TICKS) * 1000).div_ceil(super::super::UI_FPS) as u64,

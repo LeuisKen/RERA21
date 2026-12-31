@@ -806,6 +806,7 @@ impl Art {
         paint_at(c, &mut fx.drawn, &p.clip, e.target, frame, at, lit);
     }
 
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn drew_effect(&self, name: &str, first: usize) -> bool {
         self.effects
             .drawn
