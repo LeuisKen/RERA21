@@ -426,12 +426,12 @@ impl Page {
         let progress = Arc::<Progress>::default();
         let worker = Arc::clone(&progress);
         let (tx, result) = mpsc::channel();
-        let task = std::thread::Builder::new()
-            .name("mod-data".into())
-            .stack_size(8 * 1024 * 1024)
-            .spawn(move || {
-                let _ = tx.send(run(&base, &worker));
-            });
+        let builder = std::thread::Builder::new().name("mod-data".into());
+        #[cfg(target_os = "ios")]
+        let builder = builder.stack_size(8 * 1024 * 1024);
+        let task = builder.spawn(move || {
+            let _ = tx.send(run(&base, &worker));
+        });
         match task {
             Ok(_) => {
                 self.mods.worker = Some(Worker {
@@ -668,9 +668,10 @@ pub(crate) fn open_folder(path: PathBuf) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     command.arg("-R");
     let mut child = command.arg(path).spawn().map_err(|e| e.to_string())?;
-    std::thread::Builder::new()
-        .name("reveal-folder".into())
-        .stack_size(8 * 1024 * 1024)
+    let builder = std::thread::Builder::new().name("reveal-folder".into());
+    #[cfg(target_os = "ios")]
+    let builder = builder.stack_size(8 * 1024 * 1024);
+    builder
         .spawn(move || {
             let _ = child.wait();
         })

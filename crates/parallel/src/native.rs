@@ -20,12 +20,12 @@ fn pool() -> Option<&'static ThreadPool> {
         if threads == 1 {
             return None;
         }
-        ThreadPoolBuilder::new()
+        let builder = ThreadPoolBuilder::new()
             .num_threads(threads - 1)
-            .stack_size(8 * 1024 * 1024)
-            .thread_name(|i| std::format!("battle-observer-{i}"))
-            .build()
-            .ok()
+            .thread_name(|i| std::format!("battle-observer-{i}"));
+        #[cfg(target_os = "ios")]
+        let builder = builder.stack_size(8 * 1024 * 1024);
+        builder.build().ok()
     })
     .as_ref()
 }

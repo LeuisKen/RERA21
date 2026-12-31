@@ -655,13 +655,13 @@ impl Page {
         let progress = Arc::new(Progress::default());
         let worker = Arc::clone(&progress);
         let (tx, result) = mpsc::channel();
-        let task = std::thread::Builder::new()
-            .name("game-data".into())
-            .stack_size(8 * 1024 * 1024)
-            .spawn(move || {
-                let prepared = work(&base, &worker).map_err(|e| e.to_string());
-                let _ = tx.send(prepared);
-            });
+        let builder = std::thread::Builder::new().name("game-data".into());
+        #[cfg(target_os = "ios")]
+        let builder = builder.stack_size(8 * 1024 * 1024);
+        let task = builder.spawn(move || {
+            let prepared = work(&base, &worker).map_err(|e| e.to_string());
+            let _ = tx.send(prepared);
+        });
         match task {
             Ok(_) => {
                 self.job = Some(Job {

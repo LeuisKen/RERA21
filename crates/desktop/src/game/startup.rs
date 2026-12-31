@@ -16,12 +16,10 @@ use crate::scenario::{self, ClientRules, LoadedScenario};
 use crate::terrain::Terrain;
 use rera21_assets::ini::Ini;
 use rera21_match::battle::{BattleResponse, BattleSession};
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU8, Ordering},
 };
-#[cfg(not(target_arch = "wasm32"))]
 use std::thread::JoinHandle;
 use web_time::{Duration, Instant};
 
@@ -54,6 +52,8 @@ pub(super) enum Step {
     ShowStart,
     Mount,
     Scenario,
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
+    Decor,
     ArtHud,
     /// Paint 100% this frame; deliver on the next.
     ShowDone,
@@ -278,17 +278,17 @@ fn spawn_heavy_stages(
         .spawn(move || {
             let outcome = (|| {
                 if progress.cancelled.load(Ordering::Relaxed) {
-                    return Err("已取消加载战局。".to_string());
+                    return Err("Battle startup cancelled.".to_string());
                 }
                 mount_side(&mut lib, cfg.faction)?;
                 progress.percent.store(PCT_MOUNT, Ordering::Relaxed);
                 if progress.cancelled.load(Ordering::Relaxed) {
-                    return Err("已取消加载战局。".to_string());
+                    return Err("Battle startup cancelled.".to_string());
                 }
                 let scenario = Box::new(load_scenario(&mut lib, &mut cfg)?);
                 progress.percent.store(PCT_SCENARIO, Ordering::Relaxed);
                 if progress.cancelled.load(Ordering::Relaxed) {
-                    return Err("已取消加载战局。".to_string());
+                    return Err("Battle startup cancelled.".to_string());
                 }
                 let decor = Box::new(load_decor(&lib, &cfg, &scenario));
                 progress.percent.store(PCT_DECOR, Ordering::Relaxed);
@@ -299,19 +299,25 @@ fn spawn_heavy_stages(
         .map_err(|e| e.to_string())
 }
 
-/// Run every stage synchronously (`--direct`), executing heavy init on an 8 MB worker stack.
+/// Run every stage synchronously (`--direct`). On iOS, execute heavy init on an 8 MB worker stack.
 pub(super) fn prepare_sync(lib: &mut Library, cfg: &mut Config) -> Result<Box<Parts>, String> {
-    let profile = lib.profile();
-    let owned_lib = std::mem::replace(lib, Library::empty(profile));
-    let owned_cfg = cfg.clone();
-    let progress = Arc::new(Progress::default());
-    let worker = spawn_heavy_stages(owned_lib, owned_cfg, progress)?;
-    let res = worker
-        .join()
-        .map_err(|_| "battle startup worker panicked".to_string())?;
-    *lib = res.lib;
-    *cfg = res.cfg;
-    let (scenario, decor) = res.outcome?;
+    if cfg!(target_os = "ios") {
+        let profile = lib.profile();
+        let owned_lib = std::mem::replace(lib, Library::empty(profile));
+        let owned_cfg = cfg.clone();
+        let progress = Arc::new(Progress::default());
+        let worker = spawn_heavy_stages(owned_lib, owned_cfg, progress)?;
+        let res = worker
+            .join()
+            .map_err(|_| "battle startup worker panicked".to_string())?;
+        *lib = res.lib;
+        *cfg = res.cfg;
+        let (scenario, decor) = res.outcome?;
+        return Ok(assemble(lib, cfg, scenario, decor));
+    }
+    mount_side(lib, cfg.faction)?;
+    let scenario = Box::new(load_scenario(lib, cfg)?);
+    let decor = Box::new(load_decor(lib, cfg, &scenario));
     Ok(assemble(lib, cfg, scenario, decor))
 }
 
@@ -325,8 +331,8 @@ pub(super) fn advance(
     cfg: &mut Config,
     now: Instant,
 ) -> Result<bool, String> {
-    // Keep polling active worker progress on every frame without blocking UI.
-    if startup.step == Step::Scenario {
+    // On iOS, poll the active 8 MB worker thread without blocking UI.
+    if startup.step == Step::Scenario && startup.worker.is_some() {
         let pct = startup.progress.percent.load(Ordering::Relaxed);
         if pct > startup.percent {
             startup.bump(pct);
@@ -372,15 +378,35 @@ pub(super) fn advance(
             Ok(false)
         }
         Step::Mount => {
-            let profile = lib.profile();
-            let owned_lib = std::mem::replace(lib, Library::empty(profile));
-            let owned_cfg = cfg.clone();
-            let progress = Arc::clone(&startup.progress);
-            startup.worker = Some(spawn_heavy_stages(owned_lib, owned_cfg, progress)?);
+            if cfg!(target_os = "ios") && !cfg.offscreen {
+                let profile = lib.profile();
+                let owned_lib = std::mem::replace(lib, Library::empty(profile));
+                let owned_cfg = cfg.clone();
+                let progress = Arc::clone(&startup.progress);
+                startup.worker = Some(spawn_heavy_stages(owned_lib, owned_cfg, progress)?);
+            } else {
+                mount_side(lib, cfg.faction)?;
+                startup.bump(PCT_MOUNT);
+            }
             startup.step = Step::Scenario;
             Ok(false)
         }
-        Step::Scenario => unreachable!("handled above"),
+        Step::Scenario => {
+            startup.scenario = Some(Box::new(load_scenario(lib, cfg)?));
+            startup.bump(PCT_SCENARIO);
+            startup.step = Step::Decor;
+            Ok(false)
+        }
+        Step::Decor => {
+            let scenario = startup
+                .scenario
+                .as_ref()
+                .ok_or("startup decor without scenario")?;
+            startup.decor = Some(Box::new(load_decor(lib, cfg, scenario)));
+            startup.bump(PCT_DECOR);
+            startup.step = Step::ArtHud;
+            Ok(false)
+        }
         Step::ArtHud => {
             let scenario = startup
                 .scenario

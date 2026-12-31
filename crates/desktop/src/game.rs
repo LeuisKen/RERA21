@@ -308,7 +308,7 @@ impl Game {
     }
 
     /// Open assets; `--direct` starts a battle immediately or fails clearly.
-    #[cfg(test)]
+    #[cfg(any(test, target_arch = "wasm32"))]
     pub fn new(cfg: Config) -> Result<Self, String> {
         Self::new_boxed(cfg).map(|game| *game)
     }
