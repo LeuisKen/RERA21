@@ -292,7 +292,15 @@ fn apply_with_sales(
                         mission,
                         registered,
                     };
-                    create_building(live, houses, &type_id, &owner, side, x, y);
+                    create_building(
+                        live,
+                        houses,
+                        &type_id,
+                        &owner,
+                        side,
+                        (x, y),
+                        BuildingPlacement::Trigger,
+                    );
                 }
             }
             WorldEffect::Teleport { owner, x, y } => {
@@ -851,9 +859,23 @@ fn restore_bases(
         }
         if let Some(rules) = rules {
             let live = &mut LiveBattle::new(battle, rules, meta, next_id);
-            create_building(live, houses, &type_id, owner, side, x, y);
+            create_building(
+                live,
+                houses,
+                &type_id,
+                owner,
+                side,
+                (x, y),
+                BuildingPlacement::Constructed,
+            );
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum BuildingPlacement {
+    Constructed,
+    Trigger,
 }
 
 pub(super) fn create_building(
@@ -862,8 +884,8 @@ pub(super) fn create_building(
     type_id: &str,
     owner: &str,
     side: u8,
-    x: i32,
-    y: i32,
+    (x, y): (i32, i32),
+    placement: BuildingPlacement,
 ) -> Option<u32> {
     let rules = live.rules;
     let techno = rules.get(type_id)?;
@@ -871,7 +893,11 @@ pub(super) fn create_building(
         return None;
     }
     let (w, h) = factory::techno_foundation(techno);
-    if !live.battle.can_build(x, y, w, h) {
+    let can_build = match placement {
+        BuildingPlacement::Constructed => live.battle.can_build(x, y, w, h),
+        BuildingPlacement::Trigger => live.battle.can_create_building(x, y, w, h),
+    };
+    if !can_build {
         return None;
     }
     if !advance_next_id(live.battle, live.meta, live.next_id) {

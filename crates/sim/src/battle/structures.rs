@@ -13,6 +13,7 @@ enum SiteUse {
     MapObject,
     Movement,
     Construction,
+    TriggerConstruction,
 }
 
 use super::{
@@ -161,6 +162,12 @@ impl Battle {
     /// Check live construction rules for every cell of a new land foundation.
     pub fn can_build(&self, x: i32, y: i32, w: i32, h: i32) -> bool {
         self.can_build_ignoring(x, y, w, h, None)
+    }
+
+    /// A mission's Create Building action may replace rubble left by a
+    /// destroyed structure. Other live construction restrictions still apply.
+    pub fn can_create_building(&self, x: i32, y: i32, w: i32, h: i32) -> bool {
+        self.can_place_rect((x, y, w, h), None, false, SiteUse::TriggerConstruction)
     }
 
     fn can_build_ignoring(&self, x: i32, y: i32, w: i32, h: i32, ignore: Option<u32>) -> bool {
@@ -1466,9 +1473,12 @@ impl Battle {
         } else {
             self.structure_terrain_ok(x, y)
         };
+        let construction = matches!(usage, SiteUse::Construction | SiteUse::TriggerConstruction);
         surface
             && (usage == SiteUse::MapObject || self.cell_playable(x, y))
-            && (water || usage != SiteUse::Construction || self.buildable_land_at(x, y))
+            && (water
+                || !construction
+                || self.buildable_land_at(x, y, usage == SiteUse::TriggerConstruction))
             && self.terrain_object_mask(x, y).is_none()
     }
 
