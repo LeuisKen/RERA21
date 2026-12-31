@@ -1,0 +1,18 @@
+[package]
+name = "rera21-ios"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[target.'cfg(target_os = "ios")'.dependencies]
+rera21-desktop = { path = "../desktop" }
