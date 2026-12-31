@@ -62,6 +62,18 @@ use crate::config::MAX_SPEED;
 pub(crate) const BAR_Y0: i32 = 928;
 
 /// Where the active left-button gesture began (blocks cross-HUD misfires).
+#[cfg(any(target_os = "ios", test))]
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TouchZone {
+    Field,
+    FieldAiming,
+    Sidebar,
+    Radar,
+    ScrollableUi,
+    Other,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PressOrigin {
     Field,
@@ -546,6 +558,69 @@ impl Game {
         self.pointer_modifiers(false, false, false);
         self.input.hover = (-1, -1);
         self.body_hit = None;
+    }
+
+    /// Clear hover after a touch lift so releasing near a screen edge does not
+    /// trigger persistent desktop edge scrolling.
+    #[cfg(target_os = "ios")]
+    pub(crate) fn clear_touch_hover(&mut self) {
+        self.hover = None;
+        self.mouse_scroll.stop();
+    }
+
+    #[cfg(target_os = "ios")]
+    pub(crate) fn touch_zone(&self, x: i32, y: i32) -> TouchZone {
+        if self.results.is_some() || self.in_shell() || self.hud.menu {
+            return TouchZone::ScrollableUi;
+        }
+        match self.viewport.field.zone(x, y, self.hud.menu) {
+            PressOrigin::Field => {
+                if self.input.mode != crate::input::Mode::Normal {
+                    TouchZone::FieldAiming
+                } else {
+                    TouchZone::Field
+                }
+            }
+            PressOrigin::Hud => {
+                if self.radar_spot(x, y).is_some() {
+                    TouchZone::Radar
+                } else {
+                    TouchZone::Sidebar
+                }
+            }
+            PressOrigin::Bar => TouchZone::Other,
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    pub(crate) fn touch_has_radar_action(&self, x: i32, y: i32) -> bool {
+        let Some(spot) = self.radar_spot(x, y) else {
+            return false;
+        };
+        self.radar_power(spot).is_some() || self.radar_order(spot).is_some()
+    }
+
+    #[cfg(target_os = "ios")]
+    pub(crate) fn touch_radar_pan(&mut self, x: i32, y: i32) -> bool {
+        let Some(spot) = self.radar_spot(x, y) else {
+            return false;
+        };
+        self.center_radar_spot(spot);
+        true
+    }
+
+    #[cfg(target_os = "ios")]
+    pub(crate) fn touch_pan(&mut self, from: (i32, i32), to: (i32, i32)) {
+        let (fx0, fy0) = self.viewport.field.point(from);
+        let (fx1, fy1) = self.viewport.field.point(to);
+        self.pan_cam(fx0 - fx1, fy0 - fy1);
+    }
+
+    #[cfg(target_os = "ios")]
+    pub(crate) fn touch_scroll(&mut self, lines: f32) {
+        if lines.is_finite() && lines != 0. {
+            self.wheel(lines);
+        }
     }
 
     /// A scripted right click is a complete down/up pair. Live input sends
@@ -1896,6 +1971,9 @@ impl Game {
         let (dx, dy) = match self.press_origin.as_mut() {
             Some(Capture::Right(drag)) => drag.step((x, y), &self.mouse_scroll),
             Some(_) => return,
+            #[cfg(target_os = "ios")]
+            None => return,
+            #[cfg(not(target_os = "ios"))]
             None => {
                 let (limits, camera) = (self.cam_lim, self.cam);
                 self.mouse_scroll.step((x, y), dt_ms, |(dx, dy)| {
