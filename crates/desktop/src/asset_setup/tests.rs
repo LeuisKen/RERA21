@@ -240,6 +240,16 @@ fn download_requires_explicit_valid_https_and_offscreen_input_has_no_side_effect
 #[test]
 #[ignore = "requires a local RA2 ZIP"]
 fn player_zip_to_menu_and_offline_reopen() {
+    // Match the desktop startup stack when creating a battle in a debug test.
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(import_and_reopen)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn import_and_reopen() {
     let zip = PathBuf::from(std::env::var_os("RERA21_TEST_ZIP").unwrap());
     let tmp = tempdir().unwrap();
     let base = tmp.path();
@@ -271,7 +281,21 @@ fn player_zip_to_menu_and_offline_reopen() {
     .unwrap();
     let mut c = Canvas::new();
     let mut game = crate::game::Game::new(cfg.clone()).unwrap();
-    let _ = game.frame(0., &mut c);
+    // The menu accepts clicks only after the entrance animation finishes.
+    let start = Instant::now();
+    let mut elapsed = Duration::ZERO;
+    loop {
+        game.set_capture_time(start + elapsed);
+        let _ = game.frame(15., &mut c);
+        game.presented();
+        let state: serde_json::Value = serde_json::from_str(&game.report()).unwrap();
+        if state["transitioning"] == false {
+            assert_eq!(state["page"], "main");
+            break;
+        }
+        elapsed += Duration::from_millis(15);
+        assert!(elapsed < Duration::from_secs(5), "menu never became ready");
+    }
     assert!(game.in_shell());
     assert!(game.asset_page.is_none());
     game.pointer("down", 1140, 689, false, false);

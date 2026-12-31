@@ -175,7 +175,9 @@ Tell us the name or handle you want us to use in the PR or issue. If your contri
 
 Development builds show the first eight characters of the Git commit in the main menu and in `rera21-desktop --version`. This includes local `cargo build --release` and manual Actions runs. Without Git metadata the menu leaves the label blank.
 
-The Desktop packages workflow sets `RERA21_RELEASE_VERSION` only for a pushed tag matching the workspace version (`vX.Y.Z`). Both games, the CLI and the archive names use that tag. To test a release locally, set the variable for both the Cargo build and the packaging command. Changing it at launch has no effect.
+Merge release changes and `tools/release/NOTES.md` into `main` by pull request. Once **Repository checks** passes for that push, tag the verified commit with `vX.Y.Z` and push the tag. The **Desktop packages** workflow checks that the commit is on `main` and has passed those checks before packaging. No separate release branch or Cargo version bump is required. Official releases require the [catalog URL and public key](#optional-download-catalog) and recheck the tag before publication.
+
+The workflow injects the pushed tag as `RERA21_RELEASE_VERSION`. Both games, the CLI, archive names and release notes use that tag. To test locally, set the variable for both the Cargo build and the packaging command. Changing it at launch has no effect. Run `python3 -B tools/release/test_release.py` to check version labels, release eligibility and archive manifests without publishing.
 
 ### How do I check Rust changes quickly?
 

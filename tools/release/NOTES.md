@@ -1,8 +1,8 @@
-RERA21 v0.0.4 为《红色警戒 2》和《尤里的复仇》的单人遭遇战新增了 2 至 160 席随机地图，最多可与 159 名电脑玩家同场，原有地图仍按原定人数开局。你可以自定义地形和资源，用种子复现地图，保存、导出或导入地图。大厅会按游戏版本和 MOD 记住上次设置。本版还优化了大规模对战中的 AI、寻路和画面流畅度，修复了战役增援与警戒、车辆超车、矿车卸矿后停工、桥梁通行与维修、空中攻击、防御建筑索敌及雷达和侧栏提示等问题。
+本次更新改进了遭遇战开局的单位分配、出生位置和多人同步校验，修复了电脑变卖建筑时的败北判定和结算语音。首次启动可使用推荐地址，也可自行输入或粘贴 HTTPS 下载链接。尤里整合包可一次导入两个游戏模式。
 
-**升级提醒**　v0.0.3 的对局存档无法在新版中读取。若要继续旧对局，请保留 v0.0.3 客户端。
+**存档提醒**　遭遇战的开局规则已变更，请保留原版本以继续已有的遭遇战存档。
 
-**Save compatibility** — Keep v0.0.3 to finish saved matches from that version. v0.0.4 uses a new save format.
+**Save compatibility** — Keep your previous version to finish existing skirmish saves. The opening rules have changed.
 
 | Platform / 系统 | Download / 下载 |
 | --- | --- |

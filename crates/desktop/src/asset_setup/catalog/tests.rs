@@ -252,13 +252,16 @@ fn loopback_signed_catalog_bundle_preserves_local_base_and_supports_retry() {
             .fetch(&client(10), &Progress::default())
             .unwrap()
     };
-    let mislabeled = fetch("mislabeled");
-    let wrong = mislabeled.package(Yuri).unwrap();
-    assert!(
-        wrong
-            .download_from(wrong.default_url(), &Progress::default())
-            .is_err()
-    );
+    for suffix in ["mislabeled", "missing-base"] {
+        let invalid = fetch(suffix);
+        let wrong = invalid.package(Yuri).unwrap();
+        assert!(
+            wrong
+                .download_from(wrong.default_url(), &Progress::default())
+                .is_err(),
+            "{suffix}"
+        );
+    }
     let catalog = fetch("bundled");
     assert!(catalog.package(Ra2).is_none());
     for local in [false, true] {
@@ -292,6 +295,64 @@ fn loopback_signed_catalog_bundle_preserves_local_base_and_supports_retry() {
             assert_eq!(roots[1], root.canonicalize().unwrap());
         }
     }
+}
+
+#[test]
+#[ignore = "uses the signed loopback HTTPS fixture"]
+fn loopback_signed_catalog_combined_expansion_retains_patch_on_reopen() {
+    use super::super::{
+        Action, Discovery, Outcome,
+        tests::{page, wait},
+    };
+    use crate::library::Library;
+    use ProfileId::{Ra2, Yuri};
+
+    let server = env::var("RERA21_TEST_HTTPS").unwrap();
+    let key = env::var("RERA21_RESOURCE_PUBLIC_KEY").unwrap();
+    let url = format!("{server}/catalog-both");
+    let catalog = Config::new(&url, &key, "stable")
+        .unwrap()
+        .fetch(&client(10), &Progress::default())
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    let mut p = page(base);
+    p.zh = false;
+    p.open_guide();
+    assert!(p.guide.can_offer(&catalog, Ra2));
+    assert!(p.guide.can_offer(&catalog, Yuri));
+    p.discovery = Discovery::Online(Box::new(catalog), None);
+    p.scan_action(Action::PickDownload(Yuri));
+    assert!(p.guide.download_url(Ra2).is_empty());
+    let default_url = format!("{server}/complete.zip");
+    assert_eq!(p.guide.download_url(Yuri), default_url);
+
+    // A replacement URL may supply only the expansion. Never commit an
+    // incomplete pair or silently fetch a second package.
+    p.scan_action(Action::DownloadField(Yuri));
+    p.input(&format!("{server}/yuri.zip"));
+    p.scan_action(Action::Download);
+    assert!(wait(&mut p).is_none());
+    assert!(matches!(&p.status, Some((s, true)) if s.starts_with(store::MISSING_BASE)));
+    assert!(store::entries(base).unwrap().is_empty());
+
+    p.scan_action(Action::ResetDownload(Yuri));
+    assert_eq!(p.guide.download_url(Yuri), default_url);
+    p.scan_action(Action::Download);
+    let Some(Outcome::Start(Yuri, roots, library)) = wait(&mut p) else {
+        panic!("{:?}", p.status);
+    };
+    assert_eq!(library.read("test.ini").unwrap(), b"patch");
+    let (_, expansion) = store::saved_in(base, Some("yuri")).unwrap();
+    let (_, classic) = store::saved_in(base, Some("ra2")).unwrap();
+    assert_eq!(expansion, roots);
+    assert_eq!(classic, roots[1..]);
+    assert!(roots[0].join("expandmd01.mix").is_file());
+    assert!(!roots[1].join("expandmd01.mix").exists());
+    let yuri = Library::open(&expansion, "yuri").unwrap();
+    let ra2 = Library::open(&classic, "ra2").unwrap();
+    assert_eq!(yuri.read("test.ini").unwrap(), b"patch");
+    assert_eq!(ra2.read("test.ini").unwrap(), b"hello");
 }
 
 #[test]

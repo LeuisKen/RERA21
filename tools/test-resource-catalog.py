@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 import zipfile
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -46,7 +47,11 @@ def populate(files, origin):
         payload = BytesIO()
         with zipfile.ZipFile(payload, "w", zipfile.ZIP_DEFLATED) as archive:
             for item in archives:
-                archive.writestr(item + ".mix", struct.pack("<HIIII", 1, 5, 123, 0, 5) + b"hello")
+                # The same virtual file in the base, expansion and patch lets
+                # the client verify archive priority after import and restart.
+                value = {"expandmd01": b"patch", "ra2md": b"addon"}.get(item, b"hello")
+                entry = zlib.crc32(b"TEST.INI")
+                archive.writestr(item + ".mix", struct.pack("<HIIII", 1, 5, entry, 0, 5) + value)
         data = payload.getvalue()
         files[f"/{profile}.zip"] = data
         files[f"/{profile}-corrupt.zip"] = b"!" + data[1:]
@@ -63,11 +68,18 @@ def populate(files, origin):
     package("custom", "Red Alert 2", base + ["maps01"])
     bundled = package("bundled", "Yuri's Revenge", base + expansion)
     bundled["mirrors"] = [origin + "/bundled.zip"]
+    # A combined expansion listed alongside a separate base download.
+    complete = package("complete", "Yuri's Revenge", base + expansion + ["expandmd01"])
+    complete.update(mirrors=[origin + "/complete.zip"], includes_ra2=True)
+    files["/separate-base.zip"] = files["/ra2.zip"]
+    separate = dict(ra2, mirrors=[origin + "/separate-base.zip"])
     now = int(time.time())
     metadata = dict(version=1, channel="stable", expires=now + 86400)
     catalog = dict(metadata, ra2=ra2, yuri=yuri)
     docs = {
         "/catalog": catalog,
+        "/catalog-both": dict(metadata, ra2=separate, yuri=complete),
+        "/catalog-missing-base": dict(metadata, yuri=dict(yuri, includes_ra2=True)),
         "/catalog-bundled": dict(metadata, yuri=dict(bundled, includes_ra2=True)),
         "/catalog-mislabeled": dict(metadata, yuri=bundled),
         "/modified": dict(catalog, ra2=dict(ra2, name="Modified")),
@@ -109,6 +121,8 @@ def populate(files, origin):
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        with self.server.lock:
+            self.server.requests.append(self.path)
         if self.path in ("/catalog-redirect", "/redirect"):
             self.send_response(302)
             self.send_header("Location", "/catalog" if self.path == "/catalog-redirect" else "/ra2.zip")
@@ -133,17 +147,27 @@ def main(args):
         folder = Path(tmp)
         origin = f"https://127.0.0.1:{server.server_port}"
         server.files = {}
+        server.lock = threading.Lock()
+        server.requests = []
         key = populate(server.files, origin)
         server.socket = tls_context(folder).wrap_socket(server.socket, server_side=True)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            return subprocess.call(cmd, cwd=ROOT, env=dict(
+            result = subprocess.call(cmd, cwd=ROOT, env=dict(
                 os.environ, RERA21_TEST_HTTPS=origin, RERA21_TEST_CA=str(folder / "ca.crt"),
                 RERA21_RESOURCE_CATALOG_URL=origin + "/catalog", RERA21_RESOURCE_PUBLIC_KEY=key,
                 RERA21_RESOURCE_CHANNEL="stable", RERA21_CONFIG_DIR=str(folder / "config"),
             ))
         finally:
             server.shutdown()
+        if not args and result == 0:
+            required = {"/catalog", "/ra2.zip", "/yuri.zip", "/custom.zip", "/bundled.zip"}
+            missing = required.difference(server.requests)
+            if missing:
+                sys.exit(f"Missing HTTPS test coverage: {sorted(missing)}")
+            if "/separate-base.zip" in server.requests or server.requests.count("/complete.zip") != 1:
+                sys.exit("Expected a single download of the combined expansion")
+        return result
 
 
 if __name__ == "__main__":

@@ -33,11 +33,16 @@ fn build_label() -> String {
     println!("cargo:rerun-if-env-changed=RERA21_RELEASE_VERSION");
     let version = env::var("RERA21_RELEASE_VERSION").unwrap_or_default();
     if !version.is_empty() {
-        assert_eq!(
-            version,
-            format!("v{}", env!("CARGO_PKG_VERSION")),
-            "RERA21_RELEASE_VERSION must match the workspace release tag"
-        );
+        // This value enters a Cargo directive, the menu and the CLI verbatim.
+        let valid = version.strip_prefix('v').is_some_and(|number| {
+            number.split('.').count() == 3
+                && number.split('.').all(|part| {
+                    !part.is_empty()
+                        && (part == "0" || !part.starts_with('0'))
+                        && part.bytes().all(|b| b.is_ascii_digit())
+                })
+        });
+        assert!(valid, "RERA21_RELEASE_VERSION must be a vX.Y.Z tag");
         return format!("RERA21 {version}");
     }
     revision().map_or_else(String::new, |sha| format!("RERA21 {sha}"))

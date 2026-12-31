@@ -23,7 +23,37 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  prepare:
+    name: Verify build source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      label: ${{ steps.build_id.outputs.label }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check build identifier
+        id: build_id
+        run: |
+          set -euo pipefail
+          label=$(python3 tools/release/package.py --build-id)
+          echo "label=$label" >> "$GITHUB_OUTPUT"
+      - name: Require successful main checks for the tagged commit
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/check.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA&per_page=1" |
+            python3 tools/release/package.py --check-tag
+
   build:
+    needs: prepare
     name: Package ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
@@ -43,13 +73,6 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - name: Check build identifier
-        id: build_id
-        shell: bash
-        run: |
-          set -euo pipefail
-          label=$(python3 tools/release/package.py --build-id | tr -d '\r')
-          echo "label=$label" >> "$GITHUB_OUTPUT"
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -69,11 +92,11 @@ jobs:
         run: python3 tools/release/package.py ${{ matrix.target }}
       - name: Record the native archive digests and timestamp
         shell: bash
-        run: python3 tools/release/manifest.py record artifacts/packages/RERA21-${{ steps.build_id.outputs.label }}-${{ matrix.target }}.*
+        run: python3 tools/release/manifest.py record artifacts/packages/RERA21-${{ needs.prepare.outputs.label }}-${{ matrix.target }}.*
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-${{ matrix.target }}
-          path: artifacts/packages/RERA21-${{ steps.build_id.outputs.label }}-${{ matrix.target }}.*
+          path: artifacts/packages/RERA21-${{ needs.prepare.outputs.label }}-${{ matrix.target }}.*
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
@@ -147,6 +170,11 @@ jobs:
           set -euo pipefail
           files=("RERA21-$GITHUB_REF_NAME"-{windows-x64.zip,linux-x64.tar.gz,macos-arm64.dmg,macos-x64.dmg,source.tar.gz})
           for f in "${files[@]}" BUILDINFO.json MD5SUMS SHA256SUMS "$BUNDLE"; do test -s "$f"; done
+          tag_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$GITHUB_REF_NAME" --jq .sha)
+          if [[ "$tag_commit" != "$GITHUB_SHA" ]]; then
+            echo "::error::Release tag moved during the build"
+            exit 1
+          fi
           cp "$BUNDLE" PROVENANCE.sigstore.json
           printf '\n[GitHub build attestation / 构建证明](%s)\n' "$ATTESTATION" >> ../release-notes.md
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "RERA21 $GITHUB_REF_NAME" \
