@@ -58,6 +58,8 @@ impl Battle {
         (point != (unit.x, unit.y)
             && self.is_ground_drive(ai)
             && (self.timed_ground_hunter(ai)
+                || (matches!(self.agents[ai].order, Order::Guard { .. })
+                    && self.guard_plans_drive(ai, ti))
                 || (self.is_area_watch(ai) && self.agents[ti].move_cooldown != 0))
             && self.hunt_cell_open(ai, point)
             && self.fires_from_cell(ai, ti, point))

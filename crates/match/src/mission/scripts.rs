@@ -1730,6 +1730,9 @@ impl Teams {
                 return false;
             }
             Phase::Guarding { end_tick } => {
+                if let Some(g) = self.groups.get(&group_id) {
+                    battle.maintain_script_guard(side, g.arrivals(), self.stray);
+                }
                 // Expiry marks the line complete. Fetching another line is
                 // a distinct visit, with no new countdown on the successor.
                 if battle.tick_count() >= end_tick

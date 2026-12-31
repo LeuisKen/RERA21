@@ -287,17 +287,21 @@ impl Battle {
         {
             self.visit_hover_patrol(i, ti);
         }
-        if self.landing_for_deploy(i)
-            && self.is_walking_infantry(i)
-            && let Order::Guard { target } = self.agents[i].order
+        if let Order::Guard { target } = self.agents[i].order
             && let Some(ti) = self.index_of(target)
+            && ((self.landing_for_deploy(i) && self.is_walking_infantry(i))
+                || (self.agents[i].move_cooldown == 0
+                    && !self.is_braced(i)
+                    && self.guard_plans_drive(i, ti)))
             && !self.in_attack_range(
                 i,
                 ti,
                 super::super::chebyshev(unit.x, unit.y, self.units[ti].x, self.units[ti].y),
             )
         {
-            self.area_destination(i, ti);
+            // A moving escort must finish its leg and check the distance
+            // to its principal before extending the pursuit.
+            self.area_route(i, ti, stationary);
         }
         let mut delay = rate.saturating_add(self.scenario_rng.range(1..=5));
         let a = &self.agents[i];
@@ -313,6 +317,20 @@ impl Battle {
         self.agents[i].scan.visit = self.tick.saturating_add(delay.max(1));
     }
 
+    /// A ground patrol starts each approach on its mission clock. The
+    /// driver's per-step queries may continue it, but never start it early.
+    pub(in crate::battle) fn guard_plans_drive(&self, i: usize, ti: usize) -> bool {
+        self.fixed_ground_drive(i)
+            && self.is_area_watch(i)
+            && !self.agents[i].close_range
+            && !self.abilities.rows[i].fixed_approach
+            && !self.agents[i].worker
+            && self.agents[i].spec.is_some()
+            && !self.is_water_target(ti)
+            && !self.air_target(ti)
+            && self.agents[ti].mobility != MOBILITY_FLY
+    }
+
     /// Reaching the firing cell and clearing it are distinct. The weapon
     /// may enter range on one step and lose it before the next Guard visit.
     pub(in crate::battle) fn at_guard_firing_cell(&self, i: usize) -> bool {
@@ -326,19 +344,23 @@ impl Battle {
             && !self.abilities.rows[i].fixed_approach
     }
 
-    /// On landing the walk clock reaches zero before the next cell can be
-    /// reserved. A patrol visit in that gap still has a navigation destination.
+    /// A patrol can still have a navigation destination between two
+    /// consecutive drive or walking strides, even with a zero movement clock.
     fn between_pursuit_strides(&self, i: usize) -> bool {
         let a = &self.agents[i];
+        let (Order::Guard { target }, Some((x, y))) = (a.order, a.firing_goal) else {
+            return false;
+        };
+        if (i32::from(x), i32::from(y)) == (self.units[i].x, self.units[i].y) {
+            return false;
+        }
         let arrival = a.motion.walk_arrival;
-        arrival != 0
+        (arrival != 0
             && (arrival == self.tick || arrival.checked_add(1) == Some(self.tick))
-            && matches!(a.order, Order::Guard { .. })
-            && self.is_walking_infantry(i)
-            && a.firing_goal.is_some_and(|(x, y)| {
-                let u = &self.units[i];
-                (i32::from(x), i32::from(y)) != (u.x, u.y)
-            })
+            && self.is_walking_infantry(i))
+            || self
+                .index_of(target)
+                .is_some_and(|ti| self.guard_plans_drive(i, ti))
     }
 
     fn trading_fire_at_post(&self, i: usize) -> bool {
@@ -393,6 +415,10 @@ impl Battle {
         i: usize,
         ti: usize,
     ) -> Option<(i32, i32)> {
+        self.area_route(i, ti, false)
+    }
+
+    fn area_route(&mut self, i: usize, ti: usize, replan: bool) -> Option<(i32, i32)> {
         let row = &self.abilities.rows[i];
         // A player patrol may pursue. Computer patrols also honour
         // CanApproachTarget when the target requires locomotion.
@@ -411,7 +437,8 @@ impl Battle {
             return None;
         }
         let held = self.agents[i].firing_goal;
-        if self.fixed_ground_drive(i)
+        if !replan
+            && self.fixed_ground_drive(i)
             && let Some((x, y)) = held
         {
             // The target can move again between two Guard visits. Finish

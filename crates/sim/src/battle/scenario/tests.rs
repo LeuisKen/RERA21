@@ -495,3 +495,37 @@ fn blocked_regroup_uses_the_first_field_member_and_keeps_patrol_routes() {
     assert!(b.script_regroup(SIDE_ALLY, &[3, 1, 2], 6 * 256));
     assert!(b.script_regroup(SIDE_ALLY, &[1], 512));
 }
+
+#[test]
+fn guarding_maintains_local_posts_without_resetting_weapon_clocks_or_other_orders() {
+    let mut b = Battle::new(
+        24,
+        16,
+        vec![
+            u(1, SIDE_ALLY, KIND_TANK, 4, 4),
+            u(2, SIDE_ALLY, KIND_TANK, 12, 4),
+        ],
+        open_map(24, 16),
+    );
+    b.set_campaign(true);
+    b.script_guard(SIDE_ALLY, &[1, 2]);
+    let step = Order::Move { x: 5, y: 4 };
+    b.agents[0].order = step;
+    b.agents[0].maneuver = super::Maneuver::GuardMove;
+    b.agents[0].cooldown = 13;
+    b.agents[0].scan.visit = 27;
+    b.maintain_script_guard(SIDE_ALLY, &[1, 2], 2 * 256);
+    assert_eq!(b.agents[0].order, step);
+    b.maintain_script_guard(SIDE_ALLY, &[1], 2 * 256);
+    assert_eq!(b.agents[0].order, Order::Idle);
+    assert_eq!(b.agents[0].cooldown, 13);
+    assert_eq!(b.agents[0].scan.visit, 27);
+    b.agents[0].order = step;
+    b.maintain_script_guard(SIDE_ALLY, &[1], 2 * 256);
+    assert_eq!(b.agents[0].order, step);
+    b.scenario_area_guard(1);
+    b.agents[0].order = step;
+    b.agents[0].maneuver = super::Maneuver::GuardMove;
+    b.maintain_script_guard(SIDE_ALLY, &[1], 2 * 256);
+    assert_eq!(b.agents[0].order, step);
+}

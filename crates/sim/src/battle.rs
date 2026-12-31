@@ -3547,6 +3547,11 @@ impl Battle {
                             continue;
                         }
                         if patrol {
+                            if self.agents[ui].firing_goal.is_none()
+                                && self.guard_plans_drive(ui, ti)
+                            {
+                                continue;
+                            }
                             self.area_destination(ui, ti)
                         } else if braced || (guard && !self.can_leave_underpass(ui, ti)) {
                             self.agents[ui].order = Order::Idle;
