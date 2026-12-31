@@ -730,6 +730,9 @@ fn mounted_contact_production_and_interface_sounds_reach_the_silent_mixer() {
         event.kind = CombatVisualKind::ControlOverload;
         audio.loss(&mut hud, event, None, None, &land, (0, 0));
         audio.advance(2000.);
+        event.kind = CombatVisualKind::WorkersFreed;
+        audio.loss(&mut hud, event, None, None, &land, (0, 0));
+        audio.advance(2000.);
         event.kind = CombatVisualKind::UnitCreated;
         audio.loss(&mut hud, event, Some("TestFactory"), None, &land, (0, 0));
         audio.advance(1500.);
@@ -779,6 +782,11 @@ fn mounted_contact_production_and_interface_sounds_reach_the_silent_mixer() {
         assert_eq!(count("TankCrush"), usize::from(profile == "yuri"), "{log}");
         assert_eq!(
             count("MasterMindOverloadVoice"),
+            usize::from(profile == "yuri"),
+            "{log}"
+        );
+        assert_eq!(
+            count("SlaveWorkerLiberated"),
             usize::from(profile == "yuri"),
             "{log}"
         );

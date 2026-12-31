@@ -1139,6 +1139,7 @@ impl Art {
             | CombatVisualKind::ControlTaken { .. }
             | CombatVisualKind::ControlReleased
             | CombatVisualKind::ControlOverload
+            | CombatVisualKind::WorkersFreed
             | CombatVisualKind::RotaryReport { .. }
             | CombatVisualKind::Crushed
             | CombatVisualKind::WallCrushed { .. }

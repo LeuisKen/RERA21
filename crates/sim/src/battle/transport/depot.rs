@@ -3,6 +3,7 @@
 
 use super::{Admission, Battle, KIND_BASE, KIND_INFANTRY, Order, SIDE_NEUTRAL, Unit};
 use crate::battle::{
+    CombatVisualKind,
     infantry_scatter::{scatter_delta, scatter_octant},
     turret::yaw32_from_delta,
 };
@@ -36,27 +37,33 @@ impl Battle {
         self.transport.depots.insert(id, owner);
     }
 
-    pub fn retire_worker_depot_owner(&mut self, id: u32) -> (u8, Option<u32>) {
-        self.transport
+    /// Release the workers in the field once their depot is gone. They join the
+    /// house of the unit that destroyed it. A sale and a loss without such a
+    /// unit release them to the neutral side. The first worker is the source of
+    /// the one sound of the crew.
+    pub fn free_crew(&mut self, depot: u32, crew: impl IntoIterator<Item = u32>) {
+        let (side, house) = self
+            .transport
             .depots
-            .remove(&id)
-            .unwrap_or((SIDE_NEUTRAL, None))
-    }
-
-    pub fn retire_worker_depot(&mut self, id: u32) -> u8 {
-        self.retire_worker_depot_owner(id).0
-    }
-
-    pub fn free_worker(&mut self, id: u32, side: u8) {
-        self.free_worker_to(id, side, None);
+            .remove(&depot)
+            .unwrap_or((SIDE_NEUTRAL, None));
+        let mut announced = false;
+        for id in crew {
+            let Some(i) = self.free_worker(id, side, house) else {
+                continue;
+            };
+            if !core::mem::replace(&mut announced, true) {
+                self.emit_visual(i, CombatVisualKind::WorkersFreed);
+            }
+        }
     }
 
     /// A liberated worker leaves its former harvest mission even when the
-    /// attacker was its owner. Sales and unsourced losses release to neutral.
-    pub fn free_worker_to(&mut self, id: u32, side: u8, house: Option<u32>) {
-        let Some(i) = self.index_of(id) else { return };
+    /// attacker was its owner. It cheers at once, also in the middle of a stride.
+    fn free_worker(&mut self, id: u32, side: u8, house: Option<u32>) -> Option<usize> {
+        let i = self.index_of(id)?;
         if self.units[i].hp <= 0 || self.units[i].kind != KIND_INFANTRY || !self.agents[i].worker {
-            return;
+            return None;
         }
         self.clear_scenario_orders(i);
         self.set_worker(id, false);
@@ -67,6 +74,8 @@ impl Battle {
         if previous != (side, self.controlling_house(i)) {
             self.record_campaign_event(crate::battle::CampaignEvent::OwnerChanged { id });
         }
+        self.agents[i].cheered = Some(self.tick);
+        Some(i)
     }
 
     /// The cell where the crew of a depot is admitted and released. A vehicle

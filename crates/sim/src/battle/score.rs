@@ -85,6 +85,7 @@ impl Battle {
     // A shot in flight may outlive its shooter. Do not substitute the player's
     // seat for an unrelated environmental loss with no source.
     pub(super) fn record_combat_loss(&mut self, id: u32, attacker: u32, origin: Option<u8>) {
+        self.note_depot_loss(id, attacker);
         if self.campaign {
             self.count_mission_kill(id, origin);
             self.campaign_events

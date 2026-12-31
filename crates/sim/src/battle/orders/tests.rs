@@ -264,6 +264,17 @@ fn cheer_checks_every_recipient_for_effects_and_cooldown() {
 }
 
 #[test]
+fn a_later_cheer_does_not_end_the_cheer_of_other_soldiers() {
+    let mut b = roster(3, KIND_INFANTRY);
+    b.set_cheer_cooldown(0);
+    assert_eq!(b.order_cheer(&[1, 2]), 2);
+    b.tick();
+    assert_eq!(b.order_cheer(&[3]), 1);
+    assert_eq!([1, 2, 3].map(|id| b.cheer_age(id)), [1, 1, 0].map(Some));
+    assert_eq!(b.cheer_age(4), None);
+}
+
+#[test]
 fn alliance_intents_and_overlay_keep_every_valid_pair() {
     let mut b = roster(1, KIND_INFANTRY);
     let mut seats = vec![(SIDE_PLAYER, 0), (SIDE_ENEMY, 0)];

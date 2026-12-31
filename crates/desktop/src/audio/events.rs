@@ -1447,6 +1447,17 @@ impl Audio {
                 );
                 return;
             }
+            CombatVisualKind::WorkersFreed => {
+                self.at(
+                    self.cues.general.get("slavesfreesound").copied(),
+                    Origin::Cell(event.x, event.y),
+                    event.x,
+                    event.y,
+                    land,
+                    cam,
+                );
+                return;
+            }
             CombatVisualKind::ReactorTransfer { entering, x, y } => {
                 let key = if entering {
                     "enterbioreactorsound"

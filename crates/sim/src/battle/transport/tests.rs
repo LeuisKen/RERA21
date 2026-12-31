@@ -250,9 +250,7 @@ fn workers_inside_a_lost_depot_perish_and_field_workers_join_the_attacker() {
     b.record_campaign_event(super::super::CampaignEvent::Destroyed { id: 1, attacker: 3 });
     b.cull_passengers();
     assert!(!b.is_carried(2) && b.index_of(2).is_none());
-    let liberator = b.retire_worker_depot(1);
-    assert_eq!(liberator, SIDE_ENEMY);
-    b.free_worker(4, liberator);
+    b.free_crew(1, [4]);
     let i = b.index_of(4).unwrap();
     assert_eq!(b.units[i].side, SIDE_ENEMY);
     assert!(!b.agents[i].worker);
@@ -2620,8 +2618,7 @@ fn workers_inherit_the_attackers_house_even_when_the_side_does_not_change() {
     b.watch_worker_depot(1);
     b.note_depot_loss(1, 3);
     b.assign_mission_house(3, 12);
-    let (side, slot) = b.retire_worker_depot_owner(1);
-    b.free_worker_to(2, side, slot);
+    b.free_crew(1, [2]);
     assert_eq!(b.mission_house(2), Some(9));
     assert_eq!(
         b.campaign_events().last(),
