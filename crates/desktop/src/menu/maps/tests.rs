@@ -107,6 +107,34 @@ fn loose_titles_are_literals_and_catalog_descriptions_are_localized() {
 }
 
 #[test]
+fn catalog_uses_localized_description_for_an_unreadable_literal() {
+    let csf = HashMap::from([("name:snow".to_owned(), "雪山".to_owned())]);
+    let pkt =
+        Ini::parse(b"[B]\nDescription=Name:Snow\nDescriptionText=\xd6\xd0\xce\xc4\n").unwrap();
+    assert_eq!(catalog_title(&pkt, "B", "B.map", &csf), "雪山");
+}
+
+#[test]
+fn catalog_does_not_use_opaque_description_bytes_as_a_title() {
+    let pkt = Ini::parse(b"[B]\nDescription=\xd6\xd0\xce\xc4\n").unwrap();
+    assert_eq!(catalog_title(&pkt, "B", "B.map", &HashMap::new()), "B.map");
+    assert_eq!(
+        campaign_label("A雪山.map", "ra2", &HashMap::new()),
+        "A雪山.map"
+    );
+}
+
+#[test]
+fn catalog_preserves_utf8_titles_despite_non_utf8_comments() {
+    let csf = HashMap::from([("name:snow".to_owned(), "Snow".to_owned())]);
+    let pkt = Ini::parse(
+        b";\xff\n[B]\nDescription=Name:Snow\nDescriptionText=\xe9\x9b\xaa\xe5\xb1\xb1 ;\xff\n",
+    )
+    .unwrap();
+    assert_eq!(catalog_title(&pkt, "B", "B.map", &csf), "雪山");
+}
+
+#[test]
 fn display_label_follows_browsing_flag_while_name_keeps_path() {
     let cat = empty_catalog();
     assert_eq!(cat.name(true), "maps/alpha.map");

@@ -1,5 +1,7 @@
 //! Text INI reader for rules, maps, and theater tile-set tables.
 
+use std::borrow::Cow;
+
 const MAX_INPUT: usize = 8 * 1024 * 1024;
 const MAX_SECTIONS: usize = 8192;
 const MAX_ENTRIES_TOTAL: usize = 200_000;
@@ -160,6 +162,29 @@ impl Ini {
             .map(|(_, v)| v.as_str())
     }
 
+    /// Human-readable fields only. Use `get` for identifiers and references.
+    /// Invalid text lets the caller fall back to a localized label.
+    pub fn get_text(&self, section: &str, key: &str) -> Option<Cow<'_, str>> {
+        let raw = self.get(section, key)?;
+        let value = if raw.contains(is_byte_escape) {
+            let mut bytes = Vec::with_capacity(raw.len());
+            for ch in raw.chars() {
+                if is_byte_escape(ch) {
+                    bytes.push(ch as u8);
+                } else {
+                    bytes.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+            }
+            Cow::Owned(String::from_utf8(bytes).ok()?.trim().to_owned())
+        } else {
+            Cow::Borrowed(raw.trim())
+        };
+        (!value.is_empty()
+            && !value.contains(char::is_control)
+            && !value.contains(char::REPLACEMENT_CHARACTER))
+        .then_some(value)
+    }
+
     pub fn section(&self, name: &str) -> Option<&[(String, String)]> {
         self.find_section(name).map(|sec| sec.entries.as_slice())
     }
@@ -269,14 +294,49 @@ impl Ini {
     }
 }
 
-fn decode_text(data: &[u8]) -> String {
-    let bytes = if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        &data[3..]
-    } else {
-        data
-    };
-    // Lossy UTF-8 keeps every ASCII byte intact when multi-byte runs are invalid.
-    String::from_utf8_lossy(bytes).into_owned()
+// Reserve one scalar per non-ASCII byte. A literal character in this range
+// is encoded as its UTF-8 bytes, so it cannot alias a malformed sequence.
+fn is_byte_escape(ch: char) -> bool {
+    ('\u{e080}'..='\u{e0ff}').contains(&ch)
+}
+
+fn escape_byte(byte: u8) -> char {
+    debug_assert!(byte >= 0x80);
+    char::from_u32(0xe000 + u32::from(byte)).unwrap()
+}
+
+fn decode_text(data: &[u8]) -> Cow<'_, str> {
+    let bytes = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
+    let mut out = String::new();
+    let mut start = 0;
+    // Only encode exceptional spans. An unrelated comment or another file's
+    // encoding must never change how a reference matches its definition.
+    // Legacy byte pairs can spell a C1 control or NBSP. Protect them from
+    // CSV trimming and name sanitization, leaving UTF-8 layout spaces intact.
+    for chunk in bytes.utf8_chunks() {
+        let valid = chunk.valid();
+        if !valid.is_ascii() {
+            for (index, ch) in valid.char_indices() {
+                if ('\u{80}'..='\u{a0}').contains(&ch) || is_byte_escape(ch) {
+                    out.push_str(&valid[start..index]);
+                    start = index + ch.len_utf8();
+                    out.extend(
+                        valid.as_bytes()[index..start]
+                            .iter()
+                            .copied()
+                            .map(escape_byte),
+                    );
+                }
+            }
+        }
+        if out.is_empty() && chunk.invalid().is_empty() {
+            return Cow::Borrowed(valid);
+        }
+        out.push_str(&valid[start..]);
+        out.extend(chunk.invalid().iter().copied().map(escape_byte));
+        start = 0;
+    }
+    Cow::Owned(out)
 }
 
 fn split_lines(text: &str) -> impl Iterator<Item = &str> {
@@ -594,6 +654,96 @@ SetName=First\n\
         let value = ini.get("S", "Key").expect("value");
         assert!(value.contains("Tail"), "ascii tail kept: {value:?}");
         assert!(ini.get("S", "Key").is_some());
+    }
+
+    #[test]
+    fn legacy_identifiers_keep_distinct_keys_and_cross_section_references() {
+        // Distinct GBK-encoded names become identical under lossy UTF-8.
+        let ini = Ini::parse(
+            b"[Triggers]\r\n\xd6\xd0\xce\xc4=first\r\n\xd6\xd0\xc8\xd5=second\r\n\
+[Tags]\n1=\xd6\xd0\xce\xc4\n2=\xd6\xd0\xc8\xd5\n\
+[\xd6\xd0\xce\xc4]\nValue=one\n[\xd6\xd0\xc8\xd5]\nValue=two\n",
+        )
+        .unwrap();
+
+        let first = ini.get("Tags", "1").unwrap();
+        let second = ini.get("Tags", "2").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(ini.section("Triggers").unwrap().len(), 2);
+        assert_eq!(ini.get("Triggers", first), Some("first"));
+        assert_eq!(ini.get("Triggers", second), Some("second"));
+        assert_eq!(ini.get(first, "Value"), Some("one"));
+        assert_eq!(ini.get(second, "Value"), Some("two"));
+    }
+
+    #[test]
+    fn legacy_identifier_bytes_are_not_unicode_whitespace() {
+        // 0x85 and 0xA0 can be trailing bytes of a legacy multibyte name.
+        // Their Latin-1 characters count as whitespace in Rust's str::trim,
+        // which is also used by the scenario readers for IDs in CSV fields.
+        let ini = Ini::parse(b"[Triggers]\n\x81\x85=first\n\x81\xa0=second\n[Tags]\n1=0,n,\x81\x85\n2=0,n,\x81\xa0\n").unwrap();
+        let reference = |key| {
+            ini.get("Tags", key)
+                .unwrap()
+                .rsplit(',')
+                .next()
+                .unwrap()
+                .trim()
+        };
+        assert_ne!(reference("1"), reference("2"));
+        assert_eq!(ini.get("Triggers", reference("1")), Some("first"));
+        assert_eq!(ini.get("Triggers", reference("2")), Some("second"));
+    }
+
+    #[test]
+    fn valid_utf8_identifiers_and_text_keep_their_unicode_values() {
+        let text = "[触发器]\n启动=任务开始\n结束=任务完成\n";
+        for bom in [false, true] {
+            let mut bytes = if bom {
+                vec![0xEF, 0xBB, 0xBF]
+            } else {
+                Vec::new()
+            };
+            bytes.extend_from_slice(text.as_bytes());
+            let ini = Ini::parse(&bytes).unwrap();
+            assert_eq!(ini.get("触发器", "启动"), Some("任务开始"));
+            assert_eq!(ini.get("触发器", "结束"), Some("任务完成"));
+        }
+    }
+
+    #[test]
+    fn utf8_layout_spaces_do_not_hide_sections_or_numeric_values() {
+        let ini = Ini::parse("　[S]\nStrength=　200　\n".as_bytes()).unwrap();
+        assert_eq!(ini.get("S", "Strength"), Some("200"));
+    }
+
+    #[test]
+    fn legacy_bytes_cannot_alias_valid_utf8_or_be_trimmed_in_references() {
+        let ini = Ini::parse(
+            b"[Ids]\n\x85=a\n\xa0=b\n\xc2\x85=c\n\xc2\xa0=d\n\xee\x82\x85=e\n\n\
+              [Refs]\nList=\x85,\xa0,\xc2\x85,\xc2\xa0,\xee\x82\x85\n",
+        )
+        .unwrap();
+        let ids = ini.get("Refs", "List").unwrap().split(',').map(str::trim);
+        assert_eq!(ini.section("Ids").unwrap().len(), 5);
+        for (id, expected) in ids.zip(["a", "b", "c", "d", "e"]) {
+            assert_eq!(ini.get("Ids", id), Some(expected));
+        }
+    }
+
+    #[test]
+    fn text_fields_decode_only_valid_bytes_and_preserve_literal_escapes() {
+        let ini = Ini::parse(
+            b"[S]\nBad=\x85\nTruncated=\xe4\xb8\nLiteral=\xee\x82\x85\nSpace=A\xc2\xa0B\nPlain=Snow ;\x80\n",
+        ).unwrap();
+        assert_eq!(ini.get_text("S", "Bad"), None);
+        assert_eq!(ini.get_text("S", "Truncated"), None);
+        assert_eq!(ini.get_text("S", "Literal").as_deref(), Some("\u{e085}"));
+        assert_eq!(ini.get_text("S", "Space").as_deref(), Some("A\u{a0}B"));
+        assert!(matches!(
+            ini.get_text("S", "Plain"),
+            Some(Cow::Borrowed("Snow"))
+        ));
     }
 
     #[test]

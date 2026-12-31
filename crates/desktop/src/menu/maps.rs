@@ -951,7 +951,7 @@ fn collect_campaign(
             continue;
         }
         let label = mission
-            .get(section, "UIName")
+            .get_text(section, "UIName")
             .and_then(|k| csf.get(&k.to_ascii_lowercase()))
             .cloned()
             .unwrap_or_else(|| campaign_label(&name, profile, csf));
@@ -1314,9 +1314,9 @@ pub(crate) fn battlefield_label(
     if cfg.campaign {
         let desc = pkt
             .as_ref()
-            .and_then(|ini| ini.get(&stem, "Description"))
-            .unwrap_or("");
-        return resolve_label(desc, &cfg.map, csf, true);
+            .and_then(|ini| ini.get_text(&stem, "Description"))
+            .unwrap_or_default();
+        return resolve_label(&desc, &cfg.map, csf, true);
     }
     if let Some(pkt) = pkt.as_ref()
         && catalog_entries(pkt).any(|(_, name)| name.eq_ignore_ascii_case(&stem))
@@ -1338,10 +1338,11 @@ fn display_text(value: &str) -> Option<&str> {
 }
 
 fn catalog_title(pkt: &Ini, stem: &str, path: &str, csf: &HashMap<String, String>) -> String {
-    if let Some(title) = pkt.get(stem, "DescriptionText").and_then(display_text) {
-        return title.to_owned();
+    if let Some(title) = pkt.get_text(stem, "DescriptionText") {
+        return title.into_owned();
     }
-    resolve_label(pkt.get(stem, "Description").unwrap_or(""), path, csf, false)
+    let description = pkt.get_text(stem, "Description").unwrap_or_default();
+    resolve_label(&description, path, csf, false)
 }
 
 /// Loose maps carry a literal title. The display name is never used as a path.
@@ -1477,7 +1478,7 @@ fn campaign_csf_key(base: &str, profile: &str) -> Option<String> {
     if bytes.len() < 5 {
         return None;
     }
-    let side = &stem[..3];
+    let side = stem.get(..3)?;
     if side != "ALL" && side != "SOV" {
         return None;
     }
