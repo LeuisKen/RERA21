@@ -53,7 +53,18 @@ impl Battle {
     /// A new passive contact and a later discharge are separate predictions.
     /// Accepting a pending guard contact does not count as a new search.
     pub(super) fn acquire_contact(&mut self, ui: usize) -> Option<u32> {
-        let id = self.nearest_hostile_in_weapon_range(ui)?;
+        self.acquire_in_block(ui, None)
+    }
+
+    pub(super) fn acquire_in_block(
+        &mut self,
+        ui: usize,
+        block: Option<&super::DefenseBlock>,
+    ) -> Option<u32> {
+        let id = match block.and_then(|b| b.choose(self, ui)) {
+            Some(contact) => contact?,
+            None => self.nearest_hostile_in_weapon_range(ui)?,
+        };
         self.watch_new_contact(ui, id);
         if let Some(ti) = self.index_of(id)
             && let Some((slot, gun)) = self.select_engage_weapon(ui, ti)

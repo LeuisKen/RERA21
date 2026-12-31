@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/sim", "crates/trace", "crates/probe", "crates/match", "crates/profiles",
+    "crates/parallel", "crates/sim", "crates/trace", "crates/probe", "crates/match", "crates/profiles",
     "crates/assets", "crates/render-api", "crates/client", "crates/render-wgpu",
     "crates/media", "crates/desktop",
 ]

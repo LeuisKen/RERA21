@@ -1205,13 +1205,17 @@ impl Battle {
         if attacker >= self.units.len() {
             return None;
         }
-        // Unconfigured path still filters by exact side; configured ignores the hint.
-        let hint = if self.units[attacker].side == SIDE_PLAYER {
+        self.nearest_living_in_weapon_range(attacker, self.hostile_side_hint(attacker))
+    }
+
+    /// Unconfigured battles use an exact side filter. Configured battles
+    /// resolve hostility from diplomacy and ignore the hint.
+    pub(super) fn hostile_side_hint(&self, attacker: usize) -> u8 {
+        if self.units[attacker].side == SIDE_PLAYER {
             SIDE_ENEMY
         } else {
             SIDE_PLAYER
-        };
-        self.nearest_living_in_weapon_range(attacker, hint)
+        }
     }
 }
 

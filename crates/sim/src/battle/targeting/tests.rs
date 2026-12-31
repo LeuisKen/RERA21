@@ -1699,6 +1699,56 @@ fn mixed_air_contacts_use_real_coordinates_and_stable_ties() {
 }
 
 #[test]
+fn projected_grid_preserves_roster_rows_and_bucket_order_across_rebuilds() {
+    let units = (0..2053)
+        .map(|i| {
+            u(
+                i + 1,
+                SIDE_ENEMY,
+                KIND_TANK,
+                (i % 73) as i32,
+                (i / 73) as i32,
+            )
+        })
+        .collect();
+    let mut b = Battle::new(73, 67, units, open_map(73, 67));
+    let mut expected = SpatialIndex::new(73, 67).unwrap();
+    for stride in [1, 7, 0, 3] {
+        let mut points = Vec::new();
+        let mut outside = Vec::new();
+        for (i, unit) in b.units.iter_mut().enumerate() {
+            unit.hp = i32::from(stride != 0 && i.is_multiple_of(stride));
+            unit.x = (i * 31 % 79) as i32 - 3;
+            unit.y = (i * 29 % 67) as i32;
+            if unit.hp > 0 {
+                if (0..73).contains(&unit.x) {
+                    points.push(Point {
+                        id: i as u32,
+                        x: unit.x as u16,
+                        y: unit.y as u16,
+                    });
+                } else {
+                    outside.push(i);
+                }
+            }
+        }
+        expected.rebuild(&points).unwrap();
+        b.prepare_targeting_index();
+        let state = b.targeting.as_ref().unwrap();
+        assert!(state.ready);
+        assert_eq!(state.outside, outside);
+        for (x, y, r) in [(0, 0, 0), (31, 32, 1), (72, 66, 12), (32, 32, u16::MAX)] {
+            assert!(
+                state
+                    .grid
+                    .candidates(x, y, r)
+                    .eq(expected.candidates(x, y, r))
+            );
+        }
+    }
+}
+
+#[test]
 fn off_grid_reinforcements_match_guard_events_and_random_draws() {
     let scene = || {
         let mut b = Battle::new(
@@ -1937,6 +1987,187 @@ fn with_team_searches_air_and_oob_match_full_scan() {
     let state = b.targeting.as_ref().unwrap();
     assert!(!state.team_phase);
     assert!(!state.ready);
+}
+
+#[test]
+fn defense_observations_share_live_damage_estimates_in_roster_order() {
+    use crate::battle::Order;
+
+    fn scene(dense: bool, delay: u16) -> Battle {
+        let mut units = vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 4, 4),
+            u(2, SIDE_PLAYER, KIND_TANK, 4, 5),
+            u(3, SIDE_ENEMY, KIND_TANK, 5, 4),
+            u(4, SIDE_ENEMY, KIND_TANK, 6, 5),
+        ];
+        if dense {
+            // Fill the arena on the first query. The second guard must
+            // still run a live search, with the first reservation applied.
+            for i in 0..24 {
+                units.push(u(
+                    5 + i,
+                    SIDE_ENEMY,
+                    KIND_TANK,
+                    8 + (i % 3) as i32,
+                    2 + (i / 3) as i32,
+                ));
+            }
+        }
+        let mut b = Battle::new(16, 16, units, open_map(16, 16));
+        b.set_base_ai(true);
+        b.set_passive_search(delay, None);
+        assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (SIDE_ENEMY, 0)]));
+        b.tick = 60;
+        for i in 0..2 {
+            assert!(b.configure(b.units[i].id, range_spec(6)));
+            b.agents[i].search.vhp_scan = VhpScan::Strong;
+            b.units[i + 2].hp = 12;
+        }
+        b.prepare_targeting_index();
+        b
+    }
+
+    let mut blocks = [DefenseBlock::default(), DefenseBlock::default()];
+    for (dense, delay) in [(false, 0), (true, 0), (true, 5), (false, 5)] {
+        let mut direct = scene(dense, delay);
+        let mut split = scene(dense, delay);
+        direct.apply_defense(0..2, None);
+        let cut = if dense { 2 } else { 1 };
+        let before = split.save_stamp();
+        // The second block may complete first or be empty on reuse.
+        blocks[1].observe(&split, cut..2);
+        blocks[0].observe(&split, 0..cut);
+        assert_eq!(blocks[1].rows(), cut..2);
+        assert_eq!(blocks[0].choose(&split, 0), Some(Some(3)));
+        if dense {
+            assert_eq!(blocks[0].choose(&split, 1), None);
+        } else {
+            assert_eq!(blocks[1].choose(&split, 1), Some(Some(3)));
+        }
+        assert_eq!(split.save_stamp(), before);
+        for block in &blocks {
+            split.apply_defense(block.rows(), Some(block));
+        }
+        for (i, target) in [(0, 3), (1, 4)] {
+            assert_eq!(split.agents[i].order, Order::Guard { target });
+            assert_eq!(split.agents[i].order, direct.agents[i].order);
+            assert_eq!(split.agents[i].scan, direct.agents[i].scan);
+            assert_eq!(split.agents[i + 2].estimate.value(12), Some(0));
+        }
+        assert_eq!(split.scenario_rng, direct.scenario_rng);
+        assert_eq!(split.save_stamp(), direct.save_stamp());
+    }
+}
+
+#[test]
+fn contact_filters_follow_treaties_and_same_side_exceptions() {
+    let mut b = Battle::new(
+        8,
+        4,
+        vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
+            u(2, SIDE_PLAYER, KIND_TANK, 2, 1),
+            u(3, SIDE_ENEMY, KIND_TANK, 3, 1),
+        ],
+        open_map(8, 4),
+    );
+    assert!(b.configure(1, range_spec(5)));
+    let admits = |b: &Battle, side| {
+        let filter = b.contact_filter(0, side, b.mends(0));
+        [0, 1, 2].map(|i| filter.accepts(b, 0, i))
+    };
+    // Without a skirmish roster callers can request an exact display side.
+    assert_eq!(admits(&b, SIDE_PLAYER), [false, true, false]);
+    assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (SIDE_ENEMY, 0)]));
+    assert_eq!(admits(&b, SIDE_PLAYER), [false, false, true]);
+
+    b.set_campaign(true);
+    for (id, owner) in [(1, 10), (2, 11), (3, 12)] {
+        b.assign_mission_house(id, owner);
+    }
+    b.set_house_alliance(10, 12, true);
+    assert_eq!(admits(&b, SIDE_ENEMY), [false, true, false]);
+    b.set_house_alliance(10, 11, true);
+    assert_eq!(admits(&b, SIDE_ENEMY), [false; 3]);
+
+    b.set_campaign(false);
+    b.abilities.rows[0].attack_friendlies = true;
+    assert_eq!(admits(&b, SIDE_ENEMY), [false, true, true]);
+    assert!(b.status_berserk_start(0, 10));
+    b.abilities.rows[2].berserk_friendly = true;
+    assert_eq!(admits(&b, SIDE_ENEMY), [false, true, false]);
+
+    let mut repair = range_spec(5);
+    repair.damage = -12;
+    assert!(b.configure(1, repair));
+    b.units[1].hp = 25;
+    b.units[2].hp = 25;
+    b.abilities.rows[1].berserk_friendly = true;
+    assert_eq!(admits(&b, SIDE_ENEMY), [false, true, false]);
+}
+
+#[test]
+fn team_bucket_edges_keep_the_full_ordered_contact_list() {
+    use super::super::abilities::UnitAbilityBind;
+    let mut b = Battle::new(
+        96,
+        48,
+        vec![
+            u(1, SIDE_ENEMY, KIND_TANK, 31, 8),
+            u(2, SIDE_PLAYER, KIND_BASE, 19, 7),
+            u(3, SIDE_PLAYER, KIND_INFANTRY, 32, 8),
+            u(4, SIDE_PLAYER, KIND_TANK, 59, 10),
+            u(5, SIDE_PLAYER, KIND_TANK, 58, 10),
+            u(6, SIDE_PLAYER, KIND_INFANTRY, 35, 9),
+            u(7, SIDE_PLAYER, KIND_INFANTRY, 35, 9),
+        ],
+        open_map(96, 48),
+    );
+    assert!(b.reserve_structure(2, 9, 2));
+    assert!(b.set_mobility(4, MOBILITY_FLY));
+    assert!(b.configure(1, ground_primary_air_secondary(5, 5)));
+    assert!(b.configure_abilities(
+        3,
+        UnitAbilityBind {
+            cloakable: true,
+            ..UnitAbilityBind::default()
+        },
+    ));
+    b.tick_abilities();
+    assert!(b.is_cloaked(3));
+    b.with_team_searches(|b| {
+        for guard in [0, 1, 5, 16, 32] {
+            assert!(b.configure_guard(1, guard, false));
+            b.prepare_team_search();
+            let scan = |source| {
+                let mut contacts = Vec::new();
+                let hit = b
+                    .scan_guard_contacts(0, SIDE_PLAYER, &mut contacts, source, None)
+                    .expect("valid query");
+                let ids: Vec<_> = contacts.iter().map(|c| b.units[c.index].id).collect();
+                (hit, ids)
+            };
+            let expected = scan(ContactSource::Roster);
+            assert_ne!(expected.0, Some(3));
+            assert!(expected.1.contains(&4));
+            if guard == 5 {
+                assert!(expected.1.contains(&2));
+                assert!(!expected.1.contains(&5));
+            }
+            assert_eq!(scan(ContactSource::Spatial), expected, "guard={guard}");
+        }
+        // A stale anchor in the unused part of the edge bucket might now
+        // stand beside the attacker. It must trigger the full retry.
+        assert!(b.configure_guard(1, 5, false));
+        b.prepare_team_search();
+        b.test_set_unit_xy(5, 32, 9);
+        assert_eq!(
+            b.try_nearest_living_in_weapon_range_spatial(0, SIDE_PLAYER),
+            None
+        );
+        let expected = b.nearest_living_in_weapon_range_scan(0, SIDE_PLAYER);
+        assert_eq!(b.nearest_living_in_weapon_range(0, SIDE_PLAYER), expected);
+    });
 }
 
 #[test]

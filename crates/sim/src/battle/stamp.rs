@@ -50,6 +50,11 @@ impl Battle {
             state.optional(armed.and_then(|a| a.charge_attacker));
             state.optional(armed.and_then(|a| a.charge_owner).map(u32::from));
         }
+        // Cloning sites are visited in registration order, not sorted by ID.
+        state.word(self.entries.cloning_sites.len() as u32);
+        for &site in &self.entries.cloning_sites {
+            state.word(site);
+        }
         self.stamp_electric_links(&mut state);
         self.stamp_control(&mut state);
         self.stamp_rubble(&mut state);

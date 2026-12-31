@@ -136,8 +136,9 @@ pub(super) struct Facilities {
     types: HashMap<String, TypeBonus>,
     /// Lowercased type id → facility / Quarters marks (parsed once).
     facilities: HashMap<String, FacilityMarks>,
-    /// Roster offsets are valid only until this binding pass commits.
-    admission_changes: [Vec<(usize, FacilityMarks)>; 2],
+    /// One reused buffer per roster block, in roster order. The offsets are
+    /// valid only until this binding pass commits.
+    admission_changes: Vec<Vec<(usize, FacilityMarks)>>,
     /// Lowercased type id → infiltrate resolution marks.
     infiltrate_targets: HashMap<String, InfiltrateTarget>,
     /// Lowercased vehicle / aircraft type id → organic / aircraft flags (parsed once).
@@ -171,7 +172,7 @@ impl Default for Facilities {
         Self {
             types: HashMap::new(),
             facilities: HashMap::new(),
-            admission_changes: Default::default(),
+            admission_changes: Vec::new(),
             infiltrate_targets: HashMap::new(),
             mobile: HashMap::new(),
             wells: BTreeMap::new(),
@@ -515,18 +516,25 @@ impl Facilities {
             return;
         }
         let roster = &*battle;
-        let count = roster.units().len();
-        let middle = count / 2;
-        let [first, second] = &mut self.admission_changes;
         let types = &self.facilities;
-        super::parallel::join(
-            count,
-            || Self::observe_admission(roster, meta, types, 0..middle, first),
-            || Self::observe_admission(roster, meta, types, middle..count, second),
+        super::parallel::for_each_chunk(
+            roster.units().len(),
+            &mut self.admission_changes,
+            |rows, changed| Self::observe_admission(roster, meta, types, rows, changed),
+        );
+        Self::commit_admission(battle, &mut self.admission_changes);
+    }
+
+    /// Apply the observed changes in roster order, whichever block finished
+    /// first, and leave every buffer empty for the next pass.
+    fn commit_admission(battle: &mut Battle, changes: &mut [Vec<(usize, FacilityMarks)>]) {
+        debug_assert!(
+            changes.iter().flatten().is_sorted_by(|a, b| a.0 < b.0),
+            "admission blocks must follow the roster without overlap"
         );
         // Registering a cloning site appends to the production visit order.
         // Neither the unit list nor its indices change while binding marks.
-        for (i, marks) in first.drain(..).chain(second.drain(..)) {
+        for (i, marks) in changes.iter_mut().flat_map(|block| block.drain(..)) {
             let mut q = battle.quarters_at(i).copied().unwrap_or_default();
             apply_marks_to_quarters(&mut q, marks);
             let id = battle.units()[i].id;

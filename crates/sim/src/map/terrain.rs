@@ -669,6 +669,18 @@ impl Grid {
         let Some(cell) = self.get(x, y) else {
             return 0;
         };
+        self.cell_speed(cell, speed, infantry, on_bridge, crush_walls)
+    }
+
+    #[inline]
+    fn cell_speed(
+        &self,
+        cell: &Cell,
+        speed: SpeedClass,
+        infantry: bool,
+        on_bridge: bool,
+        crush_walls: impl Into<WallPass>,
+    ) -> u16 {
         if (cell.bridge == BridgeDeck::Low && !on_bridge)
             || (on_bridge && matches!(speed, SpeedClass::Float | SpeedClass::FloatBeach))
         {
@@ -719,6 +731,18 @@ impl Grid {
         let Some(b) = self.get(to.0, to.1) else {
             return EdgeLink::Blocked;
         };
+        Self::cell_edge(a, from, from_bridge, b, to, to_bridge)
+    }
+
+    #[inline]
+    fn cell_edge(
+        a: &Cell,
+        from: (i32, i32),
+        from_bridge: bool,
+        b: &Cell,
+        to: (i32, i32),
+        to_bridge: bool,
+    ) -> EdgeLink {
         // Most edges join two floor cells. A high span can be crossed
         // underneath, whereas a low span replaces the floor entirely.
         if !from_bridge && !to_bridge {
@@ -797,14 +821,7 @@ impl Grid {
         stack: &mut Vec<usize>,
     ) {
         let crush_walls = crush_walls.into();
-        let cells = self.cells.len();
-        let need = cells.saturating_mul(2);
-        if ids.len() != need {
-            ids.clear();
-            ids.resize(need, 0);
-        } else {
-            ids.fill(0);
-        }
+        ids.resize(self.cells.len() * 2, 0);
         stack.clear();
         let key = IslandKey {
             speed,

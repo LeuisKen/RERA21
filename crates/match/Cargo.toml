@@ -11,8 +11,11 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 skirmish-probe = []
+web-threads = ["dep:wasm-bindgen-rayon", "rera21-parallel/web-threads"]
+parallel-diagnostics = ["rera21-parallel/diagnostics"]
 
 [dependencies]
+rera21-parallel = { path = "../parallel" }
 base64 = "0.22"
 http = "1"
 rera21-probe = { path = "../probe" }
@@ -24,5 +27,12 @@ serde_json = { version = "1", features = ["raw_value"] }
 [lints]
 workspace = true
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen-rayon = { version = "1.3", features = ["no-bundler"], optional = true }
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rayon-core = "1.13"
+rera21-parallel = { path = "../parallel", features = ["native"] }
+
+[[example]]
+name = "parallel-replay"
+required-features = ["parallel-diagnostics"]

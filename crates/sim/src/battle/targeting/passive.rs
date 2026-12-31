@@ -1433,6 +1433,14 @@ impl Battle {
     }
 
     pub(in crate::battle) fn passive_target(&mut self, ui: usize) -> Option<u32> {
+        self.passive_target_in(ui, None)
+    }
+
+    pub(in crate::battle) fn passive_target_in(
+        &mut self,
+        ui: usize,
+        block: Option<&super::DefenseBlock>,
+    ) -> Option<u32> {
         let tick = self.tick;
         // A failed Hunt search still owns the next visit. Falling back to
         // Guard here would admit contacts outside the hunter's region.
@@ -1454,7 +1462,7 @@ impl Battle {
             return None;
         }
         if self.targeting_delay == 0 && !self.agents[ui].motion.parked_guard {
-            return self.acquire_contact(ui);
+            return self.acquire_in_block(ui, block);
         }
         let guard = self
             .guard_aa_ticks
@@ -1505,7 +1513,7 @@ impl Battle {
             return None;
         }
         scan.schedule(tick, self.targeting_delay, &mut self.scenario_rng);
-        let id = self.acquire_contact(ui)?;
+        let id = self.acquire_in_block(ui, block)?;
         // The building's Guard mission runs before its passive search. Even
         // when both timers expire together, this visit has already finished.
         if guard.is_some() {

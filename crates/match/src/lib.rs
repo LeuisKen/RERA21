@@ -16,6 +16,9 @@ pub mod rules;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
 
+#[cfg(all(target_arch = "wasm32", feature = "web-threads"))]
+pub use wasm_bindgen_rayon::init_thread_pool;
+
 pub const MAX_INPUT: usize = 65_536;
 
 #[derive(Deserialize)]

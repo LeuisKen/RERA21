@@ -14,7 +14,7 @@
 
 **Both Command & Conquer: Red Alert 2 and Yuri’s Revenge are playable in the native client.** Switch between the two modes for skirmishes or the complete Allied and Soviet campaigns. The client supports **all 38 campaign missions** (24 in Red Alert 2 and 14 in Yuri’s Revenge) and two training missions. We’re continuing to improve online multiplayer.
 
-Use game files you own or have permission to use. The WebAssembly (Wasm) adapter lets platforms test match setup.
+Use game files you own or have permission to use. The WebAssembly (Wasm) adapter supports match setup and [serial or parallel battle simulation in Web Workers](web/README.md).
 
 [中文简介](README.zh-CN.md) · 《红警2》和《尤里的复仇》双模式均已实现，两版的盟军、苏军战役共 38 关已全部支持。联机功能也在逐步完善中，欢迎您的体验～
 
