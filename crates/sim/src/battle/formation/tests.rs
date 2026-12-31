@@ -966,6 +966,32 @@ fn faster_drive_passes_throttle_and_fixed_leaders_without_sharing_a_cell() {
 }
 
 #[test]
+fn passing_a_moving_leader_does_not_reverse_out_of_a_single_lane() {
+    for terrain in [false, true] {
+        let mut b = passing_pair(None, Some(true), terrain);
+        // Open ends: a retreat to the entrance would also find a route.
+        for x in 2..59 {
+            for y in [17, 19] {
+                let cell = b.cell_index(x, y).unwrap();
+                b.blocked[cell] = true;
+            }
+        }
+        let mut previous = b.units[0].x;
+        for _ in 0..800 {
+            b.tick();
+            let [rear, front] = [b.units[0], b.units[1]];
+            assert_eq!(rear.y, 18);
+            assert!(previous <= rear.x && rear.x < front.x);
+            previous = rear.x;
+            if rear.x == 42 {
+                break;
+            }
+        }
+        assert_eq!(previous, 42);
+    }
+}
+
+#[test]
 fn single_layer_pass_is_stamped_and_invalidated_by_new_orders_or_terrain() {
     let planned = || {
         let mut b = passing_pair(None, Some(true), false);

@@ -189,6 +189,20 @@ impl Battle {
         if !caught && (peer.move_cooldown != 0 || peer.way.traffic_until.is_none()) {
             return None;
         }
+        // A pass needs a lateral exit without reversing. In a one-cell
+        // corridor the projected lane penalty would otherwise favor driving
+        // back to its entrance. Keep following until a legal exit opens.
+        let here = self.cell_index(u.x, u.y)?;
+        let driver = self.ground_mover_at(u.id, a.mobility, Some(ui));
+        if !super::ground_path::NEIGH8.iter().any(|&(ox, oy)| {
+            (ox, oy) != (dx, dy)
+                && ox * dx + oy * dy >= 0
+                && self.cell_index(u.x + ox, u.y + oy).is_some_and(|to| {
+                    self.ground_edge_arrive(here, to, false, &driver) == Some(false)
+                })
+        }) {
+            return None;
+        }
         let Order::Move { x: tx, y: ty } = peer.order else {
             return ordinary;
         };
