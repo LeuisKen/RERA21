@@ -145,6 +145,31 @@ impl Hud {
         epoch + Duration::from_millis(now.saturating_duration_since(epoch).as_millis() as u64)
     }
 
+    /// Defeat is a live battlefield message, including on the deciding turn.
+    pub(crate) fn post_defeat(&mut self, side: u8) {
+        let text = self.defeat_message(side);
+        let [r, g, b, _] = super::radar::seat_rgba(
+            side,
+            &self.seat_colors,
+            &self.seat_palette,
+            self.campaign_ink,
+        );
+        let delay = self
+            .assets
+            .as_ref()
+            .map_or_else(|| message_delay(None), |a| a.message_delay);
+        let expires = self.notice_now() + delay;
+        Self::push_text(
+            &mut self.notices,
+            self.assets.as_ref(),
+            self.viewport.sidebar_x,
+            &text,
+            [r, g, b],
+            expires,
+            Reveal::Immediate,
+        );
+    }
+
     pub(crate) fn power_notice(&mut self, phase: PowerPhase, art: &Art) {
         let (key, fallback) = match phase {
             PowerPhase::StormApproaching => (
@@ -419,6 +444,26 @@ mod tests {
             navigation_line("%d 個%s，價值 $%d", "新兵", 3, 2300),
             "3 個新兵，價值 $2300"
         );
+    }
+
+    #[test]
+    fn defeat_messages_are_immediate_ordered_and_expire_in_live_play() {
+        let mut hud = Hud::default();
+        let now = Instant::now();
+        hud.set_capture_time(now);
+        hud.seat_colors = Box::new([Some(1), Some(0)]);
+        hud.post_defeat(1);
+        hud.post_defeat(0);
+        assert_eq!(hud.advance_notices(), 0);
+        assert_eq!(hud.notices.len(), 2);
+        for (line, side) in hud.notices.iter().zip([1, 0]) {
+            assert_eq!(line.text, hud.defeat_message(side));
+            assert!(line.ink(line.glyphs - 1).is_some());
+        }
+        assert_eq!(hud.notices[1].color, hud.seat_palette.color(1)[..3]);
+        hud.set_capture_time(now + message_delay(None) + Duration::from_millis(1));
+        hud.advance_notices();
+        assert!(hud.notices.is_empty());
     }
 
     #[test]

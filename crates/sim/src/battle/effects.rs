@@ -31,7 +31,7 @@ impl Battle {
         self.order_ids.dedup();
         let doomed = core::mem::take(&mut self.order_ids);
         if !doomed.is_empty() {
-            self.kill_scenario_ids(&doomed, Some((LossCause::Forced, infantry_death)));
+            self.kill_scenario_ids(&doomed, LossCause::Forced, infantry_death);
         }
         self.order_ids = doomed;
     }
@@ -199,7 +199,7 @@ impl Battle {
             self.units[ui].hp = after;
             return;
         }
-        self.kill_scenario_ids(&[id], Some((LossCause::Damage, infantry_death)));
+        self.kill_scenario_ids(&[id], LossCause::Damage, infantry_death);
     }
 
     /// Script / empty-cell damage against a bridge deck at `(x, y)`.
@@ -428,6 +428,7 @@ impl Battle {
             return;
         }
         self.mark_skirmish_eliminated(side);
+        let infantry_death = self.combat_damage_rules().c4_infantry_death;
 
         if self.control_links().next().is_none() {
             // No links: direct neutral split + one destroy batch (no per-id army walk).
@@ -447,7 +448,7 @@ impl Battle {
                 self.neutralize_skirmish_building(id);
             }
             if !doomed.is_empty() {
-                self.kill_scenario_ids(&doomed, None);
+                self.kill_scenario_ids(&doomed, LossCause::Forced, infantry_death);
             }
         } else {
             // Links present: reconfirm ownership before each action.
@@ -468,7 +469,7 @@ impl Battle {
                     self.neutralize_skirmish_building(id);
                     continue;
                 }
-                self.kill_scenario_ids(&[id], None);
+                self.kill_scenario_ids(&[id], LossCause::Forced, infantry_death);
             }
         }
 
@@ -491,8 +492,7 @@ impl Battle {
         if doomed.is_empty() {
             return;
         }
-        let _ = self.scenario_cargo(&doomed, None);
-        self.kill_scenario_ids(&doomed, None);
+        self.kill_scenario_ids(&doomed, LossCause::Forced, infantry_death);
     }
 
     /// Listed returnable / wall building: detach control, clear orders, flip to neutral.
@@ -541,9 +541,9 @@ impl Battle {
         true
     }
 
-    /// Elimination removes a defeated side without an incoming hit. Campaign
-    /// damage carries the cause and the warhead's infantry death sequence.
-    fn kill_scenario_ids(&mut self, ids: &[u32], hit: Option<(LossCause, u8)>) {
+    /// Direct destruction is lethal without an attacker. A casualty can still
+    /// detonate its own death weapon or a charge before the roster is compacted.
+    fn kill_scenario_ids(&mut self, ids: &[u32], cause: LossCause, code: u8) {
         self.cancel_boarding(ids);
         self.cancel_capture(ids);
         self.cancel_garrison(ids);
@@ -558,18 +558,16 @@ impl Battle {
             }
             let before = self.units[i].hp;
             self.units[i].hp = 0;
-            if let Some((cause, code)) = hit {
-                // The next target can already be dead when a payload chains.
-                // Resolve each loss before compacting the roster or unbinding cargo.
-                if self.units[i].in_parasite_limbo() {
-                    self.take_charge(id);
-                } else {
-                    if cause == LossCause::Forced && self.carried_count() != 0 {
-                        forced_carriers.push(id);
-                    }
-                    self.push_campaign_health_change(id, i, before, 0, false);
-                    self.scripted_fall(i, code, cause);
+            // The next target can already be dead when a payload chains.
+            // Resolve each loss before compacting the roster or unbinding cargo.
+            if self.units[i].in_parasite_limbo() {
+                self.take_charge(id);
+            } else {
+                if cause == LossCause::Forced && self.carried_count() != 0 {
+                    forced_carriers.push(id);
                 }
+                self.push_campaign_health_change(id, i, before, 0, false);
+                self.scripted_fall(i, code, cause);
             }
             self.clear_scenario_orders(i);
             self.occ_clear_unit_cells(i);
@@ -578,7 +576,7 @@ impl Battle {
         // A house-wide purge can name passengers too. Keep gunners through
         // the carrier's death blast, then remove named riders before any
         // transport killed by a chain reaction can eject them.
-        if matches!(hit, Some((LossCause::Forced, _))) {
+        if cause == LossCause::Forced {
             for id in self.scenario_cargo(ids, None) {
                 self.record_campaign_event(super::CampaignEvent::Destroyed { id, attacker: 0 });
             }

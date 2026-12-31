@@ -32,6 +32,7 @@ use super::factory::{
 };
 use super::gatherers::{GathererPolicy, OreFleet, starts_in_vain};
 use super::live::LiveBattle;
+use super::sale::{Sale, SaleOrder};
 use super::{Battle, Rules, Techno, Unit, UnitMeta, advance_next_id, configure_techno};
 
 use self::defense::{
@@ -113,6 +114,7 @@ pub(super) struct Opponent {
     mobiles: [Option<Job>; 3],
     pub(super) ship_launch: Option<u32>,
     pub(super) doorway_births: Vec<(u32, i32, i32)>,
+    pub(super) liquidation_sales: Vec<Sale>,
     low_power_skip: bool,
     ticks_since_plan: u32,
     /// Frozen at session creation. A defeat never changes another house's turn.
@@ -1693,6 +1695,8 @@ impl Opponent {
                 || u.kind != KIND_BUILDING
                 || b.buildup(u.id).is_some()
                 || b.is_temporary_garrison(u.id)
+                || b.is_controlled(u.id)
+                || b.charged(u.id)
             {
                 return None;
             }
@@ -1702,11 +1706,7 @@ impl Opponent {
             {
                 return None;
             }
-            let purchase = if fire_sale {
-                rules.soylent_or_cost(techno)
-            } else {
-                self.prices.refund(rules, techno, false)
-            };
+            let purchase = self.prices.refund(rules, techno, false);
             let refund = ai_sell_refund(purchase, techno.wall, !fire_sale && techno.unsellable);
             Some(SellCandidate {
                 id: u.id,
@@ -1729,63 +1729,50 @@ impl Opponent {
         }
     }
 
-    /// Sell living buildings and credit the AI ledger.
-    fn commit_sales(
+    /// Credit only accepted quotes whose structures actually left the roster.
+    pub(super) fn commit_sales(
         &mut self,
         b: &mut Battle,
-        meta: &mut HashMap<u32, UnitMeta>,
         ids: &[u32],
-        refunds: &[(u32, u32)],
-    ) -> usize {
-        if ids.is_empty() {
-            return 0;
-        }
+        quotes: &mut [(u32, u32)],
+    ) -> Vec<u32> {
         let sold = b.sell_owned_structures(self.side, ids);
-        let mut count = 0usize;
+        if sold.is_empty() {
+            return sold;
+        }
+        quotes.sort_unstable_by_key(|q| q.0);
         for &id in &sold {
-            if let Some((_, refund)) = refunds.iter().find(|(i, _)| *i == id) {
-                self.credits = self.credits.saturating_add(*refund);
-            }
-            meta.remove(&id);
+            let i = quotes
+                .binary_search_by_key(&id, |q| q.0)
+                .expect("accepted sale quote");
+            self.credits = self.credits.saturating_add(quotes[i].1);
             self.threat.clear_lost_building(id);
-            self.plan_ids.retain(|&planned| planned != id);
-            count += 1;
         }
-        if count > 0 {
-            self.squad.clear_choices();
-        }
-        count
+        self.plan_ids.retain(|id| sold.binary_search(id).is_err());
+        self.squad.clear_choices();
+        sold
     }
 
     fn liquidate_buildings(
         &mut self,
         b: &mut Battle,
         rules: &Rules,
-        meta: &mut HashMap<u32, UnitMeta>,
+        meta: &HashMap<u32, UnitMeta>,
     ) {
-        let cands = self.sell_candidates(b, rules, meta, true);
-        let mut ids = vec![0u32; cands.len()];
-        let take = pick_liquidation_sales(&cands, &mut ids);
-        if take == 0 {
-            // Still drop any open job with a paid refund — fire-sale ends production.
-            self.refund_all_jobs();
-            self.squad.clear_choices();
-            self.triggers.clear_active();
-            return;
+        let mut candidates = self.sell_candidates(b, rules, meta, true);
+        pick_liquidation_sales(&mut candidates);
+        for candidate in candidates {
+            let id = candidate.id;
+            let kind = SaleOrder::Liquidation {
+                refund: candidate.refund,
+            };
+            if let Some(t) = super::techno_for(meta, rules, id)
+                && let Some(order) = Sale::begin(b, id, t, kind)
+            {
+                self.liquidation_sales.push(order);
+            }
         }
-        let mut refunds = vec![(0u32, 0u32); take];
-        for i in 0..take {
-            refunds[i] = (
-                ids[i],
-                cands
-                    .iter()
-                    .find(|c| c.id == ids[i])
-                    .map(|c| c.refund)
-                    .unwrap_or(0),
-            );
-        }
-        let _ = self.commit_sales(b, meta, &ids[..take], &refunds[..take]);
-        // 失厂 / 火卖后：已扣款任务必须退回 paid，不能静默丢单.
+        // Production stops now, but each structure pays only after its reverse sequence.
         self.refund_all_jobs();
         self.squad.clear_choices();
         self.triggers.clear_active();
@@ -1898,8 +1885,12 @@ impl Opponent {
             return false;
         }
         let exhausted = ids[take - 1] == self.plan_ids[0];
-        let refunds: Vec<_> = candidates.iter().map(|c| (c.id, c.refund)).collect();
-        if self.commit_sales(b, meta, &ids[..take], &refunds) != take {
+        let mut refunds: Vec<_> = candidates.iter().map(|c| (c.id, c.refund)).collect();
+        let sold = self.commit_sales(b, &ids[..take], &mut refunds);
+        for id in &sold {
+            meta.remove(id);
+        }
+        if sold.len() != take {
             return false;
         }
         self.refresh(b, rules, meta);

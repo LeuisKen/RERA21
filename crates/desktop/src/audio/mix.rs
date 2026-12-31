@@ -461,6 +461,10 @@ impl Mixer {
                     self.start(p);
                 }
             }
+            Command::SkirmishResult { verdict, defeat } => {
+                self.speech.conclude(verdict, defeat);
+                self.dispatch_speech(1);
+            }
             Command::CampaignEmblem(id, ticket) => {
                 self.stop_origin(Origin::CampaignEmblem);
                 self.start(Play {

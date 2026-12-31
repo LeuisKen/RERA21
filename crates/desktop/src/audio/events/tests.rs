@@ -788,3 +788,111 @@ fn mounted_contact_production_and_interface_sounds_reach_the_silent_mixer() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires the player's RA2 archives in RERA21_ASSETS"]
+fn mounted_ra2_skirmish_defeat() {
+    use crate::art::{Art, LossArt};
+    use crate::canvas::Canvas;
+    use crate::scene::View;
+    use rera21_match::battle::BattleSession;
+    use serde_json::json;
+    let root = PathBuf::from(std::env::var_os("RERA21_ASSETS").unwrap());
+    let mut lib = Library::open(&[root], "ra2").unwrap();
+    lib.select_theater("temperate").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (catalog, bank) = Catalog::load(&lib, "ra2");
+    let current = Arc::new(AtomicUsize::new(usize::MAX));
+    let settings = Settings::default();
+    let mixer = mix::Mixer::new(44100, catalog.clone(), bank, settings, current.clone());
+    let mut cues = Cues::new(&catalog, &lib);
+    let rules = ini(&lib, lib.rules_ini_names());
+    let art_ini = ini(&lib, lib.art_ini_names());
+    cues.bind(&catalog, &rules);
+    let mut audio = Audio {
+        settings,
+        current,
+        speaking: Default::default(),
+        emblem: None,
+        cues,
+        catalog,
+        path: None,
+        music_enabled: false,
+        out: output::Output::new(mixer, None, Some(dir.path())),
+    };
+    let mut hud = Hud::default();
+    let mut art = Art::new(&lib, "ra2", "temperate", rules.clone());
+    art.enable_effect_report();
+    let land = crate::terrain::test_terrain_with_map(32, 32, [0, 0, 32, 32], vec![(3, 3, 0, 0)]);
+    let mut canvas = Canvas::new();
+    let mut session = BattleSession::new();
+    let req = json!({
+        "op":"start","profileId":"ra2","width":32,"height":32,"blocked":[],"shortGame":true,
+        "skirmishAi":true,"startingCredits":0,"skirmishSeats":[
+            {"side":0,"team":0,"cpu":0},{"side":1,"team":0,"cpu":2},{"side":4,"team":0,"cpu":2}
+        ],
+        "rules":{
+            "CombatDamage":[["C4Warhead","Super"]],
+            "Warheads":[["0","Super"]],"Super":[["InfDeath","2"]],
+            "BuildingTypes":[["0","GACNST"],["1","GAPOWR"]],
+            "InfantryTypes":[["0","E1"]],"VehicleTypes":[["0","MTNK"]],
+            "GACNST":[["Strength","1000"],["ConstructionYard","yes"],["Factory","BuildingType"]],
+            "GAPOWR":[["Strength","750"],["Power","200"],["Cost","800"]],
+            "MTNK":[["Strength","300"]],"E1":[["Strength","125"]]
+        },
+        "types":{"1":"GACNST","10":"GAPOWR","11":"MTNK","12":"E1","20":"GACNST"},
+        "units":[
+            {"id":1,"side":0,"kind":2,"x":28,"y":28,"hp":800},
+            {"id":10,"side":1,"kind":2,"x":2,"y":2,"hp":750},
+            {"id":11,"side":1,"kind":1,"x":6,"y":2,"hp":300},
+            {"id":12,"side":1,"kind":0,"x":7,"y":2,"hp":100},
+            {"id":20,"side":4,"kind":2,"x":18,"y":22,"hp":800}
+        ]
+    });
+    let resp = session.handle(&serde_json::to_vec(&req).unwrap());
+    assert!(matches!(resp, BattleResponse::State { .. }), "{resp:?}");
+    session.configure_combat_losses(|name, _| {
+        Art::combat_loss_profile(&rules, &art_ini, name, None, &LossArt::default(), |_| 1)
+    });
+    let mut seen = std::collections::BTreeSet::new();
+    for tick in 1..=24 {
+        session.handle(br#"{"op":"step","ticks":1}"#);
+        for event in session.drain_life_events() {
+            audio.life_event(&mut hud, event);
+        }
+        for (event, ty, plan) in session.drain_combat_effects() {
+            audio.loss(&mut hud, event, ty.as_deref(), plan.as_ref(), &land, (0, 0));
+            art.note_combat_effect(&lib, event, ty.as_deref(), plan.as_ref(), Some(&land));
+        }
+        audio.advance(66.);
+        art.reset_effect_report();
+        let view = View::unlit(&land, (0, 0), tick);
+        for (i, _, world) in art.infantry_bodies().collect::<Vec<_>>() {
+            let at = crate::scene::world_to_screen((0, 0), world);
+            art.paint_infantry_body(&mut canvas, i, at, &view);
+        }
+        art.paint_combat(&mut canvas, &view);
+        art.paint_top_effects(&mut canvas, &view);
+        for (id, name, ..) in art.effect_report() {
+            if id == 12 {
+                assert!(name.starts_with("E1:Die2:"), "{name}");
+            }
+            seen.insert(id);
+        }
+    }
+    audio.advance(3500.);
+    drop(audio);
+    let log = fs::read_to_string(dir.path().join("events.tsv")).unwrap();
+    assert!(
+        fs::read(dir.path().join("mix.s16le"))
+            .unwrap()
+            .iter()
+            .any(|&v| v != 0)
+    );
+    assert_eq!(log.matches("EVA_PlayerDefeated").count(), 1);
+    assert!(!log.contains("PowerPlantDie"), "a sale is not a death");
+    for name in ["GenVehicleDie", "GIDie"] {
+        assert!(log.contains(name), "missing {name} in {log}");
+    }
+    assert_eq!(seen, [11, 12].into());
+}

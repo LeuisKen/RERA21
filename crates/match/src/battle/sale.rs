@@ -24,6 +24,7 @@ pub(super) enum SaleOrder {
     Player,
     Tagged,
     FireSale,
+    Liquidation { refund: u32 },
 }
 
 impl Sale {
@@ -61,6 +62,28 @@ pub enum SaleCue {
 }
 
 impl BattleSession {
+    /// Admission order affects the allocation of crew IDs on the same visit.
+    pub(super) fn stamp_sales(&self, stamp: &mut rera21_sim::battle::SyncStamp) {
+        stamp.word(self.sales.len() as u32);
+        for order in &self.sales {
+            stamp.word(order.id);
+            stamp.word(order.type_index.into());
+            stamp.word(order.side.into());
+            stamp.optional(order.owner);
+            match order.kind {
+                SaleOrder::Player => stamp.word(0),
+                SaleOrder::Tagged => stamp.word(1),
+                SaleOrder::FireSale => stamp.word(2),
+                SaleOrder::Liquidation { refund } => {
+                    stamp.word(3);
+                    stamp.word(refund);
+                }
+            }
+            stamp.word(order.reverse_at);
+            stamp.word(order.finish_at);
+        }
+    }
+
     pub fn drain_sale_cues(&mut self) -> impl Iterator<Item = SaleCue> + '_ {
         self.sale_cues.drain(..)
     }
@@ -123,9 +146,11 @@ impl BattleSession {
 
     pub(super) fn advance_sales(&mut self) {
         // Stable acceptance order for simultaneous survivor allocation and refunds.
-        let mut i = 0;
-        while i < self.sales.len() {
-            let order = self.sales[i];
+        let mut retained = 0;
+        let mut liquidations = Vec::new();
+        let mut seller = None;
+        for i in 0..self.sales.len() {
+            let mut order = self.sales[i];
             let id = order.id;
             let b = self.battle.as_mut().unwrap();
             let tick = b.tick_count();
@@ -140,7 +165,6 @@ impl BattleSession {
                 if b.buildup(id).is_some() {
                     b.begin_buildup_for(id, 0);
                 }
-                self.sales.remove(i);
                 continue;
             }
             if tick <= order.reverse_at
@@ -153,24 +177,51 @@ impl BattleSession {
                     let _ = b.exit_building(id);
                 }
                 if tick == order.reverse_at {
-                    let pending = &mut self.sales[i];
-                    pending.reverse_at = pending.reverse_at.saturating_add(1);
-                    pending.finish_at = pending.finish_at.saturating_add(1);
-                    b.begin_buildup(id, pending.finish_at.saturating_sub(tick));
+                    order.reverse_at = order.reverse_at.saturating_add(1);
+                    order.finish_at = order.finish_at.saturating_add(1);
+                    b.begin_buildup(id, order.finish_at.saturating_sub(tick));
                 }
-                i += 1;
-                continue;
-            }
-            if tick == order.reverse_at {
+            } else if tick == order.reverse_at {
                 self.evacuate_sale(id, order.kind);
             }
-            if tick >= order.finish_at {
-                self.sales.remove(i);
+            if tick < order.finish_at {
+                self.sales[retained] = order;
+                retained += 1;
+            } else if let SaleOrder::Liquidation { refund } = order.kind {
+                // Fire sales enter the queue as a contiguous group per owner.
+                // Release all of that owner's completed sites in a single cull.
+                if let Some(side) = seller
+                    && side != order.side
+                {
+                    self.finish_liquidation(side, &mut liquidations);
+                    liquidations.clear();
+                }
+                seller = Some(order.side);
+                liquidations.push((id, refund));
+            } else {
                 let result = self.complete_sale(id, order.kind);
                 debug_assert!(result.is_ok(), "accepted sale failed at final visit");
-            } else {
-                i += 1;
             }
+        }
+        self.sales.truncate(retained);
+        if let Some(side) = seller {
+            self.finish_liquidation(side, &mut liquidations);
+        }
+    }
+
+    fn finish_liquidation(&mut self, side: u8, quotes: &mut [(u32, u32)]) {
+        let index = self
+            .opponents
+            .binary_search_by_key(&side, super::opponent::Opponent::side)
+            .expect("selling computer owner");
+        let ids: Vec<_> = quotes.iter().map(|q| q.0).collect();
+        let sold = self.opponents[index].commit_sales(self.battle.as_mut().unwrap(), &ids, quotes);
+        for id in sold {
+            if let Some(t) = techno_for(&self.unit_meta, self.rules.as_ref().unwrap(), id) {
+                self.settlement
+                    .note_destroy_building(false, false, t.wall, t.insignificant, false);
+            }
+            self.unit_meta.remove(&id);
         }
     }
 
@@ -187,7 +238,9 @@ impl BattleSession {
             || abilities.house_side_for(rules, u.side),
             |country| country.side as u8,
         );
-        let refund = if u.side == SIDE_PLAYER {
+        let refund = if let SaleOrder::Liquidation { refund } = order {
+            refund
+        } else if u.side == SIDE_PLAYER {
             self.factory.structure_refund(rules, t)
         } else {
             super::factory::PriceBook::for_country(rules, country).refund(rules, t, false)
@@ -237,7 +290,14 @@ impl BattleSession {
             mission.register_house_slot(id, slot);
             self.registered_owners.insert(id);
         }
-        self.finish_spawn_bind(id, &new.type_id, sale.kind == SaleOrder::FireSale);
+        self.finish_spawn_bind(
+            id,
+            &new.type_id,
+            matches!(
+                sale.kind,
+                SaleOrder::FireSale | SaleOrder::Liquidation { .. }
+            ),
+        );
         self.battle.as_mut()?.scatter_sale_crew(id, source);
         Some(id)
     }

@@ -183,7 +183,6 @@ pub struct Hud {
     pub paused: bool,
     pub menu: bool,
     panel: panel::Panel,
-    defeat_notices: Vec<(u8, String)>,
     notices: Vec<notices::Notice>,
     transmission: transmission::Queue,
     mission_revision: Option<u32>,
@@ -1652,23 +1651,24 @@ impl Hud {
         });
     }
 
-    pub(crate) fn announce_defeats(&mut self, sides: &[u8]) {
-        self.defeat_notices.clear();
+    fn defeat_message(&self, side: u8) -> String {
         use rera21_profiles::seats::{COMPACT_ROWS, row_for_side};
         let large = self
             .seat_colors
             .iter()
             .skip(COMPACT_ROWS + 2)
             .any(Option::is_some);
-        for &side in sides {
-            let name = self.skirmish_player_name(side);
-            let template = self.panel_text("txt_player_defeated", "%s has been defeated!");
-            let message = if large && let Some(row) = row_for_side(side) {
-                template.replacen("%s", &format!("#{:03} {name}", row + 1), 1)
-            } else {
-                template.replacen("%s", name, 1)
-            };
-            self.defeat_notices.push((side, message));
+        let name = self.skirmish_player_name(side);
+        let template = self.panel_text("txt_player_defeated", "%s has been defeated!");
+        // The desktop lobby uses the same localized name for all computers.
+        // Disambiguate them with their lobby slot, including in small games.
+        let multiple_ai = self.seat_colors.iter().skip(1).flatten().nth(1).is_some();
+        if (large || (side != 0 && multiple_ai))
+            && let Some(row) = row_for_side(side)
+        {
+            template.replacen("%s", &format!("#{:03} {name}", row + 1), 1)
+        } else {
+            template.replacen("%s", name, 1)
         }
     }
 
@@ -1680,26 +1680,6 @@ impl Hud {
         width: i32,
         height: i32,
     ) {
-        use crate::menu::font;
-        for (row, (side, message)) in self.defeat_notices.iter().enumerate() {
-            let y = row as i32 * 18;
-            if y >= height {
-                break;
-            }
-            let w = font::line_width(message, 15).min(width - 4);
-            let color = if *side == 0 {
-                [255, 255, 0, 255]
-            } else {
-                radar::seat_rgba(
-                    *side,
-                    &self.seat_colors,
-                    &self.seat_palette,
-                    self.campaign_ink,
-                )
-            };
-            c.rect(0, y, w + 4, 18, [0, 0, 0, 255]);
-            font::label(c, message, 2, y, w, 15, false, color);
-        }
         // The first pair belongs to missions. Multiplayer uses frames 2 and 3.
         let first = if mission { 0 } else { 2 };
         if let Some(image) = self

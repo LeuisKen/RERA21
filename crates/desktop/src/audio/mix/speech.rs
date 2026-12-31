@@ -14,6 +14,7 @@ pub(super) struct Speech {
     waiting: Vec<bool>,
     current: Option<Id>,
     available: u64,
+    concluded: bool,
 }
 
 impl Speech {
@@ -27,6 +28,11 @@ impl Speech {
     pub(super) fn clear(&mut self) {
         self.current = None;
         self.available = 0;
+        self.concluded = false;
+        self.clear_queue();
+    }
+
+    fn clear_queue(&mut self) {
         self.urgent.clear();
         self.critical.clear();
         self.pending = None;
@@ -36,12 +42,31 @@ impl Speech {
         self.waiting.fill(false);
     }
 
+    /// A result ends the stream of battle alerts. Keep the playing line and
+    /// its sample gap, then any already queued elimination and the verdict.
+    /// Neither can be displaced by a unit loss during the closing turns.
+    pub(super) fn conclude(&mut self, verdict: Id, defeat: Option<Id>) {
+        if self.concluded {
+            return;
+        }
+        self.concluded = true;
+        let queued = defeat.filter(|&id| self.waiting[id]);
+        self.clear_queue();
+        for id in queued.into_iter().chain([verdict]) {
+            self.urgent.push_back(Play::ui(id));
+            self.waiting[id] = true;
+        }
+    }
+
     pub(super) fn ended(&mut self, last: u64, rate: u32) {
         self.available = last.saturating_add(u64::from(rate.div_ceil(2)));
     }
 
     /// True when the playing line must also be stopped.
     pub(super) fn submit(&mut self, p: Play, mode: Utterance, priority: u8, now: u64) -> bool {
+        if self.concluded {
+            return false;
+        }
         if now >= self.available {
             self.current = None;
         }
@@ -160,6 +185,32 @@ mod tests {
         }
         assert_eq!(q.take(0, 1).unwrap().0.id, 4);
     }
+    #[test]
+    fn result_preserves_live_eliminations_and_displaces_routine_alerts() {
+        let mut q = Speech::new(6);
+        q.started(0);
+        for _ in 0..2 {
+            q.submit(Play::ui(1), Queue, 3, 0);
+        }
+        q.submit(Play::ui(2), Standard, 3, 0);
+        q.conclude(3, Some(1));
+        q.conclude(3, Some(1));
+        assert!(!q.submit(Play::ui(4), Interrupt, 4, 0));
+        assert!(q.take(0, 1).is_none());
+        q.ended(7, 44100);
+        assert_eq!(q.take(22055, 4).map(|(p, n)| (p.id, n)), Some((1, 2)));
+        q.started(1);
+        q.ended(23000, 44100);
+        assert_eq!(q.take(45050, 1).unwrap().0.id, 3);
+        assert!(q.is_empty());
+        q.clear();
+        q.submit(Play::ui(2), Standard, 3, 0);
+        assert_eq!(q.take(0, 1).unwrap().0.id, 2);
+        q.conclude(3, Some(1));
+        assert_eq!(q.take(0, 1).unwrap().0.id, 3);
+        assert!(q.is_empty());
+    }
+
     #[test]
     fn announcement_gap_survives_partial_blocks_and_interrupts_clear_it() {
         for rate in [44100, 48000] {

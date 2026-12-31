@@ -98,6 +98,15 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
     load_with_roster(lib, cfg, |_| {})
 }
 
+#[cfg(test)]
+pub(crate) fn load_test_roster(
+    lib: &mut Library,
+    cfg: &mut Config,
+    configure: impl FnOnce(&mut StartRequest),
+) -> Result<LoadedScenario, String> {
+    load_with_roster(lib, cfg, configure)
+}
+
 fn load_with_roster(
     lib: &mut Library,
     cfg: &mut Config,

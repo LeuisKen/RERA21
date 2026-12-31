@@ -440,12 +440,8 @@ pub(super) fn pick_recovery_sales(
 
 /// Fire-sale: every candidate including zero-refund walls (stable ascending id).
 /// Retail Sell_Back(1) packs the whole base; walls still leave for 0 credits.
-pub(super) fn pick_liquidation_sales(candidates: &[SellCandidate], out: &mut [u32]) -> usize {
-    let mut ids: Vec<_> = candidates.iter().map(|c| c.id).collect();
-    ids.sort_unstable();
-    let take = ids.len().min(out.len());
-    out[..take].copy_from_slice(&ids[..take]);
-    take
+pub(super) fn pick_liquidation_sales(candidates: &mut [SellCandidate]) {
+    candidates.sort_unstable_by_key(|c| c.id);
 }
 
 #[cfg(test)]

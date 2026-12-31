@@ -119,6 +119,8 @@ pub struct CombatDamage {
     pub player_scatter: bool,
     pub guard_scatter: bool,
     pub guard_retaliate: bool,
+    /// Infantry sequence selected by the demolition warhead on elimination.
+    pub c4_infantry_death: u8,
     pub ivan_timed_delay: u32,
     pub ivan_damage: i32,
     pub drain_money_frame_delay: u32,
@@ -137,6 +139,7 @@ impl Default for CombatDamage {
             player_scatter: false,
             guard_scatter: true,
             guard_retaliate: true,
+            c4_infantry_death: 1,
             ivan_timed_delay: 45,
             ivan_damage: 100,
             drain_money_frame_delay: 0,

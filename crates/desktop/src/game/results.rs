@@ -42,15 +42,18 @@ impl Game {
     /// The battle has a result, `0` for the player. Announce it and take the
     /// controls away while the last moments play out.
     pub(super) fn begin_announcement(&mut self, result: u8) {
-        self.audio.eva(match (self.cfg.campaign, result) {
-            (true, 0) => "eva_missionaccomplished",
-            (true, _) => "eva_missionfailed",
-            (false, 0) => "eva_youarevictorious",
-            (false, _) => "eva_youhavelost",
-        });
+        if self.cfg.campaign {
+            self.audio.eva(if result == 0 {
+                "eva_missionaccomplished"
+            } else {
+                "eva_missionfailed"
+            });
+        } else {
+            self.audio.skirmish_result(result == 0);
+        }
         let now = self.hud.ui_now();
         self.declared_at = Some(now);
-        self.over_at = self.mission_over().then_some(now);
+        self.over_at = (self.mission_over() || self.settled_skirmish()).then_some(now);
         self.leave_canvas();
         self.clear_keys();
         self.nav = Default::default();
@@ -59,10 +62,6 @@ impl Game {
         self.pending_order_tick = None;
         self.target_lines = super::TargetLines::default();
         self.pointer_icon = crate::cursor::Icon::Arrow;
-        if let Some(session) = &self.session {
-            self.hud
-                .announce_defeats(session.skirmish_announced_defeats());
-        }
     }
 
     pub(super) fn score_cue(audio: &crate::audio::Audio, stage: Stage) {
@@ -78,6 +77,11 @@ impl Game {
             return false;
         }
         if self.results.is_none() {
+            // Switching music also clears the battle mixer. Let live EVA
+            // announcements finish without advancing the settled simulation.
+            if let Some(painted) = self.wait_for_announcer(c) {
+                return painted;
+            }
             let Some(rows) = self
                 .session
                 .as_ref()
