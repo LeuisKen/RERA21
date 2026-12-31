@@ -3,12 +3,93 @@
 use crate::mix;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use zip::ZipArchive;
 
 pub const LIMIT: u64 = 1 << 30;
+pub const MAX_SUBTITLE_BYTES: u64 = 4 * 1024 * 1024;
+const MIX_HEADER_BYTES: u64 = 787_000;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+fn subtitle(name: &str) -> bool {
+    matches!(name, "subtitle.txt" | "subtitlemd.txt")
+}
+
+/// Some localized bundles store the base subtitle table in the expansion's
+/// language pack. Only this one entry belongs to the base game.
+fn ra2_subtitle_entry(prefix: &[u8], total_len: usize) -> Option<mix::Entry> {
+    let id = mix::hash_filename("subtitle.txt");
+    mix::parse_index(prefix, total_len)
+        .ok()?
+        .into_iter()
+        .find(|e| e.id == id && (1..=MAX_SUBTITLE_BYTES).contains(&(e.len as u64)))
+}
+
+fn subtitle_record(file: &mut File) -> Option<mix::Entry> {
+    let size = file.metadata().ok()?.len();
+    if size > LIMIT {
+        return None;
+    }
+    let mut prefix = vec![0; size.min(MIX_HEADER_BYTES) as usize];
+    file.read_exact(&mut prefix).ok()?;
+    ra2_subtitle_entry(&prefix, size as usize)
+}
+
+/// Read just the base game's subtitle table without mounting the other
+/// resources in a shared language pack.
+pub fn read_ra2_subtitles(path: &Path) -> Option<Vec<u8>> {
+    if !fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    let entry = subtitle_record(&mut file)?;
+    file.seek(SeekFrom::Start(entry.offset as u64)).ok()?;
+    let mut bytes = vec![0; entry.len];
+    file.read_exact(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+// Read through EOF to check the ZIP member's CRC, retaining only the selected
+// range. A damaged optional pack does not prevent a base-only installation.
+fn companion_subtitle(
+    input: &mut dyn Read,
+    size: u64,
+    progress: &mut impl FnMut(u64) -> io::Result<()>,
+) -> Result<Option<Vec<u8>>> {
+    if size > LIMIT {
+        return Ok(None);
+    }
+    let mut prefix = vec![0; size.min(MIX_HEADER_BYTES) as usize];
+    if input.read_exact(&mut prefix).is_err() {
+        return Ok(None);
+    }
+    let Some(entry) = ra2_subtitle_entry(&prefix, size as usize) else {
+        return Ok(None);
+    };
+    let mut reader = prefix.as_slice().chain(input);
+    let mut bytes = Vec::with_capacity(entry.len);
+    let mut buffer = [0; 64 * 1024];
+    let mut pos = 0;
+    loop {
+        progress(0)?;
+        let Ok(n) = reader.read(&mut buffer) else {
+            return Ok(None);
+        };
+        if n == 0 {
+            return Ok((pos == size as usize).then_some(bytes));
+        }
+        if pos + n > size as usize {
+            return Ok(None);
+        }
+        let start = pos.max(entry.offset);
+        let end = (pos + n).min(entry.offset + entry.len);
+        if start < end {
+            bytes.extend_from_slice(&buffer[start - pos..end - pos]);
+        }
+        pos += n;
+    }
+}
 
 fn check_mix(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
@@ -20,7 +101,7 @@ fn check_mix(path: &Path) -> Result<()> {
 
 fn check_index(input: impl Read, size: u64) -> Result<()> {
     let mut header = Vec::new();
-    input.take(787_000).read_to_end(&mut header)?;
+    input.take(MIX_HEADER_BYTES).read_to_end(&mut header)?;
     if mix::parse_index(&header, size as usize)?.is_empty() {
         return Err("empty MIX index".into());
     }
@@ -130,6 +211,32 @@ pub fn layout(root: &Path, required: &[&str]) -> Result<(PathBuf, Option<PathBuf
 }
 
 type PackageZip = ZipArchive<BufReader<File>>;
+
+fn zip_subtitles(
+    zip: &mut PackageZip,
+    game: &str,
+    progress: &mut impl FnMut(u64) -> io::Result<()>,
+) -> Result<Option<Vec<u8>>> {
+    let mut candidate = None;
+    for index in 0..zip.len() {
+        let raw = zip.by_index_raw(index)?;
+        let name = raw.name();
+        let (folder, leaf) = name.rsplit_once('/').unwrap_or(("", name));
+        if folder == game
+            && leaf.eq_ignore_ascii_case("langmd.mix")
+            && raw.is_file()
+            && !raw.encrypted()
+            && candidate.replace(index).is_some()
+        {
+            return Err("Ambiguous companion language pack".into());
+        }
+    }
+    let Some(mut input) = candidate.and_then(|i| zip.by_index(i).ok()) else {
+        return Ok(None);
+    };
+    let size = input.size();
+    companion_subtitle(&mut input, size, progress)
+}
 
 fn open_zip(source: &Path) -> Result<PackageZip> {
     let meta = fs::metadata(source)?;
@@ -244,14 +351,63 @@ pub fn install_package(
     names: &[&str],
     optional: &[&str],
     missions: impl FnOnce(&Path) -> Result<Vec<String>>,
+    progress: impl FnMut(u64) -> io::Result<()>,
+) -> Result<Installed> {
+    install_with_budget(
+        source,
+        dest,
+        names,
+        optional,
+        missions,
+        progress,
+        &mut ImportBudget::new(&[]),
+    )
+}
+
+/// A single source can supply two profiles. Account for both in one transaction,
+/// with separate space for the host's explicitly listed movie packs. Neither
+/// budget can borrow from the other or increase the per-file or ZIP limit.
+pub struct ImportBudget<'a> {
+    movies: &'a [&'a str],
+    data_left: u64,
+    movies_left: u64,
+}
+
+impl<'a> ImportBudget<'a> {
+    pub fn new(movies: &'a [&'a str]) -> Self {
+        Self {
+            movies,
+            data_left: LIMIT,
+            movies_left: LIMIT,
+        }
+    }
+
+    fn charge(&mut self, name: &str, size: u64) -> Result<()> {
+        let (left, error) = if self.movies.contains(&name) {
+            (&mut self.movies_left, "Movie packs exceed 1 GiB")
+        } else {
+            (&mut self.data_left, "Import exceeds 1 GiB")
+        };
+        *left = left.checked_sub(size).ok_or(error)?;
+        Ok(())
+    }
+}
+
+pub fn install_with_budget(
+    source: &Path,
+    dest: &Path,
+    names: &[&str],
+    optional: &[&str],
+    missions: impl FnOnce(&Path) -> Result<Vec<String>>,
     mut progress: impl FnMut(u64) -> io::Result<()>,
+    budget: &mut ImportBudget<'_>,
 ) -> Result<Installed> {
     let safe = |name: &str| !name.is_empty() && !name.contains(['/', '\\', ':', '\0']);
     if names.is_empty()
-        || names
+        || names.iter().any(|n| !safe(n) || !n.ends_with(".mix"))
+        || optional
             .iter()
-            .chain(optional)
-            .any(|n| !safe(n) || !n.ends_with(".mix"))
+            .any(|n| !safe(n) || !(n.ends_with(".mix") || subtitle(n)))
     {
         return Err("Invalid profile file list".into());
     }
@@ -265,10 +421,12 @@ pub fn install_package(
             let [set] = zip_sets(&mut zip, [names], &mut progress)?;
             Some((zip, set))
         };
-        let mut remaining = LIMIT;
         let mut hashes = BTreeMap::new();
         let mut extract = |name: &str, size: u64, input: &mut dyn Read| -> Result<()> {
-            remaining = remaining.checked_sub(size).ok_or("Import exceeds 1 GiB")?;
+            if subtitle(name) && size > MAX_SUBTITLE_BYTES {
+                return Err("Subtitle file exceeds size limit".into());
+            }
+            budget.charge(name, size)?;
             let path = dest.join(name);
             let out = File::create_new(&path)?;
             created.push(path);
@@ -327,6 +485,9 @@ pub fn install_package(
                     let Some(&file) = allowed.iter().find(|n| leaf.eq_ignore_ascii_case(n)) else {
                         continue;
                     };
+                    if folder != game.as_str() && subtitle(file) {
+                        continue;
+                    }
                     if !raw.is_file() || raw.encrypted() {
                         return Err("Unsafe game data entry".into());
                     }
@@ -338,7 +499,7 @@ pub fn install_package(
                     extract(file, size, &mut zip.by_index(index)?)?;
                 }
             } else {
-                for folder in &folders {
+                for (i, folder) in folders.iter().enumerate() {
                     for entry in fs::read_dir(folder)? {
                         let entry = entry?;
                         let leaf = entry.file_name();
@@ -346,6 +507,9 @@ pub fn install_package(
                         else {
                             continue;
                         };
+                        if i != 0 && subtitle(name) {
+                            continue;
+                        }
                         if !entry.file_type()?.is_file() {
                             return Err("Invalid game data file".into());
                         }
@@ -362,7 +526,7 @@ pub fn install_package(
         copy_optional(optional)?;
         for name in optional {
             let path = dest.join(name);
-            if path.try_exists()? {
+            if name.ends_with(".mix") && path.try_exists()? {
                 check_mix(&path).map_err(|e| format!("{name}: {e}"))?;
             }
         }
@@ -371,6 +535,37 @@ pub fn install_package(
             return Err("Invalid mission file name".into());
         }
         copy_optional(&maps.iter().map(String::as_str).collect::<Vec<_>>())?;
+        // In a combined install the base game keeps only its own captions.
+        // An optional language pack must never become a required dependency.
+        if optional.contains(&"subtitle.txt")
+            && names.contains(&"language.mix")
+            && !hashes.contains_key("subtitle.txt")
+            && !dest.join("langmd.mix").try_exists()?
+            && subtitle_record(&mut File::open(dest.join("language.mix"))?).is_none()
+        {
+            let table = if let Some((mut zip, game, _)) = archive {
+                zip_subtitles(&mut zip, &game, &mut progress)?
+            } else {
+                let mut candidates = fs::read_dir(&folders[0])?
+                    .filter_map(std::result::Result::ok)
+                    .filter(|e| e.file_name().eq_ignore_ascii_case("langmd.mix"));
+                let pack = candidates.next();
+                if candidates.next().is_some() {
+                    return Err("Ambiguous companion language pack".into());
+                }
+                pack.and_then(|p| read_ra2_subtitles(&p.path()))
+            };
+            if let Some(bytes) = table {
+                let name = "subtitle.txt";
+                budget.charge(name, bytes.len() as u64)?;
+                let path = dest.join(name);
+                let mut file = File::create_new(&path)?;
+                created.push(path);
+                progress(bytes.len() as u64)?;
+                file.write_all(&bytes)?;
+                hashes.insert(name.to_owned(), crc32fast::hash(&bytes));
+            }
+        }
         let required = names
             .iter()
             .map(|&n| hashes.remove(n).ok_or_else(|| format!("Missing {n}")))
@@ -395,6 +590,132 @@ mod tests {
     use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
     const NAMES: &[&str] = &["language.mix", "ra2.mix", "multi.mix"];
+
+    fn table_mix(name: &str, payload: &[u8]) -> Vec<u8> {
+        let offset = 790_000;
+        let mut data = vec![1, 0];
+        for n in [
+            offset + payload.len() as u32,
+            mix::hash_filename(name),
+            offset,
+            payload.len() as u32,
+        ] {
+            data.extend(n.to_le_bytes());
+        }
+        data.resize(data.len() + offset as usize, 0);
+        data.extend(payload);
+        data
+    }
+
+    #[test]
+    fn mixed_language_packs_preserve_only_the_requested_table() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let game = source.join("game");
+        let dest = tmp.path().join("copy");
+        let zip_path = tmp.path().join("input.zip");
+        fs::create_dir_all(&game).unwrap();
+        let mut zip = ZipWriter::new(File::create(&zip_path).unwrap());
+        let other = table_mix("subtitlemd.txt", b"expansion text");
+        let base = table_mix("subtitle.txt", b"base text");
+        for (name, bytes) in [
+            ("language.mix", &other),
+            ("ra2.mix", &other),
+            ("multi.mix", &other),
+            ("LANGMD.MIX", &base),
+        ] {
+            fs::write(game.join(name), bytes).unwrap();
+            zip.start_file(format!("game/{name}"), SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.start_file("maps/subtitle.txt", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"unrelated").unwrap();
+        zip.finish().unwrap();
+        let install_base = |input: &Path| {
+            install_package(
+                input,
+                &dest,
+                NAMES,
+                &["subtitle.txt"],
+                |_| Ok(vec![]),
+                |_| Ok(()),
+            )
+            .unwrap()
+        };
+        for input in [&source, &zip_path] {
+            let receipt = install_base(input);
+            assert_eq!(
+                receipt.additional["subtitle.txt"],
+                crc32fast::hash(b"base text")
+            );
+            assert_eq!(fs::read(dest.join("subtitle.txt")).unwrap(), b"base text");
+            assert!(!dest.join("langmd.mix").exists());
+            assert!(!dest.join("subtitlemd.txt").exists());
+            fs::remove_dir_all(&dest).unwrap();
+        }
+        fs::write(game.join("language.mix"), &base).unwrap();
+        assert!(install_base(&source).additional.is_empty());
+        fs::remove_dir_all(&dest).unwrap();
+        fs::write(game.join("language.mix"), &other).unwrap();
+        fs::write(game.join("LANGMD.MIX"), b"broken").unwrap();
+        assert!(install_base(&source).additional.is_empty());
+        fs::remove_dir_all(&dest).unwrap();
+        fs::write(game.join("LANGMD.MIX"), &base).unwrap();
+        fs::write(game.join("Subtitle.txt"), b"loose").unwrap();
+        install_base(&source);
+        assert_eq!(fs::read(dest.join("subtitle.txt")).unwrap(), b"loose");
+    }
+
+    #[test]
+    fn optional_caption_files_are_bounded_and_cancellable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = table_mix("subtitle.txt", b"caption");
+        assert!(
+            companion_subtitle(&mut &base[..], base.len() as u64, &mut |_| Err(
+                io::Error::other("cancelled")
+            ))
+            .is_err()
+        );
+        let folder = tmp.path();
+        let dest = folder.join("owned");
+        fs::write(folder.join("language.mix"), base).unwrap();
+        let import = |name| {
+            install_package(
+                folder,
+                &dest,
+                &["language.mix"],
+                &[name],
+                |_| Ok(vec![]),
+                |_| Ok(()),
+            )
+        };
+        assert!(import("other.txt").is_err());
+        let file = folder.join("SubtitleMD.txt");
+        File::create(&file)
+            .unwrap()
+            .set_len(MAX_SUBTITLE_BYTES + 1)
+            .unwrap();
+        assert!(import("subtitlemd.txt").is_err());
+        assert!(!dest.exists());
+        fs::write(file, b"Y").unwrap();
+        assert_eq!(
+            import("subtitlemd.txt").unwrap().additional["subtitlemd.txt"],
+            crc32fast::hash(b"Y")
+        );
+    }
+
+    #[test]
+    fn separate_import_limits_apply_across_all_files_in_a_pair() {
+        let mut budget = ImportBudget::new(&["one.mix", "two.mix"]);
+        budget.charge("base.mix", LIMIT).unwrap();
+        budget.charge("one.mix", LIMIT - 1).unwrap();
+        assert!(budget.charge("extra.map", 1).is_err());
+        assert!(budget.charge("two.mix", 2).is_err());
+        budget.charge("two.mix", 1).unwrap();
+        assert!(budget.charge("one.mix", 1).is_err());
+    }
 
     fn pack(path: &Path, members: &[&str]) {
         let mut zip = ZipWriter::new(File::create(path).unwrap());

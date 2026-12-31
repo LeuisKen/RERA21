@@ -84,10 +84,10 @@ impl Entry {
     fn files(&self) -> Result<Vec<&str>> {
         let mut names = self.profile.required().to_vec();
         if let Source::Import { additional, .. } = &self.source {
-            let packs = self.profile.import_archives(true);
+            let allowed = self.profile.optional_import_files(true);
             for name in additional.keys() {
                 if name.contains(['/', '\\', ':', '\0'])
-                    || !(name.ends_with(".map") || packs.contains(&name.as_str()))
+                    || !(name.ends_with(".map") || allowed.contains(&name.as_str()))
                 {
                     return Err("Invalid receipt file name".into());
                 }
@@ -390,7 +390,15 @@ pub(super) fn prepare(
     progress: &Progress,
 ) -> Result<Prepared> {
     let list = entries(base)?;
-    stage(base, profile, request, &list, progress, None)
+    stage(
+        base,
+        profile,
+        request,
+        &list,
+        progress,
+        false,
+        &mut install::ImportBudget::new(ProfileId::MOVIE_PACKS),
+    )
 }
 
 /// Validate both choices before publishing either one. The expansion can
@@ -403,20 +411,28 @@ pub(super) fn prepare_pair(
     progress: &Progress,
 ) -> Result<Prepared> {
     let shared = matches!((&ra2, &yuri), (Request::Import(a), Request::Import(b)) if a == b);
-    let classic = prepare(base, ProfileId::Ra2, ra2, progress)?;
-    // The total extraction limit also covers optional campaign files.
-    let remaining = if shared {
-        LIMIT.saturating_sub(classic.entry.bytes)
-    } else {
-        LIMIT
-    };
+    let mut budget = install::ImportBudget::new(ProfileId::MOVIE_PACKS);
+    let list = entries(base)?;
+    let classic = stage(
+        base,
+        ProfileId::Ra2,
+        ra2,
+        &list,
+        progress,
+        false,
+        &mut budget,
+    )?;
+    if !shared {
+        budget = install::ImportBudget::new(ProfileId::MOVIE_PACKS);
+    }
     let expansion = stage(
         base,
         ProfileId::Yuri,
         yuri,
         std::slice::from_ref(&classic.entry),
         progress,
-        Some(remaining),
+        true,
+        &mut budget,
     )?;
     let (mut launch, other) = match profile {
         ProfileId::Ra2 => (classic, expansion),
@@ -433,7 +449,8 @@ fn stage(
     request: Request,
     list: &[Entry],
     progress: &Progress,
-    paired_budget: Option<u64>,
+    paired_expansion: bool,
+    budget: &mut install::ImportBudget<'_>,
 ) -> Result<Prepared> {
     progress.add(0)?;
     let mut staging = None;
@@ -478,24 +495,19 @@ fn stage(
             progress.add(0)?;
             // A combined ZIP may supply both slots. Extract the base files
             // once and keep each mode's optional archives in its own slot.
-            let mut remaining = paired_budget.unwrap_or(LIMIT);
-            let archives = profile.import_archives(paired_budget.is_none());
-            let installed = install::install_package(
+            let optional = profile.optional_import_files(!paired_expansion);
+            let installed = install::install_with_budget(
                 input,
                 &dir.path().join("data"),
                 names,
-                &archives,
+                &optional,
                 |staged| {
                     let roots = roots_for(base, list, profile, staged.to_owned(), None)?;
                     let lib = Library::open(&roots, profile.name())?;
                     Ok(crate::menu::campaign_catalog::loose_missions(&lib))
                 },
-                |n| {
-                    remaining = remaining
-                        .checked_sub(n)
-                        .ok_or_else(|| io::Error::other("Import exceeds 1 GiB"))?;
-                    progress.add(n)
-                },
+                |n| progress.add(n),
+                budget,
             )?;
             staging = Some(dir);
             Entry {
@@ -527,7 +539,7 @@ fn stage(
         list,
         profile,
         path,
-        paired_budget.is_none().then_some(progress),
+        (!paired_expansion).then_some(progress),
     )?;
     let library = Library::open(&roots, profile.name())?;
     progress.add(0)?;

@@ -158,6 +158,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
+name = "bik"
+version = "0.1.0"
+source = "git+https://github.com/ra2web/bik-rs.git?rev=e923d36033f9d3246475c8382dae3c7d9cac5553#e923d36033f9d3246475c8382dae3c7d9cac5553"
+
+[[package]]
 name = "bit-set"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1979,6 +1984,7 @@ dependencies = [
  "pollster",
  "rera21-assets",
  "rera21-match",
+ "rera21-media",
  "rera21-profiles",
  "rfd",
  "ring",
@@ -2013,7 +2019,9 @@ dependencies = [
 name = "rera21-media"
 version = "0.0.4"
 dependencies = [
+ "bik",
  "rera21-assets",
+ "rera21-profiles",
  "serde_json",
 ]
 

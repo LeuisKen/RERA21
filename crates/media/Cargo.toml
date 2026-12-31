@@ -10,7 +10,9 @@ publish.workspace = true
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
+bik = { git = "https://github.com/ra2web/bik-rs.git", rev = "e923d36033f9d3246475c8382dae3c7d9cac5553" }
 rera21-assets = { path = "../assets" }
+rera21-profiles = { path = "../profiles" }
 serde_json = "1"
 
 [lints]

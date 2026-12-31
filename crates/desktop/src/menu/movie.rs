@@ -1,48 +1,27 @@
-//! Optional local Bink menu backdrop via an external ffmpeg process.
-//!
-//! Decodes `ra2ts_l.bik` (632×570 @ 15fps) through stdin/stdout pipes. The main
-//! thread stays nonblocking in live play. Only fixed offscreen capture waits
-//! for a due backdrop frame. No frames are written to disk. When ffmpeg is
-//! missing or decode fails once, the real SHP backdrop is kept.
-//!
-//! [`Clip`] adds a one-shot player-local BIK feature presentation: actual frame
-//! size / rate, letterboxed onto the canvas, PCM audio via the same
-//! ffmpeg process, and Drop/stop reclaim without touching the looping backdrop.
-
+//! Player-local video. Decoding runs on a bounded worker independent of battle
+//! time. Only fixed captures wait for the next backdrop picture.
 mod subtitles;
 
 use crate::audio::MoviePort;
-use crate::canvas::{Canvas, Image, as_pixels};
-use crate::library::Library;
+use crate::canvas::{Canvas, Image};
+use crate::library::{Library, MovieRegion, MovieStream};
 use rera21_assets::pal::Palette;
 use rera21_assets::shp::Shp;
-use std::env;
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use rera21_media::movie::{self, Decoder};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
-use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 const MOVIE_NAME: &str = "ra2ts_l.bik";
 const MOVIE_W: usize = 632;
 const MOVIE_H: usize = 570;
-const MOVIE_FPS: u64 = 15;
-const FRAME_BYTES: usize = MOVIE_W * MOVIE_H * 4;
 const FRAME_QUEUE: usize = 3;
 const FALLBACK_SHP: &str = "mnscrnl.shp";
 const FALLBACK_PAL: &str = "shell.pal";
 
-/// Hard caps for one-shot clips (keeps the frame queue bounded).
-const CLIP_MAX_W: u32 = 1920;
-const CLIP_MAX_H: u32 = 1080;
-const CLIP_MAX_BYTES: usize = 64_000_000;
-const CLIP_MIN_BYTES: usize = 64;
-
 /// Looping menu movie drawn at `(0, 0)` into a 632×570 region.
 pub struct Movie {
-    bik: Option<Arc<Vec<u8>>>,
+    bik: Option<MovieRegion>,
     fallback: Option<Image>,
     current: Option<Image>,
     session: Option<Session>,
@@ -55,32 +34,20 @@ pub struct Movie {
 /// One-shot local BIK clip: centered, aspect-correct, non-blocking draw.
 pub struct Clip {
     subtitles: subtitles::Track,
-    meta: ClipMeta,
     current: Option<Image>,
     session: Option<Session>,
     cadence: FrameCadence,
-    playing: bool,
-    fault_logged: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ClipMeta {
-    width: usize,
-    height: usize,
-    /// Bink frame rate numerator (bytes 28..32).
-    fps_num: u32,
-    /// Bink frame rate denominator (bytes 32..36); treated as 1 when zero.
-    fps_den: u32,
 }
 
 /// Only advance on a decoded image. Normal paint jitter preserves the video
-/// cadence, but an empty pipe or a missed frame never creates a backlog.
+/// cadence, but an empty queue or a missed frame never creates a backlog.
 #[derive(Default)]
 struct FrameCadence {
     next_ms: Option<f64>,
 }
 
 impl FrameCadence {
+    #[cfg(test)]
     fn poll(
         &mut self,
         rx: &Receiver<Image>,
@@ -111,28 +78,33 @@ impl FrameCadence {
             }
         };
         let period = 1000.0 / fps;
-        // Re-anchor after a stall, even if several frames are ready in the pipe.
+        // Re-anchor after a stall, even if several frames are ready in the queue.
         let start = if now - due >= period { now } else { due };
         self.next_ms = Some(start + period);
         Ok(frame)
     }
 }
 
+struct Picture {
+    image: Image,
+    pcm: Vec<[i16; 2]>,
+}
+
 struct Session {
+    fps: f64,
     audio: Option<(MoviePort, u64)>,
-    running: Arc<AtomicBool>,
-    child: ChildSlot,
-    worker: Option<JoinHandle<()>>,
-    rx: Receiver<Image>,
-    err_rx: Receiver<String>,
+    worker: JoinHandle<Result<(), String>>,
+    rx: Receiver<Picture>,
+    recycle: SyncSender<Vec<u8>>,
+    queued: Option<Image>,
 }
 
 impl Movie {
-    /// Load and validate the local Bink asset; SHP fallback is prepared immediately.
-    /// The optional decoder starts on the first [`Self::draw`] only.
+    /// Resolve the local movie and prepare the SHP fallback immediately.
+    /// The decoder starts on the first [`Self::draw`] only.
     pub fn new(lib: &Library) -> Self {
         let fallback = load_shp_fallback(lib);
-        let bik = match load_bik(lib) {
+        let bik = match lib.movie_region(MOVIE_NAME) {
             Ok(bik) => Some(bik),
             Err(err) => {
                 eprintln!("menu movie: using static background ({err})");
@@ -153,7 +125,6 @@ impl Movie {
     /// Present the current frame (or SHP fallback) at `(0, 0)`.
     pub fn draw(&mut self, c: &mut Canvas, now_ms: u128, capture: bool) {
         self.ensure_decoder();
-        self.pump_errors();
         self.pump_frames(now_ms, capture);
         self.draw_current(c);
     }
@@ -166,10 +137,10 @@ impl Movie {
         }
     }
 
-    /// Stop the background decoder and reclaim process/thread resources.
+    /// Stop the background decoder and reclaim worker resources.
     pub fn stop(&mut self) {
-        if let Some(mut session) = self.session.take() {
-            session.shutdown();
+        if let Some(session) = self.session.take() {
+            session.shutdown(false);
         }
         self.started = false;
         self.cadence = FrameCadence::default();
@@ -181,59 +152,33 @@ impl Movie {
             return;
         }
         self.started = true;
-        let Some(bik) = self.bik.clone() else {
+        let Some(bik) = &self.bik else {
             return;
         };
-        let Some(ffmpeg) = resolve_ffmpeg() else {
-            self.log_fault("menu movie: ffmpeg not found, using static background");
-            return;
-        };
-        match spawn_session(ffmpeg, bik, LoopMode::Loop, MovieFrameLayout) {
-            Ok(session) => {
-                self.session = Some(session);
-            }
+        match Session::backdrop(bik) {
+            Ok(session) => self.session = Some(session),
             Err(err) => self.log_fault(&err),
         }
     }
 
-    fn pump_errors(&mut self) {
-        let Some(session) = &self.session else {
-            return;
-        };
-        match session.err_rx.try_recv() {
-            Ok(msg) => self.log_fault(&msg),
-            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => {}
-        }
-    }
-
     fn pump_frames(&mut self, now_ms: u128, capture: bool) {
-        let Some(session) = &self.session else {
+        let Some(session) = &mut self.session else {
             return;
         };
-        let fps = MOVIE_FPS as f64;
-        let result = if capture {
-            // PNG encoding and decoder scheduling must not change the frame index.
-            // A stalled external process must not block a capture indefinitely.
-            self.cadence.take_due(now_ms, fps, || {
-                session
-                    .rx
-                    .recv_timeout(std::time::Duration::from_secs(5))
-                    .map_err(|err| match err {
-                        mpsc::RecvTimeoutError::Timeout => TryRecvError::Empty,
-                        mpsc::RecvTimeoutError::Disconnected => TryRecvError::Disconnected,
-                    })
-            })
-        } else {
-            self.cadence.poll(&session.rx, now_ms, fps)
-        };
-        match result {
-            Ok(img) => self.current = Some(img),
-            Err(TryRecvError::Empty) if capture && self.cadence.next_ms.is_none() => {
-                self.log_fault("menu movie: capture decoder timed out");
-                self.stop();
-                self.started = true;
+        match self
+            .cadence
+            .take_due(now_ms, session.fps, || session.receive(capture))
+        {
+            Ok(img) => session.present(&mut self.current, img),
+            Err(TryRecvError::Empty) if !capture || self.cadence.next_ms.is_some() => {}
+            Err(reason) => {
+                let err = self
+                    .session
+                    .take()
+                    .and_then(|s| s.shutdown(reason == TryRecvError::Disconnected));
+                self.current = None;
+                self.log_fault(err.as_deref().unwrap_or("menu movie: decoder stopped"));
             }
-            Err(_) => {}
         }
     }
 
@@ -254,22 +199,17 @@ impl Drop for Movie {
 impl Clip {
     /// Open a player-local BIK and start a single-pass decoder (non-blocking).
     pub fn open(lib: &Library, name: &str) -> Result<Self, String> {
-        let bik = load_clip_bik(lib, name)?;
-        let meta = parse_clip_meta(&bik)?;
-        let ffmpeg = resolve_ffmpeg().ok_or_else(|| "menu clip: ffmpeg not found".to_string())?;
-        let audio = lib
-            .movie_audio
-            .clone()
-            .filter(|_| bik.get(40..44).is_some_and(|t| t != [0; 4]));
-        let session = spawn_session(ffmpeg, bik, LoopMode::Once(audio), meta)?;
+        let name = clip_asset_name(name)?;
+        let source = lib.movie_region(name)?;
+        let decoder = movie::open(source.open()?, source.len, lib.movie_audio.is_some())?;
+        let info = decoder.info();
+        let subtitles = subtitles::Track::load(lib, name, info.fps_num, info.fps_den);
+        let session = Session::spawn(decoder, false, lib.movie_audio.clone())?;
         Ok(Self {
-            subtitles: subtitles::Track::load(lib, name, meta.fps_num, meta.fps_den),
-            meta,
+            subtitles,
             current: None,
             session: Some(session),
             cadence: FrameCadence::default(),
-            playing: true,
-            fault_logged: false,
         })
     }
 
@@ -307,478 +247,163 @@ impl Clip {
     }
 
     fn advance(&mut self, now_ms: u128, post: impl FnMut(&str, u32)) -> bool {
-        if self.playing {
-            self.pump_errors();
-            if self.playing {
-                self.pump_frames(now_ms, post);
-            }
-            if !self.playing {
-                self.stop();
-            }
-        }
-        self.playing
-    }
-
-    fn stop(&mut self) {
-        if let Some(mut session) = self.session.take() {
-            session.shutdown();
-        }
-        self.playing = false;
-    }
-
-    fn pump_errors(&mut self) {
-        let Some(session) = &self.session else {
-            return;
+        let Some(session) = &mut self.session else {
+            return false;
         };
-        match session.err_rx.try_recv() {
-            Ok(msg) => {
-                self.log_fault(&msg);
-                self.playing = false;
-            }
-            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => {}
-        }
-    }
-
-    fn pump_frames(&mut self, now_ms: u128, post: impl FnMut(&str, u32)) {
-        let Some(session) = &self.session else {
-            return;
-        };
-        match self.cadence.poll(&session.rx, now_ms, self.meta.fps()) {
+        match self
+            .cadence
+            .take_due(now_ms, session.fps, || session.receive(false))
+        {
             Ok(img) => {
                 self.subtitles.picture(post);
-                self.current = Some(img);
+                session.present(&mut self.current, img);
             }
             Err(TryRecvError::Empty) => {}
-            // The queue is checked only when the last displayed frame is due to end.
+            // Polling only when due holds the final frame for a full interval.
             Err(TryRecvError::Disconnected) => {
-                if self.current.is_none() {
-                    self.log_fault("menu clip: ffmpeg produced no frames");
+                if let Some(err) = self.session.take().and_then(|s| s.shutdown(true)) {
+                    eprintln!("movie: {err}");
                 }
-                self.playing = false;
+                return false;
             }
         }
-    }
-
-    fn log_fault(&mut self, msg: &str) {
-        if !self.fault_logged {
-            eprintln!("{msg}");
-            self.fault_logged = true;
+        // Queue the next picture's sound once presentation has begun. This
+        // covers device callback jitter without playing ahead during loading.
+        if self.current.is_some() && session.audio.is_some() && session.queued.is_none() {
+            session.queued = session.receive(false).ok();
         }
+        true
     }
 }
 
 impl Drop for Clip {
     fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-impl ClipMeta {
-    fn fps(self) -> f64 {
-        let den = if self.fps_den == 0 { 1 } else { self.fps_den };
-        f64::from(self.fps_num) / f64::from(den)
-    }
-
-    fn frame_bytes(self) -> usize {
-        self.width.saturating_mul(self.height).saturating_mul(4)
+        if let Some(session) = self.session.take() {
+            session.shutdown(false);
+        }
     }
 }
 
 impl Session {
-    fn shutdown(&mut self) {
-        self.running.store(false, Ordering::SeqCst);
-        // Drop the live consumer so a blocking `sync_channel` send unblocks.
-        let (orphan_tx, orphan_rx) = mpsc::sync_channel(FRAME_QUEUE);
-        drop(orphan_tx);
-        self.rx = orphan_rx;
-        self.child.stop();
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
+    fn backdrop(source: &MovieRegion) -> Result<Self, String> {
+        let decoder = movie::open(source.open()?, source.len, false)?;
+        if (decoder.info().width, decoder.info().height) != (MOVIE_W, MOVIE_H) {
+            return Err("menu movie: invalid backdrop dimensions".into());
         }
-        if let Some((port, id)) = self.audio.take() {
-            port.end(id);
-        }
-    }
-}
-
-enum LoopMode {
-    Loop,
-    Once(Option<MoviePort>),
-}
-
-trait FrameLayout: Copy + Send + 'static {
-    fn width(self) -> usize;
-    fn height(self) -> usize;
-    fn frame_bytes(self) -> usize;
-}
-
-#[derive(Clone, Copy)]
-struct MovieFrameLayout;
-
-impl FrameLayout for MovieFrameLayout {
-    fn width(self) -> usize {
-        MOVIE_W
-    }
-    fn height(self) -> usize {
-        MOVIE_H
-    }
-    fn frame_bytes(self) -> usize {
-        FRAME_BYTES
-    }
-}
-
-impl FrameLayout for ClipMeta {
-    fn width(self) -> usize {
-        self.width
-    }
-    fn height(self) -> usize {
-        self.height
-    }
-    fn frame_bytes(self) -> usize {
-        self.frame_bytes()
-    }
-}
-
-fn spawn_session<L: FrameLayout>(
-    ffmpeg: PathBuf,
-    bik: Arc<Vec<u8>>,
-    mode: LoopMode,
-    layout: L,
-) -> Result<Session, String> {
-    let (tx, rx) = mpsc::sync_channel::<Image>(FRAME_QUEUE);
-    let (err_tx, err_rx) = mpsc::sync_channel::<String>(1);
-    let running = Arc::new(AtomicBool::new(true));
-    let child = ChildSlot::default();
-    let decoder = Decoder {
-        ffmpeg,
-        bik,
-        layout,
-        frames: tx,
-        errors: err_tx,
-        running: Arc::clone(&running),
-        child: child.clone(),
-    };
-
-    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let audio = if let LoopMode::Once(Some(port)) = &mode {
-        let id = SERIAL.fetch_add(1, Ordering::Relaxed);
-        port.begin(id);
-        Some((port.clone(), id))
-    } else {
-        None
-    };
-    let sink = audio.clone();
-    let worker = thread::spawn(move || match mode {
-        LoopMode::Loop => decoder.repeat(),
-        LoopMode::Once(_) => decoder.play_once(sink),
-    });
-
-    Ok(Session {
-        audio,
-        running,
-        child,
-        worker: Some(worker),
-        rx,
-        err_rx,
-    })
-}
-
-/// The ffmpeg process of a session. The worker starts it, and both sides can
-/// end it.
-#[derive(Clone, Default)]
-struct ChildSlot(Arc<Mutex<Option<Child>>>);
-
-impl ChildSlot {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Child>> {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        Self::spawn(decoder, true, None)
     }
 
-    /// End the process, if one is running.
-    fn stop(&self) {
-        if let Ok(mut slot) = self.0.lock()
-            && let Some(mut child) = slot.take()
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-/// The worker side of a [`Session`]: one film, and where its pictures go.
-struct Decoder<L> {
-    ffmpeg: PathBuf,
-    bik: Arc<Vec<u8>>,
-    layout: L,
-    frames: SyncSender<Image>,
-    errors: SyncSender<String>,
-    running: Arc<AtomicBool>,
-    child: ChildSlot,
-}
-
-impl<L: FrameLayout> Decoder<L> {
-    /// Start a fresh process at every end of the film, until the session stops
-    /// or a pass fails.
-    fn repeat(self) {
-        while self.running.load(Ordering::SeqCst) {
-            if let Err(err) = self.run_pass(None) {
-                let _ = self.errors.try_send(err);
-                break;
-            }
-        }
-        self.child.stop();
-    }
-
-    fn play_once(self, audio: Option<(MoviePort, u64)>) {
-        let result = match self.run_pass(audio.as_ref()) {
-            Err(err)
-                if audio.is_some()
-                    && self.running.load(Ordering::SeqCst)
-                    && is_audio_fallback_err(&err) =>
-            {
-                self.run_pass(None)
-            }
-            result => result,
-        };
-        if let Err(err) = result {
-            let _ = self.errors.try_send(err);
-        }
-        self.child.stop();
-    }
-
-    fn run_pass(&self, audio: Option<&(MoviePort, u64)>) -> Result<(), String> {
-        let mut command = Command::new(&self.ffmpeg);
-        command.args([
-            "-v", "quiet", "-nostdin", "-threads", "1", "-f", "bink", "-i", "pipe:0",
-        ]);
-        // Video always goes to stdout as raw RGBA.
-        command.args([
-            "-map", "0:v:0", "-an", "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1",
-        ]);
-        if let Some((port, _)) = audio {
-            // A second raw pipe keeps audio on the same timeline. The decoder
-            // must never own an output device, including during silent captures.
-            command.args([
-                "-map",
-                "0:a:0",
-                "-vn",
-                "-ac",
-                "2",
-                "-ar",
-                &port.rate.to_string(),
-                "-f",
-                "s16le",
-                "pipe:2",
-            ]);
-        }
-        let child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(if audio.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .spawn()
-            .map_err(|err| format!("menu movie: failed to start ffmpeg ({err})"))?;
-
-        // Register immediately so stop/Drop can kill even before pipes are taken.
-        *self.child.lock() = Some(child);
-
-        let (mut stdin, mut stdout, pcm) = {
-            let mut slot = self.child.lock();
-            let Some(child) = slot.as_mut() else {
-                // stop/Drop already reaped the just-spawned process.
-                return Ok(());
-            };
-            let stdin = child
-                .stdin
-                .take()
-                .ok_or_else(|| "menu movie: ffmpeg stdin missing".to_string())?;
-            let stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| "menu movie: ffmpeg stdout missing".to_string())?;
-            (stdin, stdout, child.stderr.take())
-        };
-        let sound = pcm.zip(audio.cloned()).map(|(mut pcm, (port, id))| {
-            thread::spawn(move || {
-                let mut bytes = [0; 4096];
-                let mut used = 0;
+    fn spawn(
+        mut decoder: Decoder<MovieStream>,
+        looping: bool,
+        port: Option<MoviePort>,
+    ) -> Result<Self, String> {
+        static SERIAL: AtomicU64 = AtomicU64::new(1);
+        let info = decoder.info();
+        let (w, h) = (info.width, info.height);
+        let fps = f64::from(info.fps_num) / f64::from(info.fps_den);
+        let audio = port
+            .filter(|_| decoder.track().is_some())
+            .map(|port| (port, SERIAL.fetch_add(1, Ordering::Relaxed)));
+        let rate = audio.as_ref().map(|(port, _)| port.rate);
+        let (tx, rx) = mpsc::sync_channel(FRAME_QUEUE);
+        let (recycle, pool) = mpsc::sync_channel(FRAME_QUEUE + 1);
+        let worker = thread::Builder::new()
+            .name("movie".into())
+            .spawn(move || {
+                let mut converter = decoder
+                    .track()
+                    .zip(rate)
+                    .map(|(t, rate)| movie::Resampler::new(t.rate, usize::from(t.channels), rate));
                 loop {
-                    let n = match pcm.read(&mut bytes[used..]) {
-                        Ok(0) => break,
-                        Ok(n) => n,
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
-                    };
-                    used += n;
-                    if used >= 4 {
-                        let frames = as_pixels(&bytes[..used])
-                            .iter()
-                            .map(|p| {
-                                [
-                                    i16::from_le_bytes([p[0], p[1]]),
-                                    i16::from_le_bytes([p[2], p[3]]),
-                                ]
+                    while let Some(frame) = decoder.next_frame().map_err(|e| e.to_string())? {
+                        let mut pixels = pool.try_recv().unwrap_or_else(|_| vec![0; w * h * 4]);
+                        frame.rgba(&mut pixels).map_err(|e| e.to_string())?;
+                        let pcm = match (&mut converter, frame.timed_pcm) {
+                            (Some(c), Some(samples)) => c.convert(samples),
+                            _ => Vec::new(),
+                        };
+                        if tx
+                            .send(Picture {
+                                image: Image::new(w, h, pixels),
+                                pcm,
                             })
-                            .collect();
-                        port.send(id, frames);
-                        bytes.copy_within(used / 4 * 4..used, 0);
-                        used %= 4;
+                            .is_err()
+                        {
+                            return Ok(());
+                        }
                     }
+                    if !looping {
+                        return Ok(());
+                    }
+                    decoder.seek_frame(0).map_err(|e| e.to_string())?;
                 }
             })
-        });
+            .map_err(|e| e.to_string())?;
+        if let Some((port, id)) = &audio {
+            port.begin(*id);
+        }
+        Ok(Self {
+            fps,
+            audio,
+            worker,
+            rx,
+            recycle,
+            queued: None,
+        })
+    }
 
-        let bik_writer = Arc::clone(&self.bik);
-        let writer = thread::spawn(move || {
-            let _ = stdin.write_all(&bik_writer);
-            drop(stdin);
-        });
+    fn receive(&mut self, capture: bool) -> Result<Image, TryRecvError> {
+        if let Some(next) = self.queued.take() {
+            return Ok(next);
+        }
+        let picture = if capture {
+            self.rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .map_err(|e| match e {
+                    mpsc::RecvTimeoutError::Timeout => TryRecvError::Empty,
+                    mpsc::RecvTimeoutError::Disconnected => TryRecvError::Disconnected,
+                })?
+        } else {
+            self.rx.try_recv()?
+        };
+        if let Some((port, id)) = &self.audio {
+            port.send(*id, picture.pcm);
+        }
+        Ok(picture.image)
+    }
 
-        let frame_bytes = self.layout.frame_bytes();
-        let width = self.layout.width();
-        let height = self.layout.height();
-        let mut buf = vec![0u8; frame_bytes];
-        let mut frames_out: u64 = 0;
-        let mut read_result = Ok(());
-        while self.running.load(Ordering::SeqCst) {
-            match stdout.read_exact(&mut buf) {
-                Ok(()) => {
-                    let pixels = std::mem::replace(&mut buf, vec![0u8; frame_bytes]);
-                    let frame = Image::new(width, height, pixels);
-                    if self.frames.send(frame).is_err() {
-                        // Consumer dropped (stop/Drop) — not a decode fault.
-                        read_result = Ok(());
-                        break;
-                    }
-                    frames_out = frames_out.saturating_add(1);
-                }
-                Err(err) => {
-                    if err.kind() == std::io::ErrorKind::UnexpectedEof {
-                        if frames_out == 0 && self.running.load(Ordering::SeqCst) {
-                            read_result = Err("menu movie: ffmpeg produced no frames".into());
-                        } else {
-                            read_result = Ok(());
-                        }
-                    } else if self.running.load(Ordering::SeqCst) {
-                        read_result = Err(format!("menu movie: ffmpeg read failed ({err})"));
-                    } else {
-                        read_result = Ok(());
-                    }
-                    break;
-                }
+    fn present(&self, current: &mut Option<Image>, image: Image) {
+        if let Some(old) = current.replace(image) {
+            let _ = self.recycle.try_send(old.pixels);
+        }
+    }
+
+    fn shutdown(self, eof: bool) -> Option<String> {
+        // Disconnect first: the worker may be blocked sending into a full queue.
+        drop(self.rx);
+        if !eof {
+            if let Some((port, id)) = self.audio {
+                port.end(id);
+            }
+            // No worker holds a sound port. If the last read is still in
+            // flight its next send will fail, without stalling the UI.
+            return None;
+        }
+        let error = self
+            .worker
+            .join()
+            .unwrap_or_else(|_| Err("movie worker failed".into()))
+            .err();
+        if let Some((port, id)) = self.audio {
+            if error.is_none() {
+                port.finish(id)
+            } else {
+                port.end(id)
             }
         }
-
-        // Kill the child and close stdout before joining the stdin writer. Otherwise
-        // a stop right after spawn can deadlock: writer blocks on a full stdin pipe
-        // while the child waits for stdout to be drained.
-        drop(stdout);
-        self.child.stop();
-        let _ = writer.join();
-        if let Some(t) = sound {
-            let _ = t.join();
-        }
-
-        read_result
+        error
     }
-}
-
-fn is_audio_fallback_err(err: &str) -> bool {
-    // Only retry when the with-audio pass delivered nothing — avoids re-sending frames.
-    err.contains("produced no frames") || err.contains("failed to start ffmpeg")
-}
-
-fn resolve_ffmpeg() -> Option<PathBuf> {
-    // Absolute path to any legally named ffmpeg binary (custom basename allowed).
-    if let Ok(raw) = env::var("RERA21_FFMPEG") {
-        let path = PathBuf::from(raw);
-        if path.is_absolute() && is_ffmpeg_bin(&path) {
-            return Some(path);
-        }
-    }
-
-    if let Ok(exe) = env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        for name in ffmpeg_names() {
-            let candidate = dir.join(name);
-            if is_ffmpeg_bin(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-
-    if let Some(path_var) = env::var_os("PATH") {
-        for dir in env::split_paths(&path_var) {
-            for name in ffmpeg_names() {
-                let candidate = dir.join(name);
-                if is_ffmpeg_bin(&candidate) {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-
-    // Finder launches may have only the system paths in PATH.
-    #[cfg(target_os = "macos")]
-    for location in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
-        let path = PathBuf::from(location);
-        if is_ffmpeg_bin(&path) {
-            return Some(path);
-        }
-    }
-    None
-}
-
-fn ffmpeg_names() -> &'static [&'static str] {
-    if cfg!(windows) {
-        &["ffmpeg.exe", "ffmpeg"]
-    } else {
-        &["ffmpeg"]
-    }
-}
-
-fn is_ffmpeg_bin(path: &Path) -> bool {
-    if !path_has_legal_name(path) {
-        return false;
-    }
-    match path.metadata() {
-        Ok(meta) => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                meta.is_file() && meta.permissions().mode() & 0o111 != 0
-            }
-            #[cfg(not(unix))]
-            {
-                meta.is_file()
-            }
-        }
-        Err(_) => false,
-    }
-}
-
-fn path_has_legal_name(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    if name.is_empty() || name == "." || name == ".." {
-        return false;
-    }
-    !name.contains('\0')
-}
-
-fn load_bik(lib: &Library) -> Result<Arc<Vec<u8>>, String> {
-    if !lib.has(MOVIE_NAME) {
-        return Err(format!("menu movie: missing {MOVIE_NAME}"));
-    }
-    let bytes = lib.read(MOVIE_NAME)?;
-    validate_bik(&bytes)?;
-    Ok(Arc::new(bytes))
 }
 
 fn clip_asset_name(name: &str) -> Result<&str, String> {
@@ -790,116 +415,6 @@ fn clip_asset_name(name: &str) -> Result<&str, String> {
         return Err("menu clip: invalid name".into());
     }
     Ok(trimmed)
-}
-
-fn load_clip_bik(lib: &Library, name: &str) -> Result<Arc<Vec<u8>>, String> {
-    let trimmed = clip_asset_name(name)?;
-    if !lib.has(trimmed) {
-        return Err(format!("menu clip: missing {trimmed}"));
-    }
-    let bytes = lib.read(trimmed)?;
-    let _ = parse_clip_meta(&bytes)?;
-    Ok(Arc::new(bytes))
-}
-
-fn validate_bik(bytes: &[u8]) -> Result<(), String> {
-    if bytes.len() < 40 {
-        return Err("menu movie: bik header truncated".into());
-    }
-    if bytes[0] != b'B' || bytes[1] != b'I' || bytes[2] != b'K' {
-        return Err("menu movie: not a bik file".into());
-    }
-
-    // Native Bink LE u32 layout (first ten):
-    // [magic, size, frames, largest, last, width, height, fps, ..., ...]
-    // Measured ra2ts_l.bik: [magic, 7185128, 431, 49984, 431, 632, 570, 15, 1, 0]
-    // Width is bytes 20..24, height 24..28 — not 16/20.
-    let size_field = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    let frames = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-    let width = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-    let height = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
-
-    if width != MOVIE_W as u32 || height != MOVIE_H as u32 {
-        return Err(format!(
-            "menu movie: unexpected size {width}x{height} (want {MOVIE_W}x{MOVIE_H})"
-        ));
-    }
-    if frames == 0 {
-        return Err("menu movie: bik has no frames".into());
-    }
-
-    let declared = size_field as u64 + 8;
-    if declared != bytes.len() as u64 {
-        return Err(format!(
-            "menu movie: bik size mismatch (header {declared}, bytes {})",
-            bytes.len()
-        ));
-    }
-
-    // Real asset is ~7MB; reject tiny or oversized buffers even if the header matches.
-    if bytes.len() < 1_000_000 || bytes.len() > 16_000_000 {
-        return Err(format!(
-            "menu movie: unexpected bik payload size {}",
-            bytes.len()
-        ));
-    }
-
-    Ok(())
-}
-
-fn parse_clip_meta(bytes: &[u8]) -> Result<ClipMeta, String> {
-    if bytes.len() < 40 {
-        return Err("menu clip: bik header truncated".into());
-    }
-    if bytes[0] != b'B' || bytes[1] != b'I' || bytes[2] != b'K' {
-        return Err("menu clip: not a bik file".into());
-    }
-
-    let size_field = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    let frames = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-    let width = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-    let height = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
-    let fps_num = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
-    let fps_den = u32::from_le_bytes([bytes[32], bytes[33], bytes[34], bytes[35]]);
-
-    if width == 0 || height == 0 || width > CLIP_MAX_W || height > CLIP_MAX_H {
-        return Err(format!("menu clip: unsupported size {width}x{height}"));
-    }
-    if frames == 0 {
-        return Err("menu clip: bik has no frames".into());
-    }
-    if fps_num == 0 {
-        return Err("menu clip: invalid frame rate".into());
-    }
-
-    let declared = size_field as u64 + 8;
-    if declared != bytes.len() as u64 {
-        return Err(format!(
-            "menu clip: bik size mismatch (header {declared}, bytes {})",
-            bytes.len()
-        ));
-    }
-    if bytes.len() < CLIP_MIN_BYTES || bytes.len() > CLIP_MAX_BYTES {
-        return Err(format!(
-            "menu clip: unexpected bik payload size {}",
-            bytes.len()
-        ));
-    }
-
-    let meta = ClipMeta {
-        width: width as usize,
-        height: height as usize,
-        fps_num,
-        fps_den,
-    };
-    // Queue holds a few RGBA frames; reject layouts that would blow the budget.
-    let one = meta.frame_bytes();
-    if one == 0 || one.saturating_mul(FRAME_QUEUE + 1) > 32_000_000 {
-        return Err(format!(
-            "menu clip: frame buffer too large ({width}x{height})"
-        ));
-    }
-    Ok(meta)
 }
 
 /// Aspect-correct destination rect centered in `cw`×`ch`.
@@ -1006,12 +521,8 @@ fn load_shp_fallback(lib: &Library) -> Option<Image> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        CLIP_MAX_BYTES, MOVIE_H, MOVIE_W, clip_asset_name, fit_center, parse_clip_meta,
-        validate_bik,
-    };
-
     use super::{FrameCadence, Image, TryRecvError, mpsc};
+    use super::{clip_asset_name, fit_center};
 
     fn frame(id: u8) -> Image {
         Image::new(1, 1, vec![id, 0, 0, 255])
@@ -1086,83 +597,6 @@ mod tests {
         }
     }
 
-    /// Synthetic header matching the measured native Bink LE u32 layout.
-    fn synthetic_bik(len: usize) -> Vec<u8> {
-        synthetic_bik_sized(len, MOVIE_W as u32, MOVIE_H as u32, 15, 1)
-    }
-
-    fn synthetic_bik_sized(len: usize, w: u32, h: u32, fps_num: u32, fps_den: u32) -> Vec<u8> {
-        assert!(len >= 40);
-        let mut bytes = vec![0u8; len];
-        bytes[0] = b'B';
-        bytes[1] = b'I';
-        bytes[2] = b'K';
-        bytes[3] = b'i';
-        let size_field = (len as u32).wrapping_sub(8);
-        bytes[4..8].copy_from_slice(&size_field.to_le_bytes());
-        // Measured first ten LE u32 after magic: size, 431, 49984, 431, 632, 570, 15, 1, 0
-        bytes[8..12].copy_from_slice(&431u32.to_le_bytes());
-        bytes[12..16].copy_from_slice(&49984u32.to_le_bytes());
-        bytes[16..20].copy_from_slice(&431u32.to_le_bytes());
-        bytes[20..24].copy_from_slice(&w.to_le_bytes());
-        bytes[24..28].copy_from_slice(&h.to_le_bytes());
-        bytes[28..32].copy_from_slice(&fps_num.to_le_bytes());
-        bytes[32..36].copy_from_slice(&fps_den.to_le_bytes());
-        bytes[36..40].copy_from_slice(&0u32.to_le_bytes());
-        bytes
-    }
-
-    #[test]
-    fn synthetic_header_reads_width_height_at_offsets_20_and_24() {
-        let bytes = synthetic_bik(1_000_000);
-        assert_eq!(
-            u32::from_le_bytes(bytes[20..24].try_into().unwrap()),
-            MOVIE_W as u32
-        );
-        assert_eq!(
-            u32::from_le_bytes(bytes[24..28].try_into().unwrap()),
-            MOVIE_H as u32
-        );
-        // Old 16/20 offsets would see largest-frame / width, not width / height.
-        assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 431);
-        assert!(validate_bik(&bytes).is_ok());
-    }
-
-    #[test]
-    fn synthetic_header_rejects_undersized_payload() {
-        let bytes = synthetic_bik(40);
-        assert!(validate_bik(&bytes).is_err());
-    }
-
-    #[test]
-    fn clip_meta_reads_actual_size_and_frame_rate() {
-        let bytes = synthetic_bik_sized(2_000, 640, 400, 15, 1);
-        let meta = parse_clip_meta(&bytes).expect("clip meta");
-        assert_eq!(meta.width, 640);
-        assert_eq!(meta.height, 400);
-        assert_eq!(meta.fps_num, 15);
-        assert_eq!(meta.fps_den, 1);
-        assert!((meta.fps() - 15.0).abs() < f64::EPSILON);
-
-        let half = synthetic_bik_sized(2_000, 320, 240, 30, 2);
-        let meta = parse_clip_meta(&half).expect("clip meta");
-        assert!((meta.fps() - 15.0).abs() < f64::EPSILON);
-
-        let den_zero = synthetic_bik_sized(2_000, 320, 240, 12, 0);
-        let meta = parse_clip_meta(&den_zero).expect("clip meta");
-        assert!((meta.fps() - 12.0).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn clip_meta_rejects_zero_fps_and_oversize() {
-        let bad_fps = synthetic_bik_sized(2_000, 320, 240, 0, 1);
-        assert!(parse_clip_meta(&bad_fps).is_err());
-        let huge = synthetic_bik_sized(2_000, 4000, 3000, 15, 1);
-        assert!(parse_clip_meta(&huge).is_err());
-        let oversized = synthetic_bik_sized(CLIP_MAX_BYTES + 1, 320, 240, 15, 1);
-        assert!(parse_clip_meta(&oversized).is_err());
-    }
-
     #[test]
     fn fit_center_letterboxes_and_pillarboxes() {
         // 640×400 into 1280×960 → scale×2 → 1280×800, y centered.
@@ -1180,13 +614,6 @@ mod tests {
         // Identity when already matching.
         let (dw, dh, x, y) = fit_center(1280, 960, 1280, 960);
         assert_eq!((dw, dh, x, y), (1280, 960, 0, 0));
-    }
-
-    #[test]
-    fn menu_validate_still_rejects_non_menu_dimensions() {
-        let bytes = synthetic_bik_sized(1_000_000, 640, 400, 15, 1);
-        assert!(validate_bik(&bytes).is_err());
-        assert!(parse_clip_meta(&bytes).is_ok());
     }
 
     #[test]
