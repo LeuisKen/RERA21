@@ -354,20 +354,18 @@ impl SlaveYard {
         self.free_slaves(b, master_id);
     }
 
-    /// FreeSlaves: last node first — stop, clear cargo, drop slaveOwner bookkeeping.
+    /// FreeSlaves: the last place goes first. A worker inside dies with the depot.
     fn free_slaves(&mut self, b: &mut Battle, master_id: u32) {
-        let Some(mut master) = self.masters.remove(&master_id) else {
+        let Some(master) = self.masters.remove(&master_id) else {
             return;
         };
-        let (side, owner) = b.retire_worker_depot_owner(master_id);
-        while let Some(node) = master.nodes.pop() {
-            if let Some(id) = node.unit {
-                self.slave_of.remove(&id);
-            }
-            if let Some(id) = node.afield() {
-                b.free_worker_to(id, side, owner);
-            }
+        for id in master.nodes.iter().filter_map(|node| node.unit) {
+            self.slave_of.remove(&id);
         }
+        b.free_crew(
+            master_id,
+            master.nodes.iter().rev().filter_map(SlaveNode::afield),
+        );
     }
 
     /// Reconcile against the live, id-ordered master subset. A type change

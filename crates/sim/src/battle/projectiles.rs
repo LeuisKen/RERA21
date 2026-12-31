@@ -3135,6 +3135,9 @@ impl Battle {
                     flight.from_id,
                     credit.map(|source| source.side),
                 );
+                if let Some(rocket) = self.rocket_aircraft(flight) {
+                    self.note_depot_loss(victim_id, rocket);
+                }
                 let _ = self.abilities_note_kill(flight.from_id, victim_id, false);
             }
             if victim_id == flight.to_id {

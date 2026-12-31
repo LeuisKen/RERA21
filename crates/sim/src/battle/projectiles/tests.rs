@@ -1600,6 +1600,71 @@ fn rocket_lock_snapshots_the_ground_spot_and_keeps_redirected_aims() {
 }
 
 #[test]
+fn a_rocket_wins_the_workers_of_a_depot_after_its_launcher_is_gone() {
+    let mut b = Battle::new(
+        24,
+        7,
+        vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 2, 2),
+            u(2, SIDE_ENEMY, KIND_BASE, 18, 2),
+            u(3, SIDE_ENEMY, KIND_INFANTRY, 22, 5),
+        ],
+        open_map(24, 7),
+    );
+    b.set_campaign(true);
+    b.sync_flight_ids(&mut 30);
+    b.assign_mission_house(1, 5);
+    b.set_worker(3, true);
+    b.watch_worker_depot(2);
+    assert!(b.configure(
+        1,
+        UnitSpec {
+            range_256: 20 * 256,
+            ..gunner(2000, 500)
+        }
+    ));
+    assert!(b.configure(2, unarmed()));
+    let rocket = RocketRules {
+        strength: 50,
+        count: 1,
+        regen: 80,
+        initial: 2048,
+        final_pitch: 2048,
+        turn: 130,
+        altitude: 768,
+        body: 128,
+        raise: 1,
+        ..Default::default()
+    };
+    let gun = Ballistics {
+        style: 1,
+        speed_256: 51,
+        acceleration_q8: 256,
+        rocket: Some(rocket),
+        ..Default::default()
+    };
+    assert!(b.configure_ballistics(1, gun, Ballistics::default()));
+    b.attack(&[1], 2);
+    let mut launched = false;
+    for _ in 0..400 {
+        b.tick();
+        if b.missile_samples().next().is_some() && !launched {
+            launched = true;
+            b.script_delete(SIDE_PLAYER, &[1]);
+            assert!(b.index_of(1).is_none());
+        }
+        if b.index_of(2).is_none() {
+            break;
+        }
+    }
+    assert!(launched && b.index_of(2).is_none());
+    b.free_crew(2, [3]);
+    let i = b.index_of(3).unwrap();
+    assert_eq!(b.units[i].side, SIDE_PLAYER);
+    assert_eq!(b.mission_house(3), Some(5));
+}
+
+#[test]
 fn rocket_interception_uses_aircraft_armor_and_stops_the_original_payload() {
     let run = |verse: i32| {
         let mut b = Battle::new(

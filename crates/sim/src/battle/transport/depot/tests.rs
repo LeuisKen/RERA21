@@ -169,7 +169,7 @@ fn a_freed_worker_loses_the_way_through_the_door() {
     for _ in 0..200 {
         b.tick();
     }
-    b.free_worker(2, SIDE_PLAYER);
+    b.free_crew(DEPOT, [2]);
     assert!(standable(&mut b, 2).is_empty());
 }
 

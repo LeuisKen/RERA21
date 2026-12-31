@@ -1484,9 +1484,10 @@ fn infantry_windup(
         None
     };
     if stage.is_none() && motion.is_none() {
-        if unit.stride > 0 || unit.air_height > 0 || stance.is_some_and(|s| s.deployed) {
+        if unit.air_height > 0 || stance.is_some_and(|s| s.deployed) {
             return None;
         }
+        // A cheer runs to its end, also while the soldier walks.
         let age = session.cheer_age(unit.id)?;
         return art.infantry_cheer_frame(lib, unit_type_id_ref(unit), fallback, age);
     }

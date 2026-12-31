@@ -24,6 +24,12 @@ impl Battle {
         self.agents.get(i).is_some_and(|a| a.naval.rocket_key != 0)
     }
 
+    /// The rocket's own roster id. It keeps its house when the launcher is gone.
+    pub(in crate::battle::projectiles) fn rocket_aircraft(&self, flight: &Flight) -> Option<u32> {
+        let slot = flight.rocket.checked_sub(1)? as usize;
+        Some(self.projectiles.rockets.live.get(slot)?.aircraft)
+    }
+
     fn tracked_rocket(&self, i: usize) -> Option<&Rocket> {
         let id = self.agents.get(i)?.naval.rocket_key.checked_sub(1)?;
         let rocket = self.projectiles.rockets.live.get(id as usize)?;

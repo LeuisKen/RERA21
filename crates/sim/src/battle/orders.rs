@@ -91,8 +91,6 @@ pub struct OrderBank {
     ally_pairs: Vec<(u8, u8)>,
     next_sequence: u64,
     cheer_ready_at: u32,
-    cheer_start: Option<u32>,
-    cheering: Vec<u32>,
     cheer_cooldown: Option<u32>,
     pending_total: u32,
 }
@@ -699,16 +697,13 @@ impl Battle {
         accepted
     }
 
-    /// Idle-only infantry cheer pulse (no cooldown mutate).
+    /// Steps since the unit last started to cheer.
     pub fn cheer_age(&self, id: u32) -> Option<u32> {
-        let age = self.tick.checked_sub(self.order_bank.cheer_start?)?;
-        self.order_bank
-            .cheering
-            .binary_search(&id)
-            .ok()
-            .map(|_| age)
+        self.tick
+            .checked_sub(self.agents[self.index_of(id)?].cheered?)
     }
 
+    /// Idle-only infantry cheer pulse (no cooldown mutate).
     fn cheer_one(&mut self, id: u32) -> bool {
         if !self.unit_order_idle(id) {
             return false;
@@ -719,14 +714,7 @@ impl Battle {
         if self.units[i].kind != super::KIND_INFANTRY || self.units[i].hp <= 0 {
             return false;
         }
-        if self.order_bank.cheer_start != Some(self.tick) {
-            self.order_bank.cheer_start = Some(self.tick);
-            self.order_bank.cheering.clear();
-        }
-        let ids = &mut self.order_bank.cheering;
-        if let Err(i) = ids.binary_search(&id) {
-            ids.insert(i, id);
-        }
+        self.agents[i].cheered = Some(self.tick);
         self.order_bank
             .effects
             .push(OrderEffect::Cheer { unit: id });

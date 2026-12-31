@@ -202,6 +202,8 @@ pub enum CombatVisualKind {
     CratePickup(PowerupKind),
     /// A producer successfully released a unit.
     UnitCreated,
+    /// The workers of a lost depot are free. Each crew announces it once.
+    WorkersFreed,
     /// Announced when a live unit first observes its earned rank.
     Promoted {
         elite: bool,
@@ -832,6 +834,8 @@ struct Agent {
     worker: bool,
     /// The depot whose door this worker may pass.
     depot: Option<u32>,
+    /// Step of the latest cheer. The length of the sequence belongs to the artwork.
+    cheered: Option<u32>,
     /// This vehicle changed its ground reservation in the current movement pass.
     ground_handoff: bool,
     /// What an automatic target search reads from the type of this object.
@@ -971,6 +975,7 @@ fn idle_agent() -> Agent {
         speed_class: None,
         worker: false,
         depot: None,
+        cheered: None,
         ground_handoff: false,
         search: SearchTraits::default(),
         estimate: crate::combat::health::EstimatedHealth::default(),

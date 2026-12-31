@@ -646,3 +646,116 @@ fn a_new_building_does_not_stop_the_crew() {
     assert!(undisturbed > 1000, "{undisturbed}");
     assert_eq!(earned(true), undisturbed);
 }
+
+#[test]
+fn the_last_shot_at_a_depot_wins_the_workers_in_the_field() {
+    use crate::battle::{BattleResponse, BattleSession, UnitDto};
+    use rera21_sim::battle::{CombatVisualKind, SIDE_NEUTRAL};
+    use serde_json::{Value, json};
+    const TANK: u32 = 2;
+    fn send(session: &mut BattleSession, request: Value) -> Vec<UnitDto> {
+        match session.handle(&serde_json::to_vec(&request).unwrap()) {
+            BattleResponse::State { units, .. } => units.to_vec(),
+            other => panic!("{other:?}"),
+        }
+    }
+    let crew = |units: &[UnitDto]| -> Vec<(u32, u8, (i32, i32))> {
+        units
+            .iter()
+            .filter(|u| u.type_id.as_deref() == Some("CREW") && u.hp > 0)
+            .map(|u| (u.id, u.side, (u.x, u.y)))
+            .collect()
+    };
+    for (campaign, gunner) in [
+        (false, SIDE_PLAYER),
+        (true, SIDE_PLAYER),
+        // The tank is gone when its shell lands.
+        (true, SIDE_NEUTRAL),
+    ] {
+        let mut session = BattleSession::new();
+        let mut units = send(
+            &mut session,
+            json!({
+                "op": "start", "profileId": "yuri", "width": 26, "height": 26, "blocked": [],
+                "campaign": campaign,
+                "ore": [[16, 13, 2000], [15, 13, 2000]],
+                "rules": {
+                    "General": [["SlaveMinerShortScan", "8"], ["SlaveMinerSlaveScan", "14"]],
+                    "InfantryTypes": [["0", "CREW"]],
+                    "VehicleTypes": [["0", "TANK"]],
+                    "BuildingTypes": [["0", "DEPOT"], ["1", "HUT"]],
+                    "HUT": [["Strength", "300"]],
+                    "CREW": [["Strength", "50"], ["Speed", "4"], ["Storage", "4"],
+                             ["HarvestRate", "150"],
+                             ["Locomotor", "{4A582744-9839-11d1-B709-00A024DDAFD1}"]],
+                    "TANK": [["Strength", "300"], ["Sight", "10"], ["Primary", "Gun"]],
+                    "DEPOT": [["Strength", "50"], ["Armor", "concrete"], ["Foundation", "2x2"],
+                              ["Enslaves", "CREW"], ["SlavesNumber", "3"]],
+                    "Gun": [["Damage", "200"], ["Range", "8"], ["ROF", "80"], ["Speed", "10"],
+                            ["Projectile", "Shell"], ["Warhead", "Payload"]],
+                    "Shell": [["Arcing", "yes"]],
+                    "Payload": [["Verses", "0%,0%,0%,100%,100%,100%,100%,100%,100%,100%,100%"]]
+                },
+                "types": {"1": "DEPOT", "2": "TANK", "3": "HUT"},
+                "foundations": {"1": [2, 2]},
+                "units": [
+                    {"id": 1, "side": 1, "kind": 2, "x": 12, "y": 12, "hp": 50},
+                    {"id": 2, "side": 0, "kind": 1, "x": 6, "y": 12, "hp": 300},
+                    {"id": 3, "side": 1, "kind": 2, "x": 24, "y": 24, "hp": 300}
+                ]
+            }),
+        );
+        let step = json!({"op": "step", "ticks": 1});
+        for _ in 0..200 {
+            units = send(&mut session, step.clone());
+        }
+        let before = crew(&units);
+        assert_eq!(before.len(), 3, "{campaign}");
+        assert!(before.iter().all(|&(_, side, _)| side == SIDE_ENEMY));
+        send(
+            &mut session,
+            json!({"op": "attack", "ids": [TANK], "target": 1}),
+        );
+        let mut waited = 0;
+        let sounds = loop {
+            units = send(&mut session, step.clone());
+            waited += 1;
+            assert!(waited < 200, "{campaign}");
+            let battle = session.battle.as_mut().unwrap();
+            if gunner == SIDE_NEUTRAL && !battle.shots().is_empty() {
+                battle.script_delete(SIDE_PLAYER, &[TANK]);
+            }
+            let sounds: Vec<_> = session
+                .drain_combat_visuals()
+                .filter(|(event, _)| event.kind == CombatVisualKind::WorkersFreed)
+                .collect();
+            if !units.iter().any(|u| u.id == 1) {
+                break sounds;
+            }
+            assert!(sounds.is_empty());
+        };
+        let after = crew(&units);
+        assert_eq!(after.len(), 3);
+        for &(id, side, _) in &after {
+            assert_eq!(side, gunner, "{campaign}");
+            assert_eq!(session.cheer_age(id), Some(0));
+        }
+        // One sound for the whole crew, at one of the workers.
+        assert_eq!(sounds.len(), 1);
+        let at = (sounds[0].0.x, sounds[0].0.y);
+        assert!(after.iter().any(|&(_, _, cell)| cell == at));
+        // They stop work, and the player can use the ones that are theirs.
+        if gunner == SIDE_PLAYER {
+            let id = after[0].0;
+            send(
+                &mut session,
+                json!({"op": "move", "ids": [id], "x": 3, "y": 20}),
+            );
+            for _ in 0..400 {
+                units = send(&mut session, step.clone());
+            }
+            let place = crew(&units).into_iter().find(|row| row.0 == id);
+            assert_eq!(place.unwrap().2, (3, 20));
+        }
+    }
+}

@@ -407,7 +407,7 @@ impl Art {
         let strip = self.infantry_fire_sheet(lib, tid)?.cheer?;
         let face = strip.locked.map(shp_facing_to_map).unwrap_or(facing);
         let seq = strip.seq;
-        let frame = (age / TICKS_PER_FRAME) as usize;
+        let frame = (age / super::SENTRY_STAGE_TICKS) as usize;
         (frame < seq.frames)
             .then(|| sequence_frame(seq.start, seq.frames, seq.facing_mult, face, frame, 0))
     }
