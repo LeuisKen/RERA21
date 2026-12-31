@@ -8,6 +8,52 @@ use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::Format;
 use swash::{CacheKey, FontDataRef, FontRef, GlyphId};
 
+/// Font metrics in scaled pixel units. Both `ascent` and `descent` are positive.
+#[allow(dead_code)] // Consumed by platform shells (e.g. iOS CoreText) via library entry.
+#[derive(Clone, Copy, Debug)]
+pub struct FontMetrics {
+    pub ascent: f32,
+    pub descent: f32,
+}
+
+/// Grayscale alpha mask produced by a platform font rasterizer.
+#[allow(dead_code)] // Consumed by platform shells (e.g. iOS CoreText) via library entry.
+#[derive(Clone, Debug)]
+pub struct RasterGlyph {
+    pub mask: Vec<u8>,
+    pub left: i32,
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Host-supplied font backend (e.g. CoreText on iOS where Apple's `PingFangUI.ttc`
+/// uses proprietary `hvgl` outlines unsupported by `swash`).
+#[allow(dead_code)] // Consumed by platform shells (e.g. iOS CoreText) via library entry.
+pub trait PlatformFont: Send + Sync {
+    fn metrics(&self, bold: bool, ppem: f32) -> FontMetrics;
+    fn has_glyph(&self, bold: bool, ch: char) -> bool;
+    fn advance(&self, bold: bool, ch: char, size: f32) -> Option<f32>;
+    fn rasterize(&self, bold: bool, ch: char, ppem: u32) -> Option<RasterGlyph>;
+}
+
+static PLATFORM_FONT: Mutex<Option<Arc<dyn PlatformFont>>> = Mutex::new(None);
+
+/// Register a host font backend and reset the cached engine slot.
+#[allow(dead_code)] // Consumed by platform shells (e.g. iOS CoreText) via library entry.
+pub fn set_platform_font(font: Arc<dyn PlatformFont>) {
+    if let Ok(mut slot) = PLATFORM_FONT.lock() {
+        *slot = Some(font);
+    }
+    if let Ok(mut guard) = ENGINE.lock() {
+        *guard = None;
+    }
+}
+
+fn platform_font() -> Option<Arc<dyn PlatformFont>> {
+    PLATFORM_FONT.lock().ok()?.clone()
+}
+
 const SHADOW: [u8; 4] = [0, 0, 0, 89];
 const SHADOW_DX: i32 = 0;
 const SHADOW_DY: i32 = 1;
@@ -114,11 +160,11 @@ pub(crate) fn fill_bitmap_cell(
     ink: [u8; 4],
 ) -> bool {
     with_engine_value(|eng| {
-        let Some(gid) = mapped_glyph(&eng.font_ref(), ch) else {
+        if !eng.has_glyph(ch) {
             return false;
-        };
+        }
         for size in (1..=h).rev() {
-            let Some(g) = eng.glyph(gid, size as u32) else {
+            let Some(g) = eng.glyph_for_char(ch, size as u32) else {
                 return false;
             };
             let (gw, gh) = (g.width as i32, g.height as i32);
@@ -569,13 +615,23 @@ struct CachedGlyph {
     height: u32,
 }
 
+enum FontFace {
+    Swash {
+        data: Arc<Vec<u8>>,
+        offset: u32,
+        key: CacheKey,
+    },
+    Platform {
+        provider: Arc<dyn PlatformFont>,
+        bold: bool,
+    },
+}
+
 struct FontEngine {
-    data: Arc<Vec<u8>>,
-    offset: u32,
-    key: CacheKey,
+    face: FontFace,
     last_width: usize,
     context: ScaleContext,
-    glyphs: HashMap<(GlyphId, u32), CachedGlyph>,
+    glyphs: HashMap<(u32, u32), CachedGlyph>,
     advances: HashMap<(char, u32), i32>,
 }
 
@@ -631,7 +687,17 @@ fn with_weight<R>(weight: Weight, f: impl FnOnce(&mut FontEngine) -> R) -> Optio
 
 impl FontEngine {
     fn load() -> Option<Self> {
-        let (data, index) = load_font_bytes()?;
+        if let Ok(path) = std::env::var("RERA21_FONT")
+            && let Some((data, index)) = read_face(&path)
+            && let Some(font) = FontRef::from_index(&data, index)
+        {
+            let (offset, key) = (font.offset, font.key);
+            return Some(Self::new(Arc::new(data), offset, key));
+        }
+        if let Some(provider) = platform_font() {
+            return Some(Self::from_platform(provider, false));
+        }
+        let (data, index) = load_system_font_bytes()?;
         let font = FontRef::from_index(&data, index)?;
         let (offset, key) = (font.offset, font.key);
         Some(Self::new(Arc::new(data), offset, key))
@@ -639,9 +705,17 @@ impl FontEngine {
 
     fn new(data: Arc<Vec<u8>>, offset: u32, key: CacheKey) -> Self {
         Self {
-            offset,
-            key,
-            data,
+            face: FontFace::Swash { data, offset, key },
+            last_width: 0,
+            context: ScaleContext::new(),
+            glyphs: HashMap::new(),
+            advances: HashMap::new(),
+        }
+    }
+
+    fn from_platform(provider: Arc<dyn PlatformFont>, bold: bool) -> Self {
+        Self {
+            face: FontFace::Platform { provider, bold },
             last_width: 0,
             context: ScaleContext::new(),
             glyphs: HashMap::new(),
@@ -652,34 +726,78 @@ impl FontEngine {
     // Keep separate advances and glyph caches, but share a collection's font bytes.
     #[cfg(any(test, not(target_arch = "wasm32")))]
     fn bold_face(&self) -> Self {
-        if let Some(font) = FontDataRef::new(&self.data).and_then(|faces| {
-            faces.fonts().find(|face| {
-                face.localized_strings()
-                    .find_by_id(swash::StringId::PostScript, None)
-                    .is_some_and(|s| s.to_string() == "PingFangSC-Semibold")
-            })
-        }) {
-            return Self::new(Arc::clone(&self.data), font.offset, font.key);
+        let (data, offset, key) = match &self.face {
+            FontFace::Platform { provider, .. } => {
+                return Self::from_platform(Arc::clone(provider), true);
+            }
+            FontFace::Swash { data, offset, key } => (data, *offset, *key),
+        };
+        if let Ok(bold_path) = std::env::var("RERA21_FONT_BOLD")
+            && !bold_path.is_empty()
+        {
+            let same_file = std::env::var("RERA21_FONT").is_ok_and(|reg| reg == bold_path);
+            if same_file {
+                if let Some(index) = pick_bold_index(data)
+                    && let Some(font) = FontRef::from_index(data, index)
+                {
+                    return Self::new(Arc::clone(data), font.offset, font.key);
+                }
+            } else if let Some((bold_data, index)) = read_bold_face(&bold_path)
+                && let Some(font) = FontRef::from_index(&bold_data, index)
+            {
+                let (boffset, bkey) = (font.offset, font.key);
+                return Self::new(Arc::new(bold_data), boffset, bkey);
+            }
+        }
+        if let Some(index) = pick_bold_index(data)
+            && let Some(font) = FontRef::from_index(data, index)
+            && font.offset != offset
+        {
+            return Self::new(Arc::clone(data), font.offset, font.key);
         }
         #[cfg(not(target_arch = "wasm32"))]
         if std::env::var_os("RERA21_FONT").is_none() {
             for path in bold_paths() {
-                if let Some((data, index)) = read_face(path)
-                    && let Some(font) = FontRef::from_index(&data, index)
+                if let Some((bold_data, index)) = read_bold_face(path)
+                    && let Some(font) = FontRef::from_index(&bold_data, index)
                 {
-                    let (offset, key) = (font.offset, font.key);
-                    return Self::new(Arc::new(data), offset, key);
+                    let (boffset, bkey) = (font.offset, font.key);
+                    return Self::new(Arc::new(bold_data), boffset, bkey);
                 }
             }
         }
-        Self::new(Arc::clone(&self.data), self.offset, self.key)
+        Self::new(Arc::clone(data), offset, key)
     }
 
-    fn font_ref(&self) -> FontRef<'_> {
-        FontRef {
-            data: &self.data,
-            offset: self.offset,
-            key: self.key,
+    fn metrics(&self, ppem: f32) -> FontMetrics {
+        match &self.face {
+            FontFace::Swash { data, offset, key } => {
+                let font = FontRef {
+                    data,
+                    offset: *offset,
+                    key: *key,
+                };
+                let m = font.metrics(&[]).scale(ppem);
+                FontMetrics {
+                    ascent: m.ascent,
+                    descent: m.descent,
+                }
+            }
+            FontFace::Platform { provider, bold } => provider.metrics(*bold, ppem),
+        }
+    }
+
+    fn has_glyph(&self, ch: char) -> bool {
+        match &self.face {
+            FontFace::Swash { data, offset, key } => {
+                let font = FontRef {
+                    data,
+                    offset: *offset,
+                    key: *key,
+                };
+                mapped_glyph(&font, ch).is_some()
+            }
+            FontFace::Platform { provider, bold } => provider.has_glyph(*bold, ch),
         }
     }
 
@@ -807,7 +925,7 @@ impl FontEngine {
         let ppem = px(size as i32).max(1) as u32;
         // Center the em square, including the font's natural descent. The legacy
         // label coordinates specify the top of the em, not the full line box.
-        let metrics = self.font_ref().metrics(&[]).scale(ppem as f32);
+        let metrics = self.metrics(ppem as f32);
         let baseline =
             px(y) + ((metrics.ascent - metrics.descent + ppem as f32) * 0.5).round() as i32;
         let mut bottom = y.saturating_add(size as i32).saturating_add(4);
@@ -820,10 +938,7 @@ impl FontEngine {
         for ch in s[..end].chars() {
             let pen_px = (pen * scale).round() as i32;
             pen += self.glyph_advance(ch, size) as f32;
-            let Some(gid) = mapped_glyph(&self.font_ref(), ch) else {
-                continue;
-            };
-            if let Some(g) = self.glyph(gid, ppem) {
+            if let Some(g) = self.glyph_for_char(ch, ppem) {
                 blit_mask(c, g, pen_px, baseline, SHADOW, clip, SHADOW_DX, SHADOW_DY);
                 blit_mask(c, g, pen_px, baseline, color, clip, 0, 0);
             }
@@ -850,30 +965,70 @@ impl FontEngine {
         if let Some(width) = self.advances.get(&(ch, size)) {
             return *width;
         }
-        let font = self.font_ref();
-        let advance = match mapped_glyph(&font, ch) {
-            Some(gid) => font
-                .glyph_metrics(&[])
-                .scale(size as f32)
-                .advance_width(gid)
-                .round()
-                .max(0.0) as i32,
-            None if ch == ' ' => (size as i32 / 3).max(1),
-            None => 0,
+        let advance = match &self.face {
+            FontFace::Swash { data, offset, key } => {
+                let font = FontRef {
+                    data,
+                    offset: *offset,
+                    key: *key,
+                };
+                match mapped_glyph(&font, ch) {
+                    Some(gid) => font
+                        .glyph_metrics(&[])
+                        .scale(size as f32)
+                        .advance_width(gid)
+                        .round()
+                        .max(0.0) as i32,
+                    None if ch == ' ' => (size as i32 / 3).max(1),
+                    None => 0,
+                }
+            }
+            FontFace::Platform { provider, bold } => match provider.advance(*bold, ch, size as f32)
+            {
+                Some(adv) => adv.round().max(0.0) as i32,
+                None if ch == ' ' => (size as i32 / 3).max(1),
+                None => 0,
+            },
         };
         self.advances.insert((ch, size), advance);
         advance
     }
 
-    fn glyph(&mut self, gid: GlyphId, size: u32) -> Option<&CachedGlyph> {
-        let key = (gid, size);
+    fn glyph_for_char(&mut self, ch: char, size: u32) -> Option<&CachedGlyph> {
+        let key = match &self.face {
+            FontFace::Swash { data, offset, key } => {
+                let font = FontRef {
+                    data,
+                    offset: *offset,
+                    key: *key,
+                };
+                let gid = mapped_glyph(&font, ch)?;
+                (u32::from(gid), size)
+            }
+            FontFace::Platform { .. } => (ch as u32, size),
+        };
         if !self.glyphs.contains_key(&key) {
-            let font = FontRef {
-                data: &self.data,
-                offset: self.offset,
-                key: self.key,
+            let cached = match &self.face {
+                FontFace::Swash { data, offset, key } => {
+                    let font = FontRef {
+                        data,
+                        offset: *offset,
+                        key: *key,
+                    };
+                    let gid = mapped_glyph(&font, ch)?;
+                    rasterize(&mut self.context, &font, gid, size)?
+                }
+                FontFace::Platform { provider, bold } => {
+                    let g = provider.rasterize(*bold, ch, size)?;
+                    CachedGlyph {
+                        mask: g.mask,
+                        left: g.left,
+                        top: g.top,
+                        width: g.width,
+                        height: g.height,
+                    }
+                }
             };
-            let cached = rasterize(&mut self.context, &font, gid, size)?;
             self.glyphs.insert(key, cached);
         }
         self.glyphs.get(&key)
@@ -1101,19 +1256,14 @@ fn blend_pixel(c: &mut Canvas, x: usize, y: usize, color: [u8; 4], cover: u8) {
 
 /// The browser supplies the font before the first label is measured.
 #[cfg(target_arch = "wasm32")]
-fn load_font_bytes() -> Option<(Vec<u8>, usize)> {
+fn load_system_font_bytes() -> Option<(Vec<u8>, usize)> {
     let data = crate::host_font()?;
     let index = pick_index(&data)?;
     Some((data, index))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn load_font_bytes() -> Option<(Vec<u8>, usize)> {
-    if let Ok(path) = std::env::var("RERA21_FONT")
-        && let Some(pair) = read_face(&path)
-    {
-        return Some(pair);
-    }
+fn load_system_font_bytes() -> Option<(Vec<u8>, usize)> {
     #[cfg(target_os = "macos")]
     if let Some(pair) = system_regular() {
         return Some(pair);
@@ -1164,8 +1314,9 @@ fn read_ttc(dir: &std::path::Path, file_name: &str) -> Option<(Vec<u8>, usize)> 
     let path = dir.join(file_name);
     let data = std::fs::read(&path).ok()?;
     let index = regular_face(&data)?;
-    // Validate the selected face before handing it back.
-    let _ = FontRef::from_index(&data, index)?;
+    if !can_rasterize(&data, index) {
+        return None;
+    }
     Some((data, index))
 }
 
@@ -1192,6 +1343,17 @@ fn bold_paths() -> &'static [&'static str] {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn candidate_paths() -> &'static [&'static str] {
+    #[cfg(target_os = "ios")]
+    {
+        &[
+            "/System/Library/Fonts/LanguageSupport/PingFang.ttc",
+            "/System/Library/Fonts/Core/PingFang.ttc",
+            "/System/Library/Fonts/CoreUI/PingFangUI.ttc",
+            "/System/Library/Fonts/Core/STHeiti Light.ttc",
+            "/System/Library/Fonts/Core/STHeiti Medium.ttc",
+        ]
+    }
+    #[cfg(not(target_os = "ios"))]
     &[
         "/System/Library/Fonts/STHeiti Light.ttc",
         "/System/Library/Fonts/STHeiti Medium.ttc",
@@ -1209,19 +1371,94 @@ fn candidate_paths() -> &'static [&'static str] {
     ]
 }
 
+fn can_rasterize(data: &[u8], index: usize) -> bool {
+    let Some(font) = FontRef::from_index(data, index) else {
+        return false;
+    };
+    let mut ctx = ScaleContext::new();
+    let mut checked = false;
+    for ch in ['中', 'A'] {
+        let Some(gid) = mapped_glyph(&font, ch) else {
+            continue;
+        };
+        checked = true;
+        let Some(g) = rasterize(&mut ctx, &font, gid, 16) else {
+            return false;
+        };
+        if g.mask.is_empty() || !g.mask.iter().any(|&a| a > 0) {
+            return false;
+        }
+    }
+    checked
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn read_face(path: &str) -> Option<(Vec<u8>, usize)> {
     let data = std::fs::read(path).ok()?;
     let index = pick_index(&data)?;
-    // Validate selected face.
-    let _ = FontRef::from_index(&data, index)?;
+    if !can_rasterize(&data, index) {
+        return None;
+    }
     Some((data, index))
+}
+
+fn read_bold_face(path: &str) -> Option<(Vec<u8>, usize)> {
+    let data = std::fs::read(path).ok()?;
+    let index = pick_bold_index(&data)?;
+    if !can_rasterize(&data, index) {
+        return None;
+    }
+    Some((data, index))
+}
+
+fn find_postscript(fonts: &FontDataRef<'_>, name: &str) -> Option<usize> {
+    fonts.fonts().position(|face| {
+        face.localized_strings()
+            .find_by_id(swash::StringId::PostScript, None)
+            .is_some_and(|ps| ps.to_string() == name)
+    })
+}
+
+fn pick_bold_index(data: &[u8]) -> Option<usize> {
+    let fonts = FontDataRef::new(data)?;
+    if fonts.is_empty() {
+        return None;
+    }
+    for name in ["PingFangSC-Semibold", "PingFangSC-Medium"] {
+        if let Some(idx) = find_postscript(&fonts, name) {
+            return Some(idx);
+        }
+    }
+    let mut best: Option<(usize, i32)> = None;
+    for i in 0..fonts.len() {
+        let font = fonts.get(i)?;
+        let cmap = font.charmap();
+        let has_cjk = cmap.map('中') != 0 || cmap.map('一') != 0;
+        let has_ascii = cmap.map('A') != 0;
+        if !has_cjk && !has_ascii {
+            continue;
+        }
+        let weight = font.attributes().weight().0 as i32;
+        if weight < 550 {
+            continue;
+        }
+        let score = if has_cjk { 10_000 } else { 0 } + if has_ascii { 100 } else { 0 }
+            - (weight - 600).abs();
+        match best {
+            Some((_, s)) if s >= score => {}
+            _ => best = Some((i, score)),
+        }
+    }
+    best.map(|(i, _)| i)
 }
 
 fn pick_index(data: &[u8]) -> Option<usize> {
     let fonts = FontDataRef::new(data)?;
     if fonts.is_empty() {
         return None;
+    }
+    if let Some(idx) = find_postscript(&fonts, "PingFangSC-Regular") {
+        return Some(idx);
     }
     let mut best: Option<(usize, i32)> = None;
     for i in 0..fonts.len() {
