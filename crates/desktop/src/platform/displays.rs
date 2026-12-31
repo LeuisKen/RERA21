@@ -1,17 +1,28 @@
 //! Only this layer owns native monitor handles, never the gameplay state.
-use super::{App, live_window_logical};
-use crate::display::{DisplayChoice, DisplayState, Screen};
+use super::App;
+#[cfg(not(target_os = "ios"))]
+use super::live_window_logical;
+#[cfg(not(target_os = "ios"))]
+use crate::display::Screen;
+use crate::display::{DisplayChoice, DisplayState};
+#[cfg(not(target_os = "ios"))]
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event_loop::ActiveEventLoop;
+#[cfg(not(target_os = "ios"))]
 use winit::monitor::MonitorHandle;
-use winit::window::{Fullscreen, Window, WindowAttributes};
+#[cfg(not(target_os = "ios"))]
+use winit::window::Fullscreen;
+use winit::window::{Window, WindowAttributes};
 
 #[derive(Default)]
 pub(super) struct Displays {
+    #[cfg(not(target_os = "ios"))]
     monitors: Vec<MonitorHandle>,
+    #[cfg(not(target_os = "ios"))]
     resize_after_exit: bool,
 }
 
+#[cfg(not(target_os = "ios"))]
 fn requested_size(preferred: Option<(u32, u32)>, desktop: (f64, f64)) -> LogicalSize<f64> {
     let max_w = (desktop.0 - 32.).max(320.);
     let max_h = (desktop.1 - 64.).max(240.);
@@ -23,6 +34,7 @@ fn requested_size(preferred: Option<(u32, u32)>, desktop: (f64, f64)) -> Logical
     LogicalSize::new((w * ratio).round(), (h * ratio).round())
 }
 
+#[cfg(not(target_os = "ios"))]
 fn bounds(
     choice: DisplayChoice,
     monitor: &MonitorHandle,
@@ -39,6 +51,7 @@ fn bounds(
 }
 
 impl Displays {
+    #[cfg(not(target_os = "ios"))]
     fn discover(
         &mut self,
         state: &mut DisplayState,
@@ -76,6 +89,24 @@ impl Displays {
         self.monitors = monitors;
     }
 
+    #[cfg(target_os = "ios")]
+    pub(super) fn startup(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        state: &mut DisplayState,
+        attrs: WindowAttributes,
+        _measuring: bool,
+    ) -> WindowAttributes {
+        use winit::platform::ios::{ScreenEdge, ValidOrientations, WindowAttributesExtIOS};
+        state.use_virtual_screen();
+        attrs
+            .with_valid_orientations(ValidOrientations::Landscape)
+            .with_prefers_status_bar_hidden(true)
+            .with_prefers_home_indicator_hidden(true)
+            .with_preferred_screen_edges_deferring_system_gestures(ScreenEdge::ALL)
+    }
+
+    #[cfg(not(target_os = "ios"))]
     pub(super) fn startup(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -107,6 +138,7 @@ impl Displays {
         )
     }
 
+    #[cfg(not(target_os = "ios"))]
     fn place_window(&self, window: &Window, choice: DisplayChoice) {
         if let Some(m) = self.monitors.get(choice.monitor) {
             let (size, position) = bounds(choice, m);
@@ -115,6 +147,12 @@ impl Displays {
         }
     }
 
+    #[cfg(target_os = "ios")]
+    fn apply(&mut self, window: &Window, state: &mut DisplayState, prior: DisplayChoice) {
+        let _ = (window, state, prior);
+    }
+
+    #[cfg(not(target_os = "ios"))]
     fn apply(&mut self, window: &Window, state: &mut DisplayState, prior: DisplayChoice) {
         // An unplug can intervene between opening the settings page and applying it.
         self.discover(
@@ -164,6 +202,10 @@ impl App {
         }
     }
 
+    #[cfg(target_os = "ios")]
+    pub(super) fn native_display(&mut self, _refresh: bool) {}
+
+    #[cfg(not(target_os = "ios"))]
     pub(super) fn native_display(&mut self, refresh: bool) {
         let Some(window) = &self.window else {
             return;
@@ -198,7 +240,7 @@ impl App {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "ios")))]
 mod tests {
     use super::*;
 

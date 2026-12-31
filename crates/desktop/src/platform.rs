@@ -11,7 +11,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalSize, Size};
+use winit::dpi::PhysicalSize;
+#[cfg(not(target_os = "ios"))]
+use winit::dpi::{LogicalSize, Size};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
@@ -33,7 +35,9 @@ const PAINT_PERIOD: Duration = Duration::from_millis(15);
 const INPUT_SLICE: Duration = Duration::from_millis(5);
 
 /// Run the desktop shell until the window closes, the game quits, or `--frames` completes.
-pub fn run(cfg: Config) -> Result<(), String> {
+pub fn run(cfg: Config, on_window_ready: Option<fn(usize)>) -> Result<(), String> {
+    #[cfg(not(target_os = "ios"))]
+    let _ = on_window_ready;
     let frames_limit = cfg.frames;
     let snapshot = cfg.snapshot.clone();
     let script = match &cfg.script {
@@ -62,6 +66,8 @@ pub fn run(cfg: Config) -> Result<(), String> {
         title,
         displays: displays::Displays::default(),
         game,
+        #[cfg(target_os = "ios")]
+        on_window_ready,
         canvas: Canvas::new(),
         window: None,
         presenter: None,
@@ -93,6 +99,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
         started: Instant::now(),
         focused: true,
         visibility: Visibility::default(),
+        surface_needs_resize: false,
         dragging: false,
         #[cfg(target_os = "macos")]
         mouse: mac_mouse::Mouse::default(),
@@ -148,7 +155,7 @@ struct Visibility {
 
 impl Visibility {
     fn drawable(&self) -> bool {
-        self.hidden_at.is_none()
+        !self.suspended && self.hidden_at.is_none()
     }
 
     fn host_available(&self) -> bool {
@@ -178,6 +185,8 @@ struct App {
     title: title::Title,
     displays: displays::Displays,
     game: Box<Game>,
+    #[cfg(target_os = "ios")]
+    on_window_ready: Option<fn(usize)>,
     canvas: Canvas,
     window: Option<Arc<Window>>,
     presenter: Option<Presenter>,
@@ -212,6 +221,7 @@ struct App {
     started: Instant,
     focused: bool,
     visibility: Visibility,
+    surface_needs_resize: bool,
     dragging: bool,
     #[cfg(target_os = "macos")]
     mouse: mac_mouse::Mouse,
@@ -458,6 +468,11 @@ impl App {
         if size.width > 0 && size.height > 0 {
             self.prepare_surface(true);
         }
+        if self.visibility.suspended {
+            self.surface_needs_resize = true;
+            return;
+        }
+        self.surface_needs_resize = false;
         if let Some(presenter) = self.presenter.as_mut() {
             presenter.resize(size.width, size.height);
         }
@@ -1085,15 +1100,33 @@ impl ApplicationHandler for App {
         self.visibility.suspended = false;
         if self.window.is_some() {
             self.update_visibility();
+            if self.surface_needs_resize && self.surface_w > 0 && self.surface_h > 0 {
+                self.surface_needs_resize = false;
+                if let Some(presenter) = self.presenter.as_mut() {
+                    presenter.resize(self.surface_w, self.surface_h);
+                }
+            }
+            if self.visibility.drawable()
+                && let Some(window) = &self.window
+            {
+                window.request_redraw();
+            }
             return;
         }
 
-        let size = adapted_window_size(event_loop, self.measuring());
+        let measuring = self.measuring();
+        #[cfg(target_os = "ios")]
         let attrs = Window::default_attributes()
             .with_title("rera21")
-            .with_active(!self.measuring())
-            .with_inner_size(size);
-        let measuring = self.measuring();
+            .with_active(!measuring);
+        #[cfg(not(target_os = "ios"))]
+        let attrs = {
+            let size = adapted_window_size(event_loop, measuring);
+            Window::default_attributes()
+                .with_title("rera21")
+                .with_active(!measuring)
+                .with_inner_size(size)
+        };
         let attrs = self
             .displays
             .startup(event_loop, &mut self.game.display, attrs, measuring);
@@ -1105,8 +1138,20 @@ impl ApplicationHandler for App {
             }
         };
 
+        #[cfg(target_os = "ios")]
+        if let Some(hook) = self.on_window_ready {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = window.window_handle()
+                && let RawWindowHandle::UiKit(uikit) = handle.as_raw()
+            {
+                hook(uikit.ui_view.as_ptr() as usize);
+            }
+        }
         #[cfg(target_os = "macos")]
         branding::install(&window, &self.game);
+        #[cfg(target_os = "ios")]
+        let inner = window.outer_size();
+        #[cfg(not(target_os = "ios"))]
         let inner = window.inner_size();
         self.surface_w = inner.width;
         self.surface_h = inner.height;
@@ -1295,7 +1340,9 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } => {
                 self.on_key(event);
             }
-            WindowEvent::RedrawRequested if self.visibility.drawable() => {
+            WindowEvent::RedrawRequested
+                if self.visibility.drawable() && !self.visibility.suspended =>
+            {
                 if let Some(window) = self.window.as_ref() {
                     window.pre_present_notify();
                 }
@@ -1424,6 +1471,7 @@ fn paint_deadline(previous: Instant, now: Instant) -> Instant {
 
 /// Measurement / script: fixed 1280×960 **physical** pixels.
 /// Live client: 1280×960 **logical** points (HiDPI-aware), scaled to fit, ≥800×600 when possible.
+#[cfg(not(target_os = "ios"))]
 fn adapted_window_size(event_loop: &ActiveEventLoop, measuring: bool) -> Size {
     if measuring {
         return Size::Physical(PhysicalSize::new(CONTENT_WIDTH, CONTENT_HEIGHT));
@@ -1444,6 +1492,7 @@ fn adapted_window_size(event_loop: &ActiveEventLoop, measuring: bool) -> Size {
 }
 
 /// Largest ≤1280×960 logical 4:3 box that fits; prefer ≥800×600 when the display allows.
+#[cfg(not(target_os = "ios"))]
 fn live_window_logical(max_w: f64, max_h: f64) -> LogicalSize<f64> {
     const TARGET_W: f64 = CONTENT_WIDTH as f64;
     const TARGET_H: f64 = CONTENT_HEIGHT as f64;

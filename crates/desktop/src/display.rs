@@ -215,7 +215,7 @@ impl DisplayState {
 
     /// Keep a monitor by name when another display is disconnected or reordered.
     /// If the selected screen is gone, fall back to the primary desktop.
-    #[cfg(any(test, not(target_arch = "wasm32")))]
+    #[cfg(any(test, not(any(target_arch = "wasm32", target_os = "ios"))))]
     pub(crate) fn install(&mut self, screens: Vec<Screen>, primary: usize) {
         if screens.is_empty() {
             return;
@@ -311,7 +311,7 @@ impl DisplayState {
 
     /// Native window controls and dragging between monitors can update the
     /// active mode independently of any unsaved changes in the dialog.
-    #[cfg(any(test, not(target_arch = "wasm32")))]
+    #[cfg(any(test, not(any(target_arch = "wasm32", target_os = "ios"))))]
     pub(crate) fn observe(&mut self, fullscreen: bool, monitor: Option<usize>) -> bool {
         if self.pending.is_some() {
             return false;

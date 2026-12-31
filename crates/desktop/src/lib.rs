@@ -55,5 +55,10 @@ pub const BUILD_LABEL: &str = env!("RERA21_BUILD_LABEL");
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_desktop() -> Result<(), String> {
-    config::Config::parse().and_then(platform::run)
+    config::Config::parse().and_then(|cfg| platform::run(cfg, None))
+}
+
+#[cfg(target_os = "ios")]
+pub fn run_native_with_window_hook(hook: fn(usize)) -> Result<(), String> {
+    config::Config::parse().and_then(|cfg| platform::run(cfg, Some(hook)))
 }
