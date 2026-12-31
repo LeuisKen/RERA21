@@ -3,7 +3,7 @@
 //! The unit's next mission visit may change its goal without snapping that stride.
 
 use super::{
-    Battle, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, Order, abilities::ability_bits,
+    Battle, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, Order, SIDE_PLAYER, abilities::ability_bits,
     engineers::Errand, infantry_scatter::Scatter, maneuvers::Maneuver, motion::loco::LocomotorKind,
 };
 
@@ -103,7 +103,21 @@ impl Battle {
             rank.has_ability(ability_bits::SCATTER)
                 || (rank.is_elite() && rank.veteran_bits & ability_bits::SCATTER != 0)
         });
-        if !rules.player_scatter && !trained && !self.computer_controlled(i) {
+        let armed = self.has_weapon(i);
+        // An unarmed vehicle of a named campaign house can seek cover even
+        // when its owner is allied to the player. Command grants and passive
+        // map owners are not independent computer controllers. Keep the
+        // other scatter rules and legacy side-based fallback unchanged.
+        let computer = if !armed
+            && u.kind == KIND_TANK
+            && self.viewer_house(SIDE_PLAYER).is_some()
+            && self.controlling_house(i).is_some()
+        {
+            !self.person_controlled(i) && !self.passive_owner(i)
+        } else {
+            self.computer_controlled(i)
+        };
+        if !rules.player_scatter && !trained && !computer {
             return;
         }
         // Opportunity fire keeps the navigation order idle. A sentry with
@@ -115,7 +129,7 @@ impl Battle {
         }
         // An available counter takes priority over evasion. Existing fire
         // admission decides whether to hold position or pursue the attacker.
-        if self.has_weapon(i)
+        if armed
             && let Some(si) = self.response_source(i, source, source_side)
             && self.can_engage_target(i, si)
         {
