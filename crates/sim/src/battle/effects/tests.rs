@@ -1291,7 +1291,28 @@ fn eliminate_skirmish_owner_neutralizes_own_cargo_only() {
 }
 
 #[test]
-fn skirmish_elimination_preserves_positions_and_spares_neutrals_and_neighbours() {
+fn elimination_does_not_eject_or_draw_passengers_in_a_destroyed_carrier() {
+    let mut b = Battle::new(
+        6,
+        4,
+        vec![
+            u(1, SIDE_ENEMY, KIND_INFANTRY, 1, 1),
+            u(2, SIDE_ENEMY, KIND_TANK, 1, 2),
+            u(3, SIDE_PLAYER, KIND_INFANTRY, 5, 1),
+        ],
+        open_map(6, 4),
+    );
+    assert!(b.scenario_board_one(SIDE_ENEMY, 1, 1, 2, 4, 1));
+    assert!(b.set_skirmish_teams(&[(0, 0), (1, 0)]));
+    b.eliminate_skirmish_owner(SIDE_ENEMY, &[]);
+    assert_eq!(b.carried_count(), 0);
+    assert!(b.index_of(1).is_none() && b.index_of(2).is_none());
+    assert_eq!(b.combat_visuals().len(), 1);
+    assert_eq!(b.combat_visuals()[0].target, 2);
+}
+
+#[test]
+fn skirmish_elimination_uses_the_same_footprint_and_sequences_as_forced_destruction() {
     let mut b = Battle::new(
         12,
         6,
@@ -1306,24 +1327,171 @@ fn skirmish_elimination_preserves_positions_and_spares_neutrals_and_neighbours()
     );
     assert!(b.reserve_structure(2, 2, 2));
     assert!(b.set_skirmish_teams(&[(0, 0), (1, 0)]));
+    b.set_combat_damage(crate::battle::CombatDamage {
+        c4_infantry_death: 2,
+        ..Default::default()
+    });
+    b.set_loss_profiles(
+        [(
+            1,
+            crate::combat::debris::Profile {
+                explosions: 4,
+                force_last: true,
+                explosions_ticks: vec![5, 0, 5, 5],
+                ..Default::default()
+            },
+        )]
+        .into(),
+    );
+    for id in [2, 4] {
+        assert!(b.configure_abilities(
+            id,
+            crate::battle::UnitAbilityBind {
+                type_key: 1,
+                ..Default::default()
+            }
+        ));
+    }
     let survivor = b.units[0];
     let center = b.object_center_256(1);
-    let rng = b.scenario_rng.clone().next_u32();
     b.eliminate_skirmish_owner(SIDE_ENEMY, &[3]);
     assert_eq!(b.units[0], survivor);
     assert_eq!(b.units[1].side, SIDE_NEUTRAL);
-    assert_eq!(b.scenario_rng.clone().next_u32(), rng);
+    assert!(b.impacts().is_empty() && b.hits().is_empty());
     let events = b.combat_visuals();
     assert_eq!(events.len(), 3);
     assert_eq!((events[0].target, events[0].footprint), (2, (2, 2)));
-    assert_eq!(b.combat_loss(2).unwrap().origin, center);
+    let building = b.combat_loss(2).unwrap();
+    assert_eq!(building.origin, center);
+    assert_eq!(building.bursts.len(), 4);
+    assert_eq!(building.explosion, Some(building.bursts[0].index));
+    for (slot, burst) in building.bursts.iter().enumerate() {
+        let cell = [4 + slot as i32 % 2, 2 + slot as i32 / 2];
+        assert!((burst.position[0] - cell[0] * 256).abs() <= 64);
+        assert!((burst.position[1] - cell[1] * 256).abs() <= 64);
+        assert!(burst.delay <= 3);
+        assert!(burst.index < 4);
+        assert_ne!(burst.animation_id, 0);
+    }
+    let vehicle = b.combat_loss(4).unwrap();
+    assert_eq!(vehicle.explosion, Some(3));
+    assert!(vehicle.bursts.is_empty() && vehicle.pieces.is_empty());
     assert_eq!((events[1].target, events[1].x, events[1].y), (4, 9, 2));
     assert!(matches!(
         events[2].kind,
-        CombatVisualKind::InfantryDeath { code: 3, .. }
+        CombatVisualKind::InfantryDeath { code: 2, .. }
     ));
     b.eliminate_skirmish_owner(SIDE_ENEMY, &[]);
     assert_eq!(b.combat_visuals().len(), 3);
+}
+
+#[test]
+fn skirmish_elimination_detonates_only_armed_casualties_and_never_twice() {
+    for armed in [false, true] {
+        let mut b = Battle::new(
+            12,
+            6,
+            vec![
+                u(1, SIDE_ENEMY, KIND_TANK, 3, 2),
+                u(2, SIDE_PLAYER, KIND_TANK, 5, 2),
+                u(3, SIDE_ENEMY, KIND_TANK, 4, 2),
+                u(4, SIDE_PLAYER, KIND_TANK, 10, 2),
+            ],
+            open_map(12, 6),
+        );
+        assert!(b.set_skirmish_teams(&[(0, 0), (1, 0)]));
+        b.manage_skirmish_end();
+        for id in [1, 2, 3] {
+            assert!(b.configure_abilities(
+                id,
+                crate::battle::UnitAbilityBind {
+                    type_key: 2,
+                    explodes: armed && id != 2,
+                    ..Default::default()
+                }
+            ));
+        }
+        let payload = crate::battle::CrashPayload {
+            blast: Blast {
+                affects_allies: true,
+                ..absolute(2000, 3 * 256, 1000)
+            },
+            radiation: Some((500, 768)),
+            ..Default::default()
+        };
+        b.bind_death_payloads(2, 0, [Some(payload); 2]);
+        b.eliminate_skirmish_owner(SIDE_ENEMY, &[]);
+        assert!(b.index_of(1).is_none() && b.index_of(3).is_none());
+        assert_eq!(b.index_of(2).is_none(), armed);
+        assert!(b.index_of(4).is_some());
+        assert_eq!(b.impacts().len(), if armed { 2 } else { 0 });
+        assert_eq!(b.rad_site_level_at(3, 2) > 0, armed);
+        assert_eq!(
+            b.combat_visuals().iter().filter(|v| v.target == 3).count(),
+            1
+        );
+        assert!(!b.hits().iter().any(|h| h.to == 1), "no direct attacker");
+        let mut losses = b
+            .drain_score_events()
+            .filter_map(|event| match event {
+                crate::battle::ScoreEvent::Destroyed { owner, killer, .. } => Some((owner, killer)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        losses.sort_unstable();
+        let mut expected = vec![(SIDE_ENEMY, None); 2];
+        if armed {
+            expected.push((SIDE_PLAYER, Some(SIDE_ENEMY)));
+        }
+        expected.sort_unstable();
+        assert_eq!(losses, expected, "only secondary hits have an attacker");
+        b.eliminate_skirmish_owner(SIDE_ENEMY, &[]);
+        assert_eq!(b.impacts().len(), if armed { 2 } else { 0 });
+        assert!(b.drain_score_events().next().is_none());
+    }
+}
+
+#[test]
+fn defeat_respects_silent_ground_deaths_and_live_parachute_altitude() {
+    let mut b = Battle::new(
+        8,
+        4,
+        vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+            u(2, SIDE_ENEMY, KIND_INFANTRY, 2, 1),
+            u(3, SIDE_ENEMY, KIND_TANK, 3, 1),
+        ],
+        open_map(8, 4),
+    );
+    assert!(b.set_skirmish_teams(&[(0, 0), (1, 0)]));
+    b.set_combat_damage(crate::battle::CombatDamage {
+        c4_infantry_death: 0,
+        ..Default::default()
+    });
+    assert!(
+        b.release_paratrooper(
+            u(4, SIDE_ENEMY, KIND_INFANTRY, 4, 1),
+            MOBILITY_LAND,
+            0,
+            600,
+            true,
+            &mut Default::default(),
+        )
+        .is_some()
+    );
+    let position = b.object_center_256(b.index_of(4).unwrap());
+    b.eliminate_skirmish_owner(SIDE_ENEMY, &[]);
+    assert_eq!(b.combat_visuals().len(), 2);
+    assert_eq!(b.combat_visuals()[0].target, 3);
+    assert!(b.combat_loss(3).is_none(), "no invented explosion slot");
+    let passenger = b.combat_visuals()[1];
+    assert_eq!(passenger.target, 4);
+    assert!(matches!(
+        passenger.kind,
+        CombatVisualKind::InfantryDeath { code: 3, position: p, .. } if p == position
+    ));
+    assert_eq!(position[2], 600);
+    assert!(!b.advance_paratrooper(4, 0));
 }
 
 #[test]

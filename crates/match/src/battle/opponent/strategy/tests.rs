@@ -15,8 +15,8 @@ fn large_base_sales_cover_all_plan_entries() {
         (96, 96)
     );
     assert_eq!((ids[0], ids[95]), (96, 1));
-    assert_eq!(pick_liquidation_sales(&cands, &mut ids), 96);
-    assert_eq!((ids[0], ids[95]), (1, 96));
+    pick_liquidation_sales(&mut cands);
+    assert_eq!((cands[0].id, cands[95].id), (1, 96));
 }
 
 #[test]
@@ -202,9 +202,12 @@ fn recovery_and_liquidation_sales() {
         (2, 1400)
     );
     assert_eq!(&out[..2], &[5, 3]);
-    let n = pick_liquidation_sales(&cands, &mut out);
-    assert_eq!(n, 3, "fire-sale keeps zero-refund walls");
-    assert_eq!(&out[..3], &[3, 4, 5]);
+    pick_liquidation_sales(&mut cands);
+    assert_eq!(
+        cands.map(|c| c.id),
+        [3, 4, 5],
+        "fire-sale keeps zero-refund walls"
+    );
     assert_eq!(ai_sell_refund(1000, true, false), 0);
     assert_eq!(ai_sell_refund(1000, false, false), 1000);
 }

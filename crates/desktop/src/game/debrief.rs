@@ -117,13 +117,32 @@ impl Game {
             .then_some(waited)
     }
 
+    /// While speech drains, keep the battlefield visible at first, then
+    /// paint a blank frame. The mixer never controls the simulation clock.
+    pub(super) fn wait_for_announcer(&self, c: &mut Canvas) -> Option<bool> {
+        let waited = self.last_words(self.hud.ui_now())?;
+        if waited < LAST_LOOK {
+            return Some(false);
+        }
+        c.clear([0, 0, 0, 255]);
+        Some(true)
+    }
+
     /// The verdict to show over the battlefield. A battle that stops on the
     /// step that decides it never comes to show one.
     pub(super) fn verdict(&self) -> Option<u8> {
-        self.session
-            .as_ref()
-            .and_then(announced)
-            .filter(|_| self.over_at.is_none() || self.over_at != self.declared_at)
+        if self.over_at.is_some() && self.over_at == self.declared_at {
+            return None;
+        }
+        if !self.cfg.campaign
+            && let Some(BattleResponse::State {
+                winner: Some(result),
+                ..
+            }) = &self.state
+        {
+            return Some(*result);
+        }
+        self.session.as_ref().and_then(announced)
     }
 
     pub(super) fn draw_debrief(&mut self, c: &mut Canvas) -> bool {
@@ -132,12 +151,8 @@ impl Game {
         }
         let now = self.hud.ui_now();
         if self.debrief.is_none() {
-            if let Some(waited) = self.last_words(now) {
-                if waited < LAST_LOOK {
-                    return false;
-                }
-                c.clear([0, 0, 0, 255]);
-                return true;
+            if let Some(painted) = self.wait_for_announcer(c) {
+                return painted;
             }
             self.open_debrief(now);
         }

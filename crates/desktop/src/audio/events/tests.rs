@@ -832,6 +832,8 @@ fn mounted_ra2_skirmish_defeat() {
             {"side":0,"team":0,"cpu":0},{"side":1,"team":0,"cpu":2},{"side":4,"team":0,"cpu":2}
         ],
         "rules":{
+            "CombatDamage":[["C4Warhead","Super"]],
+            "Warheads":[["0","Super"]],"Super":[["InfDeath","2"]],
             "BuildingTypes":[["0","GACNST"],["1","GAPOWR"]],
             "InfantryTypes":[["0","E1"]],"VehicleTypes":[["0","MTNK"]],
             "GACNST":[["Strength","1000"],["ConstructionYard","yes"],["Factory","BuildingType"]],
@@ -865,9 +867,18 @@ fn mounted_ra2_skirmish_defeat() {
         audio.advance(66.);
         art.reset_effect_report();
         let view = View::unlit(&land, (0, 0), tick);
+        for (i, _, world) in art.infantry_bodies().collect::<Vec<_>>() {
+            let at = crate::scene::world_to_screen((0, 0), world);
+            art.paint_infantry_body(&mut canvas, i, at, &view);
+        }
         art.paint_combat(&mut canvas, &view);
         art.paint_top_effects(&mut canvas, &view);
-        seen.extend(art.effect_report().into_iter().map(|(id, ..)| id));
+        for (id, name, ..) in art.effect_report() {
+            if id == 12 {
+                assert!(name.starts_with("E1:Die2:"), "{name}");
+            }
+            seen.insert(id);
+        }
     }
     audio.advance(3500.);
     drop(audio);
@@ -879,8 +890,9 @@ fn mounted_ra2_skirmish_defeat() {
             .any(|&v| v != 0)
     );
     assert_eq!(log.matches("EVA_PlayerDefeated").count(), 1);
-    for name in ["PowerPlantDie", "GenVehicleDie", "GIDie"] {
+    assert!(!log.contains("PowerPlantDie"), "a sale is not a death");
+    for name in ["GenVehicleDie", "GIDie"] {
         assert!(log.contains(name), "missing {name} in {log}");
     }
-    assert!([10, 11, 12].iter().all(|id| seen.contains(id)));
+    assert_eq!(seen, [11, 12].into());
 }

@@ -1595,6 +1595,41 @@ fn airborne_loss_releases_the_unit_but_retains_the_descent() {
 }
 
 #[test]
+fn defeated_jumpjet_uses_its_flight_pose_and_normal_blast_clock() {
+    let mut b = Battle::new(
+        14,
+        1,
+        vec![unit(1, KIND_INFANTRY, 1), unit(2, KIND_TANK, 10)],
+        vec![false; 14],
+    );
+    assert!(b.set_skirmish_teams(&[(0, 0), (1, 0)]));
+    assert!(b.set_mobility(1, crate::battle::MOBILITY_FLY));
+    assert!(b.set_air_height(1, 370));
+    assert!(b.configure_jumpjet(
+        1,
+        JumpjetProfile {
+            climb: 20,
+            crash: Some(25),
+            balloon_hover: true,
+            ..craft()
+        }
+    ));
+    b.set_infantry_blast_ticks(8);
+    let mut expected = b.infantry_fall(0).unwrap();
+    b.eliminate_skirmish_owner(SIDE_PLAYER, &[]);
+    assert!(b.index_of(1).is_none());
+    let crate::battle::CombatVisualKind::AirborneInfantryDeath(fall) = b.combat_visuals()[0].kind
+    else {
+        panic!("missing airborne loss")
+    };
+    assert_ne!(fall.blast_id, 0);
+    assert_eq!(b.impact_age(fall.blast_id), Some(0));
+    expected.blast_id = fall.blast_id;
+    assert_eq!(fall, expected);
+    assert_eq!(fall.height_at(0), 370);
+}
+
+#[test]
 fn a_climbing_casualty_finishes_the_vertical_step_before_dropping() {
     let mut battle = runway(KIND_INFANTRY);
     assert!(battle.configure_jumpjet(

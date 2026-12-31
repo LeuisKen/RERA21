@@ -91,18 +91,6 @@ impl Settlement {
         self.decision.as_ref().map(|d| d.result)
     }
 
-    /// Use the wipe rules after a fire sale too. In a Short Game even a
-    /// BaseUnit aboard a transport can keep the selling side alive.
-    pub(super) fn terminal_sale(
-        &self,
-        battle: &Battle,
-        rules: &Rules,
-        meta: &HashMap<u32, UnitMeta>,
-        side: u8,
-    ) -> bool {
-        !side_alive(&scan_life(battle, Some(rules), meta), side, self.short_game)
-    }
-
     pub(super) fn announced_defeats(&self) -> &[u8] {
         self.decision
             .as_ref()

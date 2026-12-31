@@ -2220,6 +2220,35 @@ fn recovery_preserves_a_miner_when_the_remaining_balance_is_funded() {
 }
 
 #[test]
+fn planted_charge_rejects_liquidation_until_disarmed() {
+    let rules = allied_rules();
+    let (mut b, meta, next) = skirmish_with_yards("GACNST", 1000);
+    let planter = Unit {
+        id: next,
+        side: SIDE_PLAYER,
+        kind: KIND_INFANTRY,
+        hp: 100,
+        x: 1,
+        y: 2,
+    };
+    assert!(b.reinforce_as(planter, 0));
+    assert!(b.configure_c4(next, Some(10), false));
+    assert!(b.configure_c4(2, None, true));
+    b.attack(&[next], 2);
+    b.tick();
+    assert!(b.charged(2));
+    let mut ai = Opponent::for_side(0, SIDE_ENEMY, 2);
+    ai.liquidate_buildings(&mut b, &rules, &meta);
+    assert!(ai.liquidation_sales.is_empty());
+    assert!(b.buildup(2).is_none());
+    assert!(b.clear_charge(2));
+    ai.liquidate_buildings(&mut b, &rules, &meta);
+    ai.liquidate_buildings(&mut b, &rules, &meta);
+    assert_eq!(ai.liquidation_sales.len(), 1);
+    assert_eq!(ai.liquidation_sales[0].id, 2);
+}
+
+#[test]
 fn recovery_waits_for_a_free_miner_and_preserves_liquidation() {
     let rules = allied_rules();
     let (mut b, mut meta, mut next) = skirmish_with_yards("GACNST", 1000);
@@ -2232,8 +2261,10 @@ fn recovery_waits_for_a_free_miner_and_preserves_liquidation() {
     assert_eq!(ai.credits, 1_000);
     assert!(ai.job.is_none());
     assert_eq!(ai.plan_ids, [3, 4, 5, 6]);
-    ai.liquidate_buildings(&mut b, &rules, &mut meta);
-    assert!((2..next).all(|id| !meta.contains_key(&id)));
+    ai.liquidate_buildings(&mut b, &rules, &meta);
+    assert!(ai.liquidation_sales.iter().map(|sale| sale.id).eq(2..next));
+    assert!((2..next).all(|id| meta.contains_key(&id) && b.buildup(id).is_some()));
+    assert_eq!(ai.credits, 1_000);
 }
 
 #[test]

@@ -139,6 +139,7 @@ impl Drop for EmblemTicket {
 enum Command {
     ServiceEffects,
     Play(Play),
+    SkirmishResult { verdict: Id, defeat: Option<Id> },
     CampaignEmblem(Id, EmblemTicket),
     Position(Play),
     StopAt(Origin),
@@ -329,11 +330,27 @@ impl Audio {
             self.send(Command::Play(Play::ui(id)));
         }
     }
+    fn announcement(&self, key: &str) -> Option<Id> {
+        self.catalog.eva.get(key)?[self.cues.side]
+    }
+
     pub fn eva(&self, key: &str) {
-        if let Some(variants) = self.catalog.eva.get(key)
-            && let Some(id) = variants[self.cues.side]
-        {
+        if let Some(id) = self.announcement(key) {
             self.send(Command::Play(Play::ui(id)));
+        }
+    }
+
+    pub fn skirmish_result(&self, won: bool) {
+        let key = if won {
+            "eva_youarevictorious"
+        } else {
+            "eva_youhavelost"
+        };
+        if let Some(verdict) = self.announcement(key) {
+            self.send(Command::SkirmishResult {
+                verdict,
+                defeat: self.announcement("eva_playerdefeated"),
+            });
         }
     }
 }

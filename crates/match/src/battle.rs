@@ -4222,7 +4222,7 @@ impl BattleSession {
         self.battle.as_ref().map(Battle::save_stamp)
     }
 
-    /// Simulation diagnostics include pending air service without consuming
+    /// Simulation diagnostics include pending service and sales without consuming
     /// presentation events or changing the versioned save journal.
     pub fn sync_stamp(&self) -> Option<u64> {
         let battle = self.battle.as_ref()?;
@@ -4230,6 +4230,7 @@ impl BattleSession {
         state.word(self.next_id);
         self.wings.stamp(&mut state, battle);
         self.factory.stamp_production(&mut state);
+        self.stamp_sales(&mut state);
         for ai in &self.opponents {
             ai.stamp_decisions(&mut state);
         }
@@ -4300,7 +4301,9 @@ impl BattleSession {
             }
             // Settlement runs before Battle::tick clears last turn's visuals.
             // Capture only the new suffix, even on a turn that ends the match.
-            let first_visual = self.battle.as_ref().unwrap().combat_visuals().len();
+            let battle = self.battle.as_ref().unwrap();
+            let first_visual = battle.combat_visuals().len();
+            let first_impact = battle.impacts().len();
             // Flush queued native actions before settlement / sim (baseline processActions).
             self.flush_session_actions();
             // Hosted settlement first; a finish here skips the rest of this logic step.
@@ -4308,8 +4311,17 @@ impl BattleSession {
                 let battle = self.battle.as_mut().unwrap();
                 self.settlement
                     .check(battle, self.rules.as_ref(), &self.unit_meta);
-                if presenting && battle.combat_visuals().len() > first_visual {
-                    self.collect_combat_visuals(first_visual);
+                if presenting {
+                    let casualties = battle.combat_visuals().len() > first_visual;
+                    if battle.impacts().len() > first_impact {
+                        // A death weapon detonates during settlement, before the
+                        // next projectile pass clears the previous step's impacts.
+                        self.collect_impacts(first_impact, &mut impacts);
+                        self.collect_damage_cues();
+                    }
+                    if casualties {
+                        self.collect_combat_visuals(first_visual);
+                    }
                 }
             }
             if self.campaign_ended() {
@@ -4540,6 +4552,7 @@ impl BattleSession {
                     let battle = self.battle.as_mut().unwrap();
                     battle.clear_deployment_cues();
                     battle.clear_damage_cues();
+                    drop(battle.drain_impact_debris());
                     drop(battle.take_combat_losses());
                 }
                 break;
@@ -4567,7 +4580,7 @@ impl BattleSession {
             self.settle_campaign();
             if !self.campaign_ended() {
                 // AI reads combat_wounds inside tick_economy (shared hit rebuild).
-                self.tick_economy(presenting);
+                self.tick_economy();
                 // Support / SW after AI read — same-tick power wounds do not feed AI anger.
                 self.drive_support();
             }
@@ -4614,6 +4627,7 @@ impl BattleSession {
                 let battle = self.battle.as_mut().unwrap();
                 battle.clear_deployment_cues();
                 battle.clear_damage_cues();
+                drop(battle.drain_impact_debris());
                 drop(battle.take_combat_losses());
             }
             // Mission/rewards/texts for the ending frame are kept; stop further iterations.
@@ -5022,6 +5036,7 @@ impl BattleSession {
         self.collect_deployment_cues();
         self.collect_facility_cues();
         self.collect_damage_cues();
+        self.collect_impacts(0, impacts);
         let listening = !self.local_is_observer() && !self.observing_skirmish_defeat();
         let battle = self.battle.as_mut().expect("session present");
         if listening {
@@ -5035,29 +5050,6 @@ impl BattleSession {
                     });
                 }
             }
-        }
-        for (event, source, burst) in battle.drain_impact_debris() {
-            if self
-                .vision
-                .as_ref()
-                .is_some_and(|v| !v.is_explored(event.x, event.y))
-            {
-                continue;
-            }
-            let name = match source {
-                debris::Source::Weapon(index) => {
-                    let Some(id) = self
-                        .rules
-                        .as_ref()
-                        .and_then(|r| r.weapons.impact_debris_name(index))
-                    else {
-                        continue;
-                    };
-                    Some(id.to_owned())
-                }
-                debris::Source::Metallic => None,
-            };
-            self.visuals.push((event, name, Some(burst)));
         }
         let vision = self.vision.as_ref();
         for (drop, _) in self.support.released_at(battle.tick_count()) {
@@ -5104,7 +5096,7 @@ impl BattleSession {
                 .filter(|h| vision.is_none_or(|v| shroud_id_visible(h.from, battle, v))),
         );
         self.collect_combat_visuals(0);
-        self.collect_shots_and_impacts(shots, impacts);
+        self.collect_shots(shots);
     }
 
     fn collect_combat_visuals(&mut self, first: usize) {
@@ -5209,7 +5201,7 @@ impl BattleSession {
         }
     }
 
-    fn collect_shots_and_impacts(&mut self, shots: &mut Vec<ShotDto>, impacts: &mut Vec<ShotDto>) {
+    fn collect_shots(&mut self, shots: &mut Vec<ShotDto>) {
         let battle = self.battle.as_ref().expect("session present");
         let vision = self.vision.as_ref();
         let rules = self.rules.as_ref();
@@ -5275,12 +5267,39 @@ impl BattleSession {
             }
             shots.push(dto);
         }
+    }
+
+    fn collect_impacts(&mut self, first: usize, impacts: &mut Vec<ShotDto>) {
+        let battle = self.battle.as_mut().expect("session present");
+        for (event, source, burst) in battle.drain_impact_debris() {
+            if self
+                .vision
+                .as_ref()
+                .is_some_and(|v| !v.is_explored(event.x, event.y))
+            {
+                continue;
+            }
+            let name = match source {
+                debris::Source::Weapon(index) => {
+                    let Some(id) = self
+                        .rules
+                        .as_ref()
+                        .and_then(|r| r.weapons.impact_debris_name(index))
+                    else {
+                        continue;
+                    };
+                    Some(id.to_owned())
+                }
+                debris::Source::Metallic => None,
+            };
+            self.visuals.push((event, name, Some(burst)));
+        }
         append_visible_fx(
             impacts,
-            battle.impacts(),
+            &battle.impacts()[first..],
             battle,
-            vision,
-            rules,
+            self.vision.as_ref(),
+            self.rules.as_ref(),
             shroud_impact,
             |_, _| {},
         );
@@ -6322,7 +6341,7 @@ impl BattleSession {
         }
     }
 
-    fn tick_economy(&mut self, presenting: bool) {
+    fn tick_economy(&mut self) {
         let Some(rules) = self.rules.as_ref() else {
             return;
         };
@@ -6430,20 +6449,7 @@ impl BattleSession {
                         &self.strategy_share,
                         &mut self.support,
                     );
-                    let sold = &mut self.opponents[i].liquidation_effects;
-                    if !sold.is_empty() {
-                        if presenting
-                            && self
-                                .settlement
-                                .terminal_sale(battle, rules, &self.unit_meta, side)
-                        {
-                            self.visuals.extend(sold.drain(..).filter(|(event, _, _)| {
-                                effect_explored(event, self.vision.as_ref())
-                            }));
-                        } else {
-                            sold.clear();
-                        }
-                    }
+                    self.sales.append(&mut self.opponents[i].liquidation_sales);
                     self.factory
                         .doorway_births
                         .append(&mut self.opponents[i].doorway_births);

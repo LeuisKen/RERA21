@@ -3,6 +3,8 @@
 mod camera;
 mod chrono;
 mod debrief;
+#[cfg(test)]
+mod defeat_tests;
 mod hotkeys;
 mod pace;
 mod panels;
@@ -2389,7 +2391,15 @@ impl Game {
         if let BattleResponse::State { tick: now, .. } = &resp {
             self.saves.checkpoint(tick, *now, session);
         }
-        let news = debrief::announced(session).filter(|_| debrief::announced(session) != announced);
+        // A single step batch can both declare and finish a skirmish. In that
+        // case the live decision has already moved into the completed state.
+        let news = match &resp {
+            BattleResponse::State {
+                winner: Some(result),
+                ..
+            } if stepping && !self.cfg.campaign && self.declared_at.is_none() => Some(*result),
+            _ => debrief::announced(session).filter(|&result| Some(result) != announced),
+        };
         match resp {
             BattleResponse::State { .. } => {
                 if !stepping {
@@ -2605,7 +2615,7 @@ impl Game {
                 if let Some(result) = news {
                     self.begin_announcement(result);
                 }
-                if self.mission_over() {
+                if self.mission_over() || self.settled_skirmish() {
                     self.over_at.get_or_insert(self.hud.ui_now());
                 }
             }
@@ -3074,11 +3084,15 @@ impl Game {
             };
             bar.draw_commands(c, pressed, self.plan.active);
         }
-        self.hud.set_radar_signal(
-            self.session
-                .as_ref()
-                .and_then(BattleSession::local_radar_online),
-        );
+        // Keep the last live radar state while the final announcement plays.
+        // Settlement releases observer vision without a power change in battle.
+        if !self.settled_skirmish() {
+            self.hud.set_radar_signal(
+                self.session
+                    .as_ref()
+                    .and_then(BattleSession::local_radar_online),
+            );
+        }
         let field_target = self.hover.and_then(|(x, y)| {
             if self.viewport.field.zone(x, y, self.hud.menu) == PressOrigin::Field
                 && self.input.drag.is_none()

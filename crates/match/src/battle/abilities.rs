@@ -764,10 +764,14 @@ impl SessionAbilities {
         let c = &rules.general.combat;
         battle.set_elevation_model(&c.elevation);
         battle.set_water_impact_count(rules.weapons.water_impact_count());
+        let c4 = rules.warhead(&c.c4_warhead);
         battle.set_combat_damage(CombatDamage {
             player_scatter: c.player_scatter,
             guard_scatter: c.guard_scatter,
             guard_retaliate: c.guard_retaliate,
+            c4_infantry_death: c4.map_or(CombatDamage::default().c4_infantry_death, |wh| {
+                wh.infantry_death
+            }),
             ivan_timed_delay: c.ivan_timed_delay,
             ivan_damage: c.ivan_damage,
             drain_money_frame_delay: c.drain_money_frame_delay,
@@ -780,9 +784,7 @@ impl SessionAbilities {
             battle.set_charge_payload(payload);
         }
         // C4 overload verses when the named warhead exists.
-        if !c.c4_warhead.is_empty()
-            && let Some(wh) = rules.warhead(&c.c4_warhead)
-        {
+        if let Some(wh) = c4 {
             let mut verses = [0i32; 11];
             for (i, v) in wh.verses.iter().take(11).enumerate() {
                 verses[i] = *v;

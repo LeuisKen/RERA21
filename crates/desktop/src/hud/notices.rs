@@ -148,16 +148,12 @@ impl Hud {
     /// Defeat is a live battlefield message, including on the deciding turn.
     pub(crate) fn post_defeat(&mut self, side: u8) {
         let text = self.defeat_message(side);
-        let [r, g, b, _] = if side == 0 {
-            [255, 255, 0, 255]
-        } else {
-            super::radar::seat_rgba(
-                side,
-                &self.seat_colors,
-                &self.seat_palette,
-                self.campaign_ink,
-            )
-        };
+        let [r, g, b, _] = super::radar::seat_rgba(
+            side,
+            &self.seat_colors,
+            &self.seat_palette,
+            self.campaign_ink,
+        );
         let delay = self
             .assets
             .as_ref()
@@ -455,6 +451,7 @@ mod tests {
         let mut hud = Hud::default();
         let now = Instant::now();
         hud.set_capture_time(now);
+        hud.seat_colors = Box::new([Some(1), Some(0)]);
         hud.post_defeat(1);
         hud.post_defeat(0);
         assert_eq!(hud.advance_notices(), 0);
@@ -463,7 +460,7 @@ mod tests {
             assert_eq!(line.text, hud.defeat_message(side));
             assert!(line.ink(line.glyphs - 1).is_some());
         }
-        assert_eq!(hud.notices[1].color, [255, 255, 0]);
+        assert_eq!(hud.notices[1].color, hud.seat_palette.color(1)[..3]);
         hud.set_capture_time(now + message_delay(None) + Duration::from_millis(1));
         hud.advance_notices();
         assert!(hud.notices.is_empty());
