@@ -1,12 +1,13 @@
 //! Bridge limits come from matching banks even when the deck starts empty.
 use super::{GroundFrame, Ini, MapTile, Terrain, TileSet};
-use rera21_match::battle::{BattleSession, BridgeKind, BridgeSpec};
+use rera21_match::battle::{BattleSession, BridgeKind, BridgeSite, BridgeSpec};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy)]
 struct Direction {
     x_axis: bool,
     start: bool,
+    middle: bool,
     kind: BridgeKind,
 }
 
@@ -19,7 +20,7 @@ struct Edge {
 
 #[derive(Default)]
 pub(super) struct Banks {
-    spans: Vec<BridgeSpec>,
+    spans: Vec<BridgeSite>,
     edges: Vec<Edge>,
     generation: Option<u32>,
 }
@@ -59,9 +60,25 @@ impl Builder {
                         Direction {
                             x_axis,
                             start,
+                            middle: false,
                             kind,
                         },
                     );
+                }
+            }
+            for (slot, x_axis) in [(1, true), (2, false)] {
+                if let Some(n) = ini
+                    .get("General", &format!("BridgeMiddle{slot}"))
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .filter(|n| (1..=set.count).contains(n))
+                    .and_then(|n| set.first.checked_add(n - 1))
+                {
+                    out.markers.entry(n).or_insert(Direction {
+                        x_axis,
+                        start: false,
+                        middle: true,
+                        kind,
+                    });
                 }
             }
         }
@@ -96,7 +113,9 @@ impl Builder {
             };
             self.centers.insert(key, dir);
         }
-        if let Some(broken) = broken {
+        if !dir.middle
+            && let Some(broken) = broken
+        {
             let d = if dir.start { 1 } else { -1 };
             self.edges.push(Edge {
                 tile: (tile.rx, tile.ry),
@@ -110,8 +129,19 @@ impl Builder {
     pub(super) fn finish(self) -> Banks {
         let mut spans = Vec::new();
         let mut previous = None;
+        let mut piers = Vec::new();
         for ((x_axis, row, along), dir) in self.centers {
+            if dir.middle {
+                if let Some((axis, line, _, kind)) = previous
+                    && (axis, line, kind) == (x_axis, row, dir.kind)
+                    && let (Ok(line), Ok(at)) = (i16::try_from(row), i16::try_from(along))
+                {
+                    piers.push(if x_axis { (at, line) } else { (line, at) });
+                }
+                continue;
+            }
             if dir.start {
+                piers.clear();
                 previous = Some((x_axis, row, along, dir.kind));
                 continue;
             }
@@ -133,14 +163,17 @@ impl Builder {
             } else {
                 (row, first, row, last)
             };
-            spans.push(BridgeSpec {
-                start_x,
-                start_y,
-                end_x,
-                end_y,
-                kind,
-                high: true,
-                x_axis,
+            spans.push(BridgeSite {
+                piers: std::mem::take(&mut piers),
+                span: BridgeSpec {
+                    start_x,
+                    start_y,
+                    end_x,
+                    end_y,
+                    kind,
+                    high: true,
+                    x_axis,
+                },
             });
         }
         Banks {
@@ -152,7 +185,7 @@ impl Builder {
 }
 
 impl Terrain {
-    pub(crate) fn bridge_spans(&self) -> &[BridgeSpec] {
+    pub(crate) fn bridge_spans(&self) -> &[BridgeSite] {
         &self.banks.spans
     }
 }
@@ -215,10 +248,37 @@ mod tests {
         }
         let banks = b.finish();
         assert_eq!(banks.spans.len(), 2);
-        let a = banks.spans[0];
+        let a = banks.spans[0].span;
         assert_eq!((a.start_x, a.start_y, a.end_x, a.end_y), (8, 6, 8, 9));
-        let b = banks.spans[1];
+        let b = banks.spans[1].span;
         assert_eq!((b.start_x, b.start_y, b.end_x, b.end_y), (6, 4, 6, 4));
         assert!(b.x_axis && b.high && b.kind == BridgeKind::Wood);
+    }
+
+    #[test]
+    fn middle_tiles_must_match_the_axis_and_material() {
+        let ini=Ini::parse(b"[General]\nBridgeTopRight1=1\nBridgeBottomLeft1=2\nBridgeMiddle1=3\nBridgeMiddle2=4\n[TileSet0000]\nTilesInSet=4\n[TileSet0001]\nTilesInSet=4").unwrap();
+        let sets = ini.tile_sets();
+        let mut builder = Builder::new(&ini, sets.first(), sets.get(1));
+        for (index, ry) in [(0, 2), (1, 11), (3, 6), (3, 7), (2, 8), (7, 9)] {
+            builder.record(
+                &MapTile {
+                    rx: 9,
+                    ry,
+                    dx: 0,
+                    dy: 0,
+                    index,
+                    sub: 2,
+                    z: 4,
+                },
+                (5, 2),
+                0,
+                None,
+            );
+        }
+        let banks = builder.finish();
+        assert_eq!(banks.spans.len(), 1);
+        assert_eq!(banks.spans[0].piers, [(9, 6), (9, 7)]);
+        assert!(banks.edges.is_empty());
     }
 }

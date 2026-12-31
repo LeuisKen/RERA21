@@ -5,7 +5,7 @@ pub(crate) mod houses;
 mod plan;
 pub use plan::{PlanBlock, PlannedOrder};
 pub use rera21_sim::battle::{
-    BridgeKind, BridgeSpec, ControlLoad, FixedFire, GrapplePose, MemberAction,
+    BridgeKind, BridgeSite, BridgeSpec, ControlLoad, FixedFire, GrapplePose, MemberAction,
 };
 mod bindings;
 pub(crate) use bindings::warhead_effects;
@@ -1595,7 +1595,7 @@ impl BattleSession {
         &mut self,
         req: StartRequest,
         opening: NativeOpening<'_>,
-        spans: &[BridgeSpec],
+        spans: &[BridgeSite],
     ) -> BattleResponse {
         let response = self.start(req, Some(opening), spans);
         if matches!(response, BattleResponse::State { .. })
@@ -3276,7 +3276,7 @@ impl BattleSession {
         &mut self,
         req: StartRequest,
         opening: Option<NativeOpening<'_>>,
-        spans: &[BridgeSpec],
+        spans: &[BridgeSite],
     ) -> BattleResponse {
         let native = opening.is_some();
         let Some(profile) = classic::builtins().resolve(&req.profile_id) else {

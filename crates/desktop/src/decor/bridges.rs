@@ -113,7 +113,10 @@ impl Sheets {
     ) -> Self {
         let mut sheets = Self::default();
         let mut warmed = HashSet::new();
-        for overlay in &land.map.overlays {
+        // A repair can introduce the map's first section of this material
+        // and orientation. Warm the same set of anchors used for shadows.
+        let sections = land.map.overlays.iter().chain(gaps);
+        for overlay in sections.clone() {
             let id = i32::from(overlay.id);
             let group = if is_high_bridge(id) {
                 (id, id)
@@ -174,7 +177,7 @@ impl Sheets {
                 }
             }
         }
-        for overlay in land.map.overlays.iter().chain(gaps) {
+        for overlay in sections {
             let id = i32::from(overlay.id);
             if !is_high_bridge(id) {
                 continue;

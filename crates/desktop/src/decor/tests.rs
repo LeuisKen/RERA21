@@ -2290,8 +2290,12 @@ fn engineer_repair_makes_a_missing_bridge_section_visible_and_occluding() {
     assert!(matches!(state, BattleResponse::State { .. }), "{state:?}");
     assert!(session.bridge_gaps().eq([(5, 3, 24, 0)]));
     let decor = Decor::load_with_session(&lib, "ra2", &land, &Ini::default(), Some(&session));
+    // Keep the same repair and omit every authored section from the art
+    // index. The gap alone must supply its sheet and dormant draw item.
+    let empty = bare_land("TEMPERATE", vec![]);
+    let gaps_only = Decor::load_with_session(&lib, "ra2", &empty, &Ini::default(), Some(&session));
     let mut canvas = Canvas::new();
-    let mut visible = |session: Option<&BattleSession>, state: &BattleResponse| {
+    let mut visible = |decor: &Decor, session: Option<&BattleSession>, state: &BattleResponse| {
         let cam = project_point(&land, 5.0, 3.0);
         let point = (ORIGIN_X, ORIGIN_Y + bridges::origin_y(24));
         let bg = [7, 7, 7, 255];
@@ -2305,8 +2309,9 @@ fn engineer_repair_makes_a_missing_bridge_section_visible_and_occluding() {
         assert_eq!(pixel_at(&canvas, point.0, point.1) != bg, covered);
         covered
     };
-    assert!(!visible(None, &state));
-    assert!(!visible(Some(&session), &state));
+    assert!(!visible(&decor, None, &state));
+    assert!(!visible(&decor, Some(&session), &state));
+    assert!(!visible(&gaps_only, Some(&session), &state));
     let order = session
         .contextual_order(&[1], 3)
         .expect("engineer can repair the span");
@@ -2320,8 +2325,9 @@ fn engineer_repair_makes_a_missing_bridge_section_visible_and_occluding() {
         selected: vec![],
     });
     assert_eq!(session.bridge_overlay(5, 3), Some((24, 0, true)));
-    assert!(visible(Some(&session), &state));
-    assert!(!visible(None, &state));
+    assert!(visible(&decor, Some(&session), &state));
+    assert!(visible(&gaps_only, Some(&session), &state));
+    assert!(!visible(&decor, None, &state));
     let mut repairs = session.drain_bridge_repairs();
     let cue = repairs.next().expect("the repaired span emits one cue");
     assert_eq!(cue.hut, (1, 3));

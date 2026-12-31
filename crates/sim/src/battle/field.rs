@@ -33,7 +33,7 @@ use alloc::{collections::BTreeMap, vec::Vec};
 use super::{Battle, MOBILITY_FLY, MOBILITY_LAND, TICKS_PER_SECOND};
 use crate::map::terrain::{LandKind, OverlayLand};
 
-pub use bridges::{BridgeHead, BridgeKind, BridgePiece, BridgeSpec, overlay_ids};
+pub use bridges::{BridgeHead, BridgeKind, BridgePiece, BridgeSite, BridgeSpec, overlay_ids};
 pub use crates::{CrateBonuses, CrateGrant, CrateRules, FieldCrate, PowerupKind, PowerupWeight};
 pub use radiation::{RadSite, RadiationRules};
 

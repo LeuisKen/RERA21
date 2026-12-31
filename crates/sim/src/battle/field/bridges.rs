@@ -95,6 +95,22 @@ pub struct BridgeSpec {
     pub x_axis: bool,
 }
 
+/// Permanent piers interrupt the deck, but not a repair order at either bank.
+#[derive(Clone, Debug)]
+pub struct BridgeSite {
+    pub span: BridgeSpec,
+    pub piers: Vec<(i16, i16)>,
+}
+
+impl From<BridgeSpec> for BridgeSite {
+    fn from(span: BridgeSpec) -> Self {
+        Self {
+            span,
+            piers: Vec::new(),
+        }
+    }
+}
+
 impl BridgeSpec {
     fn anchors(self) -> impl Iterator<Item = (i16, i16)> {
         let dx = i32::from(self.end_x) - i32::from(self.start_x);
@@ -158,6 +174,7 @@ pub(super) struct Bridges {
     slots: BTreeMap<(i16, i16), u16>,
     cover: BTreeMap<(i16, i16), u16>,
     spans: Vec<BridgeSpec>,
+    piers: alloc::collections::BTreeSet<(i16, i16)>,
     authored_hp: u16,
     /// Scratch tile list for repair / damage walks.
     scratch: Vec<(i16, i16)>,
@@ -572,8 +589,10 @@ impl Bridges {
     // A missing authored section can be a torn endpoint as well as an
     // interior gap. The original span survives even after both ends collapse.
     fn gaps(&self, spec: BridgeSpec) -> impl Iterator<Item = (i16, i16)> + '_ {
-        spec.anchors()
-            .filter(move |&(x, y)| self.piece_at(x.into(), y.into()).is_none())
+        spec.anchors().filter(move |&(x, y)| {
+            !(spec.high && self.piers.contains(&(x, y)))
+                && self.piece_at(x.into(), y.into()).is_none()
+        })
     }
 
     /// A hut operates the closest abutment at its own elevation. At a
@@ -687,6 +706,10 @@ impl Battle {
                 s.x_axis.into(),
                 0,
             ]));
+        }
+        state.word(bridges.piers.len() as u32);
+        for &(x, y) in &bridges.piers {
+            state.point((x.into(), y.into()));
         }
         state.word(bridges.slots.len() as u32);
         for &index in bridges.slots.values() {
@@ -1036,6 +1059,9 @@ impl Battle {
         let mut gaps = core::mem::take(&mut bridges.scratch);
         gaps.clear();
         for (x, y) in spec.anchors() {
+            if spec.high && bridges.piers.contains(&(x, y)) {
+                continue;
+            }
             if let Some(i) = bridges.piece_at(x.into(), y.into()) {
                 let piece = &mut bridges.pieces[i];
                 if piece.hp < piece.max_hp

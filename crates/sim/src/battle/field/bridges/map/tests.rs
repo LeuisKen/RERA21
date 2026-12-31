@@ -307,14 +307,15 @@ fn terrain_limits_allow_an_empty_or_single_row_crossing_to_be_rebuilt() {
             b.field_seed_bridge_spans(&[BridgeSpec {
                 end_x: spec.end_x + 1,
                 ..spec
-            }]);
+            }
+            .into()]);
             assert!(!b.can_sabotage_span(hx, hy));
             let before_banks = b.sync_stamp();
-            b.field_seed_bridge_spans(&[spec, spec]);
+            b.field_seed_bridge_spans(&[spec.into(), spec.into()]);
             assert_eq!(b.field.bridges.spans.len(), 1);
             assert_ne!(b.sync_stamp(), before_banks);
             let with_banks = b.sync_stamp();
-            b.field_seed_bridge_spans(&[spec]);
+            b.field_seed_bridge_spans(&[spec.into()]);
             assert_eq!(b.sync_stamp(), with_banks);
             assert_eq!(
                 b.field_bridge_gaps().count(),
@@ -340,5 +341,53 @@ fn terrain_limits_allow_an_empty_or_single_row_crossing_to_be_rebuilt() {
                 assert_eq!(b.field_bridge_overlay(x, y), Some((id, frame + 6, true)));
             }
         }
+    }
+}
+
+#[test]
+fn repair_across_a_raised_pier_preserves_the_permanent_road() {
+    for x_axis in [true, false] {
+        let mut b = map();
+        let mut grid = crate::map::terrain::Grid::default();
+        grid.resize(12, 12);
+        let at = |i| if x_axis { (i, 5) } else { (5, i) };
+        for n in [1, 5, 6, 10] {
+            let (x, y) = at(n);
+            grid.get_mut(x, y).unwrap().z = HIGH_DECK_LEVELS;
+        }
+        assert!(b.bind_terrain(grid));
+        b.field_seed_bridges(&[], 123);
+        let (x, y) = at(2);
+        let (u, v) = at(9);
+        let span = BridgeSpec {
+            start_x: x as i16,
+            start_y: y as i16,
+            end_x: u as i16,
+            end_y: v as i16,
+            kind: super::super::BridgeKind::Concrete,
+            high: true,
+            x_axis,
+        };
+        b.field_seed_bridge_spans(&[span.into()]);
+        assert_eq!(b.field_bridge_gaps().count(), 0);
+        let piers = [5, 6]
+            .into_iter()
+            .map(at)
+            .map(|(a, b)| (a as i16, b as i16))
+            .collect();
+        b.field_seed_bridge_spans(&[BridgeSite { span, piers }]);
+        assert_eq!(b.field_bridge_gaps().count(), 6);
+        let (a, c) = at(1);
+        let (d, e) = at(10);
+        assert_eq!(b.field_repair_bridge(a, c, 123), 6);
+        assert!(!b.field_bridge_repairable(d, e));
+        for n in 2..=9 {
+            let (x, y) = at(n);
+            assert_eq!(b.field_bridge_overlay(x, y).is_some(), n != 5 && n != 6);
+        }
+        b.sabotage_bridge(d, e);
+        assert_eq!(b.field_repair_bridge(d, e, 123), 6);
+        assert_eq!(b.field_bridge_pieces().len(), 6);
+        assert!(!b.field_bridge_repairable(a, c));
     }
 }

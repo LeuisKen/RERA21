@@ -1,7 +1,7 @@
 //! Translate authored bridge overlays into cross sections before binding units.
 use super::{
-    Battle, BridgeDeck, BridgeHead, BridgePiece, BridgeSpec, HIGH_DECK_LEVELS, LandKind,
-    bridge_kind, compute_head, is_high_bridge, is_x_bridge, overlay_ids,
+    Battle, BridgeDeck, BridgeHead, BridgePiece, BridgeSite, BridgeSpec, HIGH_DECK_LEVELS,
+    LandKind, bridge_kind, compute_head, is_high_bridge, is_x_bridge, overlay_ids,
 };
 use alloc::{collections::BTreeMap, vec::Vec};
 
@@ -176,9 +176,10 @@ impl Battle {
     /// Terrain abutments survive destruction and may be the only evidence of
     /// an authored crossing. Accept only pairs joined by a level deck, never
     /// connecting unrelated or incompatible pieces on the same row.
-    pub fn field_seed_bridge_spans(&mut self, spans: &[BridgeSpec]) {
-        for &span in spans {
-            if !span.high || self.field.bridges.spans.contains(&span) {
+    pub fn field_seed_bridge_spans(&mut self, spans: &[BridgeSite]) {
+        for site in spans {
+            let span = site.span;
+            if !span.high || (site.piers.is_empty() && self.field.bridges.spans.contains(&span)) {
                 continue;
             }
             let Some(grid) = self.terrain_grid() else {
@@ -194,7 +195,13 @@ impl Battle {
                 continue;
             };
             if grid.get(u + dx, v + dy).is_none_or(|b| b.z != bank.z)
+                || site.piers.iter().any(|&(a, b)| {
+                    !super::on_span(&span, a, b) || self.field.bridges.slots.contains_key(&(a, b))
+                })
                 || !span.anchors().all(|(a, b)| {
+                    if site.piers.contains(&(a, b)) {
+                        return grid.get(a.into(), b.into()).is_some_and(|c| c.z == bank.z);
+                    }
                     grid.get(a.into(), b.into())
                         .is_some_and(|c| c.z.checked_add(HIGH_DECK_LEVELS) == Some(bank.z))
                         && self.field.bridges.slots.get(&(a, b)).is_none_or(|&i| {
@@ -210,6 +217,7 @@ impl Battle {
             {
                 self.field.bridges.pieces[i].head = BridgeHead::Both;
             }
+            self.field.bridges.piers.extend(site.piers.iter().copied());
             let spans = &mut self.field.bridges.spans;
             // Replace partial runs inferred from surviving overlays.
             spans.retain(|old| {
@@ -304,7 +312,9 @@ impl Battle {
         bridges.spans.iter().flat_map(move |&span| {
             let (id, data) = span.deck_overlay();
             span.anchors()
-                .filter(move |xy| !bridges.slots.contains_key(xy))
+                .filter(move |xy| {
+                    !(span.high && bridges.piers.contains(xy)) && !bridges.slots.contains_key(xy)
+                })
                 .map(move |(x, y)| (i32::from(x), i32::from(y), id, data))
         })
     }

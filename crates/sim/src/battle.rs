@@ -122,8 +122,8 @@ pub use drive::DriveSamples;
 pub use entry::{BerthPose, BuildingPulse, BuildingUse};
 pub use events::{EventInterest, EventLog, SimPulse};
 pub use field::{
-    BridgeHead, BridgeKind, BridgePiece, BridgeSpec, CrateBonuses, CrateGrant, CrateRules,
-    DeathSequence, FieldCrate, FieldGlobals, FieldOverlay, FieldSmudge, GasEmitter,
+    BridgeHead, BridgeKind, BridgePiece, BridgeSite, BridgeSpec, CrateBonuses, CrateGrant,
+    CrateRules, DeathSequence, FieldCrate, FieldGlobals, FieldOverlay, FieldSmudge, GasEmitter,
     GasParticleView, GasProfile, GasSample, GroundEffect, LightingState, PowerupKind,
     PowerupWeight, RadSite, RadiationRules, WallMaterial, overlay_ids,
 };
