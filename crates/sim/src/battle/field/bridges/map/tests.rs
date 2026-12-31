@@ -278,6 +278,82 @@ fn repairing_a_gap_also_restores_distant_cracked_rows() {
 }
 
 #[test]
+fn repairing_a_gap_refreshes_the_intact_neighbours_of_cracked_rows() {
+    for base in [74, 205] {
+        for x_axis in [true, false] {
+            let mut b = map();
+            let xy = |row| if x_axis { (row, 5) } else { (5, row) };
+            let offset = if x_axis { 0 } else { 9 };
+            let cells = (1..=11)
+                .map(|row| {
+                    let (x, y) = xy(row);
+                    let pose = match row {
+                        1 => {
+                            if x_axis {
+                                20
+                            } else {
+                                22
+                            }
+                        }
+                        11 => {
+                            if x_axis {
+                                18
+                            } else {
+                                24
+                            }
+                        }
+                        2 => offset + 1,
+                        _ => offset,
+                    };
+                    (x, y, base + pose, 1)
+                })
+                .collect::<Vec<_>>();
+            b.field_seed_bridges(&cells, 1);
+            let damage = |b: &mut Battle, row| {
+                let (x, y) = xy(row);
+                b.field_damage_bridge_cell(x, y)
+            };
+            let overlay = |b: &Battle, row| {
+                let (x, y) = xy(row);
+                b.field_bridge_overlay(x, y)
+            };
+
+            // Two cracked rows leave their intact middle neighbour looking
+            // cracked, and their outer neighbours looking partly cracked.
+            for row in [7, 9] {
+                assert!(!damage(&mut b, row));
+            }
+            let (hx, hy) = xy(0);
+            assert!(!b.field_bridge_repairable(hx, hy));
+            assert_eq!(overlay(&b, 8), Some((base + offset + 6, 1, true)));
+            let (x, y) = xy(4);
+            assert!(b.field_destroy_bridge_at(x, y));
+            // The repair happens later, after the ordinary bridge tick has
+            // flushed pending updates from the original damage.
+            b.tick_bridges();
+
+            assert!(b.engineer_restore_span(hx, hy));
+            b.tick_bridges();
+            assert!(b.field_bridge_pieces().iter().all(|p| p.hp == p.max_hp));
+            let stale = [6, 8, 10].map(|row| overlay(&b, row));
+            let untouched = overlay(&b, 2);
+            let collapsed = damage(&mut b, 8);
+            assert_eq!(
+                (stale, untouched, collapsed),
+                (
+                    [Some((base + offset, 1, true)); 3],
+                    Some((base + offset + 1, 1, true)),
+                    false
+                ),
+                "material {base}, x axis {x_axis}: repair must clear neighbour poses, preserve unrelated texture, and allow the first hit"
+            );
+            assert_eq!(overlay(&b, 8), Some((base + offset + 6, 1, true)));
+            assert!(damage(&mut b, 8));
+        }
+    }
+}
+
+#[test]
 fn terrain_limits_allow_an_empty_or_single_row_crossing_to_be_rebuilt() {
     for x_axis in [true, false] {
         for count in [1, 6] {
