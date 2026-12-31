@@ -1,7 +1,9 @@
 //! Resizable RGBA8 software canvas and image blit helpers.
 
 pub(crate) mod depth;
+mod mobile;
 pub(crate) mod shade;
+pub(crate) use mobile::MobileRaster;
 
 const CANVAS_W: usize = 1280;
 const CANVAS_H: usize = 960;
@@ -314,6 +316,24 @@ impl Canvas {
         bias: u32,
     ) {
         self.blit_lit::<false>(img, x, y, light, bias, 255, None);
+    }
+
+    pub(crate) fn blit_mobile(
+        &mut self,
+        img: &Image,
+        (x, y): (i32, i32),
+        light: crate::lighting::BodyLight,
+        opacity: u8,
+        cache: &mut MobileRaster,
+    ) {
+        if opacity != 255 || img.model_bottom.is_none() || img.material.is_empty() {
+            self.blit_faded(img, x, y, light, opacity);
+            return;
+        }
+        if cache.try_blit(self, img, (x, y), light) {
+            return;
+        }
+        self.blit_gain(img, x, y, light);
     }
 
     /// Fade only the body. The cached sprite and ground shadow remain unchanged.

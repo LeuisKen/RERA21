@@ -89,6 +89,7 @@ struct Scan {
 
 enum ContactSource<'a> {
     Spatial,
+    Defense(&'a mut defense::FriendlyBuckets),
     Roster,
     /// The team interpreter runs outside the shared spatial-index pass.
     Patrol(&'a mut Vec<u32>),
@@ -436,7 +437,7 @@ impl Battle {
                     }
                 }
             }
-        } else if matches!(source, ContactSource::Spatial) {
+        } else if matches!(source, ContactSource::Spatial | ContactSource::Defense(_)) {
             let state = self.targeting.as_ref().filter(|s| s.ready)?;
             // Area sentries can consult an earlier vehicle pose. Team buckets
             // cover current poses only, so let the roster handle that query.
@@ -464,7 +465,8 @@ impl Battle {
             // from the sentry itself. Partition by layer even if buckets
             // overlap, so each contact participates in scoring exactly once.
             let split = area.is_some() && (ax, ay) != (origin.x, origin.y);
-            let validate = |i: usize, x: i32, y: i32| {
+            let validate = |p: &Point| {
+                let (i, x, y) = (p.id as usize, i32::from(p.x), i32::from(p.y));
                 let u = self.units.get(i)?;
                 if (u.x != x || u.y != y)
                     && (!self.agents[i].walk_visited
@@ -478,15 +480,41 @@ impl Battle {
             if split {
                 for (x, y, ground) in [(ax, ay, true), (origin.x, origin.y, false)] {
                     for p in state.grid.candidates(x as u16, y as u16, bound) {
-                        let i = validate(p.id as usize, i32::from(p.x), i32::from(p.y))?;
+                        let i = validate(p)?;
                         if is_ground(i) == ground {
                             collect(i);
                         }
                     }
                 }
+            } else if let ContactSource::Defense(cache) = source
+                && let ContactFilter::Skirmish(owner) = filter
+                && !state.team_phase
+                && let Some(buckets) = state.grid.local_buckets(ax as u16, ay as u16, bound)
+            {
+                // A whole friendly bucket cannot offer a target to this
+                // observer. A mixed bucket is never cached, even when no
+                // hostiles in it were in reach of a previous observer.
+                for (slot, points) in buckets {
+                    let key = Some((slot, owner));
+                    let entry = slot % cache.len();
+                    if points.is_empty() || cache[entry] == key {
+                        continue;
+                    }
+                    let mut own = true;
+                    for p in points {
+                        let i = validate(p)?;
+                        if self.units[i].side != owner {
+                            own = false;
+                            collect(i);
+                        }
+                    }
+                    if own {
+                        cache[entry] = key;
+                    }
+                }
             } else {
                 for p in state.grid.candidates(ax as u16, ay as u16, bound) {
-                    let i = validate(p.id as usize, i32::from(p.x), i32::from(p.y))?;
+                    let i = validate(p)?;
                     // Only team searches put every possible air contact and
                     // long reservation in the separate list below. Reject
                     // excess ground points in the boundary buckets after

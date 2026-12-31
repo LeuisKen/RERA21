@@ -47,6 +47,7 @@ mod regions;
 mod smoothing;
 mod spans;
 use super::Order;
+use super::vehicle_column::Probe;
 use super::{
     Battle, KIND_INFANTRY, MOBILITY_AMPHIBIOUS, MOBILITY_FLY, MOBILITY_LAND, MOBILITY_WATER,
 };
@@ -1357,7 +1358,7 @@ impl Battle {
             return obstructed;
         }
         let mover = self.ground_mover_at(u.id, self.agents[ui].mobility, Some(ui));
-        self.column_probe = Some(super::vehicle_column::Probe::Clearance(ui));
+        self.column_probe = Some(Probe::Clearance(ui));
         self.ground_path
             .begin_facts(self.cell_count(), self.terrain_grid().is_some());
         let step = self.ground_astar_step((u.x, u.y), goal, &mover, false, None);
@@ -1523,8 +1524,16 @@ impl Battle {
             && self.terrain_grid().is_some_and(|grid| {
                 i32::from(grid.width()) == self.width && i32::from(grid.height()) == self.height
             });
-        let ordinary_floor =
-            dual && corridor.is_none() && span.is_none() && self.column_probe.is_none();
+        // Entry, firing and driving still check live traffic in the cell
+        // probe. Passing changes the heuristic, not the edge cost. Only the
+        // two probes that add traffic penalties need the weighted expansion.
+        let terrain_cost_only = match self.column_probe {
+            None | Some(Probe::Entry(_) | Probe::Firing(_) | Probe::Move(_) | Probe::Passing) => {
+                true
+            }
+            Some(Probe::Clearance(_) | Probe::Overtake { .. }) => false,
+        };
+        let ordinary_floor = dual && corridor.is_none() && span.is_none() && terrain_cost_only;
         let mut best_node = start_node;
         let mut best_h = h0;
         let mut found = false;

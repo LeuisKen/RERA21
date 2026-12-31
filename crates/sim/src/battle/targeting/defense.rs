@@ -5,6 +5,10 @@ use super::{Contact, ContactSource, Scan};
 use alloc::vec::Vec;
 use core::ops::Range;
 
+/// A few recent bucket indices with a verified single owner. A collision
+/// only evicts a hint, never substitutes one bucket for another.
+pub(super) type FriendlyBuckets = [Option<(usize, u8)>; 16];
+
 #[derive(Default)]
 pub(in crate::battle) struct DefenseBlock {
     start: usize,
@@ -21,6 +25,8 @@ impl DefenseBlock {
         self.start = rows.start;
         self.scans.clear();
         self.contacts.clear();
+        // The roster and index are immutable only for this observation.
+        let mut friendly = FriendlyBuckets::default();
         // Bound scratch space in unusually dense clusters. Once full,
         // remaining observers use the normal live scan with no target cap.
         let budget = rows.len().saturating_mul(8);
@@ -32,6 +38,7 @@ impl DefenseBlock {
             // still checks every mission and weapon gate before using a row.
             let scan = if start < budget
                 && unit.hp > 0
+                && battle.is_combatant(unit.side)
                 && agent.order == Order::Idle
                 && !agent.worker
                 && !agent.hunting
@@ -43,7 +50,7 @@ impl DefenseBlock {
                     ui,
                     battle.hostile_side_hint(ui),
                     &mut self.contacts,
-                    ContactSource::Spatial,
+                    ContactSource::Defense(&mut friendly),
                     None,
                 )
             } else {

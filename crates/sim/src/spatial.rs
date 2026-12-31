@@ -3,6 +3,7 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 const SIDE: usize = 32;
 
@@ -108,6 +109,39 @@ impl SpatialIndex {
         }
     }
 
+    fn bucket_rect(&self, x: u16, y: u16, radius: u16) -> (usize, Range<usize>, Range<usize>) {
+        let columns = usize::from(self.width).div_ceil(SIDE);
+        let rows = usize::from(self.height).div_ceil(SIDE);
+        let span = |center: u16, limit: usize| {
+            let start = usize::from(center.saturating_sub(radius)) / SIDE;
+            let end = usize::from(center.saturating_add(radius)) / SIDE + 1;
+            start.min(limit)..end.min(limit)
+        };
+        (columns, span(x, columns), span(y, rows))
+    }
+
+    /// Expose the same points one bucket at a time for short-range observers.
+    /// On wide searches prefer contiguous rows to visiting every empty bucket.
+    pub(crate) fn local_buckets(
+        &self,
+        x: u16,
+        y: u16,
+        radius: u16,
+    ) -> Option<impl Iterator<Item = (usize, &[Point])>> {
+        if usize::from(radius) > SIDE {
+            return None;
+        }
+        let (columns, cols, rows) = self.bucket_rect(x, y, radius);
+        Some(rows.flat_map(move |row| {
+            cols.clone().map(move |col| {
+                let slot = row * columns + col;
+                let start = self.offsets[slot] as usize;
+                let end = self.offsets[slot + 1] as usize;
+                (slot, &self.points[start..end])
+            })
+        }))
+    }
+
     /// Visit whole buckets overlapping the query square, in row-major bucket
     /// order and original input order within each bucket. May include points
     /// outside the square. A center beyond the grid is allowed.
@@ -117,15 +151,8 @@ impl SpatialIndex {
         y: u16,
         radius: u16,
     ) -> impl DoubleEndedIterator<Item = &Point> {
-        let columns = usize::from(self.width).div_ceil(SIDE);
-        let rows = usize::from(self.height).div_ceil(SIDE);
-        let span = |center: u16, limit: usize| {
-            let start = usize::from(center.saturating_sub(radius)) / SIDE;
-            let end = usize::from(center.saturating_add(radius)) / SIDE + 1;
-            start.min(limit)..end.min(limit)
-        };
-        let cols = span(x, columns);
-        span(y, rows).flat_map(move |row| {
+        let (columns, cols, rows) = self.bucket_rect(x, y, radius);
+        rows.flat_map(move |row| {
             let base = row * columns;
             let start = self.offsets[base + cols.start] as usize;
             let end = self.offsets[base + cols.end] as usize;

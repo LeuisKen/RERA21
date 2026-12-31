@@ -87,17 +87,50 @@ impl Surface {
         // Both the diamond and its extended plane use the same diamond
         // bottom. The extra art's crop does not move the depth origin.
         let bottom = y + art.oy + art.bh + i32::from(level) * HALF_H;
-        let width = (last - first) as usize;
+        let (first, last) = ((first - x) as usize, (last - x) as usize);
         for row in y.max(0)..(y + art.image.h as i32).min(self.height as i32) {
-            let src = (row - y) as usize * art.image.w + (first - x) as usize;
-            let dst = row as usize * self.stride + first as usize;
-            let offset = (bottom - row) as i16;
-            let samples = &art.depth[src..src + width];
-            for (slot, &sample) in self.rows[dst..dst + width].iter_mut().zip(samples) {
-                if sample != u8::MAX {
-                    *slot = (*slot).max(offset - i16::from(sample));
-                }
+            // A transparent pixel never has a depth sample.
+            let line = (row - y) as usize;
+            let (left, right) = art.image.covered_span(line, first, last);
+            if left >= right {
+                continue;
             }
+            let src = line * art.image.w;
+            let dst = row as usize * self.stride + (x + left as i32) as usize;
+            let offset = (bottom - row) as i16;
+            let samples = &art.depth[src + left..src + right];
+            let slots = &mut self.rows[dst..dst + samples.len()];
+            // Store every slot. A missing sample is the least depth, so the
+            // maximum keeps the old value and the row needs no branches.
+            for (slot, &sample) in slots.iter_mut().zip(samples) {
+                let depth = if sample == u8::MAX {
+                    EMPTY
+                } else {
+                    offset.wrapping_sub(i16::from(sample))
+                };
+                *slot = (*slot).max(depth);
+            }
+        }
+    }
+
+    /// Plain form of [`Self::tile`], one test per sample over the whole image.
+    #[cfg(test)]
+    pub(super) fn tile_reference(&mut self, art: &Art, x: i32, y: i32, level: u8) {
+        if art.depth.is_empty() {
+            return;
+        }
+        let bottom = y + art.oy + art.bh + i32::from(level) * HALF_H;
+        for (i, &sample) in art.depth.iter().enumerate() {
+            let column = x + (i % art.image.w) as i32;
+            let row = y + (i / art.image.w) as i32;
+            if sample == u8::MAX
+                || !(0..self.stride as i32).contains(&column)
+                || !(0..self.height as i32).contains(&row)
+            {
+                continue;
+            }
+            let slot = &mut self.rows[row as usize * self.stride + column as usize];
+            *slot = (*slot).max((bottom - row) as i16 - i16::from(sample));
         }
     }
 

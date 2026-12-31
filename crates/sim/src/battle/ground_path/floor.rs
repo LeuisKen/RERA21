@@ -163,4 +163,60 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn vehicle_probes_preserve_each_cost_and_parent_on_level_ground() {
+        use crate::battle::{LocomotorKind, Order, vehicle_column::Probe};
+
+        let mut shared = field();
+        let mut detailed = field();
+        for b in [&mut shared, &mut detailed] {
+            for id in [1, 2] {
+                assert!(b.configure_locomotor(id, LocomotorKind::Drive));
+                assert!(b.configure_motion(id, 65));
+            }
+            assert!(b.level_neighbours(1, 1));
+            b.agents[0].order = Order::Move { x: 62, y: 41 };
+        }
+        detailed.ground_path.floors.0.fill(Floor::Detailed);
+
+        // A friendly vehicle occupies the first diagonal, then starts
+        // moving the same way. The terrain is unchanged between probes.
+        for moving in [false, true] {
+            for probe in [
+                Probe::Entry(0),
+                Probe::Firing(0),
+                Probe::Move(0),
+                Probe::Passing,
+                Probe::Clearance(0),
+                Probe::Overtake {
+                    ui: 0,
+                    oi: 1,
+                    span: 8,
+                },
+            ] {
+                let search = |b: &mut Battle| {
+                    b.agents[1].order = if moving {
+                        Order::Move { x: 63, y: 42 }
+                    } else {
+                        Order::Idle
+                    };
+                    b.column_probe = Some(probe);
+                    let mover = b.ground_mover_facts(1, MOBILITY_LAND);
+                    b.ground_path.begin_facts(b.cell_count(), true);
+                    b.ground_path.route = None;
+                    b.expand_ground_route((1, 1), (62, 41), &mover, false, None, None)
+                };
+                let first = search(&mut shared);
+                assert!(first.is_some());
+                assert_eq!(first, search(&mut detailed));
+                let (a, b) = (&shared.ground_path, &detailed.ground_path);
+                assert!(a.route.is_some());
+                assert_eq!(a.route, b.route);
+                assert_eq!(a.seen, b.seen);
+                assert_eq!(a.g, b.g);
+                assert_eq!(a.parent, b.parent);
+            }
+        }
+    }
 }

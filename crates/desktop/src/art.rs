@@ -423,6 +423,7 @@ pub struct Art {
     pub(crate) animation_speed: u32,
     building_relief: Option<rera21_assets::shp::Frame>,
     pub(super) cache: HashMap<String, CachedSprite>,
+    pub(crate) mobile_raster: crate::canvas::MobileRaster,
     order: VecDeque<String>,
     cache_bytes: usize,
     /// Scratch for ordinary sprite keys; hit path reuses capacity (no fresh String).
@@ -465,6 +466,7 @@ impl Art {
             animation_speed: 3,
             building_relief: None,
             cache: HashMap::new(),
+            mobile_raster: Default::default(),
             order: VecDeque::new(),
             cache_bytes: 0,
             key_buf: String::new(),
@@ -525,6 +527,7 @@ impl Art {
             animation_speed: 3,
             building_relief: load_relief(lib),
             cache: HashMap::new(),
+            mobile_raster: Default::default(),
             order: VecDeque::new(),
             cache_bytes: 0,
             key_buf: String::new(),
@@ -593,6 +596,7 @@ impl Art {
 
     fn clear_sprite_cache(&mut self) {
         self.cache.clear();
+        self.mobile_raster = Default::default();
         self.vehicle_layers = Default::default();
         self.order.clear();
         self.cache_bytes = 0;

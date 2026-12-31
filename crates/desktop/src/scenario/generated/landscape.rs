@@ -389,7 +389,9 @@ impl Plan {
                 continue;
             }
             for (col, pixel) in pixels
-                .chunks_exact_mut(3)
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
                 .enumerate()
                 .skip(2 * self.view.x as usize)
                 .take(2 * self.view.w as usize)
@@ -424,7 +426,7 @@ impl Plan {
                         (false, Ground::Clear) => [130, 143, 75],
                     }
                 };
-                pixel.copy_from_slice(&color);
+                *pixel = color;
             }
         }
         for span in &self.spans {
