@@ -17,7 +17,11 @@ fn sentry(side: u8) -> Battle {
             },
             Unit {
                 id: 2,
-                side: 1 - side,
+                side: if side == SIDE_ENEMY {
+                    SIDE_PLAYER
+                } else {
+                    SIDE_ENEMY
+                },
                 kind: KIND_TANK,
                 x: 1,
                 y: 1,
@@ -437,37 +441,18 @@ fn damaged_unarmed_campaign_vehicle_checks_live_house_control() {
     for (side, owner, granted, passive, moves) in [
         (SIDE_ALLY, Some(20), false, false, true),
         (SIDE_ALLY, Some(20), true, false, false),
-        (SIDE_ALLY, Some(20), false, true, false),
+        (SIDE_ALLY, Some(20), false, true, true),
+        (SIDE_ALLY, Some(20), true, true, false),
         (SIDE_ALLY, Some(10), false, false, false),
         (SIDE_ALLY, None, false, false, false),
         (SIDE_PLAYER, Some(10), false, false, false),
         (SIDE_ENEMY, Some(30), false, false, true),
+        (SIDE_ENEMY, Some(30), false, true, true),
         (SIDE_ENEMY, Some(30), true, false, false),
-        (SIDE_NEUTRAL, Some(40), false, false, false),
+        (SIDE_NEUTRAL, Some(40), false, true, true),
+        (SIDE_NEUTRAL, None, false, false, false),
     ] {
-        let attacker = if side == SIDE_ENEMY {
-            SIDE_PLAYER
-        } else {
-            SIDE_ENEMY
-        };
-        let unit = |id, side, x, y| Unit {
-            id,
-            side,
-            kind: KIND_TANK,
-            x,
-            y,
-            hp: 100,
-        };
-        let mut b = Battle::new(
-            12,
-            12,
-            vec![
-                unit(1, side, 4, 4),
-                unit(2, attacker, 1, 1),
-                unit(3, SIDE_PLAYER, 10, 10),
-            ],
-            vec![false; 144],
-        );
+        let mut b = sentry(side);
         b.set_campaign(true);
         b.configure_mission_houses(Some(10), [(10, 20), (20, 10)]);
         if let Some(owner) = owner {
@@ -475,8 +460,7 @@ fn damaged_unarmed_campaign_vehicle_checks_live_house_control() {
             b.set_mission_controlled_houses(granted.then_some(owner));
             b.configure_mission_sight(false, passive.then_some(owner));
         }
-        b.assign_mission_house(2, if attacker == SIDE_PLAYER { 10 } else { 30 });
-        b.assign_mission_house(3, 10);
+        b.assign_mission_house(2, if side == SIDE_ENEMY { 10 } else { 30 });
         b.set_combat_damage(CombatDamage {
             guard_scatter: true,
             player_scatter: false,
@@ -499,7 +483,6 @@ fn damaged_unarmed_campaign_vehicle_checks_live_house_control() {
         assert!(b.configure_locomotor(1, LocomotorKind::Drive));
         assert!(b.configure_motion(1, 65));
         b.scenario_ground_guard(1, 26);
-        b.tick = 6;
         assert!(!b.has_weapon(0));
         // Resolve a normal weapon hit, including HP loss and scatter admission.
         hit_sentry(&mut b);
@@ -510,14 +493,76 @@ fn damaged_unarmed_campaign_vehicle_checks_live_house_control() {
         );
         assert_eq!(b.agents[0].maneuver == Maneuver::GuardMove, moves);
         if moves {
-            // Keep other actors quiet after impact and verify that the
-            // ordinary simulation advances the scattered vehicle's path.
+            // Suppress further fire while the vehicle travels.
             b.agents[1].sleeping = true;
-            b.agents[2].sleeping = true;
             assert!((0..26).any(|_| {
                 b.tick();
                 (b.units[0].x, b.units[0].y) != (4, 4)
             }));
         }
     }
+}
+
+#[test]
+fn allied_guards_use_current_authority_without_losing_counterfire() {
+    use crate::battle::{SIDE_ALLY, TARGETS_AIR, TARGETS_GROUND, UnitSpec};
+
+    for targets in [TARGETS_GROUND, TARGETS_AIR] {
+        let mut b = sentry(SIDE_ALLY);
+        b.set_campaign(true);
+        b.configure_mission_houses(Some(10), [(10, 20), (20, 10)]);
+        b.assign_mission_house(1, 20);
+        b.assign_mission_house(2, 30);
+        assert!(b.configure(
+            1,
+            UnitSpec {
+                max_hp: 100,
+                targets,
+                range_256: 5 * 256,
+                damage: 10,
+                rof: 30,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            }
+        ));
+        assert!(b.has_weapon(0));
+        if targets == TARGETS_GROUND {
+            hit_sentry(&mut b);
+            assert_eq!(b.agents[0].order, Order::Attack { target: 2 });
+        } else {
+            // A weapon that cannot answer the hit should not prevent evasion.
+            b.set_mission_controlled_houses([20]);
+            hit_sentry(&mut b);
+            assert_eq!(b.agents[0].order, Order::Idle);
+            b.set_mission_controlled_houses([]);
+            hit_sentry(&mut b);
+            assert_eq!(b.agents[0].maneuver, Maneuver::GuardMove);
+        }
+    }
+}
+
+#[test]
+fn allied_infantry_recheck_house_command_before_scatter_and_hunt() {
+    use crate::battle::SIDE_ALLY;
+
+    let mut b = engineer_pair();
+    b.configure_mission_houses(Some(10), [(10, 20), (20, 10), (10, 21), (21, 10)]);
+    b.units[0].side = SIDE_ALLY;
+    b.assign_mission_house(1, 20);
+    b.set_mission_controlled_houses([20]);
+    b.tick = 7;
+    let rng = b.scenario_rng.clone();
+    b.scatter_on_wound(0, 0, SIDE_ENEMY);
+    assert_eq!(b.agents[0].order, Order::Idle);
+    assert!(!b.agents[0].hunting);
+    assert_eq!(b.scenario_rng, rng);
+
+    // A house transfer within one tactical side changes the reaction.
+    b.assign_mission_house(1, 21);
+    b.scatter_on_wound(0, 0, SIDE_ENEMY);
+    assert!(b.agents[0].move_cooldown > 0);
+    assert!(b.agents[0].hunting);
+    assert_eq!(b.agents[0].scan.visit, 8);
 }

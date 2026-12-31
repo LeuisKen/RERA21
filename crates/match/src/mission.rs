@@ -278,6 +278,7 @@ pub struct Mission {
     world: world::WorldEvents,
     /// Queued world mutations from trigger actions (drained by the battle loop).
     effects: Vec<WorldEffect>,
+    scripted_construction: bool,
     /// AI base plans and ledgers in map house order.
     pub(crate) plans: Vec<BasePlan>,
     /// Ordered campaign houses, including those without base nodes or a factory.
@@ -840,6 +841,7 @@ impl Mission {
             timer_label: None,
             world,
             effects: Vec::new(),
+            scripted_construction: rera21_profiles::classic::YURI.module.scripted_construction,
             plans: construction::read_plans(&index, credit_delta),
             houses: Default::default(),
             recruit_jobs: Vec::new(),
@@ -2695,11 +2697,7 @@ fn enable_plan_for_production(
 }
 
 fn parse_bool_flag(s: &str) -> bool {
-    let t = s.trim();
-    if t.is_empty() {
-        return false;
-    }
-    matches!(t.as_bytes()[0].to_ascii_uppercase(), b'1' | b'T' | b'Y')
+    crate::rules::ini_flag(s).unwrap_or(false)
 }
 
 /// Map campaign difficulty string to a single `DIFF_*` bit. Unknown → normal.

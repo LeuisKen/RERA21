@@ -1462,6 +1462,7 @@ impl Mission {
         self.recruits
             .set_require_both_defense_teams(module.require_both_defense_teams);
         self.world.extended_cell_entry = module.extended_cell_entry;
+        self.scripted_construction = module.scripted_construction;
         self.recruits.exclude_engaged = module.exclude_engaged_recruits;
     }
 

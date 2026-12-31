@@ -455,7 +455,8 @@ impl Rules {
             if let Some(weights) = general::type_threat(&lookup, key, general.threat) {
                 threat_overrides.push((idx, weights));
             }
-            if techno.kind == 2 && is_explicit_yes(lookup.value(key, "LeaveRubble")) {
+            if techno.kind == 2 && lookup.value(key, "LeaveRubble").and_then(ini_flag) == Some(true)
+            {
                 rubble_types.push((idx, techno.foundation.unwrap_or((1, 1))));
             }
             techno.quarters.building_reports = base_game && techno.quarters.capacity != 0;
@@ -2920,7 +2921,7 @@ fn parse_overlays(lookup: &SectionIndex<'_>, by_id: &BTreeMap<String, Techno>) -
         let Ok(overlay) = u16::try_from(walls.len()) else {
             break;
         };
-        if is_explicit_yes(lookup.value(name, "IsRubble")) {
+        if lookup.value(name, "IsRubble").and_then(ini_flag) == Some(true) {
             rubble = Some(overlay);
         }
         if is_explicit_yes(lookup.value(name, "Crate")) {
@@ -3487,6 +3488,16 @@ pub(crate) fn house_country<'a>(
         return value;
     }
     countries[0].1.trim()
+}
+
+/// Classic boolean fields read the first character. An unrecognized value
+/// keeps the previous layer, or the field default on the first read.
+pub fn ini_flag(value: &str) -> Option<bool> {
+    match value.trim_start().as_bytes().first()?.to_ascii_uppercase() {
+        b'1' | b'T' | b'Y' => Some(true),
+        b'0' | b'F' | b'N' => Some(false),
+        _ => None,
+    }
 }
 
 pub(super) fn parse_bool(raw: &str, default: bool) -> bool {

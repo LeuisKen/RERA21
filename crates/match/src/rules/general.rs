@@ -5,8 +5,8 @@
 use rera21_sim::battle::{ChronoRules, ElevationModel, RadiationRules, VeteranRate, VeteranRules};
 
 use super::{
-    SectionIndex, clamp_name, parse_bool, parse_i32_floor, parse_list, parse_millipercent,
-    parse_nonneg_minutes_ticks_900, parse_number, parse_u16_clamped,
+    SectionIndex, clamp_name, ini_flag, parse_bool, parse_i32_floor, parse_list,
+    parse_millipercent, parse_nonneg_minutes_ticks_900, parse_number, parse_u16_clamped,
 };
 
 const DEFAULT_QUEUE_OBJECTS: i64 = 29; // MaximumQueuedObjects; capacity = +1 → 30
@@ -1406,12 +1406,18 @@ fn parse_combat(lookup: &SectionIndex<'_>) -> CombatGlobals {
         1_000_000,
     );
     CombatGlobals {
-        player_scatter: parse_bool(
-            lookup.value("CombatDamage", "PlayerScatter").unwrap_or(""),
-            false,
-        ),
-        guard_scatter: parse_bool(lookup.value("Guard", "Scatter").unwrap_or(""), true),
-        guard_retaliate: parse_bool(lookup.value("Guard", "Retaliate").unwrap_or(""), true),
+        player_scatter: lookup
+            .value("CombatDamage", "PlayerScatter")
+            .and_then(ini_flag)
+            .unwrap_or(false),
+        guard_scatter: lookup
+            .value("Guard", "Scatter")
+            .and_then(ini_flag)
+            .unwrap_or(true),
+        guard_retaliate: lookup
+            .value("Guard", "Retaliate")
+            .and_then(ini_flag)
+            .unwrap_or(true),
         c4_delay_ticks: parse_nonneg_minutes_ticks_900(
             lookup.value("CombatDamage", "C4Delay").unwrap_or(""),
         )

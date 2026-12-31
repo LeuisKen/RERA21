@@ -305,7 +305,7 @@ impl Mission {
                     kind: action.kind,
                 });
             }
-            125 => {
+            125 if self.scripted_construction => {
                 let type_raw = action.params[1].trim();
                 if type_raw.is_empty() || is_none(type_raw) {
                     return;
@@ -318,12 +318,11 @@ impl Mission {
                 let Some(&(x, y)) = self.waypoints.get(&wp) else {
                     return;
                 };
-                let owner = match self.triggers.get(idx) {
-                    Some(t) if !t.owner_name.trim().is_empty() && !is_none(&t.owner_name) => {
-                        t.owner_name.clone()
-                    }
-                    _ => return,
+                let Some(trigger) = self.triggers.get(idx).filter(|t| t.owner_house.is_some())
+                else {
+                    return;
                 };
+                let owner = trigger.owner_name.clone();
                 let side = self.effect_side(&owner);
                 self.effects.push(WorldEffect::Create {
                     type_id: type_raw.to_string(),

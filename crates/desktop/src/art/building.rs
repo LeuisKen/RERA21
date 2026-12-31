@@ -233,6 +233,8 @@ impl LayerCel<'_> {
 pub struct StructurePose<'a> {
     /// Age and length of the construction, from `BattleSession::buildup`.
     pub buildup: Option<(u32, u32)>,
+    /// A scenario may attach its looping layers before the body finishes.
+    pub initial_layers: bool,
     /// Gate travel measured from the closed position.
     pub gate: Option<(u32, u32)>,
     pub damage: BuildingDamage,
@@ -590,6 +592,24 @@ impl OverlayClock {
             .chain(last)
     }
 
+    /// One selection of visible layers for both cache lookup and painting.
+    fn construction_layers(
+        self,
+        plan: &BuildingPlan,
+        damage: bool,
+        occupied: bool,
+    ) -> impl Iterator<Item = LayerCel<'_>> {
+        self.layers(plan)
+            .filter(move |l| match self.tray {
+                Some(tray) => l.key == tray,
+                None => LOOP_KEYS.contains(&l.key),
+            })
+            .filter_map(move |l| {
+                let v = overlay_draw_variant(l, damage, occupied);
+                self.frame(l, v).map(|frame| l.cel(v, frame))
+            })
+    }
+
     fn frame(self, layer: &OverlayLayer, v: &AnimVariant) -> Option<usize> {
         if let Some(tray) = self.tray
             && self.tray_layout() == TrayLayout::Current
@@ -687,7 +707,7 @@ impl Art {
         }
     }
 
-    /// Multilayer building sprite (body + Idle/Active…, or Buildup-only).
+    /// Multilayer building sprite (body + Idle/Active…, or Buildup with any initial layers).
     /// Finite ProductionAnim LoopCount completion restores Idle.
     /// `clock` names the structure whose attachments are drawn. A plain tick is a preview.
     /// Does not use the mobile walk-frame cap of 6.
@@ -1088,8 +1108,13 @@ fn composite_key(
     if let Some((elapsed, total)) = pose.buildup {
         let frames = plan.buildup.as_ref().map(|b| b.count.max(1)).unwrap_or(1);
         let frame = buildup_frame(frames, elapsed, total);
-        // Progress frame only — not raw elapsed/tick (avoids per-tick cache misses).
-        key.push_str(&format!("|u{frame}"));
+        use std::fmt::Write;
+        let _ = write!(key, "|u{frame}");
+        if pose.initial_layers {
+            for cel in clock.construction_layers(plan, damaged, occupied) {
+                let _ = write!(key, "|{}:{}", cel.layer.key, cel.frame);
+            }
+        }
     } else {
         let prod_frame = playing_production_frame(plan, damaged, pose.delivery, clock.speed);
         for layer in clock.layers(plan) {
@@ -1139,17 +1164,25 @@ fn render_building(
     let occupied = pose.occupied;
     let damaged = pose.damage.layers;
     let body_paint = plan.palette.paint(team);
-    // Buildup in progress: only buildup layer; missing art falls back to ready body.
     if let Some((elapsed, total)) = pose.buildup {
-        if let Some(b) = plan.buildup.as_ref() {
+        let body = if let Some(b) = plan.buildup.as_ref() {
             let frame = buildup_frame(b.count.max(1), elapsed, total);
             let mut layer = cached_layer_blit(art, lib, &b.shp, frame, b.shadow_start, body_paint)?;
             layer.normal_light = b.normal_light;
-            return Some(layer_to_cached(layer));
+            layer
+        } else {
+            cached_layer_blit(art, lib, &plan.body_shp, 0, plan.body_shadow, body_paint)?
+        };
+        if !pose.initial_layers {
+            return Some(layer_to_cached(body));
         }
-        // Missing buildup resource → ready body only (no overlays while "building").
-        let body = cached_layer_blit(art, lib, &plan.body_shp, 0, plan.body_shadow, body_paint)?;
-        return Some(layer_to_cached(body));
+        let mut parts = vec![body];
+        parts.extend(
+            clock
+                .construction_layers(plan, damaged, occupied)
+                .filter_map(|cel| cel.attach(art, lib, body_paint)),
+        );
+        return Some(composite_structure(parts, art, plan, true));
     }
 
     // Ready: body + IdleAnim (or ProductionAnim while delivering) + ActiveAnim…Four.
@@ -1220,7 +1253,7 @@ fn render_building(
             .and_then(|(layer, pose)| layer.blit(art, lib, team, pose)),
     );
 
-    Some(composite_structure(parts, art, plan))
+    Some(composite_structure(parts, art, plan, false))
 }
 
 fn service_layer(
@@ -1470,15 +1503,24 @@ fn composite_layers(parts: Vec<LayerBlit>) -> CachedSprite {
     merge_layers(&parts)
 }
 
-fn composite_structure(mut parts: Vec<LayerBlit>, art: &Art, plan: &BuildingPlan) -> CachedSprite {
+fn composite_structure(
+    mut parts: Vec<LayerBlit>,
+    art: &Art,
+    plan: &BuildingPlan,
+    building_up: bool,
+) -> CachedSprite {
     if parts.len() < 2 {
         return composite_layers(parts);
     }
     order_attachments(&mut parts[1..]);
     let (ox, oy) = (parts[0].ox, parts[0].oy);
     let mut body = parts[0].image.clone();
-    plan.depth
-        .bake_image(&mut body, (ox, oy), art.building_relief.as_ref(), false);
+    plan.depth.bake_image(
+        &mut body,
+        (ox, oy),
+        art.building_relief.as_ref(),
+        building_up,
+    );
     for layer in &mut parts[1..] {
         if let Some(place) = layer.animation {
             let offset = (layer.ox - ox, layer.oy - oy);
@@ -1487,7 +1529,7 @@ fn composite_structure(mut parts: Vec<LayerBlit>, art: &Art, plan: &BuildingPlan
     }
     let mut sprite = merge_layers(&parts);
     plan.depth
-        .bake(&mut sprite, art.building_relief.as_ref(), false);
+        .bake(&mut sprite, art.building_relief.as_ref(), building_up);
     let offset = |p: &LayerBlit| (p.ox - sprite.ox, p.oy - sprite.oy);
     for layer in &parts[1..] {
         sprite.image.cache_layer_depth(
@@ -2152,7 +2194,7 @@ fn render_factory_door_front(
         parts.extend(cel.and_then(|cel| cel.attach(art, lib, team)));
     }
 
-    Some(composite_structure(parts, art, plan))
+    Some(composite_structure(parts, art, plan, false))
 }
 
 /// Visible production frame while delivering, or `None` when idle / finished / missing art.

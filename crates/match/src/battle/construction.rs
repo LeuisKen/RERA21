@@ -6,6 +6,7 @@ use super::{Battle, BattleSession, Rules, Techno, techno_for};
 pub(super) enum Placement {
     Player,
     Computer,
+    Scenario,
     Unfold,
 }
 
@@ -34,7 +35,7 @@ impl Placement {
             // The yard queues player placement, then promotes it on its next visit.
             Self::Player => 2,
             // The computer starts construction in its placement visit.
-            Self::Computer => 0,
+            Self::Computer | Self::Scenario => 0,
             // A morph has already promoted the mission when the new body appears.
             Self::Unfold => 1,
         }
@@ -48,11 +49,18 @@ impl Placement {
                 house: battle.mission_house(id),
             });
         }
-        if let Some(control) = building.construction {
-            let duration = self.first_visit().saturating_add(control.active_ticks());
-            battle.begin_buildup_for(id, duration);
+        let duration = building.construction.map_or_else(
+            || {
+                rules
+                    .buildup_ticks
+                    .saturating_add(u32::from(rules.buildup_ticks != 0))
+            },
+            |control| self.first_visit().saturating_add(control.active_ticks()),
+        );
+        if matches!(self, Self::Scenario) {
+            battle.begin_scenario_buildup_for(id, duration);
         } else {
-            battle.begin_buildup(id, rules.buildup_ticks);
+            battle.begin_buildup_for(id, duration);
         }
     }
 }
@@ -61,6 +69,11 @@ impl BattleSession {
     /// Tick on which a visible structure finished construction in this match.
     pub fn structure_completed_at(&self, id: u32) -> Option<u32> {
         self.visible_body(id)?.structure_completed_at(id)
+    }
+
+    /// Start of layers that were already attached on placement.
+    pub fn initial_layers_at(&self, id: u32) -> Option<u32> {
+        self.visible_body(id)?.initial_layers_at(id)
     }
 
     /// State of the scenario switch of a visible structure, apart from its house grid.
@@ -120,6 +133,7 @@ mod tests {
             for (placement, first) in [
                 (Placement::Player, 2),
                 (Placement::Computer, 0),
+                (Placement::Scenario, 0),
                 (Placement::Unfold, 1),
             ] {
                 let mut b = Battle::new(
@@ -146,6 +160,10 @@ mod tests {
                     vec![false; 16],
                 );
                 placement.begin(&mut b, 1, &rules, site);
+                assert_eq!(
+                    b.initial_layers_at(1),
+                    matches!(placement, Placement::Scenario).then_some(0)
+                );
                 for age in 0..first + active {
                     let (elapsed, last) = b.buildup(1).unwrap();
                     assert_eq!(elapsed, age);
@@ -155,6 +173,8 @@ mod tests {
                     b.tick();
                 }
                 assert_eq!(b.buildup(1), None);
+                b.begin_buildup_for(1, 3);
+                assert_eq!(b.initial_layers_at(1), None);
             }
         }
     }

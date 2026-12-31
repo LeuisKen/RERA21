@@ -111,6 +111,8 @@ pub struct ClassicRts {
     pub require_both_defense_teams: bool,
     /// Campaign event 59 also observes units flying through a marked cell.
     pub extended_cell_entry: bool,
+    /// Mission triggers can create a building at a waypoint (action 125).
+    pub scripted_construction: bool,
     /// Keep units engaged in facility entry, siphoning, bunkering or a lift out of teams.
     pub exclude_engaged_recruits: bool,
     /// Campaign houses can choose the next product on every simulation step.
@@ -191,6 +193,7 @@ pub const RA2: Profile<ClassicRts> = Profile {
         aircraft_single_round: true,
         require_both_defense_teams: true,
         extended_cell_entry: false,
+        scripted_construction: false,
         exclude_engaged_recruits: false,
         continuous_production: true,
         parachute_section: "AudioVisual",
@@ -224,6 +227,7 @@ pub const YURI: Profile<ClassicRts> = Profile {
         aircraft_single_round: false,
         require_both_defense_teams: false,
         extended_cell_entry: true,
+        scripted_construction: true,
         exclude_engaged_recruits: true,
         continuous_production: false,
         parachute_section: "General",

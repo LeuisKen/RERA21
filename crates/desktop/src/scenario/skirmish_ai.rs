@@ -36,7 +36,7 @@ fn catalog(profile: &str, mut read: impl FnMut(&str) -> Option<Vec<u8>>) -> Ini 
 fn merged(ai: &Ini, map: &Ini, name: &str) -> Rows {
     let mut rows = ai.section(name).unwrap_or_default().to_vec();
     if let Some(overrides) = map.section(name) {
-        merge_section_entries(&mut rows, overrides);
+        merge_section_entries(name, &mut rows, overrides);
     }
     rows
 }

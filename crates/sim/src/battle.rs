@@ -904,9 +904,8 @@ struct Agent {
     turret: Option<turret::Turret>,
     /// Hull facing / scripted body turn (`None` = no body-turn binding). See [`turret`].
     body: Option<turret::BodyTurn>,
-    /// Kind-2 buildup: `(start_tick, total_ticks)`. `None` = ready / never started.
-    /// See [`buildup`].
-    buildup: Option<(u32, u32)>,
+    /// Construction timing and initial animation state of a structure.
+    buildup: Option<buildup::Window>,
     /// The mask exception applies only while the current move is active.
     path_outside: bool,
     /// Relevant only when the current move has a mask exception.

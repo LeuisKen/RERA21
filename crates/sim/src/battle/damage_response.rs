@@ -3,7 +3,7 @@
 //! The unit's next mission visit may change its goal without snapping that stride.
 
 use super::{
-    Battle, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, Order, SIDE_PLAYER, abilities::ability_bits,
+    Battle, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, Order, abilities::ability_bits,
     engineers::Errand, infantry_scatter::Scatter, maneuvers::Maneuver, motion::loco::LocomotorKind,
 };
 
@@ -51,6 +51,16 @@ impl Battle {
             || self.in_attack_range(i, si, super::chebyshev(u.x, u.y, t.x, t.y))
     }
 
+    /// A named house reacts to damage on its own unless a person commands
+    /// it. Alliances and passive economy settings do not grant command.
+    fn autonomous_wound_response(&self, i: usize) -> bool {
+        if self.campaign && self.controlling_house(i).is_some() {
+            !self.person_controlled(i)
+        } else {
+            self.computer_controlled(i)
+        }
+    }
+
     pub(super) fn scatter_on_wound(&mut self, i: usize, source: u32, source_side: u8) {
         let u = self.units[i];
         let a = &self.agents[i];
@@ -69,7 +79,7 @@ impl Battle {
                     && matches!(a.maneuver, Maneuver::None | Maneuver::Hold)
                     || a.maneuver == Maneuver::GuardMove
             })
-            && self.computer_controlled(i);
+            && self.autonomous_wound_response(i);
         self.scatter_sentry(i, source, source_side);
         if hunt {
             let a = &mut self.agents[i];
@@ -98,26 +108,14 @@ impl Battle {
         {
             return;
         }
-        let trained = self.abilities.rows.get(i).is_some_and(|row| {
-            let rank = row.veteran;
-            rank.has_ability(ability_bits::SCATTER)
-                || (rank.is_elite() && rank.veteran_bits & ability_bits::SCATTER != 0)
-        });
-        let armed = self.has_weapon(i);
-        // An unarmed vehicle of a named campaign house can seek cover even
-        // when its owner is allied to the player. Command grants and passive
-        // map owners are not independent computer controllers. Keep the
-        // other scatter rules and legacy side-based fallback unchanged.
-        let computer = if !armed
-            && u.kind == KIND_TANK
-            && self.viewer_house(SIDE_PLAYER).is_some()
-            && self.controlling_house(i).is_some()
+        if !rules.player_scatter
+            && !self.autonomous_wound_response(i)
+            && !self
+                .abilities
+                .rows
+                .get(i)
+                .is_some_and(|row| row.veteran.has_ability(ability_bits::SCATTER))
         {
-            !self.person_controlled(i) && !self.passive_owner(i)
-        } else {
-            self.computer_controlled(i)
-        };
-        if !rules.player_scatter && !trained && !computer {
             return;
         }
         // Opportunity fire keeps the navigation order idle. A sentry with
@@ -129,7 +127,7 @@ impl Battle {
         }
         // An available counter takes priority over evasion. Existing fire
         // admission decides whether to hold position or pursue the attacker.
-        if armed
+        if self.has_weapon(i)
             && let Some(si) = self.response_source(i, source, source_side)
             && self.can_engage_target(i, si)
         {
