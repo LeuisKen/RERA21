@@ -1291,6 +1291,42 @@ fn eliminate_skirmish_owner_neutralizes_own_cargo_only() {
 }
 
 #[test]
+fn skirmish_elimination_preserves_positions_and_spares_neutrals_and_neighbours() {
+    let mut b = Battle::new(
+        12,
+        6,
+        vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 3, 2),
+            u(2, SIDE_ENEMY, KIND_BASE, 4, 2),
+            u(3, SIDE_ENEMY, KIND_BASE, 7, 2),
+            u(4, SIDE_ENEMY, KIND_TANK, 9, 2),
+            u(5, SIDE_ENEMY, KIND_INFANTRY, 10, 2),
+        ],
+        open_map(12, 6),
+    );
+    assert!(b.reserve_structure(2, 2, 2));
+    assert!(b.set_skirmish_teams(&[(0, 0), (1, 0)]));
+    let survivor = b.units[0];
+    let center = b.object_center_256(1);
+    let rng = b.scenario_rng.clone().next_u32();
+    b.eliminate_skirmish_owner(SIDE_ENEMY, &[3]);
+    assert_eq!(b.units[0], survivor);
+    assert_eq!(b.units[1].side, SIDE_NEUTRAL);
+    assert_eq!(b.scenario_rng.clone().next_u32(), rng);
+    let events = b.combat_visuals();
+    assert_eq!(events.len(), 3);
+    assert_eq!((events[0].target, events[0].footprint), (2, (2, 2)));
+    assert_eq!(b.combat_loss(2).unwrap().origin, center);
+    assert_eq!((events[1].target, events[1].x, events[1].y), (4, 9, 2));
+    assert!(matches!(
+        events[2].kind,
+        CombatVisualKind::InfantryDeath { code: 3, .. }
+    ));
+    b.eliminate_skirmish_owner(SIDE_ENEMY, &[]);
+    assert_eq!(b.combat_visuals().len(), 3);
+}
+
+#[test]
 fn eliminate_skirmish_owner_batch_clears_marks_and_spares_others() {
     let mut b = Battle::new(
         12,

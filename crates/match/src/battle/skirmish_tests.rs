@@ -193,6 +193,185 @@ fn dual_cpu_start(seats: serde_json::Value, starting_credits: u32) -> serde_json
     })
 }
 
+/// Last power plant, one tank and a GI, well away from either other base.
+fn liquidation_start(short: bool, shroud: bool) -> serde_json::Value {
+    let mut body = dual_cpu_start(independent_seats(), 0);
+    body["shortGame"] = json!(short);
+    body["shroud"] = json!(shroud);
+    body["units"] = json!([
+        {"id":1, "side":0, "kind":2, "x":28, "y":28, "hp":800,"sight":3},
+        {"id":10,"side":1, "kind":2, "x":2, "y":2, "hp":750},
+        {"id":11,"side":1, "kind":1, "x":6, "y":2, "hp":300},
+        {"id":12,"side":1, "kind":0, "x":7, "y":2, "hp":100},
+        {"id":20,"side":4, "kind":2, "x":18, "y":22, "hp":800}
+    ]);
+    body["types"] = json!({"1":"GACNST","10":"GAPOWR","11":"MTNK","12":"E1","20":"NACNST"});
+    body
+}
+
+#[test]
+fn short_game_defeat_survives_tick_reset_and_multi_tick_batches() {
+    use super::{CombatVisualKind, ExitKind, LifeEvent, debris};
+    for batch in [1, 8] {
+        let mut session = BattleSession::new();
+        let start = handle(&mut session, &liquidation_start(true, false));
+        assert!(matches!(start, BattleResponse::State { .. }), "{start:?}");
+        session.configure_combat_losses(|_, _| debris::Profile {
+            explosions: 2,
+            force_last: true,
+            ..Default::default()
+        });
+        let mut fx = Vec::new();
+        for _ in 0..(24 / batch) {
+            step(&mut session, batch);
+            fx.extend(
+                session
+                    .drain_combat_effects()
+                    .filter(|(event, _, _)| event.side == 1),
+            );
+        }
+        assert_eq!(session.skirmish_announcement(), None);
+        assert_eq!(
+            session.drain_life_events(),
+            [LifeEvent::Defeated {
+                side: 1,
+                kind: ExitKind::Wipe
+            }]
+        );
+        assert!(session.drain_life_events().is_empty());
+        assert_eq!(fx.len(), 3, "{fx:?}");
+        let (building, name, plan) = &fx[0];
+        assert_eq!(
+            (building.tick, building.target, building.kind),
+            (1, 10, CombatVisualKind::BuildingDeath)
+        );
+        assert_eq!(
+            (building.x, building.y, name.as_deref()),
+            (2, 2, Some("GAPOWR"))
+        );
+        assert_eq!(plan.as_ref().unwrap().explosion, Some(1));
+        let (tank, name, plan) = &fx[1];
+        assert_eq!(
+            (tank.tick, tank.target, tank.kind),
+            (15, 11, CombatVisualKind::VehicleDeath)
+        );
+        assert_eq!(name.as_deref(), Some("MTNK"));
+        assert_eq!(plan.as_ref().unwrap().explosion, Some(1));
+        let (gi, name, _) = &fx[2];
+        assert_eq!((gi.tick, gi.target, name.as_deref()), (15, 12, Some("E1")));
+        assert!(matches!(
+            gi.kind,
+            CombatVisualKind::InfantryDeath { code: 3, .. }
+        ));
+    }
+}
+
+#[test]
+fn short_game_defeat_respects_shroud_and_discards_historical_announcements() {
+    use super::{ExitKind, LifeEvent};
+    for replay in [false, true] {
+        let mut session = BattleSession::new();
+        let start = handle(&mut session, &liquidation_start(true, !replay));
+        assert!(matches!(start, BattleResponse::State { .. }), "{start:?}");
+        if replay {
+            assert!(session.advance_saved(16, &[]));
+            assert!(session.drain_life_events().is_empty());
+        } else {
+            for _ in 0..2 {
+                step(&mut session, 8);
+                assert!(!session.drain_combat_effects().any(|(e, _, _)| e.side == 1));
+            }
+            assert_eq!(
+                session.drain_life_events(),
+                [LifeEvent::Defeated {
+                    side: 1,
+                    kind: ExitKind::Wipe
+                }]
+            );
+        }
+        step(&mut session, 1);
+        assert!(!session.drain_combat_effects().any(|(e, _, _)| e.side == 1));
+        assert!(session.drain_life_events().is_empty());
+    }
+}
+
+#[test]
+fn defeat_effects_survive_the_deciding_turn_with_and_without_a_delay() {
+    use super::{CombatVisualKind, ExitKind, LifeEvent};
+    for delay in [0, 90] {
+        let mut body = liquidation_start(true, false);
+        body["skirmishSeats"].as_array_mut().unwrap().pop();
+        body["units"].as_array_mut().unwrap().pop();
+        body["types"].as_object_mut().unwrap().remove("20");
+        let mut session = BattleSession::new();
+        let start = handle(&mut session, &body);
+        assert!(matches!(start, BattleResponse::State { .. }), "{start:?}");
+        session.settlement.set_savour_delay(delay);
+        step(&mut session, 8);
+        let final_state = step(&mut session, 8);
+        if delay == 0 {
+            assert_eq!(after_state_winner(&final_state), Some(0));
+        } else {
+            assert_eq!(session.skirmish_announcement(), Some(0));
+            assert_eq!(session.skirmish_announced_defeats(), &[1]);
+        }
+        let mut losses = session.drain_combat_effects().map(|(e, _, _)| e.kind);
+        assert_eq!(losses.next(), Some(CombatVisualKind::VehicleDeath));
+        assert!(matches!(
+            losses.next(),
+            Some(CombatVisualKind::InfantryDeath { .. })
+        ));
+        assert!(losses.next().is_none());
+        drop(losses);
+        assert_eq!(
+            session.drain_life_events(),
+            [LifeEvent::Defeated {
+                side: 1,
+                kind: ExitKind::Wipe
+            }]
+        );
+        step(&mut session, 1);
+        assert_eq!(session.drain_combat_effects().count(), 0);
+        assert!(session.drain_life_events().is_empty());
+    }
+}
+
+#[test]
+fn surviving_mcv_prevents_short_game_fire_sale_effects() {
+    let mut body = liquidation_start(true, false);
+    body["rules"]["General"] = json!([["BaseUnit", "AMCV"]]);
+    body["rules"]["VehicleTypes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(["4", "AMCV"]));
+    body["rules"]["AMCV"] = json!([["Strength", "1000"]]);
+    body["types"]["11"] = json!("AMCV");
+    let mut session = BattleSession::new();
+    let start = handle(&mut session, &body);
+    assert!(matches!(start, BattleResponse::State { .. }), "{start:?}");
+    for _ in 0..2 {
+        let state = step(&mut session, 8);
+        assert!(!units_of(&state).iter().any(|u| u.id == 10));
+        assert_eq!(live(units_of(&state), 11).type_id.as_deref(), Some("AMCV"));
+        assert!(!session.drain_combat_effects().any(|(e, _, _)| e.side == 1));
+        assert!(session.drain_life_events().is_empty());
+    }
+}
+
+#[test]
+fn ordinary_fire_sale_with_surviving_army_does_not_announce_defeat() {
+    let mut session = BattleSession::new();
+    let start = handle(&mut session, &liquidation_start(false, false));
+    assert!(matches!(start, BattleResponse::State { .. }), "{start:?}");
+    for _ in 0..3 {
+        let state = step(&mut session, 8);
+        assert!(!units_of(&state).iter().any(|u| u.id == 10));
+        assert!(units_of(&state).iter().any(|u| u.id == 11));
+        assert!(!session.drain_combat_effects().any(|(e, _, _)| e.side == 1));
+        assert!(session.drain_life_events().is_empty());
+    }
+}
+
 fn units_of(resp: &BattleResponse) -> &[UnitDto] {
     match resp {
         BattleResponse::State { units, .. } => units,

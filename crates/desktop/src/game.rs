@@ -2415,6 +2415,9 @@ impl Game {
                         _ => {}
                     }
                 }
+                for event in session.drain_life_events() {
+                    self.audio.life_event(&mut self.hud, event);
+                }
                 if let Some(land) = &self.land {
                     for cue in session.drain_sale_cues() {
                         self.audio.sale(cue, land, self.cam);

@@ -113,6 +113,7 @@ pub(super) struct Opponent {
     mobiles: [Option<Job>; 3],
     pub(super) ship_launch: Option<u32>,
     pub(super) doorway_births: Vec<(u32, i32, i32)>,
+    pub(super) liquidation_effects: Vec<super::CombatEffect>,
     low_power_skip: bool,
     ticks_since_plan: u32,
     /// Frozen at session creation. A defeat never changes another house's turn.
@@ -1784,7 +1785,18 @@ impl Opponent {
                     .unwrap_or(0),
             );
         }
-        let _ = self.commit_sales(b, meta, &ids[..take], &refunds[..take]);
+        // Fire sales discard both the foundation and the type record. Only
+        // present these effects if the sale actually ends this seat's base.
+        self.liquidation_effects.clear();
+        for &id in &ids[..take] {
+            if let Some((event, loss)) = b.skirmish_defeat_effect(id) {
+                let name = meta.get(&id).and_then(|m| m.type_id.clone());
+                self.liquidation_effects.push((event, name, loss));
+            }
+        }
+        self.commit_sales(b, meta, &ids[..take], &refunds[..take]);
+        self.liquidation_effects
+            .retain(|(event, _, _)| !meta.contains_key(&event.target));
         // 失厂 / 火卖后：已扣款任务必须退回 paid，不能静默丢单.
         self.refund_all_jobs();
         self.squad.clear_choices();

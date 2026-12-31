@@ -7,7 +7,7 @@ use super::{
     Battle, KIND_BASE, LossCause, MOBILITY_AMPHIBIOUS, MOBILITY_FLY, MOBILITY_LAND, Order,
     SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, WarheadEffects, maneuvers::Maneuver, rings,
 };
-use crate::combat::debris::Blast;
+use crate::combat::debris::{self, Blast, Loss};
 
 impl Battle {
     /// Force a campaign loss without a specific infantry death sequence.
@@ -541,6 +541,59 @@ impl Battle {
         true
     }
 
+    /// Capture a skirmish casualty before the roster, bridge and foundation rows
+    /// are removed. This is presentation only: no damage, death weapons, crew,
+    /// scoring, or draws from the scenario RNG. The AI can also capture the
+    /// last buildings immediately before a terminal fire sale.
+    pub fn skirmish_defeat_effect(&self, id: u32) -> Option<(super::CombatVisual, Option<Loss>)> {
+        use super::{CombatVisualKind, KIND_INFANTRY, KIND_TANK};
+        let i = self.index_of(id)?;
+        let mut unit = self.units[i];
+        if self.campaign
+            || !self.skirmish_configured()
+            || unit.hp <= 0
+            || unit.in_parasite_limbo()
+            || self.rocket_aircraft_at(i)
+        {
+            return None;
+        }
+        let origin = self.object_center_256(i);
+        if unit.kind != KIND_BASE {
+            unit.x = (origin[0] + 128).div_euclid(256);
+            unit.y = (origin[1] + 128).div_euclid(256);
+        }
+        let kind = match unit.kind {
+            KIND_BASE => CombatVisualKind::BuildingDeath,
+            KIND_TANK => CombatVisualKind::VehicleDeath,
+            KIND_INFANTRY => CombatVisualKind::InfantryDeath {
+                house: self.controlling_house(i),
+                code: 3, // InfantryExplode
+                position: origin,
+            },
+            _ => return None,
+        };
+        let event = self.visual_at(unit, self.unit_on_bridge(id), kind);
+        let loss = (unit.kind != KIND_INFANTRY).then(|| {
+            let profile = self
+                .abilities
+                .rows
+                .get(i)
+                .and_then(|row| self.loss_profiles.get(&row.type_key));
+            // An unbound type can still have an explosion in the client's art.
+            let explosion = debris::pick_explosion(
+                profile.map_or(1, |p| p.explosions),
+                profile.is_some_and(|p| p.force_last),
+                &mut || id.wrapping_mul(2_654_435_761) ^ self.tick,
+            );
+            Loss {
+                origin,
+                explosion,
+                ..Loss::default()
+            }
+        });
+        Some((event, loss))
+    }
+
     /// Elimination removes a defeated side without an incoming hit. Campaign
     /// damage carries the cause and the warhead's infantry death sequence.
     fn kill_scenario_ids(&mut self, ids: &[u32], hit: Option<(LossCause, u8)>) {
@@ -557,6 +610,14 @@ impl Battle {
                 continue;
             }
             let before = self.units[i].hp;
+            if hit.is_none()
+                && let Some((event, loss)) = self.skirmish_defeat_effect(id)
+            {
+                self.combat_visuals.push(event);
+                if let Some(loss) = loss {
+                    self.losses.insert(id, loss);
+                }
+            }
             self.units[i].hp = 0;
             if let Some((cause, code)) = hit {
                 // The next target can already be dead when a payload chains.

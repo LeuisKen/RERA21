@@ -2147,7 +2147,12 @@ impl Battle {
         self.emit_visual_at(unit, self.unit_on_bridge(unit.id), kind);
     }
 
-    fn emit_visual_at(&mut self, unit: Unit, on_deck: bool, mut kind: CombatVisualKind) {
+    fn emit_visual_at(&mut self, unit: Unit, on_deck: bool, kind: CombatVisualKind) {
+        self.combat_visuals
+            .push(self.visual_at(unit, on_deck, kind));
+    }
+
+    fn visual_at(&self, unit: Unit, on_deck: bool, mut kind: CombatVisualKind) -> CombatVisual {
         let deck = self
             .terrain_grid()
             .and_then(|grid| grid.get(unit.x, unit.y))
@@ -2169,7 +2174,7 @@ impl Battle {
         } else {
             (1, 1)
         };
-        self.combat_visuals.push(CombatVisual {
+        CombatVisual {
             tick: self.tick,
             target: unit.id,
             x: unit.x,
@@ -2178,7 +2183,7 @@ impl Battle {
             side: unit.side,
             footprint,
             kind,
-        });
+        }
     }
 
     /// Mineral processing uses the shared scenario stream. Direction,

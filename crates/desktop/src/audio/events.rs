@@ -1311,6 +1311,19 @@ impl Audio {
         }
     }
 
+    pub(crate) fn life_event(&self, hud: &mut Hud, event: rera21_match::battle::LifeEvent) {
+        use rera21_match::battle::{ExitKind, LifeEvent};
+        if let LifeEvent::Defeated { side, kind } = event
+            && kind != ExitKind::Observe
+        {
+            hud.post_defeat(side);
+            // The local player already has the dedicated loss cue.
+            if side != 0 {
+                self.eva("eva_playerdefeated");
+            }
+        }
+    }
+
     pub fn loss(
         &mut self,
         hud: &mut Hud,

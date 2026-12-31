@@ -59,10 +59,6 @@ impl Game {
         self.pending_order_tick = None;
         self.target_lines = super::TargetLines::default();
         self.pointer_icon = crate::cursor::Icon::Arrow;
-        if let Some(session) = &self.session {
-            self.hud
-                .announce_defeats(session.skirmish_announced_defeats());
-        }
     }
 
     pub(super) fn score_cue(audio: &crate::audio::Audio, stage: Stage) {

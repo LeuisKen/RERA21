@@ -1235,14 +1235,19 @@ mod tests {
     }
 
     #[test]
-    fn defeat_notice_uses_each_seat_name_once_in_elimination_order() {
+    fn defeat_message_distinguishes_computers_by_lobby_slot() {
         let mut h = Hud::default();
         h.panel.local_name = "Test Pilot".into();
-        h.announce_defeats(&[1, 0]);
-        assert_eq!(h.defeat_notices[0].1, "Computer has been defeated!");
-        assert_eq!(h.defeat_notices[1].1, "Test Pilot has been defeated!");
-        h.announce_defeats(&[0]);
-        assert_eq!(h.defeat_notices.len(), 1);
+        let mut colors = [None; rera21_profiles::seats::SIDE_SLOTS];
+        colors[0] = Some(0);
+        colors[1] = Some(1);
+        h.set_seat_colors(colors);
+        assert_eq!(h.defeat_message(1), "Computer has been defeated!");
+        colors[4] = Some(2);
+        h.set_seat_colors(colors);
+        assert_eq!(h.defeat_message(1), "#002 Computer has been defeated!");
+        assert_eq!(h.defeat_message(4), "#003 Computer has been defeated!");
+        assert_eq!(h.defeat_message(0), "Test Pilot has been defeated!");
     }
 
     #[test]
