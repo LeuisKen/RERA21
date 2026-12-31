@@ -1,5 +1,6 @@
 mod recycle;
 mod site_blast;
+mod tank_bunker;
 
 use super::*;
 use rera21_sim::battle::NavalProfile;
