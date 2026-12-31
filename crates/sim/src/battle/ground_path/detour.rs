@@ -92,17 +92,26 @@ impl Battle {
         mover: &MoverFacts,
         crossing: bool,
     ) {
-        let Some(grid) = self.terrain_grid() else {
+        // A pass is planned at handoff and consumed on a later visit.
+        // Single-layer searches link plain cells in the BFS scratch space;
+        // layered searches link packed floor/deck nodes in the terrain graph.
+        let grid = self.terrain_grid();
+        let parents = if grid.is_some() {
+            &self.ground_path.parent
+        } else if crossing {
             return;
+        } else {
+            &self.bfs_parent
         };
+        let decode = |node| grid.map_or((node, false), |_| unpack_deck(node));
         let mut node = end;
         let prefix = if crossing { WALK_DIRECTIONS } else { PREFIX };
         let mut cells = VecDeque::with_capacity(prefix + 1);
         let mut upper = false;
         // Parent pointers run backwards. Limit storage even on very long paths.
         loop {
-            let (cell, deck) = unpack_deck(node);
-            if !crossing && (deck || grid.cells()[cell].has_bridge()) {
+            let (cell, deck) = decode(node);
+            if !crossing && (deck || grid.is_some_and(|g| g.cells()[cell].has_bridge())) {
                 return;
             }
             upper |= deck;
@@ -113,7 +122,7 @@ impl Battle {
             if node == start {
                 break;
             }
-            let Ok(parent) = usize::try_from(self.ground_path.parent[node]) else {
+            let Ok(parent) = usize::try_from(parents[node]) else {
                 return;
             };
             node = parent;
@@ -132,11 +141,12 @@ impl Battle {
         };
         // A successful search replaces the previous plan for this mover.
         // Never let a retained approach shadow a newer passing route.
+        let goal = decode(end).0;
         self.ground_path.routes.remove(&mover.id);
         self.ground_path.detours.insert(
             mover.id,
             Plan {
-                goal: unpack_deck(end).0,
+                goal,
                 pass_retry: self
                     .probing_pass()
                     .then(|| self.tick.saturating_add(self.path_delay)),
@@ -281,7 +291,7 @@ impl Battle {
     ) -> Option<usize> {
         let (x, y) = self.cell_xy(from);
         let (gx, gy) = self.cell_xy(to);
-        let grid = self.terrain_grid()?;
+        let grid = self.terrain_grid();
         super::NEIGH8.iter().find_map(|&(dx, dy)| {
             let (nx, ny) = (x + dx, y + dy);
             if gx.abs_diff(nx).max(gy.abs_diff(ny)) != 1 {
@@ -289,9 +299,12 @@ impl Battle {
             }
             let cell = self.cell_index(nx, ny)?;
             if cell == blocked
-                || grid.cells()[cell].has_bridge()
-                || grid.cells()[cell].wall
-                || grid.passable_speed(nx, ny, mover.speed, false, false, mover.crush_walls) < 1000
+                || grid.is_some_and(|g| {
+                    g.cells()[cell].has_bridge()
+                        || g.cells()[cell].wall
+                        || g.passable_speed(nx, ny, mover.speed, false, false, mover.crush_walls)
+                            < 1000
+                })
             {
                 return None;
             }

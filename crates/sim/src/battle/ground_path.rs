@@ -863,8 +863,7 @@ impl Battle {
         {
             return Some(step);
         }
-        if dual
-            && facility == 0
+        if facility == 0
             && !retain
             && best_effort
             && !self.ground_path.detours.is_empty()
@@ -1850,15 +1849,15 @@ impl Battle {
         }
         // Skip cheap, direct, partial and multi-deck routes. Both thresholds
         // are admission policy only: they never truncate a running search.
-        if dual
-            && found
+        if found
             && best_effort
             && !start_bridge
             && mover.facility == 0
             && !mover.lone
             && !mover.infantry
             && (self.probing_pass()
-                || (expanded >= detour::MIN_EXPANDED
+                || (dual
+                    && expanded >= detour::MIN_EXPANDED
                     && self.ground_path.g[end_node] > h0.saturating_add(detour::MIN_EXTRA_COST)))
             && let Some(i) = self.index_of(mover.id)
             && self.detour_move(i, start, goal)

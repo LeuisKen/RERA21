@@ -909,45 +909,85 @@ fn drive_rechecks_the_exit_after_turning_toward_a_free_corner() {
     }
 }
 
+fn passing_pair(fast: Option<bool>, slow: Option<bool>, terrain: bool) -> Battle {
+    use crate::battle::{NavalProfile, ShipRules};
+    let mut b = squad(&[(KIND_TANK, 10, 18), (KIND_TANK, 14, 18)]);
+    if !terrain {
+        b.clear_terrain();
+    }
+    b.set_path_delays(8, 60);
+    for (id, speed, throttle) in [(1, 10, fast), (2, 4, slow)] {
+        let i = b.index_of(id).unwrap();
+        b.agents[i].spec.as_mut().unwrap().speed = speed;
+        assert!(b.configure_body_turn(id, 225));
+        assert!(b.seed_body_yaw(id, 64));
+        if let Some(accelerates) = throttle {
+            assert!(b.configure_naval(
+                id,
+                NavalProfile {
+                    ship: Some(ShipRules::new(accelerates, 30_000, 2_000, 500)),
+                    ..Default::default()
+                }
+            ));
+        }
+    }
+    assert_eq!(b.order_move(&[1], 42, 18, false), 1);
+    assert_eq!(b.order_move(&[2], 65, 18, false), 1);
+    b
+}
+
 #[test]
 fn faster_drive_passes_throttle_and_fixed_leaders_without_sharing_a_cell() {
-    use crate::battle::{NavalProfile, ShipRules};
     for (fast, slow) in [
         (None, Some(true)),
         (None, Some(false)),
         (Some(true), None),
         (Some(true), Some(true)),
+        (None, None),
     ] {
-        let mut b = squad(&[(KIND_TANK, 10, 18), (KIND_TANK, 14, 18)]);
-        b.set_path_delays(8, 60);
-        for (id, speed, throttle) in [(1, 10, fast), (2, 4, slow)] {
-            let i = b.index_of(id).unwrap();
-            b.agents[i].spec.as_mut().unwrap().speed = speed;
-            assert!(b.configure_body_turn(id, 225));
-            assert!(b.seed_body_yaw(id, 64));
-            if let Some(accelerates) = throttle {
-                assert!(b.configure_naval(
-                    id,
-                    NavalProfile {
-                        ship: Some(ShipRules::new(accelerates, 30_000, 2_000, 500)),
-                        ..Default::default()
-                    }
-                ));
+        for terrain in [false, true] {
+            let mut b = passing_pair(fast, slow, terrain);
+            let mut passed = false;
+            let mut changed_lane = false;
+            for _ in 0..600 {
+                b.tick();
+                let [rear, front] = [b.units[0], b.units[1]];
+                assert_ne!((rear.x, rear.y), (front.x, front.y));
+                changed_lane |= rear.y != 18;
+                passed |= rear.x > front.x;
+                if (rear.x, rear.y) == (42, 18) {
+                    break;
+                }
             }
+            assert!(changed_lane && passed, "{fast:?} {slow:?} {terrain}");
+            assert_eq!((b.units[0].x, b.units[0].y), (42, 18));
         }
-        assert_eq!(b.order_move(&[1], 42, 18, false), 1);
-        assert_eq!(b.order_move(&[2], 65, 18, false), 1);
-        let mut passed = false;
-        for _ in 0..600 {
-            b.tick();
-            let [rear, front] = [b.units[0], b.units[1]];
-            assert_ne!((rear.x, rear.y), (front.x, front.y));
-            passed |= rear.x > front.x;
-            if (rear.x, rear.y) == (42, 18) {
-                break;
-            }
-        }
-        assert!(passed, "fast={fast:?} slow={slow:?}");
-        assert_eq!((b.units[0].x, b.units[0].y), (42, 18));
     }
+}
+
+#[test]
+fn single_layer_pass_is_stamped_and_invalidated_by_new_orders_or_terrain() {
+    let planned = || {
+        let mut b = passing_pair(None, Some(true), false);
+        for _ in 0..180 {
+            b.tick();
+            if b.has_passing_detour(1) {
+                return b;
+            }
+        }
+        panic!("missing passing route");
+    };
+    let mut b = planned();
+    let mut other = planned();
+    assert_eq!(b.sync_stamp(), other.sync_stamp());
+    other.ground_path.discard_detour(1);
+    assert_ne!(b.sync_stamp(), other.sync_stamp());
+    assert_ne!(b.save_stamp(), other.save_stamp());
+    assert_eq!(b.order_move(&[1], 30, 25, false), 1);
+    assert!(!b.has_passing_detour(1));
+    let mut b = planned();
+    let mut grid = Grid::default();
+    grid.resize(96, 96);
+    assert!(b.bind_terrain(grid));
+    assert!(!b.has_passing_detour(1));
 }
