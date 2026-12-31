@@ -82,11 +82,16 @@ pub struct CampaignHouse {
     selected: [Option<Choice>; 3],
 }
 
+/// The initial house attack clock is rolled even for non-automated houses.
+pub fn initial_attack_delay(rng: &mut ScenarioRng) -> u32 {
+    rng.range(450..=1800)
+}
+
 impl CampaignHouse {
     /// All houses receive an initial attack timer. Scripted orders and team
     /// triggers run on independent clocks, even before that timer expires.
     pub fn new(battle: &mut Battle, automated: bool, delay: impl FnOnce(u32) -> u32) -> Self {
-        let span = battle.scenario_rng.range(450..=1800);
+        let span = initial_attack_delay(&mut battle.scenario_rng);
         Self {
             automated,
             cadence: ProductionCadence::default(),

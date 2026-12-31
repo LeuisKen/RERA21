@@ -105,8 +105,8 @@ pub enum StructureReadout {
 }
 pub use feedback::{FeedbackPulse, OrderFeedback, PingPulse};
 pub use opening::{
-    MapOverride, OpeningBudget, OpeningPlan, OpeningRequest, OpeningSeat, SeatDraft,
-    plan_opening_at, reorder_starts_farthest,
+    Escort, MapOverride, OpeningBudget, OpeningPlan, OpeningRequest, OpeningSeat, OpeningSequence,
+    OpeningState, SeatDraft, StartingForces, plan_opening_at, reorder_starts_farthest,
 };
 pub use rera21_sim::battle::{Ballistics, FieldSpan, FireParticleSample, SonicSpan};
 pub use rera21_sim::battle::{
@@ -631,7 +631,7 @@ pub struct StartRequest {
     pub sticky: Vec<u32>,
     #[serde(default)]
     pub harvesting: Vec<u32>,
-    /// Map infantry placement field, keyed by the final unit id.
+    /// Authored map positions or planned skirmish spots, keyed by final unit id.
     #[serde(default, rename = "infantrySpots")]
     pub infantry_spots: Vec<(u32, u8)>,
     /// Native placement IDs whose surface is the authored bridge.
@@ -666,10 +666,18 @@ pub struct StartRequest {
     )]
     pub map_recruitment: Vec<(u32, crate::mission::Recruitment)>,
     /// Final ids and raw facings in map object creation order.
-    #[serde(skip)]
+    #[serde(
+        default,
+        rename = "placementOrder",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub placement_order: Vec<(u32, u8)>,
     /// Sorted creation slots for authored objects without a live entity.
-    #[serde(skip)]
+    #[serde(
+        default,
+        rename = "unplacedReports",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub unplaced_reports: Vec<usize>,
     /// Cells under map buildings that are never shown, such as light posts.
     #[serde(default, rename = "hiddenCells", skip_serializing_if = "Vec::is_empty")]
@@ -696,6 +704,29 @@ pub struct StartRequest {
     /// Campaign credits come from the scenario.
     #[serde(default, rename = "startingCredits")]
     pub starting_credits: Option<u32>,
+    /// Unspent starting force allowances, by side. Applied once, before
+    /// the first snapshot and before an opponent evaluates its economy.
+    #[serde(
+        default,
+        rename = "openingRefunds",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub opening_refunds: Vec<(u8, u32)>,
+    /// Omitted when the host supplies a roster without running deployment.
+    #[serde(
+        default,
+        rename = "openingState",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub opening_state: Option<OpeningState>,
+    /// Successfully placed skirmish purchases, excluding the construction
+    /// vehicle and pre-existing map units. Shared by native and wire starts.
+    #[serde(
+        default,
+        rename = "openingEscorts",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub opening_escorts: Vec<u32>,
     /// Multi-side skirmish seats. Empty → legacy 0/1 mode; non-empty rejects campaign.
     #[serde(default, rename = "skirmishSeats")]
     pub skirmish_seats: Vec<SkirmishSeat>,
@@ -763,6 +794,9 @@ impl Default for StartRequest {
             difficulty: default_start_difficulty(),
             foundations: BTreeMap::new(),
             starting_credits: None,
+            opening_refunds: Vec::new(),
+            opening_state: None,
+            opening_escorts: Vec::new(),
             skirmish_seats: Vec::new(),
             online: false,
             short_game: false,
@@ -1324,33 +1358,6 @@ impl BattleSession {
     pub fn set_mp_dialog(&mut self, must_ally: bool, ally_change_allowed: bool) {
         self.settlement
             .set_mp_dialog(must_ally, ally_change_allowed);
-    }
-
-    /// Apply leftover stock-economy credits after native spawn.
-    ///
-    /// Side-indexed table: index = seat side. Player ledger mirrors side 0 after apply.
-    pub fn apply_opening_remainders(&mut self, plan: &opening::OpeningPlan) {
-        let Some(battle) = self.battle.as_mut() else {
-            return;
-        };
-        let mut by_side = [0u32; 256];
-        by_side[0] = battle.credits();
-        opening::apply_budget_remainders(&mut by_side, &plan.seats, &plan.remainders);
-        battle.set_economy(by_side[0]);
-        for seat in &plan.seats {
-            let side = usize::from(seat.side);
-            if side == 0 || side >= by_side.len() {
-                continue;
-            }
-            if by_side[side] == 0 {
-                continue;
-            }
-            // Per-side AI opening funds: settlement ledger only until sim exposes
-            // multi-side credit banks. Opponents already seed from start_credits.
-            self.settlement
-                .players_mut()
-                .set_credits(seat.side, by_side[side]);
-        }
     }
 
     /// Push a typed action onto the local skirmish queue.
@@ -3339,17 +3346,12 @@ impl BattleSession {
                 });
         let mut unit_meta = HashMap::new();
         let mut footprints = HashMap::new();
-        let share_spots = opening.is_some()
-            && profile.module.uses_stock_opening_budget()
-            && !req.campaign
-            && !req.skirmish_seats.is_empty();
         let mut prepared = match prepare_battle(
             &req,
             rules.as_ref(),
             &mut unit_meta,
             &mut footprints,
             native,
-            share_spots,
         ) {
             Ok(battle) => battle,
             Err(code) => return BattleResponse::error(code),
@@ -3359,16 +3361,27 @@ impl BattleSession {
         support.configure_airspace(&req, rules.as_ref());
         let campaign_houses =
             houses::initialize(&mut prepared, &req, profile.module.continuous_production);
-        if opening.is_some() {
+        if opening.is_some() || req.opening_state.is_some() {
             prepared.start_object_visits(&req.placement_order);
+        }
+        if let Some(state) = &req.opening_state
+            && !req.placement_order.is_empty()
+        {
+            prepared.start_scenario_stream(state.map_stream(
+                req.simulation_seed,
+                base_game,
+                req.skirmish_seats.len(),
+            ));
         }
         prepared.initialize_map_loadouts(&req.placement_order, &req.unplaced_reports, |id| {
             let tid = unit_meta.get(&id)?.type_id.as_deref()?;
-            let (primary, secondary) = weapon_pair(rules.as_ref()?.get(tid)?);
-            primary
-                .and_then(|w| w.ballistics.rocket)
-                .or_else(|| secondary.and_then(|w| w.ballistics.rocket))
+            opening_payload(rules.as_ref()?.get(tid)?)
         });
+        if let Some(state) = &req.opening_state
+            && (req.campaign || req.skirmish_seats.is_empty() || !state.resume(&mut prepared))
+        {
+            return BattleResponse::error("invalid_request");
+        }
         prepared.reserve_hidden_cells(&req.hidden_cells);
         if let Err(code) = apply_skirmish_teams(&mut prepared, &req.skirmish_seats) {
             return BattleResponse::error(code);
@@ -3518,6 +3531,20 @@ impl BattleSession {
             None
         };
 
+        let mut refunds = [0u32; rera21_profiles::seats::SIDE_SLOTS];
+        if !req.opening_refunds.is_empty() {
+            let mut occupied = [false; rera21_profiles::seats::SIDE_SLOTS];
+            for seat in &req.skirmish_seats {
+                occupied[usize::from(seat.side)] = true;
+            }
+            for &(side, value) in &req.opening_refunds {
+                let index = usize::from(side);
+                if !occupied.get_mut(index).is_some_and(std::mem::take) || rules.is_none() {
+                    return BattleResponse::error("invalid_request");
+                }
+                refunds[index] = value;
+            }
+        }
         let mut start_credits = prepared.credits();
         if let Some(rules_ref) = rules.as_ref() {
             let credits = if req.campaign {
@@ -3529,13 +3556,11 @@ impl BattleSession {
                 req.starting_credits.unwrap_or(SKIRMISH_ECONOMY_CREDITS)
             };
             start_credits = credits;
-            prepared.set_economy(credits);
+            prepared.set_economy(credits.saturating_add(refunds[0]));
             factory.refresh(&prepared, rules_ref, &unit_meta);
         }
 
         // Skirmish only: enabled flag + rules.
-        // TODO(compat): AI opening credits currently mirror the player; replace when
-        // per-seat / difficulty starting funds are configured separately.
         // Base AI (hold-and-fire) uses the same gate; campaign / no-rules stay off.
         // Multi-seat: one Opponent per computer side, ascending side order.
         let opponents = if !req.campaign && req.skirmish_ai && rules.is_some() {
@@ -3548,8 +3573,11 @@ impl BattleSession {
                     .iter()
                     .filter(|seat| seat.cpu != 0)
                     .map(|seat| {
-                        let mut ai =
-                            opponent::Opponent::for_side(start_credits, seat.side, seat.cpu);
+                        let mut ai = opponent::Opponent::for_side(
+                            start_credits.saturating_add(refunds[usize::from(seat.side)]),
+                            seat.side,
+                            seat.cpu,
+                        );
                         if let Some((_, country)) = req
                             .skirmish_countries
                             .iter()
@@ -3823,17 +3851,6 @@ impl BattleSession {
             session_bindings.broadcasts.seed_owners(&prepared);
         }
 
-        if let Some(rules) = rules.as_ref()
-            && !req.campaign
-            && rules.general.veteran.initial_veteran
-        {
-            for unit in &req.units {
-                if unit.kind != KIND_BASE && unit.side != SIDE_NEUTRAL {
-                    prepared.seed_veterancy(unit.id, 100);
-                }
-            }
-        }
-
         for &(id, facing) in &req.placement_order {
             prepared.seed_airport_heading(id, facing);
         }
@@ -3856,6 +3873,14 @@ impl BattleSession {
         // before an opening mission can cause lift.
         if rules.is_some() {
             prepared.seed_infantry_spots(&req.infantry_spots);
+        }
+        if let Err(code) = bind_opening_escorts(
+            &mut prepared,
+            rules.as_ref(),
+            &unit_meta,
+            &req.opening_escorts,
+        ) {
+            return BattleResponse::error(code);
         }
         if req.campaign
             && let Some(rules) = rules.as_ref()
@@ -4127,6 +4152,12 @@ impl BattleSession {
         self.bridge_repairs.clear();
         self.sensor_cues.clear();
         self.radar_configured = radar_configured;
+        for seat in &req.skirmish_seats {
+            self.settlement.players_mut().set_credits(
+                seat.side,
+                start_credits.saturating_add(refunds[usize::from(seat.side)]),
+            );
+        }
         // Bind AI rule kits once at open; tick_with_share refreshes when Rules mutate.
         if let Some(rules) = self.rules.as_ref() {
             for opp in &mut self.opponents {
@@ -6957,11 +6988,6 @@ impl BattleSession {
             let tick = self.battle.as_ref().map(|b| b.tick_count()).unwrap_or(0);
             self.feedback.record_ping(tick, x, y);
         }
-        if pending.test_full_map == Some(true) {
-            self.feed_whole_map();
-        }
-        let _ = pending.debug;
-        let _ = pending.race;
     }
 
     /// Apply sim order side-effects onto harvest / board / deploy / factory hooks.
@@ -7969,9 +7995,6 @@ struct ExternPending {
     resign: bool,
     drops: Vec<u8>,
     pings: Vec<(i32, i32)>,
-    test_full_map: Option<bool>,
-    debug: Vec<u32>,
-    race: Vec<u32>,
 }
 
 /// Bridges action-queue externals without borrowing the whole session.
@@ -8028,18 +8051,6 @@ impl actions::ExternalActions for ExternBridge<'_> {
     fn ping(&mut self, x: i32, y: i32) {
         self.pending.pings.push((x, y));
         self.feedback.record_ping(self.tick, x, y);
-    }
-
-    fn set_test_full_map(&mut self, enable: bool) {
-        self.pending.test_full_map = Some(enable);
-    }
-
-    fn debug_command(&mut self, code: u32) {
-        self.pending.debug.push(code);
-    }
-
-    fn race_input(&mut self, code: u32) {
-        self.pending.race.push(code);
     }
 }
 
@@ -8721,13 +8732,53 @@ struct StartingFootprint {
     authored: bool,
 }
 
+/// A purchased escort starts with a house-specific watch after weapons and
+/// mobility are bound. Preplaced units retain their authored rank and orders.
+fn bind_opening_escorts(
+    battle: &mut Battle,
+    rules: Option<&Rules>,
+    meta: &HashMap<u32, UnitMeta>,
+    escorts: &[u32],
+) -> Result<(), &'static str> {
+    if escorts.is_empty() {
+        return Ok(());
+    }
+    let rules = rules.ok_or("invalid_request")?;
+    if !battle.skirmish_configured() || escorts.len() > battle.units().len() {
+        return Err("invalid_request");
+    }
+    let eligible: HashSet<_> = rules.opening_types.iter().copied().collect();
+    let mut claimed = vec![false; battle.units().len()];
+    for &id in escorts {
+        let index = Unit::index_in_sorted(battle.units(), id).ok_or("invalid_request")?;
+        let unit = battle.units()[index];
+        let techno = techno_for(meta, rules, id).ok_or("invalid_request")?;
+        if id == 0
+            || std::mem::replace(&mut claimed[index], true)
+            || !battle.is_combatant(unit.side)
+            || unit.kind != techno.kind
+            || !eligible.contains(&techno.index)
+        {
+            return Err("invalid_request");
+        }
+        if rules.general.veteran.initial_veteran {
+            battle.seed_veterancy(id, 100);
+        }
+        if battle.ai_team_active(unit.side) {
+            battle.scenario_area_guard(id);
+        } else {
+            battle.scenario_ground_guard(id, rules.general.guard_ground_ticks);
+        }
+    }
+    Ok(())
+}
+
 fn prepare_battle(
     req: &StartRequest,
     rules: Option<&Rules>,
     unit_meta: &mut HashMap<u32, UnitMeta>,
     footprints: &mut HashMap<u32, StartingFootprint>,
     native: bool,
-    share_spots: bool,
 ) -> Result<Battle, &'static str> {
     let width = req.width;
     let height = req.height;
@@ -8762,7 +8813,18 @@ fn prepare_battle(
     let mut has_enemy = false;
     let mut seen_ids = HashSet::with_capacity(req.units.len());
     let mut occupied = HashSet::with_capacity(req.units.len());
-    let mut infantry_spots = HashMap::<(i32, i32), (u8, usize)>::new();
+    let skirmish = !req.campaign && seat_sides.is_some();
+    let plan: &[(u32, u8)] = if skirmish { &req.infantry_spots } else { &[] };
+    if plan.len() > req.units.len() {
+        return Err("invalid_layout");
+    }
+    let mut planned = HashMap::with_capacity(plan.len());
+    for &(id, spot) in plan {
+        if planned.insert(id, spot).is_some() {
+            return Err("invalid_layout");
+        }
+    }
+    let mut infantry_spots = HashMap::<(i32, i32), (u8, usize, u8)>::new();
     // MOBILITY_FLY mobiles only; ground (land/water/amphibious/buildings) stay in occupied.
     let mut air_occupied = HashSet::with_capacity(req.units.len());
     let mut deck_occupied = HashSet::with_capacity(req.bridge_units.len());
@@ -8795,6 +8857,27 @@ fn prepare_battle(
             .or_else(|| unit.type_id.clone())
             .filter(|id| !id.is_empty());
         let foundation = parse_foundation_override(&req.foundations, unit.id)?;
+        // Neutral units use their authored map positions, including the center.
+        let requested = planned
+            .remove(&unit.id)
+            .filter(|_| unit.side != SIDE_NEUTRAL);
+        let can_share = (skirmish && native
+            || requested.is_some()
+            || ((req.campaign || unit.side == SIDE_NEUTRAL) && !req.infantry_spots.is_empty()))
+            && unit.kind == rera21_sim::battle::KIND_INFANTRY
+            && unit.id != 0
+            && foundation.is_none()
+            && type_id
+                .as_deref()
+                .and_then(|id| rules?.get(id))
+                .is_some_and(|t| t.kind == unit.kind && t.mobility != MOBILITY_FLY);
+        if let Some(spot) = requested
+            && (!can_share
+                || on_deck.contains(&unit.id)
+                || !rera21_sim::map::occupancy::INFANTRY_SUB_CELLS.contains(&spot))
+        {
+            return Err("invalid_layout");
+        }
         if unit.kind == KIND_BASE
             && foundation.is_some_and(|(w, h)| unit.x > width - w || unit.y > height - h)
         {
@@ -8950,27 +9033,23 @@ fn prepare_battle(
                     voids.as_deref(),
                     &mut occupied,
                 )?;
-            } else if (share_spots
-                || ((req.campaign || unit.side == SIDE_NEUTRAL) && !req.infantry_spots.is_empty()))
-                && unit.kind == rera21_sim::battle::KIND_INFANTRY
-                && unit.id != 0
-                && foundation.is_none()
-                && type_id
-                    .as_deref()
-                    .and_then(|id| rules?.get(id))
-                    .is_some_and(|t| t.kind == unit.kind)
-            {
+            } else if can_share {
                 // Validate the first anchor exactly as for other ground units.
                 // Additional occupants must fit distinct spots of the same side.
                 let cell = (unit.x, unit.y);
-                if let Some((side, count)) = infantry_spots.get_mut(&cell) {
-                    if *side != unit.side || *count >= OpeningBudget::INFANTRY_PER_CELL {
+                let reserved = requested.map_or(0, |spot| 1u8 << spot);
+                if let Some((side, count, mask)) = infantry_spots.get_mut(&cell) {
+                    if *side != unit.side
+                        || *count >= OpeningBudget::INFANTRY_PER_CELL
+                        || *mask & reserved != 0
+                    {
                         return Err("invalid_layout");
                     }
                     *count += 1;
+                    *mask |= reserved;
                 } else {
                     claim_anchor_cell(cell, (width, height), cells, &blocked, &mut occupied)?;
-                    infantry_spots.insert(cell, (unit.side, 1));
+                    infantry_spots.insert(cell, (unit.side, 1, reserved));
                 }
             } else {
                 claim_anchor_cell(
@@ -8992,6 +9071,9 @@ fn prepare_battle(
             }
             pending.push((unit.clone(), type_id));
         }
+    }
+    if !planned.is_empty() {
+        return Err("invalid_layout");
     }
     if !req.campaign && (!has_player || !has_enemy) {
         return Err("invalid_units");
@@ -9029,12 +9111,13 @@ fn prepare_battle(
             }
         })
         .collect();
-    let mut battle = Battle::new_with_infantry_seed(
+    let mut battle = Battle::new_with_infantry_plan(
         width,
         height,
         sim_units,
         blocked,
-        share_spots.then_some(req.simulation_seed),
+        (skirmish && (native || !plan.is_empty())).then_some(req.simulation_seed),
+        plan,
     );
     battle.seed_scenario(req.simulation_seed);
     if water.is_some() || voids.is_some() {
@@ -9810,6 +9893,13 @@ fn weapon_pair(techno: &Techno) -> (Option<&crate::rules::Weapon>, Option<&crate
     } else {
         pair
     }
+}
+
+fn opening_payload(techno: &Techno) -> Option<rera21_sim::battle::RocketRules> {
+    let (primary, secondary) = weapon_pair(techno);
+    primary
+        .and_then(|w| w.ballistics.rocket)
+        .or_else(|| secondary.and_then(|w| w.ballistics.rocket))
 }
 
 fn techno_to_spec(techno: &Techno) -> UnitSpec {

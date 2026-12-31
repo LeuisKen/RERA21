@@ -145,6 +145,20 @@ pub struct VeteranState {
 }
 
 impl VeteranState {
+    /// A placed rank suppresses country bonuses on subsequent rebinds.
+    /// Keep the full signed rank clock, including fractions lost in the UI.
+    pub(in crate::battle) fn stamp(&self, state: &mut crate::battle::SyncStamp) {
+        state.word(
+            u32::from(self.level.as_u8())
+                | (u32::from(self.authored) << 2)
+                | (u32::from(self.progress != 0) << 3)
+                | (u32::from(self.granted) << 16),
+        );
+        if self.progress != 0 {
+            state.wide(self.progress as u64);
+        }
+    }
+
     /// Bind cost / trainable / ability tables and refresh the threshold.
     pub fn bind(
         &mut self,

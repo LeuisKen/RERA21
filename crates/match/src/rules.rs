@@ -189,6 +189,8 @@ pub struct Rules {
     pub proc_alternate: Vec<String>,
     /// Normalized keys in stable Techno.index order (BTreeMap iteration).
     index_keys: Vec<String>,
+    /// Candidate order follows the INI registries, independent of the lookup index.
+    pub(crate) opening_types: Vec<u16>,
     /// Ground weapons-factory exit knobs keyed by Techno.index.
     factory_lanes: BTreeMap<u16, FactoryLane>,
     pub(crate) roof_levels: BTreeMap<u16, u8>,
@@ -281,6 +283,7 @@ impl Default for Rules {
             build_rate: None,
             proc_alternate: Vec::new(),
             index_keys: Vec::new(),
+            opening_types: Vec::new(),
             factory_lanes: BTreeMap::new(),
             roof_levels: BTreeMap::new(),
             refinery_aprons: BTreeSet::new(),
@@ -406,6 +409,11 @@ impl Rules {
         Self::for_session(sections, false, false)
     }
 
+    /// Use the same version-specific defaults during placement and session startup.
+    pub fn skirmish(sections: &Sections, base_game: bool) -> Self {
+        Self::for_session(sections, false, base_game)
+    }
+
     pub(crate) fn for_session(sections: &Sections, campaign: bool, base_game: bool) -> Self {
         let lookup = SectionIndex::for_profile(sections, base_game);
         let mut mp = parse_mp_dialog(&lookup);
@@ -467,6 +475,27 @@ impl Rules {
         let ally_anchors = collect_ally_anchors(&lookup, &by_id);
         let resource_tables = resource_economy::build_tables(&lookup, &mut by_id);
         let ability_tables = abilities::build_tables(&lookup, &by_id);
+        let mut opening_types = Vec::new();
+        if !campaign {
+            let mut seen = vec![false; index_keys.len()];
+            for (list, kind) in [("VehicleTypes", 1), ("InfantryTypes", 0)] {
+                for (_, id) in lookup.get(list).unwrap_or_default() {
+                    let Some(unit) = map_get_normalized(&by_id, id.trim()) else {
+                        continue;
+                    };
+                    if unit.kind == kind
+                        && !std::mem::replace(&mut seen[usize::from(unit.index)], true)
+                        && ability_tables
+                            .by_index
+                            .get(&unit.index)
+                            .is_none_or(|a| a.allowed_to_start)
+                        && !(kind == 1 && general.base_units.iter().any(|b| eq_key(b, &unit.id)))
+                    {
+                        opening_types.push(unit.index);
+                    }
+                }
+            }
+        }
         let mut death_payloads = BTreeMap::new();
         for unit in by_id.values() {
             let ability = ability_tables.by_index.get(&unit.index);
@@ -588,6 +617,7 @@ impl Rules {
             build_rate: BuildRate::new(&lookup),
             proc_alternate: general.proc_alternate.clone(),
             index_keys,
+            opening_types,
             factory_lanes: factory_tables.lanes,
             roof_levels: factory_tables.roof_levels,
             refinery_aprons: factory_tables.refinery_aprons,

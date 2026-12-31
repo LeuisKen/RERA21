@@ -1365,10 +1365,9 @@ fn parse_veteran(lookup: &SectionIndex<'_>) -> VeteranGlobals {
     effects.cap = parse_u16_clamped(lookup.value("General", "VeteranCap").unwrap_or("2"))
         .unwrap_or(2)
         .min(u16::from(u8::MAX)) as u8;
-    v.initial_veteran = parse_bool(
-        lookup.value("General", "InitialVeteran").unwrap_or(""),
-        false,
-    );
+    v.initial_veteran = lookup
+        .value("SpecialFlags", "InitialVeteran")
+        .is_some_and(|value| parse_bool(value, false));
     v
 }
 

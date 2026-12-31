@@ -59,6 +59,13 @@ impl Battle {
         self.stamp_control(&mut state);
         self.stamp_rubble(&mut state);
         self.stamp_bridges(&mut state);
+        // Two soldiers can occupy the same map cell with different movement origins.
+        let spots = self.assigned_sub_cells();
+        state.word(spots.len() as u32);
+        for (id, spot) in spots {
+            state.word(id);
+            state.word(u32::from(spot));
+        }
         self.stamp_mission_visits(&mut state);
         for (&cell, waiting) in &self.door_crowds {
             state.word(cell as u32);
@@ -81,5 +88,76 @@ impl Battle {
         self.stamp_attitudes(&mut state);
         self.stamp_gates(&mut state);
         state.finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::battle::{Battle, KIND_INFANTRY, SIDE_PLAYER, Unit};
+    use alloc::vec;
+
+    #[test]
+    fn starting_rank_affects_only_the_diagnostic_stamp() {
+        let mut battle = Battle::new(
+            3,
+            3,
+            vec![Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                kind: KIND_INFANTRY,
+                x: 1,
+                y: 1,
+                hp: 100,
+            }],
+            vec![false; 9],
+        );
+        let saved = battle.save_stamp();
+        let unplaced = battle.sync_stamp();
+        battle.place_veterancy(1, 0);
+        let rookie = battle.sync_stamp();
+        assert_ne!(rookie, unplaced);
+        battle.place_veterancy(1, -25);
+        let recruit = battle.sync_stamp();
+        assert_ne!(recruit, rookie);
+        battle.place_veterancy(1, 25);
+        assert_ne!(recruit, battle.sync_stamp());
+        assert_ne!(rookie, battle.sync_stamp());
+        assert!(battle.seed_veterancy(1, 100));
+        let veteran = battle.sync_stamp();
+        assert_ne!(rookie, veteran);
+        assert_eq!(saved, battle.save_stamp());
+        assert!(battle.seed_veterancy(1, 100));
+        assert_eq!(veteran, battle.sync_stamp());
+        assert!(battle.seed_veterancy(1, 200));
+        assert_ne!(veteran, battle.sync_stamp());
+        assert_eq!(saved, battle.save_stamp());
+    }
+
+    #[test]
+    fn sub_cell_assignments_affect_only_the_diagnostic_stamp() {
+        let soldier = |id| Unit {
+            id,
+            side: SIDE_PLAYER,
+            kind: KIND_INFANTRY,
+            x: 1,
+            y: 1,
+            hp: 100,
+        };
+        let stamps = |plan: &[(u32, u8)]| {
+            let battle = Battle::new_with_infantry_plan(
+                3,
+                3,
+                vec![soldier(1), soldier(2)],
+                vec![false; 9],
+                Some(17),
+                plan,
+            );
+            (battle.save_stamp(), battle.sync_stamp())
+        };
+        let opening = stamps(&[(1, 2), (2, 4)]);
+        assert_eq!(opening, stamps(&[(2, 4), (1, 2)]));
+        let swapped = stamps(&[(1, 4), (2, 2)]);
+        assert_eq!(opening.0, swapped.0);
+        assert_ne!(opening.1, swapped.1);
     }
 }

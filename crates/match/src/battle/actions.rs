@@ -7,7 +7,7 @@ use rera21_sim::orders::{ActionKind, OrderFocus, OrderKind, OrderSpec};
 
 use super::orders::{OrderResult, dispatch_alliance, dispatch_order};
 
-/// Decoded player action (strong types — no script objects).
+/// An action waiting for the next simulation step.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PlayerAction {
     NoAction,
@@ -57,15 +57,6 @@ pub enum PlayerAction {
         side: u8,
     },
     ObserveGame,
-    DebugCommand {
-        code: u32,
-    },
-    RaceInput {
-        code: u32,
-    },
-    SetTestFullMap {
-        enable: bool,
-    },
 }
 
 impl PlayerAction {
@@ -75,7 +66,6 @@ impl PlayerAction {
             Self::DropPlayer { .. } => ActionKind::DropPlayer,
             Self::ObserveGame => ActionKind::ObserveGame,
             Self::ResignGame => ActionKind::ResignGame,
-            Self::DebugCommand { .. } => ActionKind::DebugCommand,
             Self::PlaceBuilding { .. } => ActionKind::PlaceBuilding,
             Self::SellObject { .. } => ActionKind::SellObject,
             Self::ToggleRepair { .. } => ActionKind::ToggleRepair,
@@ -85,8 +75,6 @@ impl PlayerAction {
             Self::ToggleAlliance { .. } => ActionKind::ToggleAlliance,
             Self::ActivateSuperWeapon { .. } => ActionKind::ActivateSuperWeapon,
             Self::PingLocation { .. } => ActionKind::PingLocation,
-            Self::RaceInput { .. } => ActionKind::RaceInput,
-            Self::SetTestFullMap { .. } => ActionKind::SetTestFullMap,
         }
     }
 }
@@ -157,9 +145,6 @@ pub trait ExternalActions {
     fn resign(&mut self) -> bool;
     fn drop_player(&mut self, side: u8) -> bool;
     fn ping(&mut self, x: i32, y: i32);
-    fn set_test_full_map(&mut self, enable: bool);
-    fn debug_command(&mut self, code: u32);
-    fn race_input(&mut self, code: u32);
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -278,24 +263,35 @@ fn apply_one(action: &PlayerAction, ctx: &mut ApplyCtx<'_>) -> ApplyOne {
                 ApplyOne::Rejected
             }
         }
-        PlayerAction::DebugCommand { code } => {
-            ctx.external.debug_command(*code);
-            ApplyOne::HandledExtern
-        }
-        PlayerAction::RaceInput { code } => {
-            ctx.external.race_input(*code);
-            ApplyOne::HandledExtern
-        }
-        PlayerAction::SetTestFullMap { enable } => {
-            ctx.external.set_test_full_map(*enable);
-            ApplyOne::HandledExtern
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_orders_still_load_but_are_not_session_opcodes() {
+        use crate::battle::{PlannedOrder, Request};
+        use serde_json::json;
+
+        for (code, command) in [
+            (4, json!({"op":"attackMove","ids":[1],"x":2,"y":3})),
+            (14, json!({"op":"gather","ids":[1],"x":2,"y":3})),
+            (15, json!({"op":"engineerRepair","id":1,"target":2})),
+        ] {
+            let request: Request = serde_json::from_value(command).unwrap();
+            let order = PlannedOrder::from_request(request).unwrap();
+            let saved = serde_json::to_value(&order).unwrap();
+            assert_eq!(saved[1]["Order"], code);
+            assert_eq!(ActionKind::from_u8(code), None);
+            assert!(serde_json::from_value::<Request>(json!({"op":code})).is_err());
+            assert_eq!(
+                serde_json::from_value::<PlannedOrder>(saved).unwrap(),
+                order
+            );
+        }
+    }
 
     #[test]
     fn large_selection_survives_pending_actions() {

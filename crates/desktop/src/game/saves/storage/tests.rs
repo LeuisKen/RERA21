@@ -35,6 +35,7 @@ impl Drop for Directory {
 
 fn fixture() -> (Header, Body) {
     let header = Header {
+        opening_revision: super::super::OPENING_REVISION,
         name: "前线 / Δ".into(),
         time_ms: 12345,
         map: "tiny.map".into(),
@@ -379,4 +380,21 @@ fn loading_a_save_restores_only_its_own_speed() {
     let skirmish = header.config(&campaign);
     assert_eq!(skirmish.local_speed(), 3);
     assert_eq!(skirmish.campaign_speed, 8);
+}
+
+#[test]
+fn old_openings_stay_listed_and_do_not_block_campaign_replays() {
+    let dir = Directory::new();
+    let store = dir.store("yuri");
+    let (header, body) = fixture();
+    assert!(header.check_opening().is_ok());
+    let mut legacy = serde_json::to_value(header).unwrap();
+    legacy.as_object_mut().unwrap().remove("opening_revision");
+    let mut previous: Header = serde_json::from_value(legacy).unwrap();
+    let id = store.write(&previous, &body, None).unwrap();
+    assert_eq!(store.list().unwrap(), [previous.info(&id)]);
+    assert!(store.read(&id).unwrap().header.check_opening().is_err());
+    previous.campaign = true;
+    assert!(previous.check_opening().is_ok());
+    store.delete(&id).unwrap();
 }

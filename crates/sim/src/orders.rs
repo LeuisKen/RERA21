@@ -1,13 +1,13 @@
 //! Player action / order discriminants and shared queue primitives.
 //!
-//! Numeric order matches baseline `OrderType` / `ActionType`. Payloads and
-//! admission live in submodules; battle execution lives in `battle::orders`.
+//! Session actions and unit orders use independent numeric spaces. Saved
+//! waypoints store the unit order, including the target kind it requires.
 
 pub mod admission;
 pub mod batch;
 pub mod undo;
 
-/// Baseline `OrderType` discriminant. Stable numeric order — do not renumber.
+/// Unit order stored with a waypoint. Keep these values stable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 #[repr(u8)]
 pub enum OrderKind {
@@ -91,7 +91,7 @@ impl OrderKind {
     }
 }
 
-/// Baseline `ActionType` discriminant. Stable numeric order — do not renumber.
+/// Session action codes. Keep 4, 14 and 15 vacant so stale inputs fail decoding.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 #[repr(u8)]
 pub enum ActionKind {
@@ -99,7 +99,6 @@ pub enum ActionKind {
     DropPlayer = 1,
     ObserveGame = 2,
     ResignGame = 3,
-    DebugCommand = 4,
     PlaceBuilding = 5,
     SellObject = 6,
     ToggleRepair = 7,
@@ -109,8 +108,6 @@ pub enum ActionKind {
     ToggleAlliance = 11,
     ActivateSuperWeapon = 12,
     PingLocation = 13,
-    RaceInput = 14,
-    SetTestFullMap = 15,
 }
 
 impl ActionKind {
@@ -120,7 +117,6 @@ impl ActionKind {
             1 => Some(Self::DropPlayer),
             2 => Some(Self::ObserveGame),
             3 => Some(Self::ResignGame),
-            4 => Some(Self::DebugCommand),
             5 => Some(Self::PlaceBuilding),
             6 => Some(Self::SellObject),
             7 => Some(Self::ToggleRepair),
@@ -130,8 +126,6 @@ impl ActionKind {
             11 => Some(Self::ToggleAlliance),
             12 => Some(Self::ActivateSuperWeapon),
             13 => Some(Self::PingLocation),
-            14 => Some(Self::RaceInput),
-            15 => Some(Self::SetTestFullMap),
             _ => None,
         }
     }
@@ -194,5 +188,26 @@ impl OrderSpec {
             focus,
             queued: true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ActionKind, OrderKind};
+
+    #[test]
+    fn session_codes_keep_their_gaps_without_changing_unit_orders() {
+        for raw in 0..=u8::MAX {
+            let action = ActionKind::from_u8(raw);
+            assert_eq!(action.is_some(), matches!(raw, 0..=3 | 5..=13));
+            if let Some(kind) = action {
+                assert_eq!(kind as u8, raw);
+            }
+        }
+        assert_eq!(ActionKind::from_u8(5), Some(ActionKind::PlaceBuilding));
+        assert_eq!(ActionKind::from_u8(13), Some(ActionKind::PingLocation));
+        assert_eq!(OrderKind::from_u8(4), Some(OrderKind::AttackMove));
+        assert_eq!(OrderKind::from_u8(14), Some(OrderKind::Gather));
+        assert_eq!(OrderKind::from_u8(15), Some(OrderKind::Repair));
     }
 }

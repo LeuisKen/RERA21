@@ -9,7 +9,7 @@ function sections(table) {
 // Script actual battle requests. Keep the simulation as the only source of randomness.
 export function parallelScenario({ profile, size = 'quick', seed = 43, ticks = 32 }) {
   assert.ok(profile === 'ra2' || profile === 'yuri');
-  assert.ok(['quick', 'stress', 'wide', 'timed'].includes(size));
+  assert.ok(['quick', 'stress', 'wide', 'timed', 'opening'].includes(size));
   assert.ok(Number.isSafeInteger(ticks) && ticks > 0);
   assert.ok(Number.isSafeInteger(seed) && seed >= 0 && seed <= 0xffffffff);
   const cpu = profile === 'ra2'
@@ -17,7 +17,7 @@ export function parallelScenario({ profile, size = 'quick', seed = 43, ticks = 3
     : { country: 'YuriCountry', yard: 'YACNST', power: 'YAPOWR', tank: 'LTNK' };
   // The stress roster stays above the 2,048-unit split even while patients
   // are off the field. The quick run exercises the same orders below it.
-  const [columns, rows] = { quick: [8, 4], stress: [32, 34], wide: [48, 44], timed: [48, 44] }[size];
+  const [columns, rows] = { quick: [8, 4], stress: [32, 34], wide: [48, 44], timed: [48, 44], opening: [16, 10] }[size];
   const dense = size === 'timed';
   const width = dense ? 320 : 4 * columns + 32;
   const height = dense ? 256 : 2 * rows + 24;
@@ -51,6 +51,62 @@ export function parallelScenario({ profile, size = 'quick', seed = 43, ticks = 3
     units.push({ id, side, kind, x, y, hp });
     return id;
   }
+  if (size === 'opening') {
+    // A full solo roster, with three soldiers sharing each of three cells per side.
+    // Side IDs 2 and 3 are reserved for scenario actors.
+    const skirmishSeats = [], skirmishCountries = [], infantrySpots = [];
+    const spacing = 16;
+    for (let i = 0; i < columns * rows; i++) {
+      const side = i < 2 ? i : i + 2;
+      skirmishSeats.push({ side, team: 0, cpu: side ? 2 : 0 });
+      skirmishCountries.push([side, side ? cpu.country : 'Americans']);
+      const x = (i % columns) * spacing + 4;
+      const y = Math.floor(i / columns) * spacing + 4;
+      add(side, 2, side ? cpu.yard : 'GACNST', x, y);
+      for (let group = 0; group < 3; group++) {
+        add(side, 1, side ? cpu.tank : 'MTNK', x + group, y + 4);
+        for (const slot of [2, 3, 4]) {
+          infantrySpots.push([add(side, 0, 'GI', x + group, y + 6), slot]);
+        }
+      }
+    }
+    const last = skirmishSeats.at(-1).side;
+    const start = {
+      op: 'start', profileId: profile, width: columns * spacing, height: rows * spacing,
+      units, types, rules, skirmishSeats, skirmishCountries, playerCountry: 'Americans',
+      blocked: [], simulationSeed: seed, skirmishAi: true, startingCredits: 10000,
+      infantrySpots, openingRefunds: [[0, 75], [last, 150]],
+      openingEscorts: units.filter(u => u.kind !== 2).map(u => u.id),
+    };
+    const [[scout], [peer], ...rest] = infantrySpots;
+    const openings = [
+      start,
+      { ...start, infantrySpots: [[scout, 3], [peer, 2], ...rest] },
+      { ...start, openingRefunds: [[0, 75]] },
+      { ...start, openingEscorts: [] },
+      { ...start, infantrySpots: [...infantrySpots].reverse() },
+    ];
+    const move = { op: 'move', ids: [scout], x: 4, y: 13 };
+    const requests = [
+      ...openings, move,
+      ...Array.from({ length: ticks }, () => ({ op: 'step', ticks: 1 })),
+    ];
+    let initial;
+    function verify(index, state, stamp) {
+      assert.ifError(state.error);
+      assert.equal(state.tick, Math.max(0, index - openings.length));
+      if (index < openings.length) {
+        assert.equal(state.units.length, units.length);
+        assert.equal(state.credits, 10075);
+        if (index === 0) initial = stamp;
+        else if (index === openings.length - 1) assert.equal(stamp, initial, 'spot order changed the opening');
+        else assert.notEqual(stamp, initial, 'lost sub-cell, AI refund or escort order');
+      }
+      if (state.tick === 32) assert.equal(state.units.find(u => u.id === scout).y, move.y);
+    }
+    return { requests, verify };
+  }
+
   const movers = [];
   const admissions = [];
   const attacker = add(0, 1, 'MTNK', mid - 4, 7);
