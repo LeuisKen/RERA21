@@ -12,6 +12,7 @@ const BATTLE_CAPACITY_V2: usize = 4 * 1024 * 1024;
 thread_local! {
     static BUFFER: RefCell<[u8; MAX_INPUT]> = const { RefCell::new([0; MAX_INPUT]) };
     static BATTLE_BUFFER_V2: RefCell<Option<Box<[u8]>>> = const { RefCell::new(None) };
+    static LARGE_REPLY: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static BATTLE: RefCell<BattleSession> = RefCell::new(BattleSession::new());
     static CLOCK: RefCell<BattleClock> = RefCell::new(BattleClock::default());
 }
@@ -54,12 +55,7 @@ pub extern "C" fn battle(len: u32) -> u32 {
     BATTLE.with(|session| {
         BUFFER.with_borrow_mut(|bytes| {
             let reply = match bytes.get(..len as usize) {
-                Some(input) => {
-                    let mut session = session.borrow_mut();
-                    let response = session.handle(input);
-                    session.finish_pulses();
-                    response
-                }
+                Some(input) => session.borrow_mut().handle_frame(input),
                 None => BattleResponse::error("input_too_large"),
             };
             write_response(bytes, &reply)
@@ -97,15 +93,19 @@ pub extern "C" fn battle_v2(len: u32) -> u32 {
         BATTLE_BUFFER_V2.with_borrow_mut(|slot| {
             let bytes = battle_buffer_v2_bytes(slot);
             let reply = match bytes.get(..len as usize) {
-                Some(input) => {
-                    let mut session = session.borrow_mut();
-                    let response = session.handle(input);
-                    session.finish_pulses();
-                    response
-                }
+                Some(input) => session.borrow_mut().handle_frame(input),
                 None => BattleResponse::error("input_too_large"),
             };
-            write_battle_v2(bytes, &reply)
+            let len = write_battle_v2(bytes, &reply);
+            // Preserve the fixed-buffer ABI. The worker can still retrieve
+            // a large snapshot without applying the command a second time.
+            LARGE_REPLY.with_borrow_mut(|overflow| {
+                overflow.clear();
+                if len == 0 && serde_json::to_writer(&mut *overflow, &reply).is_err() {
+                    overflow.clear();
+                }
+            });
+            len
         })
     })
 }
@@ -173,4 +173,28 @@ fn write_battle_v2(bytes: &mut [u8], reply: &impl serde::Serialize) -> u32 {
         return 0;
     }
     (capacity - output.len()) as u32
+}
+
+/// Only read after a zero-length v2 response. Upper word is the byte
+/// length, lower word the wasm32 pointer. Valid until the next battle call.
+// SAFETY: unique export exposing a read-only view of this thread's buffer.
+#[allow(unsafe_code)]
+#[unsafe(export_name = "rera21_battle_overflow_v1")]
+pub extern "C" fn battle_overflow() -> u64 {
+    LARGE_REPLY.with_borrow(|bytes| (bytes.len() as u64) << 32 | bytes.as_ptr() as u64)
+}
+
+// SAFETY: unique export; reads the active session without advancing the clock.
+#[allow(unsafe_code)]
+#[unsafe(export_name = "rera21_battle_sync_v1")]
+pub extern "C" fn battle_sync() -> u64 {
+    BATTLE.with_borrow(|battle| battle.sync_stamp().unwrap_or_default())
+}
+
+// SAFETY: unique, read-only test instrumentation. Never part of simulation state.
+#[cfg(feature = "parallel-diagnostics")]
+#[allow(unsafe_code)]
+#[unsafe(export_name = "rera21_battle_tasks_v1")]
+pub extern "C" fn battle_tasks() -> u32 {
+    rera21_parallel::completed_tasks()
 }

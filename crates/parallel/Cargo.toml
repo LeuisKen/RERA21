@@ -1,0 +1,18 @@
+[package]
+name = "rera21-parallel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+native = ["dep:rayon-core"]
+web-threads = ["dep:rayon-core"]
+diagnostics = []
+
+[dependencies]
+rayon-core = { version = "1.13", optional = true }
+
+[lints]
+workspace = true

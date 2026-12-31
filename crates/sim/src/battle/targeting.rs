@@ -11,6 +11,8 @@
 mod approach;
 mod area;
 mod candidates;
+mod defense;
+pub(super) use defense::DefenseBlock;
 mod estimate;
 mod passive;
 mod reach;
@@ -42,6 +44,47 @@ struct Contact {
     below_deck: bool,
     entered: u32,
     index: usize,
+}
+
+#[derive(Clone, Copy)]
+enum ContactFilter {
+    Skirmish(u8),
+    Side(u8),
+    House,
+    AttackFriendlies,
+    Berserk,
+    Repair,
+}
+
+impl ContactFilter {
+    #[inline]
+    fn accepts(self, battle: &Battle, attacker: usize, candidate: usize) -> bool {
+        let unit = &battle.units[candidate];
+        // Friendly formations often fill a whole bucket. Only an ordinary
+        // skirmish weapon can rule out its own side without a house lookup.
+        match self {
+            Self::Skirmish(owner) if owner == unit.side => false,
+            _ if unit.in_parasite_limbo() => false,
+            Self::Repair => battle.repair_weapon(attacker, candidate).is_some(),
+            _ if attacker == candidate || unit.hp <= 0 => false,
+            Self::Skirmish(owner) => battle.hostile(owner, unit.side),
+            Self::Side(side) => unit.side == side,
+            Self::House => battle.hostile_contact(attacker, candidate),
+            Self::AttackFriendlies => true,
+            Self::Berserk => battle
+                .abilities
+                .rows
+                .get(candidate)
+                .is_some_and(|r| !r.berserk_friendly),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Scan {
+    rings: i32,
+    mends: bool,
+    patrol_guard: bool,
 }
 
 enum ContactSource<'a> {
@@ -124,7 +167,6 @@ impl Battle {
         };
         state.ready = false;
         state.walk_margin = 0;
-        state.points.clear();
         state.outside.clear();
         state.structure_span = self
             .structures
@@ -132,11 +174,9 @@ impl Battle {
             .map(|f| f.w.max(f.h).clamp(0, i32::from(u16::MAX)) as u16)
             .max()
             .unwrap_or(0);
-        let width = self.width;
-        let height = self.height;
-        for (i, u) in self.units.iter().enumerate() {
+        let cells = self.units.iter().enumerate().map(|(i, u)| {
             if u.hp <= 0 || u.in_parasite_limbo() {
-                continue;
+                return None;
             }
             // Team orders used to enumerate the entire air roster. It has
             // no ground ring limit, even for an unlimited-range secondary.
@@ -151,17 +191,16 @@ impl Battle {
                         chebyshev(u.x, u.y, x, y) > 1
                     })
             };
-            if exceptional || u.x < 0 || u.y < 0 || u.x >= width || u.y >= height {
+            if exceptional || !self.in_bounds(u.x, u.y) {
                 state.outside.push(i);
-                continue;
+                return None;
             }
-            state.points.push(Point {
-                id: i as u32,
-                x: u.x as u16,
-                y: u.y as u16,
-            });
-        }
-        state.ready = state.grid.rebuild(&state.points).is_ok();
+            Some((u.x as u16, u.y as u16))
+        });
+        state.ready = state
+            .grid
+            .rebuild_projected(&mut state.points, cells)
+            .is_ok();
         self.targeting = Some(state);
     }
 
@@ -195,43 +234,28 @@ impl Battle {
         unit.in_parasite_limbo() || (self.agents[attacker].no_passive && !self.is_berserk(unit.id))
     }
 
-    /// Side filter for auto-acquire. Configured skirmish uses attacker↔candidate
-    /// [`Battle::hostile`] and ignores `side_filter`; otherwise keep exact-side match.
-    fn targeting_side_ok(&self, attacker: usize, candidate_side: u8, side_filter: u8) -> bool {
-        if self.skirmish_configured() {
-            self.hostile(self.units[attacker].side, candidate_side)
+    /// Bind the observer's relationship rules once for this query. A
+    /// campaign display side can represent several hostile houses.
+    fn contact_filter(&self, attacker: usize, side: u8, mends: bool) -> ContactFilter {
+        let origin = self.units[attacker];
+        if mends {
+            ContactFilter::Repair
+        } else if self.is_berserk(origin.id) {
+            ContactFilter::Berserk
+        } else if self
+            .abilities
+            .rows
+            .get(attacker)
+            .is_some_and(|r| r.attack_friendlies)
+        {
+            ContactFilter::AttackFriendlies
+        } else if self.campaign || origin.side == super::SIDE_NEUTRAL {
+            ContactFilter::House
+        } else if self.skirmish_configured() {
+            ContactFilter::Skirmish(origin.side)
         } else {
-            candidate_side == side_filter
+            ContactFilter::Side(side)
         }
-    }
-
-    /// Auto-acquire candidate gate including berserk / AttackFriendlies.
-    fn targeting_candidate_ok(
-        &self,
-        attacker: usize,
-        candidate: usize,
-        side_filter: u8,
-        berserk: bool,
-    ) -> bool {
-        if attacker == candidate || candidate >= self.units.len() {
-            return false;
-        }
-        if self.units[candidate].hp <= 0 {
-            return false;
-        }
-        if berserk {
-            return candidate < self.abilities.rows.len()
-                && !self.abilities.rows[candidate].berserk_friendly;
-        }
-        if attacker < self.abilities.rows.len() && self.abilities.rows[attacker].attack_friendlies {
-            return true;
-        }
-        if self.campaign || self.units[attacker].side == super::SIDE_NEUTRAL {
-            // Display-side hints cannot identify a scenario house, a map owner
-            // or their current treaties. Unbound actors use the side relation.
-            return self.hostile_contact(attacker, candidate);
-        }
-        self.targeting_side_ok(attacker, self.units[candidate].side, side_filter)
     }
 
     /// The engine reserves the next cell while the body is still crossing.
@@ -264,6 +288,21 @@ impl Battle {
         source: ContactSource<'_>,
         area: Option<area::Search>,
     ) -> Option<Option<u32>> {
+        contacts.clear();
+        let scan = self.collect_guard_contacts(attacker, side, contacts, source, area)?;
+        Some(self.choose_guard_contact(attacker, contacts, scan, area))
+    }
+
+    /// Append one observation to the caller's arena. No order or estimate
+    /// is consulted until the caller consumes this slice in roster order.
+    fn collect_guard_contacts(
+        &self,
+        attacker: usize,
+        side: u8,
+        contacts: &mut Vec<Contact>,
+        source: ContactSource<'_>,
+        area: Option<area::Search>,
+    ) -> Option<Scan> {
         // A scripted team scan is an explicit acquisition. Its representative
         // must be present, but need not be allowed to seek contacts on its own.
         let patrol = matches!(source, ContactSource::Patrol(_));
@@ -273,9 +312,9 @@ impl Battle {
             self.refuses_passive_acquire(attacker)
         };
         if unavailable {
-            return Some(None);
+            return Some(Scan::default());
         }
-        contacts.clear();
+        let start = contacts.len();
         let mends = self.mends(attacker);
         let origin = self.units[attacker];
         // Building-owned garrison guns scan rings from the foundation
@@ -311,17 +350,12 @@ impl Battle {
             self.agents[i].motion.descent == Some(super::motion::Descent::Cell)
                 || !self.air_target(i)
         };
-        let berserk = self.is_berserk(origin.id);
+        let filter = self.contact_filter(attacker, side, mends);
         let mut collect = |i: usize| {
-            let u = self.units[i];
-            let sought = if mends {
-                self.repair_weapon(attacker, i).is_some()
-            } else {
-                self.targeting_candidate_ok(attacker, i, side, berserk)
-            };
-            if u.in_parasite_limbo() || !sought {
+            if !filter.accepts(self, attacker, i) {
                 return;
             }
+            let u = self.units[i];
             // Acquisition order follows cell or aircraft membership, whereas
             // weapon selection below always tests the live height.
             let ground = is_ground(i);
@@ -452,7 +486,16 @@ impl Battle {
                 }
             } else {
                 for p in state.grid.candidates(ax as u16, ay as u16, bound) {
-                    collect(validate(p.id as usize, i32::from(p.x), i32::from(p.y))?);
+                    let i = validate(p.id as usize, i32::from(p.x), i32::from(p.y))?;
+                    // Only team searches put every possible air contact and
+                    // long reservation in the separate list below. Reject
+                    // excess ground points in the boundary buckets after
+                    // validation so a stale point still requests a rescan.
+                    if !state.team_phase
+                        || (p.x.abs_diff(ax as u16) <= bound && p.y.abs_diff(ay as u16) <= bound)
+                    {
+                        collect(i);
+                    }
                 }
             }
             // Each live unit belongs to exactly one source at rebuild. The
@@ -465,11 +508,8 @@ impl Battle {
                 collect(i);
             }
         }
-        if contacts.is_empty() {
-            return Some(None);
-        }
         // Ground stacks are newest first. Each airborne sector is oldest first.
-        contacts.sort_unstable_by_key(|c| {
+        contacts[start..].sort_unstable_by_key(|c| {
             let order = if c.cell.ground {
                 (!c.entered, !c.index)
             } else {
@@ -477,6 +517,29 @@ impl Battle {
             };
             (c.cell, c.cell.ground && c.below_deck, order)
         });
+        Some(Scan {
+            rings,
+            mends,
+            patrol_guard,
+        })
+    }
+
+    fn choose_guard_contact(
+        &self,
+        attacker: usize,
+        contacts: &[Contact],
+        Scan {
+            rings,
+            mends,
+            patrol_guard,
+        }: Scan,
+        area: Option<area::Search>,
+    ) -> Option<u32> {
+        if contacts.is_empty() {
+            return None;
+        }
+        let guard = self.agents[attacker].guard_range_256;
+        let origin = self.units[attacker];
         let center = self.object_center_256(attacker);
         let mut best = None;
         let mut previous = None;
@@ -559,7 +622,7 @@ impl Battle {
                 best = Some((score, u.id));
             }
         }
-        Some(best.map(|(_, id)| id))
+        best.map(|(_, id)| id)
     }
 
     fn script_leader(

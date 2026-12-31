@@ -6,6 +6,10 @@ use alloc::vec::Vec;
 
 const SIDE: usize = 32;
 
+fn bucket(columns: usize, x: u16, y: u16) -> usize {
+    usize::from(y) / SIDE * columns + usize::from(x) / SIDE
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Point {
     pub id: u32,
@@ -53,12 +57,43 @@ impl SpatialIndex {
         }
 
         let columns = usize::from(self.width).div_ceil(SIDE);
-        let bucket = |p: &Point| usize::from(p.y) / SIDE * columns + usize::from(p.x) / SIDE;
-        self.points.resize(points.len(), Point::default());
         self.offsets.fill(0);
         for p in points {
-            self.offsets[bucket(p)] += 1;
+            self.offsets[bucket(columns, p.x, p.y)] += 1;
         }
+        self.scatter(points, columns);
+        Ok(())
+    }
+
+    /// Project a roster into this grid. Callers supply only in-bounds cells,
+    /// keeping other contacts in their own lists. Count buckets as each cell
+    /// is emitted and preserve the original row number across skipped rows.
+    pub(crate) fn rebuild_projected(
+        &mut self,
+        staging: &mut Vec<Point>,
+        cells: impl ExactSizeIterator<Item = Option<(u16, u16)>>,
+    ) -> Result<(), SpatialError> {
+        u32::try_from(cells.len()).map_err(|_| SpatialError::TooManyPoints)?;
+        let columns = usize::from(self.width).div_ceil(SIDE);
+        self.offsets.fill(0);
+        staging.clear();
+        for (row, cell) in cells.enumerate() {
+            if let Some((x, y)) = cell {
+                debug_assert!(x < self.width && y < self.height);
+                self.offsets[bucket(columns, x, y)] += 1;
+                staging.push(Point {
+                    id: row as u32,
+                    x,
+                    y,
+                });
+            }
+        }
+        self.scatter(staging, columns);
+        Ok(())
+    }
+
+    fn scatter(&mut self, points: &[Point], columns: usize) {
+        self.points.resize(points.len(), Point::default());
         // Inclusive prefix sums give exclusive bucket ends and a final sentinel.
         let mut end = 0;
         for count in &mut self.offsets {
@@ -67,11 +102,10 @@ impl SpatialIndex {
         }
         // Fill backwards to turn ends into starts without a second cursor table.
         for p in points.iter().rev() {
-            let cursor = &mut self.offsets[bucket(p)];
+            let cursor = &mut self.offsets[bucket(columns, p.x, p.y)];
             *cursor -= 1;
             self.points[*cursor as usize] = *p;
         }
-        Ok(())
     }
 
     /// Visit whole buckets overlapping the query square, in row-major bucket

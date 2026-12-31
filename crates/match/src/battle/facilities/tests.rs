@@ -1953,41 +1953,42 @@ fn armory_binds_overrides_and_consumed_charges_survive_refresh() {
     }
 }
 
-#[test]
-fn split_admission_matches_direct_binding_and_cloning_order() {
-    fn bind_direct(facilities: &Facilities, battle: &mut Battle, meta: &HashMap<u32, UnitMeta>) {
-        for i in 0..battle.units().len() {
-            let unit = battle.units()[i];
-            if unit.hp <= 0 {
-                continue;
-            }
-            let Some(marks) = meta
-                .get(&unit.id)
-                .and_then(|m| m.type_id.as_deref())
-                .and_then(|name| facilities.lookup_facility(name))
-            else {
-                continue;
-            };
-            let old = battle.quarters(unit.id);
-            let mut q = old.unwrap_or_default();
-            apply_marks_to_quarters(&mut q, marks);
-            if old != Some(q) {
-                assert!(battle.configure_quarters(unit.id, q));
-            }
+/// Serial reference: observe and bind one row at a time.
+fn bind_direct(facilities: &Facilities, battle: &mut Battle, meta: &HashMap<u32, UnitMeta>) {
+    for i in 0..battle.units().len() {
+        let unit = battle.units()[i];
+        if unit.hp <= 0 {
+            continue;
+        }
+        let Some(marks) = meta
+            .get(&unit.id)
+            .and_then(|m| m.type_id.as_deref())
+            .and_then(|name| facilities.lookup_facility(name))
+        else {
+            continue;
+        };
+        let old = battle.quarters(unit.id);
+        let mut q = old.unwrap_or_default();
+        apply_marks_to_quarters(&mut q, marks);
+        if old != Some(q) {
+            assert!(battle.configure_quarters(unit.id, q));
         }
     }
+}
 
-    fn sites(battle: &Battle) -> Vec<u32> {
-        let mut cursor = 0;
-        std::iter::from_fn(|| {
-            battle
-                .next_cloning_site(SIDE_PLAYER, &mut cursor)
-                .map(|u| u.id)
-        })
-        .collect()
-    }
+/// Production visit order. `save_stamp` does not cover this list.
+fn cloning_order(battle: &Battle) -> Vec<u32> {
+    let mut cursor = 0;
+    std::iter::from_fn(|| {
+        battle
+            .next_cloning_site(SIDE_PLAYER, &mut cursor)
+            .map(|u| u.id)
+    })
+    .collect()
+}
 
-    let mut fac = Facilities {
+fn admission_rules() -> Facilities {
+    Facilities {
         any_facility: true,
         facilities: HashMap::from([
             (
@@ -2016,8 +2017,167 @@ fn split_admission_matches_direct_binding_and_cloning_order() {
             ),
         ]),
         ..Default::default()
+    }
+}
+
+#[test]
+fn every_admission_partition_commits_in_roster_order() {
+    let rows = [
+        Some("Lab"),
+        Some("Lab"),
+        Some("LAB"),
+        Some("Crew"),
+        Some("Lab"), // dead
+        None,
+        Some("Clinic"),
+        Some("Lab"),
+        Some("Lab"),
+    ];
+    let id = |i: usize| (i as u32 + 1) * 10;
+    let units: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, name)| Unit {
+            id: id(i),
+            side: SIDE_PLAYER,
+            x: i as i32,
+            y: 0,
+            hp: if i == 4 { 0 } else { 100 },
+            kind: if *name == Some("Crew") {
+                KIND_INFANTRY
+            } else {
+                KIND_BASE
+            },
+        })
+        .collect();
+    let fac = admission_rules();
+    // The same buffers serve every partition, so the block count also shrinks.
+    let mut changes = Vec::new();
+    for cuts in 0u32..1 << (rows.len() - 1) {
+        let mut blocks = Vec::new();
+        let mut start = 0;
+        for end in 1..=rows.len() {
+            if end == rows.len() || cuts & (1 << (end - 1)) != 0 {
+                blocks.push(start..end);
+                start = end;
+            }
+        }
+        changes.resize_with(blocks.len(), Vec::new);
+
+        let mut meta = HashMap::new();
+        for (i, name) in rows.iter().enumerate() {
+            if let Some(name) = name {
+                insert_meta(&mut meta, id(i), name);
+            }
+        }
+        let mut direct = Battle::new(12, 12, units.clone(), Vec::new());
+        let mut split = Battle::new(12, 12, units.clone(), Vec::new());
+        // Two labs leave the list and come back. They rejoin at its end.
+        for (name, expected) in [
+            ("Lab", vec![10, 20, 30, 80, 90]),
+            ("Clinic", vec![10, 30, 90]),
+            ("Lab", vec![10, 30, 90, 20, 80]),
+        ] {
+            insert_meta(&mut meta, 20, name);
+            insert_meta(&mut meta, 80, name);
+            bind_direct(&fac, &mut direct, &meta);
+            // Later blocks may finish first.
+            for (rows, changed) in blocks.iter().cloned().zip(&mut changes).rev() {
+                Facilities::observe_admission(&split, &meta, &fac.facilities, rows, changed);
+            }
+            Facilities::commit_admission(&mut split, &mut changes);
+            assert_eq!(cloning_order(&direct), expected);
+            assert_eq!(cloning_order(&split), expected, "cuts {cuts:#b}");
+            for i in 0..rows.len() {
+                assert_eq!(
+                    direct.quarters_at(i),
+                    split.quarters_at(i),
+                    "cuts {cuts:#b}, row {i}"
+                );
+            }
+            assert!(changes.iter().all(Vec::is_empty));
+        }
+    }
+}
+
+#[test]
+fn reused_id_takes_only_its_new_admission() {
+    let base = |id: u32| Unit {
+        id,
+        side: SIDE_PLAYER,
+        x: id as i32 * 2,
+        y: 2,
+        hp: 800,
+        kind: KIND_BASE,
     };
-    for count in [1usize, 4097] {
+    let mut battle = open_battle(vec![
+        base(1),
+        Unit {
+            id: 2,
+            side: SIDE_ENEMY,
+            x: 10,
+            y: 10,
+            hp: 100,
+            kind: KIND_INFANTRY,
+        },
+        base(3),
+        base(4),
+    ]);
+    let mut fac = admission_rules();
+    let mut meta = HashMap::new();
+    for id in [1, 3, 4] {
+        insert_meta(&mut meta, id, "Lab");
+    }
+    assert!(battle.configure_quarters(
+        4,
+        Quarters {
+            capacity: 5,
+            claim_side: SIDE_ENEMY,
+            ..Default::default()
+        }
+    ));
+    fac.bind_quarters(&mut battle, &meta);
+    assert_eq!(cloning_order(&battle), [1, 3, 4]);
+
+    for (name, marks, sites) in [
+        (
+            "Clinic",
+            Quarters {
+                hospital: true,
+                ..Default::default()
+            },
+            vec![1, 3],
+        ),
+        (
+            "Lab",
+            Quarters {
+                cloning: true,
+                spyable: true,
+                ..Default::default()
+            },
+            vec![1, 3, 4],
+        ),
+    ] {
+        battle.scenario_destroy(&[4]);
+        meta.remove(&4);
+        battle.tick();
+        fac.bind_quarters(&mut battle, &meta);
+        assert!(battle.quarters(4).is_none());
+        assert_eq!(cloning_order(&battle), [1, 3]);
+
+        assert!(battle.reinforce(base(4)));
+        insert_meta(&mut meta, 4, name);
+        fac.bind_quarters(&mut battle, &meta);
+        assert_eq!(battle.quarters(4), Some(marks), "{name}");
+        assert_eq!(cloning_order(&battle), sites, "{name}");
+    }
+}
+
+#[test]
+fn split_admission_matches_direct_binding_and_cloning_order() {
+    let mut fac = admission_rules();
+    // Grow, empty and shrink the roster on the same buffers.
+    for count in [1usize, 4097, 0, 2, 2047, 2048, 2049] {
         let id = |i: usize| (i * 3 + 7) as u32;
         let mut meta = HashMap::new();
         let units: Vec<_> = (0..count)
@@ -2049,7 +2209,7 @@ fn split_admission_matches_direct_binding_and_cloning_order() {
         let mut split = Battle::new(64, 65, units, Vec::new());
         assert!(split.quarters_at(count).is_none());
         for turn in 0..3 {
-            if turn == 1 {
+            if turn == 1 && count > 0 {
                 insert_meta(&mut meta, id(0), "CLINIC");
                 if count > 1 {
                     insert_meta(&mut meta, id(count / 2 + 2), "Lab");
@@ -2065,8 +2225,9 @@ fn split_admission_matches_direct_binding_and_cloning_order() {
             }
             bind_direct(&fac, &mut direct, &meta);
             fac.sync_quarters(&mut split, &meta);
-            assert_eq!(sites(&direct), sites(&split));
+            assert_eq!(cloning_order(&direct), cloning_order(&split));
             assert_eq!(direct.save_stamp(), split.save_stamp());
+            assert_eq!(direct.sync_stamp(), split.sync_stamp());
             for i in 0..count {
                 assert_eq!(
                     direct.quarters(id(i)).as_ref(),

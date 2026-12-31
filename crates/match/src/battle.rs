@@ -52,7 +52,7 @@ mod opening;
 mod opponent;
 pub(crate) use opponent::under_strength;
 mod orders;
-mod parallel;
+use rera21_parallel as parallel;
 mod reinforcement;
 mod score;
 mod settlement;
@@ -3150,6 +3150,14 @@ impl BattleSession {
     /// `None` means the overlay was removed. Host-local draw only.
     pub fn drain_ore_updates(&mut self, apply: impl FnMut(i32, i32, Option<u8>)) {
         self.harvest.drain_ore_updates(apply);
+    }
+
+    /// Complete one host request, expiring transient pulses but leaving
+    /// mission notifications pending until the host explicitly acknowledges them.
+    pub fn handle_frame(&mut self, input: &[u8]) -> BattleResponse {
+        let reply = self.handle(input);
+        self.finish_pulses();
+        reply
     }
 
     pub fn handle(&mut self, input: &[u8]) -> BattleResponse {

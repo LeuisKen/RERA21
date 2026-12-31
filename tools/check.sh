@@ -1,6 +1,6 @@
 #!/bin/sh
 # Usage: tools/check.sh [stage...]
-# Without arguments, run every stage. A failed stage does not stop the later ones,
+# Without arguments, run the stable toolchain stages. A failed stage does not stop the later ones,
 # so a formatting or lint error cannot hide a test result. The exit status is
 # nonzero if any stage failed. CI runs the same stages in separate jobs.
 set -eu
@@ -40,6 +40,11 @@ run_stage() {
       cargo build --locked --offline -p rera21-match --bin rera21-match
       cargo build --locked --offline -p rera21-match --lib --target wasm32-unknown-unknown
       node tools/platform.mjs
+      ;;
+    compare-parallel)
+      cargo build --release --locked -p rera21-match --example parallel-replay --features parallel-diagnostics
+      ./tools/build-web.sh --features parallel-diagnostics
+      node tools/parallel.mjs
       ;;
     render-preview)
       # Real GPU validation. Missing hardware must not look like a successful render.

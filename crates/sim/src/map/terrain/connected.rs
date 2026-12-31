@@ -2,8 +2,10 @@
 //! Components keep their first cell as representative, so numbering is
 //! independent of when two previously separate runs eventually join.
 
-use super::{EdgeLink, Grid, IslandKey, WallPass, pack_deck};
+use super::{EdgeLink, Grid, IslandKey, WallPass};
 use alloc::vec::Vec;
+
+const PARALLEL_CELLS: usize = 256 * 256;
 
 fn root(mut label: usize, parents: &mut [usize]) -> usize {
     while parents[label] != label {
@@ -30,6 +32,26 @@ impl Grid {
         ids: &mut [u16],
         parents: &mut Vec<usize>,
     ) -> bool {
+        // A node stores its own passability until the ordered walk reaches
+        // it. Only earlier rows or the previous cell can supply a label.
+        let (nodes, remainder) = ids.as_chunks_mut::<2>();
+        debug_assert!(remainder.is_empty());
+        let mark = |start: usize, rows: &mut [[u16; 2]]| {
+            for (node, cell) in rows.iter_mut().zip(&self.cells[start..]) {
+                let pass = |upper| {
+                    self.cell_speed(cell, key.speed, key.infantry, upper, key.crush_walls) != 0
+                };
+                *node = [
+                    u16::from(pass(false)),
+                    u16::from(cell.has_bridge() && pass(true)),
+                ];
+            }
+        };
+        if nodes.len() >= PARALLEL_CELLS {
+            rera21_parallel::for_each_slice(nodes, mark);
+        } else {
+            mark(0, nodes);
+        }
         parents.push(0);
         let width = usize::from(self.width);
         for y in 0..usize::from(self.height) {
@@ -37,16 +59,7 @@ impl Grid {
                 let cell = y * width + x;
                 let here = (x as i32, y as i32);
                 for upper in [false, true] {
-                    if (upper && !self.cells[cell].has_bridge())
-                        || self.passable_speed(
-                            here.0,
-                            here.1,
-                            key.speed,
-                            key.infantry,
-                            upper,
-                            key.crush_walls,
-                        ) == 0
-                    {
+                    if nodes[cell][usize::from(upper)] == 0 {
                         continue;
                     }
                     let mut label = 0;
@@ -54,11 +67,18 @@ impl Grid {
                     // has already been checked for standability on both decks.
                     let mut visit = |prev: usize, at: (i32, i32)| {
                         for deck in [false, true] {
-                            let other = ids[pack_deck(prev, deck)];
+                            let other = nodes[prev][usize::from(deck)];
                             if other != 0
                                 && other != label
                                 && matches!(
-                                    self.edge_ok(here, upper, at, deck),
+                                    Self::cell_edge(
+                                        &self.cells[cell],
+                                        here,
+                                        upper,
+                                        &self.cells[prev],
+                                        at,
+                                        deck,
+                                    ),
                                     EdgeLink::Open { .. }
                                 )
                             {
@@ -86,7 +106,7 @@ impl Grid {
                         label = next;
                         parents.push(usize::from(label));
                     }
-                    ids[pack_deck(cell, upper)] = label;
+                    nodes[cell][usize::from(upper)] = label;
                 }
             }
         }
@@ -180,6 +200,35 @@ mod tests {
                     compare(&grid, speed, speed == SpeedClass::Foot, pass);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn large_split_planes_preserve_bridge_links_and_first_cell_labels() {
+        let mut grid = Grid::default();
+        grid.resize(277, 263);
+        for (i, cell) in grid.cells_mut().iter_mut().enumerate() {
+            let (x, y) = (i % 277, i / 277);
+            if x.is_multiple_of(17) && !y.is_multiple_of(53) {
+                cell.land = LandKind::Rock;
+            }
+            if (119..144).contains(&y) {
+                cell.land = LandKind::Water;
+                if x % 47 == 1 {
+                    cell.bridge = BridgeDeck::High;
+                    cell.bridge_along_x = Some(false);
+                    cell.bridge_land = Some(LandKind::Road);
+                    cell.bridge_elev = 2;
+                }
+            } else if x % 47 == 1 && matches!(y, 118 | 144) {
+                cell.z = 2;
+            } else if x % 29 == 2 {
+                cell.terrain_object = true;
+                cell.occupy_bits = 4;
+            }
+        }
+        for speed in [SpeedClass::Track, SpeedClass::Float, SpeedClass::Foot] {
+            compare(&grid, speed, speed == SpeedClass::Foot, WallPass::Blocked);
         }
     }
 

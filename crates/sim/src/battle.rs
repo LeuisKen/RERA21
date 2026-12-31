@@ -1232,6 +1232,7 @@ pub struct Battle {
     projectiles: projectiles::Projectiles,
     /// Optional spatial index for weapon-range auto-targeting (absent on empty / huge maps).
     targeting: Option<TargetingState>,
+    defense_blocks: Vec<targeting::DefenseBlock>,
     /// Limbo cargo and pending board reservations (see [`transport::Transport`]).
     transport: transport::Transport,
     /// Mind-control links and overload state (see [`control::Control`]).
@@ -1400,6 +1401,7 @@ impl Battle {
             launches: Vec::new(),
             wing_missions: BTreeMap::new(),
             projectiles: projectiles::Projectiles::default(),
+            defense_blocks: Vec::new(),
             targeting: TargetingState::try_new(width.max(0), height.max(0)),
             transport: transport::Transport::default(),
             control: control::Control::default(),
@@ -3053,8 +3055,30 @@ impl Battle {
     /// and braced infantry still self-defend; campaign turret tanks with a bound
     /// primary may also local-guard. Other units keep the base_ai gate.
     fn base_defense(&mut self) {
+        // Spread-out mission clocks make only a fraction of the roster
+        // due per step. The estimate affects scheduling alone.
+        let expected = self.units.len() / usize::from(self.targeting_delay.max(1));
+        if self.base_ai && !self.campaign && rera21_parallel::split_roster(expected) {
+            let mut blocks = core::mem::take(&mut self.defense_blocks);
+            rera21_parallel::for_each_chunk(self.units.len(), &mut blocks, |range, block| {
+                block.observe(self, range);
+            });
+            for block in &blocks {
+                self.apply_defense(block.rows(), Some(block));
+            }
+            self.defense_blocks = blocks;
+        } else {
+            self.apply_defense(0..self.units.len(), None);
+        }
+    }
+
+    fn apply_defense(
+        &mut self,
+        rows: core::ops::Range<usize>,
+        block: Option<&targeting::DefenseBlock>,
+    ) {
         let full_base_ai = self.base_ai && !self.campaign;
-        for ui in 0..self.units.len() {
+        for ui in rows {
             // Noncombat service missions run even without autonomous targeting.
             if self.agents[ui].building_guard.is_some() && !self.has_weapon(ui) {
                 if self.tick >= self.agents[ui].scan.visit {
@@ -3122,7 +3146,7 @@ impl Battle {
             if self.schedule_building_visit(ui) {
                 continue;
             }
-            if let Some(target) = self.passive_target(ui) {
+            if let Some(target) = self.passive_target_in(ui, block) {
                 self.agents[ui].order = Order::Guard { target };
             }
         }

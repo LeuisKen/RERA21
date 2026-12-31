@@ -14,4 +14,5 @@ harness = false
 workspace = true
 
 [dependencies]
+rera21-parallel = { path = "../parallel" }
 rera21-profiles = { path = "../profiles" }
