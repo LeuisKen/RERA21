@@ -860,3 +860,16 @@ fn a_blocked_sentry_retries_by_the_path_clock_and_yields_to_new_orders() {
     assert!(!b.approach_waiting(0));
     assert!(b.agents[0].motion.track.retry.is_none());
 }
+
+#[test]
+fn timed_guard_does_not_plan_an_approach_inside_minimum_range() {
+    let mut b = field_pair((2, 2), (3, 2), false);
+    bind_drive(&mut b, 1, spec(6 * 256));
+    b.agents[0].ballistics[0].minimum_256 = 2 * 256;
+    b.scenario_area_guard(1);
+    b.agents[0].order = Order::Guard { target: 2 };
+    assert!(b.below_weapon_minimum(0, 1, 1));
+    b.agents[0].scan.visit = b.tick;
+    b.visit_ground_guard(0);
+    assert_eq!(b.agents[0].firing_goal, None);
+}

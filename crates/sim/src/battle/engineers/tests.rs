@@ -2089,3 +2089,15 @@ fn ingress_reaches_the_opposite_bank_from_land_and_from_the_deck() {
         assert!(b.capture_approach_cell(0, 1).is_none());
     }
 }
+
+#[test]
+fn timed_guard_does_not_clear_a_guard_engineers_building_approach() {
+    let mut b = guarded_engineer(10);
+    assert!(b.begin_engineer_contact(0, 1, false));
+    let order = b.agents[0].order;
+    assert!(matches!(order, Order::Move { .. }));
+    assert_eq!(b.agents[0].engineer_target, Some(2));
+    b.maintain_script_guard(SIDE_ENEMY, &[1], 2 * 256);
+    assert_eq!(b.agents[0].order, order);
+    assert_eq!(b.agents[0].engineer_target, Some(2));
+}

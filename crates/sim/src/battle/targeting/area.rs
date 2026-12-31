@@ -293,15 +293,17 @@ impl Battle {
                 || (self.agents[i].move_cooldown == 0
                     && !self.is_braced(i)
                     && self.guard_plans_drive(i, ti)))
-            && !self.in_attack_range(
-                i,
-                ti,
-                super::super::chebyshev(unit.x, unit.y, self.units[ti].x, self.units[ti].y),
-            )
         {
-            // A moving escort must finish its leg and check the distance
-            // to its principal before extending the pursuit.
-            self.area_route(i, ti, stationary);
+            let dist = super::super::chebyshev(unit.x, unit.y, self.units[ti].x, self.units[ti].y);
+            // Only reserve a drive the movement controller can execute.
+            // A moving escort must check its principal before extending a leg.
+            if !self.in_attack_range(i, ti, dist)
+                && (self.is_walking_infantry(i)
+                    || !self.below_weapon_minimum(i, ti, dist)
+                    || self.breaches(i))
+            {
+                self.area_route(i, ti, stationary);
+            }
         }
         let mut delay = rate.saturating_add(self.scenario_rng.range(1..=5));
         let a = &self.agents[i];

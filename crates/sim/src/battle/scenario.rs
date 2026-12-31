@@ -127,7 +127,9 @@ impl Battle {
         for &id in members {
             let Some(i) = self.index_of(id) else { continue };
             let a = &self.agents[i];
+            // An active building approach owns its own GuardMove.
             if a.maneuver != Maneuver::GuardMove
+                || a.engineer_target.is_some()
                 || !matches!(a.order, Order::Move { .. })
                 || self.units[i].hp <= 0
                 || self.units[i].side != side
