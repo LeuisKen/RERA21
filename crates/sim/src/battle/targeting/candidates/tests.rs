@@ -7,6 +7,7 @@ use alloc::vec;
 
 const HARMLESS: SearchTraits = SearchTraits {
     unarmed: true,
+    guard_action: crate::battle::GuardAction::Watch,
     vhp_scan: crate::battle::VhpScan::None,
     barred: false,
     insignificant: false,

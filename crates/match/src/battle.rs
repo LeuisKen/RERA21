@@ -91,7 +91,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use vision::{
     SightSource, VisionDto, VisionState, ally_reveal_applies, collect_bridge_repairs,
-    drain_and_apply_gaps, shares_live_sight,
+    shares_live_sight,
 };
 
 use crate::clock::MatchClock;
@@ -4224,6 +4224,7 @@ impl BattleSession {
         self.open_humans(&req.skirmish_seats, &req.skirmish_countries, req.faction);
         // Bind tick-zero arrivals before revealing. Mission effects override live sight.
         if self.vision.is_some() || !self.bindings.broadcasts.is_empty() {
+            self.sync_gap_fields();
             self.visit_humans(Self::paint_local_vision);
         }
         if let (Some(screen), Some(mission), Some(battle)) =
@@ -5949,15 +5950,20 @@ impl BattleSession {
         let Some(battle) = self.battle.as_mut() else {
             return BattleResponse::error("no_session");
         };
-        let kind = if focus.is_none() {
-            OrderKind::Guard
-        } else {
-            if !player_owned(battle, &ids) {
-                return BattleResponse::error("invalid_request");
+        if !player_owned(battle, &ids) {
+            return BattleResponse::error("invalid_request");
+        }
+        if focus.is_none() {
+            // An untargeted Guard resolves per actor. Only accepted members
+            // end their prior job. Drain now so a same-tick Move or Stop wins.
+            let spec = OrderSpec::immediate(OrderKind::Guard, focus);
+            if battle.issue_player_orders(&ids, spec) != 0 {
+                self.apply_session_order_effects();
             }
-            ids.retain(|id| battle.can_guard(core::slice::from_ref(id), focus));
-            OrderKind::GuardArea
-        };
+            return self.snapshot_shots(Vec::new(), Vec::new());
+        }
+        ids.retain(|id| battle.can_guard(core::slice::from_ref(id), focus));
+        let kind = OrderKind::GuardArea;
         let ids = ids.as_slice();
         let tick = battle.tick_count();
         let spec = OrderSpec::immediate(kind, focus);
@@ -7245,6 +7251,7 @@ impl BattleSession {
         let mut board_buf: Vec<(u32, u32)> = Vec::new();
         let mut deploy_buf: Vec<u32> = Vec::new();
         let mut stop_buf: Vec<u32> = Vec::new();
+        let mut search_buf: Vec<u32> = Vec::new();
         let mut rally_buf: Vec<(u32, i32, i32)> = Vec::new();
         let mut primary_buf: Vec<u32> = Vec::new();
         let mut reset_buf: Vec<u32> = Vec::new();
@@ -7263,6 +7270,7 @@ impl BattleSession {
                 deploy_buf.push(unit);
             };
             let mut interrupt_harvest = |id: u32| stop_buf.push(id);
+            let mut search_ore = |id: u32| search_buf.push(id);
             let mut set_rally = |building: u32, x: i32, y: i32| {
                 rally_buf.push((building, x, y));
             };
@@ -7278,6 +7286,7 @@ impl BattleSession {
                 if !fb.is_none() {
                     let unit = match *effect {
                         rera21_sim::battle::OrderEffect::GatherAt { unit, .. }
+                        | rera21_sim::battle::OrderEffect::HarvestSearch { unit }
                         | rera21_sim::battle::OrderEffect::HarvestStop { unit }
                         | rera21_sim::battle::OrderEffect::RearmDock { unit, .. }
                         | rera21_sim::battle::OrderEffect::Board { unit, .. }
@@ -7295,6 +7304,7 @@ impl BattleSession {
                 tick,
                 &mut orders::OrderEffectHooks {
                     interrupt_harvest: &mut interrupt_harvest,
+                    search_ore: &mut search_ore,
                     gather_at: &mut gather_at,
                     rearm_dock: &mut rearm_dock,
                     board: &mut board,
@@ -7321,6 +7331,12 @@ impl BattleSession {
             if !stop_buf.is_empty() {
                 self.harvest.interrupt_ordered(&stop_buf, tick);
             }
+        }
+        if !search_buf.is_empty() {
+            if let Some(mission) = self.mission.as_mut() {
+                mission.detach_orders(&search_buf);
+            }
+            self.harvest.search_ordered(&search_buf, tick);
         }
         for &(unit, x, y, t) in &gather_buf {
             if let Some(battle) = self.battle.as_mut() {
@@ -7418,9 +7434,6 @@ impl BattleSession {
                 battle.drain_radar_pulses(),
                 self.local_side,
             );
-            if let Some(bank) = self.bindings.vision_bank_mut() {
-                drain_and_apply_gaps(bank, battle);
-            }
         }
         for (side, amount) in credit_grants {
             self.credit_pickup(side, amount);
@@ -8014,7 +8027,13 @@ impl BattleSession {
     }
 
     fn refresh_session_vision(&mut self) {
+        // Every house reads the same detection step. Refresh direct sight over
+        // the fields before retiring the batch, including in multi-tick calls.
+        self.sync_gap_fields();
         self.visit_humans(Self::refresh_human_vision);
+        if let Some(battle) = &mut self.battle {
+            battle.clear_gap_pulses();
+        }
     }
 
     fn refresh_human_vision(&mut self) {

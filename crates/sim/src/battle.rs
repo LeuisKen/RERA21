@@ -138,7 +138,7 @@ pub use motion::loco::{
     hover_brake_distance, hover_rate,
 };
 pub use naval::NavalProfile;
-pub use orders::{AllianceIntent, OrderBank, OrderEffect};
+pub use orders::{AllianceIntent, GuardAction, OrderBank, OrderEffect};
 pub use projectiles::{
     AircraftSight, Ballistics, DamageCue, FireSight, FragmentEffect, FragmentSample, GunMount,
     ImpactTiming, InstantAim, MissileSample, RocketRules, RoundHold, slope_change,

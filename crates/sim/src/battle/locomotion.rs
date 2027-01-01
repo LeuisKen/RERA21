@@ -225,7 +225,7 @@ pub fn chrono_delay(dist: u32, rules: ChronoRules) -> u16 {
 }
 
 /// Geometric distance; no platform-dependent floating point or route length.
-fn warp_distance(from: [i32; 3], to: [i32; 3]) -> u32 {
+pub(in crate::battle) fn warp_distance(from: [i32; 3], to: [i32; 3]) -> u32 {
     let mut squared = 0u64;
     for axis in 0..3 {
         let d = u64::from(from[axis].abs_diff(to[axis]));

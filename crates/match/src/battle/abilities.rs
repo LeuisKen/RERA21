@@ -760,6 +760,7 @@ impl SessionAbilities {
     fn apply_open_topped_combat(&self, battle: &mut Battle, rules: &Rules) {
         let c = &rules.general.combat;
         battle.set_open_topped_combat(c.open_topped_damage_1000, c.open_topped_range_bonus_cells);
+        battle.set_open_topped_warp_distance(c.open_topped_warp_distance_cells);
         battle.set_bunker_combat(
             c.bunker_damage_1000,
             c.bunker_rof_1000,

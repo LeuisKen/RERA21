@@ -7,7 +7,7 @@ use super::super::{Battle, KIND_BASE};
 /// warhead's damage through. Orders and return fire still engage it.
 const SEARCH_MIN_VERSES: i32 = 20;
 
-/// Type-specific behavior for an automatic search.
+/// Type-specific behavior for searches and player-directed watches.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SearchTraits {
     /// How an attacker treats a contact already covered by incoming fire.
@@ -22,6 +22,8 @@ pub struct SearchTraits {
     /// No equipped slot for a player-directed area watch. A tool is an
     /// equipped slot even when it cannot deal damage or acquire enemies.
     pub unarmed: bool,
+    /// The untargeted Guard command can also start a resource search.
+    pub guard_action: super::super::GuardAction,
     /// `Sight` in cells. A person's unit answers an attacker beyond it only
     /// within weapon range. Without a value it answers from any distance.
     pub sight: Option<u16>,

@@ -1,6 +1,6 @@
 //! Shared sensors, cloak pierce, disguise reveal, gap generators, and radar.
 //! Cloak / disguise *state* lives in [`super::abilities`]; this module owns the
-//! shared detect sets, **per-side sensor cell counts**, gap clocks, radar lamp,
+//! shared detect sets, **per-side sensor cell counts**, gap coverage, radar lamp,
 //! and targeting visibility gates.
 //!
 //! Baseline call chains (read-only):
@@ -27,10 +27,11 @@
 
 use alloc::vec::Vec;
 
-use super::{Battle, KIND_BASE, Order, SensorBind, chebyshev};
+use super::{Battle, KIND_BASE, Order, SensorBind};
 
-/// Gap shroud refresh period: `5 * BASE_TICKS_PER_SECOND` (75).
-const GAP_REFRESH_TICKS: u16 = 75;
+/// Re-shrouding is one map-wide sweep on the simulation clock. Building
+/// activation, diplomacy and power changes do not restart this cadence.
+const GAP_REFRESH_TICKS: u32 = 120;
 
 use rera21_profiles::seats::SIDE_MAX as HOUSE_SIDE_MAX;
 const HOUSE_SLOTS: usize = (HOUSE_SIDE_MAX as usize) + 1;
@@ -197,8 +198,6 @@ pub(super) struct Detection {
     ability_probes: Vec<u32>,
     /// Ordered candidates for the viewer's sensor display. Rebuilt with probes.
     cloaked_ids: Vec<u32>,
-    /// Scratch id / side list reused across refresh passes.
-    scratch: Vec<u32>,
     /// One-cell / radius occupant ids (spatial detect; no full-army walk).
     cell_scratch: Vec<u32>,
 }
@@ -218,7 +217,6 @@ impl Default for Detection {
             sensor_fields: Vec::new(),
             ability_probes: Vec::new(),
             cloaked_ids: Vec::new(),
-            scratch: Vec::new(),
             cell_scratch: Vec::new(),
         }
     }
@@ -271,7 +269,6 @@ struct SensorRow {
 struct GapRow {
     id: u32,
     radius: u16,
-    refresh: u16,
     spy_sat: bool,
 }
 
@@ -392,7 +389,6 @@ impl Battle {
                 } else {
                     rows[i].radius = radius;
                     rows[i].spy_sat = spy_sat;
-                    rows[i].refresh = 0;
                 }
             }
             Err(i) => {
@@ -402,7 +398,6 @@ impl Battle {
                         GapRow {
                             id,
                             radius,
-                            refresh: 0,
                             spy_sat,
                         },
                     );
@@ -593,7 +588,7 @@ impl Battle {
         self.abilities_uncloak(id)
     }
 
-    /// Advance sensor pierce, disguise detect sets, gap clocks and radar expiry. Call after [`Battle::tick_abilities`].
+    /// Advance sensor pierce, disguise detect sets, gap coverage and radar expiry. Call after [`Battle::tick_abilities`].
     pub fn tick_detection(&mut self) {
         self.sync_sensor_stamps();
         self.refresh_cloak_contacts();
@@ -631,7 +626,7 @@ impl Battle {
         })
     }
 
-    /// Online fields, retaining the unit index for the terrain height projection.
+    /// Online fields in increasing unit ID order. Keep the index for projection.
     pub fn active_gap_sites(&self) -> impl Iterator<Item = (usize, u16)> + '_ {
         self.gap_sites()
             .filter(|&(ui, _)| self.detector_powered(ui, true))
@@ -689,6 +684,15 @@ impl Battle {
         out
     }
 
+    /// All viewers of the same step consume this batch before it is cleared.
+    pub fn gap_pulses(&self) -> &[GapPulse] {
+        &self.detection.gap_pulses
+    }
+
+    pub fn clear_gap_pulses(&mut self) {
+        self.detection.gap_pulses.clear();
+    }
+
     /// Drain gap refresh pulses: `(owner, id, x, y, radius, powered, spy_sat)`.
     pub fn drain_gap_pulses(&mut self) -> Vec<(u8, u32, i32, i32, u16, bool, bool)> {
         let pulses = core::mem::take(&mut self.detection.gap_pulses);
@@ -706,30 +710,6 @@ impl Battle {
     /// Re-run sensor / disguise pierce after a house power flip.
     pub fn detection_refresh_power(&mut self, side: u8) {
         self.refresh_radar_for_side(side);
-        self.detection.scratch.clear();
-        for row in &self.detection.sensors {
-            if let Some(ui) = self.index_of(row.id)
-                && self.units[ui].side == side
-                && row.needs_power
-            {
-                self.detection.scratch.push(row.id);
-            }
-        }
-        for row in &self.detection.gaps {
-            if let Some(ui) = self.index_of(row.id)
-                && self.units[ui].side == side
-            {
-                self.detection.scratch.push(row.id);
-            }
-        }
-        // Reset gap clocks without cloning scratch (gap ids are unique from sensors).
-        let n = self.detection.scratch.len();
-        for i in 0..n {
-            let id = self.detection.scratch[i];
-            if let Ok(gi) = self.detection.gaps.binary_search_by_key(&id, |r| r.id) {
-                self.detection.gaps[gi].refresh = 0;
-            }
-        }
         self.sync_sensor_stamps();
         self.refresh_cloak_contacts();
     }
@@ -829,30 +809,17 @@ impl Battle {
 
     /// Gap generator covering `(x,y)` for hostile shroud unreveal (powered only).
     pub fn gap_covers_hostile(&self, owner: u8, x: i32, y: i32) -> Option<(u32, u16)> {
-        let mut best: Option<(u32, u16)> = None;
-        for gap in &self.detection.gaps {
-            let Some(ui) = self.index_of(gap.id) else {
-                continue;
-            };
-            if !self.detector_ready(ui) || self.units[ui].side != owner {
-                continue;
+        self.active_gap_sites().find_map(|(ui, radius)| {
+            let u = &self.units[ui];
+            let dx = u.x.abs_diff(x);
+            let dy = u.y.abs_diff(y);
+            if u.side != owner || dx > u32::from(radius) || dy > u32::from(radius) {
+                return None;
             }
-            if !self.detector_powered(ui, true) {
-                continue;
-            }
-            let fp = self.structure_size(gap.id).unwrap_or((1, 1));
-            let d = min_chebyshev_footprint(self.units[ui].x, self.units[ui].y, fp, x, y);
-            if d <= i32::from(gap.radius) {
-                let better = match best {
-                    None => true,
-                    Some((bid, _)) => gap.id < bid,
-                };
-                if better {
-                    best = Some((gap.id, gap.radius));
-                }
-            }
-        }
-        best
+            let inside =
+                u64::from(dx).pow(2) + u64::from(dy).pow(2) < (u64::from(radius) + 1).pow(2);
+            inside.then_some((u.id, radius))
+        })
     }
 
     /// Whether `owner` currently has a powered gap building (spy-sat re-reveal hook).
@@ -1013,34 +980,27 @@ impl Battle {
     }
 
     fn tick_gaps(&mut self) {
-        let n = self.detection.gaps.len();
-        for i in 0..n {
-            let id = self.detection.gaps[i].id;
-            let Some(ui) = self.index_of(id) else {
+        if !self.tick.is_multiple_of(GAP_REFRESH_TICKS) {
+            return;
+        }
+        for gap in &self.detection.gaps {
+            let Some(ui) = self.index_of(gap.id) else {
                 continue;
             };
             if !self.detector_ready(ui) {
-                self.detection.gaps[i].refresh = 0;
                 continue;
             }
-            if self.detection.gaps[i].refresh > 0 {
-                self.detection.gaps[i].refresh = self.detection.gaps[i].refresh.saturating_sub(1);
-            }
-            if self.detection.gaps[i].refresh == 0 {
-                self.detection.gaps[i].refresh = GAP_REFRESH_TICKS;
-                let owner = self.units[ui].side;
-                let powered = self.detector_powered(ui, true);
-                let pulse = GapPulse {
-                    owner,
-                    id,
-                    x: self.units[ui].x,
-                    y: self.units[ui].y,
-                    radius: self.detection.gaps[i].radius,
-                    powered,
-                    spy_sat: self.detection.gaps[i].spy_sat,
-                };
-                self.detection.gap_pulses.push(pulse);
-            }
+            let unit = &self.units[ui];
+            let pulse = GapPulse {
+                owner: unit.side,
+                id: gap.id,
+                x: unit.x,
+                y: unit.y,
+                radius: gap.radius,
+                powered: self.detector_powered(ui, true),
+                spy_sat: gap.spy_sat,
+            };
+            self.detection.gap_pulses.push(pulse);
         }
     }
 
@@ -1340,21 +1300,6 @@ impl Battle {
         // Ability-only detectors (no explicit row) still cover via range probe;
         // stamp only explicit rows to keep counts owner-stable.
     }
-}
-
-/// Minimum Chebyshev distance from `(tx,ty)` to any cell of the footprint.
-fn min_chebyshev_footprint(x: i32, y: i32, footprint: (i32, i32), tx: i32, ty: i32) -> i32 {
-    let (fw, fh) = (footprint.0.max(1), footprint.1.max(1));
-    let mut best = i32::MAX;
-    for oy in 0..fh {
-        for ox in 0..fw {
-            let d = chebyshev(x.saturating_add(ox), y.saturating_add(oy), tx, ty);
-            if d < best {
-                best = d;
-            }
-        }
-    }
-    best
 }
 
 #[cfg(test)]

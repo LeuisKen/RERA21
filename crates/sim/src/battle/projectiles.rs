@@ -497,6 +497,9 @@ impl Projectiles {
 
 #[derive(Clone, Copy, Default)]
 struct Flight {
+    /// Host at release, or zero for a shot fired from the field. A contact
+    /// can arrive after its passenger has left or changed transports.
+    rider_host: u32,
     /// An ownership round stays non-damaging if its source disappears.
     control: bool,
     particle_carrier: bool,
@@ -650,6 +653,9 @@ impl Battle {
         stamp.word(self.projectiles.flights.len() as u32);
         for flight in &self.projectiles.flights {
             stamp.word(flight.from_id);
+            if flight.rider_host != 0 {
+                stamp.word(flight.rider_host);
+            }
             stamp.word(flight.to_id);
             stamp.word(flight.due_tick);
             stamp.word(flight.payload_id);
@@ -1753,8 +1759,10 @@ impl Battle {
         self.shot_buf[index].yaw32 = yaw32;
         self.shot_buf[index].hull_yaw32 = hull_yaw32;
         // One successful fire consumes one burst slot; cooldown is inter-shot delay or ROF.
+        let effects = self.projectile_effects(ballistics.payload_id, from_id, slot);
         if let Some(target) = ti
             && !control
+            && !effects.temporal
             && !impact.inaccurate
             && ballistics.predicts_damage()
         {
@@ -1859,6 +1867,7 @@ impl Battle {
             contact_point = Some([cell.0 * 256, cell.1 * 256, z]);
         }
         let record = Flight {
+            rider_host: rider.map_or(0, |_| self.units[ai].id),
             control,
             particle_carrier: ballistics.fire_profile != 0,
             boarding,
@@ -1900,9 +1909,7 @@ impl Battle {
             affects_allies,
             slot,
             payload_id: ballistics.payload_id,
-            infantry_death: self
-                .projectile_effects(ballistics.payload_id, from_id, slot)
-                .infantry_death,
+            infantry_death: effects.infantry_death,
             collision,
             wall: impact.wall,
             wall_absolute: impact.wall_absolute,
@@ -2053,6 +2060,10 @@ impl Battle {
         }
         match self.index_of(firer_id) {
             Some(i) if self.units[i].hp > 0 => self.units[i].side,
+            None => self
+                .transport
+                .open_rider(firer_id)
+                .map_or(0, |(_, _, side)| side),
             _ => 0,
         }
     }
@@ -2733,17 +2744,29 @@ impl Battle {
 
         // Special warhead on the aimed primary before ordinary splash / terrain.
         // Consuming warheads skip HP splash and terrain (baseline detonateNormally=false).
-        let mut detonate_normally = true;
-        if flight.collision != ImpactCollision::Wall
+        // A temporal beam never becomes an ordinary explosion if the emitter
+        // disembarks, disappears, or the target is lost before contact.
+        let mut detonate_normally = !effects.temporal;
+        if effects.any()
+            && flight.collision != ImpactCollision::Wall
             && let Some((primary_id, _)) =
                 self.direct_victim(&flight, impact_x, impact_y, homing_alive)
-            && let (Some(ai), Some(ti)) = (self.index_of(flight.from_id), self.index_of(primary_id))
-            && self.units[ai].hp > 0
+            && let Some(ti) = self.index_of(primary_id)
             && self.units[ti].hp > 0
-            && effects.any()
         {
-            let hit = self.warhead_hit(ai, ti, flight.damage, flight.slot, Some(effects));
-            detonate_normally = hit.detonate_normally;
+            if effects.temporal && flight.rider_host != 0 {
+                self.status_temporal_acquire(
+                    flight.from_id,
+                    Some(flight.rider_host),
+                    ti,
+                    flight.slot,
+                );
+            } else if let Some(ai) = self.index_of(flight.from_id)
+                && self.units[ai].hp > 0
+            {
+                let hit = self.warhead_hit(ai, ti, flight.damage, flight.slot, Some(effects));
+                detonate_normally = hit.detonate_normally;
+            }
         }
 
         if !detonate_normally {
@@ -3914,6 +3937,7 @@ impl Battle {
             };
             let delayed = flight_t > 0;
             let child = Flight {
+                rider_host: parent.rider_host,
                 control: false,
                 particle_carrier: false,
                 boarding: false,
@@ -3997,6 +4021,7 @@ impl Battle {
                 flight_ticks(d256, parent.shrapnel_speed_256, 0, 0)
             };
             let child = Flight {
+                rider_host: parent.rider_host,
                 control: false,
                 particle_carrier: false,
                 boarding: false,

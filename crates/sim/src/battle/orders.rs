@@ -46,11 +46,23 @@ pub struct AllianceIntent {
     pub form: bool,
 }
 
+/// Type response to a player's Guard command without a destination.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum GuardAction {
+    #[default]
+    Watch,
+    Harvest,
+    /// The unit keeps its current orders, including queued waypoints.
+    Ignore,
+}
+
 /// Gather / dock / rearm / factory side effects for the match layer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OrderEffect {
     /// Designated ore cell; match should bind miner gather target.
     GatherAt { unit: u32, x: i32, y: i32 },
+    /// Resume automatic resource selection with the current load.
+    HarvestSearch { unit: u32 },
     /// Stop / interrupt harvest for this unit.
     HarvestStop { unit: u32 },
     /// Dock / return-ore / wing rearm at a friendly pad or refinery.
@@ -264,6 +276,9 @@ impl Battle {
             if !move_checked {
                 selected.retain(|&id| !self.infantry_holds_ground(id));
             }
+        } else if spec.kind == OrderKind::Guard {
+            // A refused command must not clear this member's queued route.
+            selected.retain(|&id| self.guard_action(id) != GuardAction::Ignore);
         } else if spec.kind == OrderKind::GuardArea {
             selected.retain(|&id| self.can_post_guard(id, spec.focus));
         } else if spec.kind == OrderKind::Stop {
@@ -1288,11 +1303,42 @@ impl Battle {
         true
     }
 
+    fn guard_action(&self, id: u32) -> GuardAction {
+        let Some(i) = self.index_of(id) else {
+            return GuardAction::Ignore;
+        };
+        let action = self.agents[i].search.guard_action;
+        if action == GuardAction::Harvest
+            && (self.is_warped(id)
+                || self.chrono_frozen(i)
+                || self.leaving_producer(id)
+                || self.unloading_on_ground(id)
+                || self.hover_in_underpass(i))
+        {
+            return GuardAction::Ignore;
+        }
+        action
+    }
+
     fn exec_guard(&mut self, id: u32) -> bool {
-        self.set_guard(&[id], true);
-        self.order_bank
-            .effects
-            .push(OrderEffect::HarvestStop { unit: id });
+        let effect = match self.guard_action(id) {
+            GuardAction::Ignore => return false,
+            GuardAction::Watch => {
+                self.set_guard(&[id], true);
+                OrderEffect::HarvestStop { unit: id }
+            }
+            GuardAction::Harvest => {
+                // Retire the old drive without cutting a committed stride
+                // short. The economic mission owns the next destination.
+                self.stop(&[id]);
+                if let Some(i) = self.index_of(id) {
+                    self.agents[i].sleeping = false;
+                }
+                self.resume_worker_harvest(id);
+                OrderEffect::HarvestSearch { unit: id }
+            }
+        };
+        self.order_bank.effects.push(effect);
         true
     }
 

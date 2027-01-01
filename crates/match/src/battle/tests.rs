@@ -10706,6 +10706,115 @@ fn satellite_build_reveals_both_planes_only_after_buildup_and_sell_resets() {
 }
 
 #[test]
+fn gap_refresh_hides_a_departed_scouts_trail_with_or_without_a_satellite() {
+    for profile in ["ra2", "yuri"] {
+        for uplink in [false, true] {
+            let mut session = BattleSession::new();
+            let mut body = delivery_place_start();
+            body["profileId"] = json!(profile);
+            body["shroud"] = json!(true);
+            body["width"] = json!(64);
+            body["height"] = json!(48);
+            body["units"][1]["x"] = json!(58);
+            body["units"][1]["y"] = json!(4);
+            if uplink {
+                body["rules"]["GACNST"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!(["SpySat", "yes"]));
+            }
+            body["rules"]["BuildingTypes"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(["2", "FIELD"]));
+            body["rules"]["FIELD"] = json!([
+                ["Power", "-100"],
+                ["Powered", "true"],
+                ["GapGenerator", "yes"],
+                ["GapRadiusInCells", "10"],
+                ["Strength", "500"]
+            ]);
+            body["rules"]["VehicleTypes"] = json!([["0", "SCOUT"]]);
+            body["rules"]["SCOUT"] = json!([["Speed", "10"], ["Sight", "4"], ["Strength", "300"]]);
+            for (id, side, kind, x, name, hp) in [
+                (3, 1, 2, 35, "FIELD", 500),
+                (4, 1, 2, 52, "GAPOWR", 750),
+                (5, 0, 1, 20, "SCOUT", 300),
+            ] {
+                body["types"][id.to_string()] = json!(name);
+                body["units"].as_array_mut().unwrap().push(json!(
+                    {"id":id,"side":side,"kind":kind,"x":x,"y":21,"hp":hp}
+                ));
+            }
+            assert!(matches!(
+                handle(&mut session, &body),
+                BattleResponse::State { .. }
+            ));
+            let check = |s: &BattleSession, expected: bool| {
+                assert_eq!(s.satellite_online(), uplink);
+                let bank = s.bindings.vision_bank().unwrap().get(0).unwrap();
+                let screen = &s.screen_sight.as_ref().unwrap().plane;
+                for layer in [s.vision.as_ref().unwrap(), screen, bank] {
+                    assert_eq!(layer.is_explored(29, 21), expected, "{profile} {uplink}");
+                    assert!(layer.is_explored(20, 21));
+                }
+            };
+            let advance = |s: &mut BattleSession, mut remaining: u32| {
+                while remaining > 0 {
+                    let ticks = remaining.min(8);
+                    assert!(matches!(
+                        handle(s, &json!({"op":"step","ticks":ticks})),
+                        BattleResponse::State { .. }
+                    ));
+                    remaining -= ticks;
+                }
+            };
+            advance(&mut session, 1);
+            check(&session, false);
+            // Hold direct sight across two sweeps. Withdraw, then verify the
+            // trail remains visible up to the tick before the next sweep.
+            for (x, ticks) in [(28, 239), (20, 119)] {
+                assert!(matches!(
+                    handle(&mut session, &json!({"op":"move","ids":[5],"x":x,"y":21})),
+                    BattleResponse::State { .. }
+                ));
+                advance(&mut session, ticks);
+                let battle = session.battle.as_ref().unwrap();
+                assert_eq!(battle.active_gap_sites().count(), 1);
+                assert!(battle.gap_pulses().is_empty());
+                assert_eq!(battle.units().iter().find(|u| u.id == 5).unwrap().x, x);
+                check(&session, true);
+            }
+            advance(&mut session, 1);
+            assert_eq!(session.battle.as_ref().unwrap().tick_count(), 360);
+            check(&session, false);
+
+            // An aerial photograph is a one-shot reveal, not a continuing
+            // observer. Its projected cell must also close on the next sweep.
+            apply_scan(
+                session.battle.as_ref().unwrap(),
+                support::Scan {
+                    side: 0,
+                    x: 31,
+                    y: 23,
+                    radius: 3,
+                    height: 416,
+                },
+                session.observer_rings,
+                session.vision.as_mut().unwrap(),
+                session.screen_sight.as_mut(),
+                session.bindings.vision_bank_mut(),
+            );
+            check(&session, true);
+            advance(&mut session, 116);
+            check(&session, true);
+            advance(&mut session, 8);
+            check(&session, false);
+        }
+    }
+}
+
+#[test]
 fn satellite_opening_limits_coverage_to_owner_and_respects_overlapping_hostile_fields() {
     let mut session = BattleSession::new();
     let mut body = delivery_place_start();

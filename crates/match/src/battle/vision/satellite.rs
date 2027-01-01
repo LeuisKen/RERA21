@@ -1,6 +1,6 @@
 //! The uplink changes the local map on acquisition and loss. Only ordinary
 //! exploration is shared on alliance changes. Radar availability is independent.
-use super::{ExploredPlane, ScreenSight, SightSource, VisionState};
+use super::{ExploredPlane, ScreenSight, SightSource, VisionBank, VisionState};
 use crate::battle::{Battle, BattleSession, KIND_BASE, SIDE_PLAYER, facilities};
 use crate::mission::{SightEffect, Survey};
 
@@ -12,7 +12,9 @@ pub(in crate::battle) struct SatelliteSight {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Gap {
+pub(super) struct Gap {
+    owner: u8,
+    id: u32,
     visit: u64,
     x: i32,
     y: i32,
@@ -25,21 +27,33 @@ impl BattleSession {
         self.satellite.online
     }
 
+    /// Resolve power and site geometry once, before visiting individual viewers.
+    pub(in crate::battle) fn sync_gap_fields(&mut self) {
+        if self.vision.is_some() {
+            self.sync_foreign_grid(false);
+        }
+        if let (Some(battle), Some(bank)) = (&self.battle, self.bindings.vision_bank_mut()) {
+            bank.sync_gap_sites(battle, |side| {
+                side == SIDE_PLAYER || self.humans.contains_key(&side)
+            });
+        }
+    }
+
     /// Called before painting local sight. A unit in direct view can reveal
     /// terrain inside a gap, even when it masks the rest of the satellite feed.
     pub(in crate::battle) fn sync_satellite(&mut self) -> Option<Vec<(u64, usize)>> {
         if self.vision.is_none() || self.local_is_observer() {
             return None;
         }
-        self.sync_foreign_grid(false);
-        let (Some(battle), Some(world), Some(screen)) = (
+        let (Some(battle), Some(world), Some(screen), Some(bank)) = (
             self.battle.as_ref(),
             self.vision.as_mut(),
             self.screen_sight.as_mut(),
+            self.bindings.vision_bank_mut(),
         ) else {
             return None;
         };
-        let fed = self.satellite.sync(battle, world, screen);
+        let fed = self.satellite.sync(battle, world, screen, bank);
         if fed == Some(true) {
             self.survey_objects(Survey::Feed);
         }
@@ -150,6 +164,54 @@ impl BattleSession {
     }
 }
 
+impl VisionBank {
+    pub(super) fn sync_gap_sites(&mut self, battle: &Battle, human: impl Fn(u8) -> bool) {
+        let mut changed = false;
+        let mut count = 0;
+        for (ui, radius) in battle.active_gap_sites() {
+            let Some([x, y, z]) = battle.sight_origin(ui) else {
+                continue;
+            };
+            let unit = &battle.units()[ui];
+            let site = Gap {
+                owner: unit.side,
+                id: unit.id,
+                visit: battle.sight_visit_order(ui),
+                x,
+                y,
+                shift: ScreenSight::height_shift(z),
+                radius,
+            };
+            if self.gap_sites.get(count) != Some(&site) {
+                self.gap_sites.truncate(count);
+                self.gap_sites.push(site);
+                changed = true;
+            }
+            count += 1;
+        }
+        changed |= count != self.gap_sites.len();
+        self.gap_sites.truncate(count);
+        // Human layers are refreshed with their private views. Other seats
+        // can still donate explored cells on a later alliance change.
+        let mut hide = |gap: Gap| {
+            for (side, layer) in &mut self.layers {
+                if !human(*side) && gap.hostile(battle, *side) {
+                    gap.paint(layer, false, false, None);
+                }
+            }
+        };
+        if changed {
+            for &gap in &self.gap_sites {
+                hide(gap);
+            }
+        } else {
+            for gap in Gap::sweep(&self.gap_sites, battle) {
+                hide(gap);
+            }
+        }
+    }
+}
+
 impl SatelliteSight {
     /// Return whether a change left the satellite online. None is no change
     /// of the satellite picture.
@@ -158,29 +220,34 @@ impl SatelliteSight {
         battle: &Battle,
         world: &mut VisionState,
         screen: &mut ScreenSight,
+        bank: &mut VisionBank,
     ) -> Option<bool> {
-        let online = battle.spy_sat_active(battle.human_side());
+        let side = battle.human_side();
+        let online = battle.spy_sat_active(side);
         self.next.clear();
-        for (ui, radius) in battle.active_gap_sites() {
-            let unit = &battle.units()[ui];
-            if unit.side == battle.human_side() || battle.allied(battle.human_side(), unit.side) {
-                continue;
-            }
-            let Some([x, y, z]) = battle.sight_origin(ui) else {
-                continue;
-            };
-            let shift = ((i64::from(z) * 15 + 52) / 104 / 30) as i32;
-            self.next.push(Gap {
-                visit: battle.sight_visit_order(ui),
-                x,
-                y,
-                shift,
-                radius,
-            });
-        }
+        self.next.extend(
+            bank.gap_sites
+                .iter()
+                .copied()
+                .filter(|g| g.hostile(battle, side)),
+        );
+        let shared = bank.ensure(side);
         let transition = online != self.online;
         if !transition && self.next == self.gaps {
+            // A scout may have uncovered cells since the last pulse. Reapply
+            // only the emitting hostile fields, then let current observers
+            // repaint their sight. The uplink itself has not changed.
+            for gap in Gap::sweep(&self.gaps, battle) {
+                gap.paint(world, false, false, None);
+                gap.paint(&mut screen.plane, true, false, None);
+                gap.paint(shared, false, false, None);
+            }
             return None;
+        }
+        // Shared exploration never receives the satellite feed. Hide newly
+        // powered fields here too, before live observers refresh all planes.
+        for gap in &self.next {
+            gap.paint(shared, false, false, None);
         }
         for (layer, projected) in [(world, false), (&mut screen.plane, true)] {
             if transition {
@@ -272,6 +339,23 @@ impl SatelliteSight {
 }
 
 impl Gap {
+    fn hostile(self, battle: &Battle, viewer: u8) -> bool {
+        self.owner != viewer && !battle.allied(viewer, self.owner)
+    }
+
+    fn sweep<'a>(sites: &'a [Self], battle: &'a Battle) -> impl Iterator<Item = Self> + 'a {
+        battle
+            .gap_pulses()
+            .iter()
+            .filter(|p| p.powered)
+            .filter_map(|pulse| {
+                sites
+                    .binary_search_by_key(&pulse.id, |gap| gap.id)
+                    .ok()
+                    .map(|i| sites[i])
+            })
+    }
+
     fn paint(
         self,
         layer: &mut VisionState,
@@ -280,33 +364,48 @@ impl Gap {
         overlap: Option<&ExploredPlane>,
     ) {
         let shift = if projected { self.shift } else { 0 };
-        let (x, y) = (self.x - shift, self.y - shift);
-        let r = i32::from(self.radius);
+        layer.paint_gap_disk(self.x - shift, self.y - shift, self.radius, reveal, overlap);
+    }
+}
+
+impl VisionState {
+    /// The alliance bank, world and projected shroud use the same open disk.
+    /// Temporary firing visibility remains independent of explored terrain.
+    pub(super) fn paint_gap_disk(
+        &mut self,
+        x: i32,
+        y: i32,
+        radius: u16,
+        reveal: bool,
+        overlap: Option<&ExploredPlane>,
+    ) -> bool {
+        let r = i32::from(radius);
         let limit = (i64::from(r) + 1).pow(2) - 1;
         let mut changed = false;
-        for row in (y - r).max(0)..=(y + r).min(layer.height - 1) {
+        for row in (y - r).max(0)..=(y + r).min(self.height - 1) {
             // A generator covers distances strictly smaller than radius + 1.
             let dx = (limit - i64::from(row - y).pow(2)).isqrt() as i32;
             let lo = (x - dx).max(0);
-            let hi = (x + dx).min(layer.width - 1);
+            let hi = (x + dx).min(self.width - 1);
             if lo <= hi {
-                let base = row as usize * layer.width as usize;
+                let base = row as usize * self.width as usize;
                 let start = base + lo as usize;
                 let end = base + hi as usize;
                 if let Some(shared) = overlap {
                     for i in start..=end {
                         if !shared.get(i) {
-                            changed |= layer.explored.set(i, false);
+                            changed |= self.explored.set(i, false);
                         }
                     }
                 } else {
-                    changed |= layer.explored.apply_span(start, end, reveal);
+                    changed |= self.explored.apply_span(start, end, reveal);
                 }
             }
         }
         if changed {
-            layer.bump();
+            self.bump();
         }
+        changed
     }
 }
 
@@ -315,9 +414,105 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gap_repower_between_sweeps_clears_both_alliance_donors_before_live_sight() {
+        let emitter = crate::battle::Unit {
+            id: 1,
+            side: 1,
+            x: 12,
+            y: 12,
+            hp: 500,
+            kind: KIND_BASE,
+        };
+        let mut battle = Battle::new(24, 24, vec![emitter], vec![false; 24 * 24]);
+        assert!(battle.set_skirmish_seats([(0, 1, false), (1, 2, true), (4, 1, true)]));
+        assert!(battle.configure_gap(1, 5, false));
+        let mut bank = VisionBank::new(24, 24);
+        let mut sight = SatelliteSight::default();
+        let mut world = VisionState::new(24, 24);
+        let mut screen = ScreenSight::new(24, 24, true);
+        let source = SightSource::observer(9, 12, 1);
+        for online in [true, false, true] {
+            assert!(battle.detection_set_power(1, online));
+            assert!(battle.gap_pulses().is_empty());
+            bank.sync_gap_sites(&battle, |side| side == 0);
+            sight.sync(&battle, &mut world, &mut screen, &mut bank);
+            if !online {
+                for layer in [&mut world, &mut screen.plane, bank.ensure(0)] {
+                    layer.apply_effect(SightEffect::RevealAll);
+                }
+                bank.ensure(4).apply_effect(SightEffect::RevealAll);
+            }
+            world.refresh_from(&[source]);
+            screen.sources.clear();
+            screen.sources.push((source, 0));
+            screen.refresh(&battle);
+            bank.refresh_side(0, &[source]);
+        }
+        for side in [0, 4] {
+            assert!(!bank.get(side).unwrap().is_explored(12, 12));
+        }
+        bank.sync_shared(0, &[0, 4]);
+        world.merge_explored_from(bank.get(0).unwrap());
+        for layer in [&world, &screen.plane, bank.get(0).unwrap()] {
+            assert!(!layer.is_explored(12, 12));
+            assert!(layer.is_explored(9, 12));
+        }
+    }
+
+    #[test]
+    fn gap_refresh_projects_height_for_each_hostile_viewer_only() {
+        let emitter = crate::battle::Unit {
+            id: 1,
+            side: 1,
+            x: 12,
+            y: 12,
+            hp: 500,
+            kind: KIND_BASE,
+        };
+        let mut battle = Battle::new(24, 24, vec![emitter], vec![false; 24 * 24]);
+        let mut terrain = rera21_sim::map::terrain::Grid::default();
+        terrain.resize(24, 24);
+        terrain.get_mut(12, 12).unwrap().z = 4;
+        assert!(battle.bind_terrain(terrain));
+        let seats = [(0, 1, false), (1, 2, false), (4, 1, false), (5, 2, false)];
+        assert!(battle.set_skirmish_seats(seats));
+        assert!(battle.configure_gap(1, 2, false));
+        assert!(battle.detection_set_power(1, true));
+        battle.tick_detection();
+        for (side, team, _) in seats {
+            if side != 0 {
+                assert!(battle.register_human_bank(side, 1000));
+            }
+            assert!(battle.select_human(side));
+            let mut sight = SatelliteSight::default();
+            let mut world = VisionState::new(24, 24);
+            let mut screen = ScreenSight::new(24, 24, true);
+            let mut bank = VisionBank::new(24, 24);
+            bank.sync_gap_sites(&battle, |_| true);
+            sight.sync(&battle, &mut world, &mut screen, &mut bank);
+            // Reopen both layers after registration, then consume the pulse
+            // through the unchanged-field path.
+            world.apply_effect(SightEffect::RevealAll);
+            screen.plane.apply_effect(SightEffect::RevealAll);
+            bank.ensure(side).apply_effect(SightEffect::RevealAll);
+            assert_eq!(
+                sight.sync(&battle, &mut world, &mut screen, &mut bank),
+                None
+            );
+            assert_eq!(bank.get(side).unwrap().is_explored(14, 14), team == 2);
+            assert_eq!(world.is_explored(14, 14), team == 2);
+            assert!(world.is_explored(8, 8));
+            assert_eq!(screen.plane.is_explored(8, 8), team == 2);
+            assert!(screen.plane.is_explored(14, 14));
+        }
+    }
+
+    #[test]
     fn satellite_loss_replays_registration_order_then_live_movement_on_both_planes() {
         let battle = Battle::new(24, 24, vec![], vec![false; 24 * 24]);
         let field = Gap {
+            owner: 1,
+            id: 1,
             x: 12,
             y: 12,
             radius: 6,

@@ -347,7 +347,7 @@ fn temporal_link_drops_when_attacker_stops_aiming() {
     let hp_spawn = b.units[ti].hp;
     assert!(hp_spawn > 0);
     b.agents[ai].order = Order::Attack { target: 2 };
-    assert!(b.status_temporal_acquire(ai, ti));
+    assert!(b.status_temporal_acquire(1, None, ti, 0));
     assert!(b.is_warped(2));
     assert_eq!(
         b.units[ti].hp, hp_spawn,
@@ -385,7 +385,7 @@ fn a_target_of_a_chrono_weapon_cannot_be_repaired() {
     b.units[1].hp = 20;
     b.restore_health(2, 5);
     assert_eq!(b.units[1].hp, 25);
-    assert!(b.status_temporal_acquire(0, 1));
+    assert!(b.status_temporal_acquire(1, None, 1, 0));
     assert!(b.is_warped(2));
     b.restore_health(2, 5);
     assert_eq!(b.units[1].hp, 25);
@@ -433,7 +433,7 @@ fn temporal_erases_after_budget() {
     let ai = b.index_of(1).unwrap();
     let ti = b.index_of(2).unwrap();
     b.agents[ai].order = Order::Attack { target: 2 };
-    assert!(b.status_temporal_acquire(ai, ti));
+    assert!(b.status_temporal_acquire(1, None, ti, 0));
     assert!(b.is_warped(2));
     // erase = 10 * 10 = 100; damage 50 → 2 ticks.
     b.tick_status();
@@ -481,7 +481,7 @@ fn erasure_takes_an_attached_charge_with_it() {
     };
     assert!(b.warhead_hit(0, 1, 0, 0, Some(arm)).applied_special);
     b.agents[0].order = Order::Attack { target: 2 };
-    assert!(b.status_temporal_acquire(0, 1));
+    assert!(b.status_temporal_acquire(1, None, 1, 0));
     // Ten times the strength goes in two steps, long before the fuse.
     b.tick_status();
     assert!(b.units[1].hp > 0 && b.has_ivan_charge(2));
