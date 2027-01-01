@@ -688,6 +688,9 @@ impl Battle {
             self.note_walker_reservation(ui, before);
             return;
         }
+        if self.agents[ui].relief.is_active() && self.visit_relief(ui) {
+            return;
+        }
         self.resume_default_watch(ui);
         self.admit_drive_order(ui);
         let a = &self.agents[ui];

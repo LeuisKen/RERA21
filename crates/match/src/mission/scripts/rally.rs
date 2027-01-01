@@ -213,6 +213,14 @@ impl super::super::Mission {
         Some(base)
     }
 
+    /// Where helpers return to. A house without a measured base uses the origin of the map.
+    pub(in crate::mission) fn relief_base(&self, slot: u32) -> HomeBase {
+        self.recruit_base(slot).unwrap_or_else(|| HomeBase {
+            centre: self.base_centre(slot),
+            ..HomeBase::default()
+        })
+    }
+
     /// The enemy of a house: its hits and declarations of war weigh most. A
     /// mission starts without one, even next to a hostile base.
     pub(in crate::mission) fn rival(&self, slot: u32) -> Option<u32> {

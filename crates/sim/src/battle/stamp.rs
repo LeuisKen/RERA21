@@ -67,6 +67,9 @@ impl Battle {
             state.word(u32::from(spot));
         }
         self.stamp_mission_visits(&mut state);
+        for i in 0..self.units.len() {
+            self.stamp_relief(i, &mut state);
+        }
         for transfer in &self.scripted_warps {
             transfer.stamp(&mut state);
         }

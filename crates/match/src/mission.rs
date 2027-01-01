@@ -10,6 +10,7 @@
 
 mod actions;
 mod airlift;
+mod base_defense;
 pub use airlift::AirInsertion;
 mod conditions;
 mod construction;
@@ -285,6 +286,8 @@ pub struct Mission {
     pub(crate) plans: Vec<BasePlan>,
     /// Ordered campaign houses, including those without base nodes or a factory.
     pub(crate) houses: crate::battle::houses::Houses,
+    /// Answers of computer houses to hits on their buildings.
+    base_defense: base_defense::BaseDefense,
     /// In-flight TaskForce fills (same-house factory); deducted from production needs.
     pub(crate) recruit_jobs: Vec<UnitProdJob>,
     /// Constructed facilities awaiting FreeUnit delivery at the end of buildup.
@@ -850,6 +853,7 @@ impl Mission {
                 .scripted_building_flash,
             plans: construction::read_plans(&index, credit_delta),
             houses: Default::default(),
+            base_defense: base_defense::BaseDefense::default(),
             recruit_jobs: Vec::new(),
             pending_free: Vec::new(),
             recruit_under_scratch: Vec::new(),

@@ -256,6 +256,9 @@ impl Battle {
             DirectHit::Overload => (0, 0, false),
             DirectHit::DockLoss => (0, 0, true),
         };
+        if amount > 0 && self.units[ui].hp > 0 {
+            self.call_for_help(ui, firer_id);
+        }
         let id = self.units[ui].id;
         if amount <= 0
             || self.units[ui].hp <= 0

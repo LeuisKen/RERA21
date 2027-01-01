@@ -1114,6 +1114,8 @@ pub struct Techno {
     /// What automatic target searches read from the type.
     pub search: rera21_sim::battle::SearchTraits,
     pub threat_posed: Option<i32>,
+    /// Computer houses defend this vehicle like a building (`ToProtect`).
+    pub to_protect: bool,
     /// Player sell refused when true (Unsellable=yes).
     pub unsellable: bool,
     /// C4=yes infantry: floor(CombatDamage.C4Delay minutes × 900) ticks; else None.
@@ -1784,6 +1786,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
     let threat_posed = lookup
         .value(section, "ThreatPosed")
         .and_then(parse_i32_floor);
+    let to_protect = is_explicit_yes(lookup.value(section, "ToProtect"));
     let unsellable = is_explicit_yes(lookup.value(section, "Unsellable"));
     let c4_delay = parse_c4_delay(lookup, section, kind);
     let close_range = kind == 0 && is_explicit_yes(lookup.value(section, "CloseRange"));
@@ -1981,6 +1984,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         selectable_combatant,
         search,
         threat_posed,
+        to_protect,
         unsellable,
         c4_delay,
         close_range,

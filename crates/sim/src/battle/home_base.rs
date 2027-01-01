@@ -11,7 +11,7 @@ const POST_REACH: core::ops::RangeInclusive<i32> = 0x300..=0x800;
 const SMALLEST_BASE: i32 = 0x200;
 
 /// Centre cell and mean distance of the buildings from it, in leptons.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct HomeBase {
     pub centre: (i32, i32),
     pub radius: i32,
@@ -173,13 +173,14 @@ impl Battle {
     }
 
     /// Move a cell across the border of the playable area, first sideways on
-    /// the screen and then up or down.
+    /// the screen and then up or down. The origin of the map, which stands for
+    /// a base that does not exist, can be far outside.
     fn nearest_playable(&self, (x, y): (i32, i32)) -> (i32, i32) {
-        const REACH: i32 = 32;
+        let reach = self.map_width().saturating_add(self.map_height());
         let signed = |n: i32| [n, -n];
-        (0..REACH)
+        (0..reach)
             .flat_map(signed)
-            .flat_map(|down| (0..REACH).flat_map(signed).map(move |side| (down, side)))
+            .flat_map(|down| (0..reach).flat_map(signed).map(move |side| (down, side)))
             .map(|(down, side)| (x + down + side, y + down - side))
             .find(|&(x, y)| self.cell_playable(x, y))
             .unwrap_or((x, y))

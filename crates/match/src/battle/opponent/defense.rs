@@ -1,4 +1,4 @@
-//! Base-defense force ratios, site ranking helpers, and RespondToBaseAttack troop picks.
+//! Base-defense force ratios and site ranking helpers.
 use rera21_sim::battle::map_bearing as facing_word;
 
 /// Air / armor / infantry force or coverage totals.
@@ -10,84 +10,6 @@ const INFANTRY: usize = 2;
 
 /// Fallback category walk when the preferred gap has no candidates: armor, infantry, air.
 const STRONGEST_EMPTY_FALLBACK: [usize; 3] = [ARMOR, INFANTRY, AIR];
-
-/// Retained six-slot responder list, best first. Ties keep roster order.
-pub(super) struct DefenseSelection {
-    budget: i32,
-    slots: [(u32, i32); 6],
-    len: u8,
-}
-
-impl DefenseSelection {
-    pub(super) fn new(budget: i32) -> Self {
-        Self {
-            budget,
-            slots: [(0, 0); 6],
-            len: 0,
-        }
-    }
-
-    pub(super) fn budget(&self) -> i32 {
-        self.budget
-    }
-
-    /// Score ≤ 0: already-engaged attackers refund budget; others ignored.
-    /// `self_anchor` multiplies infantry ×100 / others ×10 (yard self-defense).
-    pub(super) fn consider(
-        &mut self,
-        member: u32,
-        mut score: i32,
-        infantry: bool,
-        self_anchor: bool,
-    ) {
-        if score == 0 {
-            return;
-        }
-        if self_anchor {
-            if infantry {
-                score = score.saturating_mul(100);
-            } else if score > 0 {
-                score = score.saturating_mul(10);
-            }
-        }
-        if score < 0 {
-            self.budget = self.budget.saturating_add(score);
-            return;
-        }
-        let len = usize::from(self.len);
-        let at = self.slots[..len].partition_point(|&(_, prior)| prior >= score);
-        if at == self.slots.len() {
-            return;
-        }
-        // Evict just the last member, even when all six have the same score.
-        let end = (len + 1).min(self.slots.len());
-        self.slots.copy_within(at..end - 1, at + 1);
-        self.slots[at] = (member, score);
-        self.len = end as u8;
-    }
-
-    pub(super) fn ranked(&self) -> [(u32, i32); 6] {
-        self.slots
-    }
-
-    pub(super) fn len(&self) -> u8 {
-        self.len
-    }
-}
-
-/// All distances, ranges and travel speeds use 1/256 of a cell.
-pub(super) fn defense_score(distance: i32, range: i32, speed: i32, threat: i32) -> i32 {
-    if threat <= 0 {
-        return 0;
-    }
-    let remaining = distance.saturating_sub(range);
-    let score = threat.wrapping_shl(10);
-    if remaining <= 0 {
-        return score;
-    }
-    let travel = (remaining / speed.max(1)).max(1);
-    (score / travel).max(1)
-}
 
 /// Category for a living mobile: 0 air, 1 armor (vehicle), 2 infantry.
 pub(super) fn force_category(kind: u8, considered_aircraft: bool) -> usize {
@@ -298,21 +220,6 @@ fn defense_quadrant(dx: i32, dy: i32) -> usize {
     ((((facing_word(dx, dy) as i32) >> 13) + 1) >> 1) as usize & 3
 }
 
-/// Budget for a base-defense response: posed_threat × over-response factor.
-pub(super) fn response_budget(posed_threat: i32, factor: i32) -> i32 {
-    posed_threat.saturating_mul(factor.max(0))
-}
-
-/// Live combat range in lepton-ish units from a weapon `range_256` (cells×256).
-pub(super) fn combat_range_lepton(range_256: i32) -> i32 {
-    range_256.max(0)
-}
-
-/// Live ground speed in lepton-ish units: trunc(Speed × 256 / 100).
-pub(super) fn combat_speed_lepton(speed: u16) -> i32 {
-    (i32::from(speed).saturating_mul(256) / 100).max(0)
-}
-
 /// Posed threat for AI targeting / response budgets.
 ///
 /// Prefer an explicit rules ThreatPosed when the binder supplies one. Otherwise
@@ -337,44 +244,6 @@ pub(super) fn posed_threat(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn defenders_use_weapon_reach_and_time_to_contact() {
-        assert_eq!(defense_score(256, 256, 64, 0), 0);
-        assert_eq!(defense_score(256, 256, 64, 5), 5120);
-        assert_eq!(defense_score(768, 256, 64, 5), 640);
-        assert_eq!(defense_score(768, 256, 128, 5), 1280);
-    }
-
-    #[test]
-    fn defending_fire_reduces_the_uncommitted_budget() {
-        let mut selection = DefenseSelection::new(13);
-        selection.consider(2, -7, false, false);
-        assert_eq!(selection.budget(), 6);
-        assert_eq!(selection.len(), 0);
-    }
-
-    #[test]
-    fn selection_keeps_six_best_and_ranks() {
-        let mut sel = DefenseSelection::new(100);
-        for id in 1..=8 {
-            sel.consider(id, id as i32 * 10, false, false);
-        }
-        assert_eq!(sel.len(), 6);
-        let ranked = sel.ranked();
-        assert_eq!(ranked.map(|(id, _)| id), [8, 7, 6, 5, 4, 3]);
-    }
-
-    #[test]
-    fn a_better_responder_displaces_only_one_member_of_a_tie() {
-        let mut sel = DefenseSelection::new(100);
-        for id in 1..=7 {
-            sel.consider(id, 20, false, false);
-        }
-        sel.consider(8, 80, false, false);
-        sel.consider(9, 40, false, false);
-        assert_eq!(sel.ranked().map(|(id, _)| id), [8, 9, 1, 2, 3, 4]);
-    }
 
     #[test]
     fn prediction_uses_one_ordered_draw_per_force_only_for_a_known_enemy() {
@@ -443,15 +312,7 @@ mod tests {
     }
 
     #[test]
-    fn response_budget_scales_threat() {
-        assert_eq!(response_budget(4, 3), 12);
-        assert_eq!(response_budget(4, 0), 0);
-    }
-
-    #[test]
-    fn combat_range_speed_and_posed_threat() {
-        assert_eq!(combat_range_lepton(5 * 256), 1280);
-        assert_eq!(combat_speed_lepton(4), 10);
+    fn posed_threat_prefers_the_rules_over_the_cost() {
         assert_eq!(posed_threat(Some(7), 1000, true, false, false), 7);
         assert_eq!(posed_threat(None, 500, true, false, false), 5);
         assert_eq!(posed_threat(None, 500, false, true, false), 0);

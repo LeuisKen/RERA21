@@ -7,11 +7,11 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use rera21_sim::battle::{Battle, KIND_BASE};
+use rera21_sim::battle::{Battle, HelpOrder, KIND_BASE};
 
 use super::Sections;
 use super::actions;
-use super::scripts::Teams;
+use super::scripts::{HelpDuty, Teams};
 
 #[path = "house_ai.rs"]
 mod house_ai;
@@ -541,6 +541,24 @@ impl Recruiter {
                 self.unit_types.insert(id, idx);
             }
         }
+    }
+
+    /// A team that still waits for members holds the ones it has.
+    pub(super) fn forming_duty(&self, id: u32) -> HelpDuty {
+        let Some(request) = self.reserved.get(&id).and_then(|&r| self.requests.get(r)) else {
+            return HelpDuty::Free;
+        };
+        match self.teams.get(&request.team_key) {
+            Some(team) if team.base_defense => HelpDuty::Team(HelpOrder::Guard),
+            _ => HelpDuty::Barred,
+        }
+    }
+
+    /// Whether the rules let a unit leave its present mission for another one.
+    pub(super) fn can_leave(&self, battle: &Battle, id: u32) -> bool {
+        battle
+            .inventory_mission(id)
+            .is_some_and(|m| self.blocked_missions & (1 << m as u32) == 0)
     }
 
     pub(super) fn claim_air_member(&mut self, id: u32) {

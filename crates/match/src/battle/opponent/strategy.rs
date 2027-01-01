@@ -8,6 +8,7 @@
 //! supplies already-indexed inputs and asserts side bounds.
 
 use crate::battle::gatherers::DEFAULT_IQ_HARVESTER;
+use crate::battle::response::{DEFAULT_DELAY, DEFAULT_RESPONSE};
 
 /// Production bias after a factory exit (0 build-first … 3 credit-starved).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
@@ -306,8 +307,8 @@ impl Default for AiRuleKit {
             hate_delays: DEFAULT_HATE_DELAYS,
             prefers_nearest: false,
             fill_earliest: DEFAULT_FILL_EARLIEST,
-            defense_response: 3,
-            defense_delay: 225,
+            defense_response: DEFAULT_RESPONSE,
+            defense_delay: DEFAULT_DELAY,
             credit_cutoff: DEFAULT_CREDIT_CUTOFF,
             credit_reserve: 1000,
             iq: 5,
