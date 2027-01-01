@@ -1,5 +1,6 @@
 mod charge_crew;
 mod crushing;
+mod defence_orders;
 mod depot_billing;
 mod disc_drain;
 mod gate_entry;
