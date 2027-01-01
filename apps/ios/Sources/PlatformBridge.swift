@@ -153,6 +153,20 @@ public func rera21_ios_paste_text(_ outBuf: UnsafeMutablePointer<UInt8>?, _ bufC
     return Int32(count)
 }
 
+@_cdecl("rera21_ios_open_website")
+public func rera21_ios_open_website() -> Bool {
+    let open = {
+        guard let url = URL(string: "https://rera21.org/"),
+              UIApplication.shared.canOpenURL(url) else { return false }
+        UIApplication.shared.open(url, options: [:])
+        return true
+    }
+    if Thread.isMainThread {
+        return open()
+    }
+    return DispatchQueue.main.sync(execute: open)
+}
+
 @_cdecl("rera21_ios_pick_path")
 public func rera21_ios_pick_path(_ folder: Bool, _ zipOnly: Bool) {
     DispatchQueue.main.async {

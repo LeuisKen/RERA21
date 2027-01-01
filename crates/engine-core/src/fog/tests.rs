@@ -730,3 +730,20 @@ fn shp_path_stamps_soft_edge_on_explored_border() {
     assert!(dark > 0, "unexplored cells must seal opaque");
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn object_picking_rejects_only_solid_shroud_at_the_displayed_world_point() {
+    let mut fog = Fog {
+        cam: Some((20, 15)),
+        mask: vec![0; mask_len()],
+        ..Fog::default()
+    };
+    fog.mask[VIEW_W as usize + 3] = 255;
+    fog.mask[VIEW_W as usize + 4] = 254;
+    assert!(fog.obscures_pick((20, 15), (3, 1)));
+    assert!(!fog.obscures_pick((20, 15), (4, 1)));
+    assert!(fog.obscures_pick((18, 16), (5, 0)));
+    assert!(!fog.obscures_pick((20, 15), (-1, 2)));
+    fog.release();
+    assert!(!fog.obscures_pick((20, 15), (3, 1)));
+}

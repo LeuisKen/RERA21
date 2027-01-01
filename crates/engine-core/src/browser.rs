@@ -16,6 +16,8 @@ use web_time::Instant;
 
 #[wasm_bindgen]
 extern "C" {
+    #[wasm_bindgen(js_namespace=globalThis,js_name=visitWebsite,catch)]
+    pub(crate) fn visit_website() -> Result<(), JsValue>;
     #[wasm_bindgen(js_namespace=globalThis,js_name=mixList,catch)]
     fn mix_list() -> Result<String, JsValue>;
     #[wasm_bindgen(js_namespace=globalThis,js_name=mixRead,catch)]

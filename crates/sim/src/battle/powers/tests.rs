@@ -641,7 +641,7 @@ fn a_planted_charge_raises_the_chance_while_its_planter_lives() {
 }
 
 #[test]
-fn sale_crew_follows_the_refund_and_the_construction_yard() {
+fn sale_crew_follows_the_refund() {
     use crate::battle::{AbilityGlobals, UnitAbilityBind};
     let plan = |bind, refund| {
         let mut b = open(vec![Unit {
@@ -666,17 +666,12 @@ fn sale_crew_follows_the_refund_and_the_construction_yard() {
         crewed: true,
         ..Default::default()
     };
-    let yard = UnitAbilityBind {
-        construction_yard: true,
-        ..crewed
-    };
     for (refund, count) in [(1, 1), (250, 2), (900, 5)] {
         let p = plan(crewed, refund).unwrap();
-        assert_eq!((p.crew_count, p.last_is_engineer), (count, false));
+        assert_eq!((p.crew_count, p.engineer), (count, None));
         assert_eq!((p.x, p.y, p.side, p.source), (1, 2, SIDE_PLAYER, 1));
         assert!(p.from_building);
     }
-    assert!(plan(yard, 250).unwrap().last_is_engineer);
     assert_eq!(plan(crewed, 0), None);
     assert_eq!(plan(UnitAbilityBind::default(), 250), None);
 }

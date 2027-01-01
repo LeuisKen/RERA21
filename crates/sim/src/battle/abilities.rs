@@ -1573,8 +1573,7 @@ impl Battle {
                 }
                 let (x, y) = (unit.x + dx, unit.y + dy);
                 if remaining > 0 && self.scenario_rng.range(0..=bound) == 1 {
-                    // The engineer choice precedes testing the yard flag.
-                    let kind = if !captured && self.scenario_rng.range(0..=99) < 25 && yard {
+                    let kind = if self.draws_engineer(yard, captured) {
                         crew.engineer
                     } else if quote.armed && self.scenario_rng.range(0..=99) < 15 {
                         crew.technician
@@ -1599,6 +1598,13 @@ impl Battle {
                 }
             }
         }
+    }
+
+    /// One member of the crew of a building in four is an Engineer, but only a
+    /// construction yard of its first owner has them. The draw precedes the
+    /// test for the yard.
+    fn draws_engineer(&mut self, yard: bool, captured: bool) -> bool {
+        !captured && self.scenario_rng.range(0..=99) < 25 && yard
     }
 
     fn admit_crew(
@@ -1742,14 +1748,25 @@ impl Battle {
         if count == 0 {
             return false;
         }
+        let row = &self.abilities.rows[ui];
+        let (yard, captured) = (row.construction_yard, row.captured);
+        let mut engineer = None;
+        for member in 0..count {
+            // Everybody draws. A second Engineer draws again until he is none.
+            while self.draws_engineer(yard, captured) {
+                if engineer.is_none() {
+                    engineer = Some(member);
+                    break;
+                }
+            }
+        }
         let plan = SurvivorPlan {
             x: u.x,
             y: u.y,
             side: u.side,
             faction: house_side,
             crew_count: count,
-            last_is_engineer: self.abilities.rows[ui].construction_yard
-                && !self.computer_controlled(ui),
+            engineer,
             from_building: u.kind == KIND_BASE,
             source: id,
         };

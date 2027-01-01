@@ -372,8 +372,8 @@ fn scenario(profile: &str, roster: Roster) {
         if games.iter().any(|g| !g.lan.active()) {
             break;
         }
-        if games.iter().all(|g| g.session.is_some()) {
-            // Only socket delivery remains once all maps are loaded.
+        if games.iter().all(|g| g.lan.local_loaded()) {
+            // Each peer has reported Loaded, but may still be waiting for Go.
             std::thread::sleep(Duration::from_millis(1));
         }
     }

@@ -141,3 +141,99 @@ fn guest_effects_distinguish_the_victim_from_the_new_owner() {
     assert_eq!(masked.side, 4);
     assert_eq!(peer.sync_stamp(), Some(before));
 }
+
+#[test]
+fn guest_depot_orders_and_charges_are_identical_from_every_seat() {
+    for profile in ["ra2", "yuri"] {
+        let mut start = room();
+        start["profileId"] = json!(profile);
+        // Keep the depot visible even to the two players without command rights.
+        start["shroud"] = json!(false);
+        start["rules"]["BuildingTypes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(["10", "Depot"]));
+        start["rules"]["Depot"] = json!([
+            ["Strength", "800"],
+            ["UnitRepair", "yes"],
+            ["NumberImpassableRows", "1"]
+        ]);
+        start["rules"]["General"] = json!([
+            ["RepairPercent", "15%"],
+            ["RepairStep", "8"],
+            ["URepairRate", ".016"]
+        ]);
+        start["foundations"] = json!({"26":[3,3]});
+        start["types"] = json!({"1":"GACNST","10":"GACNST","20":"NACNST","26":"Depot","27":"HTNK"});
+        start["units"] = json!([
+            {"id":1, "side":0,"kind":2,"x":28,"y":28,"hp":800},
+            {"id":10,"side":1,"kind":2,"x":2, "y":2, "hp":800},
+            {"id":20,"side":4,"kind":2,"x":18,"y":2, "hp":800},
+            {"id":26,"side":4,"kind":2,"x":18,"y":13,"hp":800},
+            {"id":27,"side":4,"kind":1,"x":23,"y":14,"hp":233}
+        ]);
+
+        let mut peers = [0, 1, 4].map(|side| open(&start, side));
+        for peer in &mut peers {
+            let stamp = peer.sync_stamp().unwrap();
+            assert_eq!(
+                peer.contextual_order(&[27], 26).is_some(),
+                peer.local_side() == 4
+            );
+            for side in [0, 1] {
+                let order = Request::EnterFacility {
+                    ids: vec![27],
+                    target: 26,
+                };
+                assert_eq!(
+                    peer.dispatch_human(side, order),
+                    BattleResponse::error("invalid_facility")
+                );
+                assert_eq!(peer.sync_stamp(), Some(stamp));
+            }
+        }
+        command(
+            &mut peers,
+            4,
+            json!({"op":"enterFacility","ids":[27],"target":26}),
+        );
+        let mut phases = Vec::new();
+        for _ in 0..180 {
+            advance(&mut peers, 1);
+            for peer in &peers {
+                let world = peer.battle.as_ref().unwrap();
+                let hp = crate::battle::unit_by_sorted_id(world.units(), 27)
+                    .unwrap()
+                    .hp;
+                // An eight-HP visit costs floor(900 / 50 * 15%) = 2,
+                // including the last visit, which restores only four HP.
+                let balance = match hp {
+                    388 => 10000,
+                    396 => 9998,
+                    400 => 9996,
+                    other => panic!("{profile}: unexpected health {other}"),
+                };
+                assert_eq!(world.human_credits(4), Some(balance));
+                assert_eq!(world.human_credits(0), Some(10000));
+                assert_eq!(world.human_credits(1), Some(10000));
+                assert_eq!(
+                    world.credits(),
+                    if peer.local_side() == 4 {
+                        balance
+                    } else {
+                        10000
+                    }
+                );
+                if phases.last() != Some(&hp) {
+                    phases.push(hp);
+                }
+            }
+        }
+        assert_eq!(phases, [388, 396, 400], "{profile}");
+        assert!(
+            peers
+                .iter()
+                .all(|p| !p.battle.as_ref().unwrap().entry_pending_unit(27))
+        );
+    }
+}

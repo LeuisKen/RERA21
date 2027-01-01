@@ -1409,6 +1409,14 @@ impl Game {
         self.startup.is_some() || self.saves.loading()
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    pub(crate) fn main_menu_mut(&mut self) -> Option<&mut Menu> {
+        if self.intro_pending || self.report_page() != "main" {
+            return None;
+        }
+        self.menu.as_deref_mut()
+    }
+
     fn report_page(&self) -> &str {
         if self.asset_page.is_some() {
             return "game-data";
@@ -2069,6 +2077,12 @@ impl Game {
         self.body_hit
             .filter(|&(hx, hy, _)| hx == x && hy == y)
             .map(|(_, _, hit)| hit)
+            .or_else(|| {
+                let view = self.views.displayed.as_ref()?;
+                self.fog
+                    .obscures_pick(view.camera, (x, y))
+                    .then_some(PaintedPick(None))
+            })
     }
 
     fn press_icon(&self, x: i32, y: i32) -> crate::cursor::Icon {

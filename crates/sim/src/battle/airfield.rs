@@ -526,7 +526,13 @@ impl Battle {
         }
     }
 
-    fn visit_aircraft_repair(&mut self, ui: usize, home: Berth, service: PadService) -> PadService {
+    fn visit_aircraft_repair(
+        &mut self,
+        ui: usize,
+        home: Berth,
+        service: PadService,
+        debit: &mut super::DebitRepair<'_>,
+    ) -> PadService {
         let Some(ti) = self.index_of(home.pad) else {
             return PadService::Idle;
         };
@@ -539,7 +545,7 @@ impl Battle {
             }
             let max = self.unit_max_hp(ui);
             if self.units[ui].hp < max {
-                let (active, due) = self.service_step(ui, ti, active);
+                let (active, due) = self.service_step(ui, ti, active, debit);
                 if self.units[ui].hp < max {
                     return PadService::Repair { due, active };
                 }
@@ -991,7 +997,16 @@ impl Battle {
 
     /// Update only registered aircraft. Surface claims remain independent
     /// from the air layer, including when parked on an occupied foundation.
+    #[cfg(test)]
     pub(super) fn advance_fixed_wing(&mut self, i: usize) -> bool {
+        self.advance_fixed_wing_with_accounts(i, &mut |_, _| false)
+    }
+
+    pub(super) fn advance_fixed_wing_with_accounts(
+        &mut self,
+        i: usize,
+        debit: &mut super::DebitRepair<'_>,
+    ) -> bool {
         let unit = self.units[i];
         let Some(craft) = self.airfield.aircraft.get(&unit.id) else {
             return false;
@@ -1112,7 +1127,7 @@ impl Battle {
                 match f.service {
                     PadService::Repair { .. } | PadService::WaitForExit => {
                         if !departing {
-                            f.service = self.visit_aircraft_repair(i, home, f.service);
+                            f.service = self.visit_aircraft_repair(i, home, f.service, debit);
                         }
                     }
                     PadService::Idle | PadService::Reload(_) => {

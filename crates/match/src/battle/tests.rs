@@ -1,5 +1,7 @@
 mod charge_crew;
 mod crushing;
+mod defence_orders;
+mod depot_billing;
 mod disc_drain;
 mod gate_entry;
 mod guard_after_script;
@@ -9,6 +11,7 @@ mod site_blast;
 mod soldier_facing;
 mod tank_bunker;
 mod turret_spin;
+mod yard_crew;
 
 use super::*;
 use rera21_sim::battle::NavalProfile;

@@ -59,14 +59,32 @@ impl Battle {
         self.designated_weapon_reaches(ui, ti, super::chebyshev(u.x, u.y, t.x, t.y))
     }
 
+    /// A building whose first weapon cannot hit the ground picks its targets
+    /// alone. It takes no attack order, not even for an aircraft in range.
+    fn takes_attack_orders(&self, ui: usize) -> bool {
+        if self.units[ui].kind != KIND_BASE {
+            return true;
+        }
+        self.agents[ui].spec.as_ref().is_none_or(|spec| {
+            // The crew of an occupied house can leave the first slot empty.
+            let first = match &spec.secondary {
+                Some(second) if spec.targets == 0 => second.targets,
+                _ => spec.targets,
+            };
+            first & TARGETS_GROUND != 0
+        })
+    }
+
     pub(super) fn object_order_allowed(&self, ui: usize, ti: usize, force: bool) -> bool {
-        self.contact_layer_allowed(ui, ti)
+        self.takes_attack_orders(ui)
+            && self.contact_layer_allowed(ui, ti)
             && self.can_aim_during_erasure(ui, ti)
             && (self.attack_order_allowed(ui, ti) || (force && self.bridge_charge_allowed(ui, ti)))
     }
 
     pub(super) fn accepts_player_attack(&self, ui: usize, ti: usize) -> bool {
         !self.parachuting_at(ui)
+            && self.takes_attack_orders(ui)
             && (self.can_engage_target(ui, ti) || self.c4_pair(ui, ti))
             && self.attack_order_allowed(ui, ti)
     }
@@ -82,6 +100,7 @@ impl Battle {
                     && self.index_of(id).is_some_and(|ui| {
                         self.player_controls_at(ui)
                             && !self.is_berserk(id)
+                            && self.takes_attack_orders(ui)
                             && self.tracked_target_visible(ui, ti)
                             && (self.bridge_charge_allowed(ui, ti)
                                 || (self.can_designate_target(ui, ti, true)

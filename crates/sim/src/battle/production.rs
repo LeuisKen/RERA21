@@ -230,6 +230,11 @@ impl Battle {
         true
     }
 
+    pub(super) fn spend_repair(&mut self, side: u8, amount: u32) -> bool {
+        self.account_mut(side)
+            .is_some_and(|bank| bank.pay_repair(u64::from(amount)))
+    }
+
     pub fn spend_human(&mut self, side: u8, amount: u32) -> bool {
         self.account_mut(side)
             .is_some_and(|bank| bank.pay_produce(u64::from(amount)))

@@ -40,6 +40,10 @@ fn pick(folder: bool, zip_only: bool) {
     });
 }
 
+fn open_website() -> bool {
+    call(|env, activity| env.call_method(activity, "openWebsite", "()Z", &[])?.z()).unwrap_or(false)
+}
+
 fn paste() -> Option<String> {
     call(|env, activity| {
         let text = env
@@ -127,6 +131,7 @@ pub extern "system" fn Java_com_rera21_android_MainActivity_nativePicked(
 pub fn android_main(app: AndroidApp) {
     rera21_engine_core::set_file_picker(pick);
     rera21_engine_core::set_clipboard_reader(paste);
+    rera21_engine_core::set_website_opener(open_website);
     if let Err(err) = rera21_engine_core::run_android(app) {
         eprintln!("Android client stopped: {err}");
     }

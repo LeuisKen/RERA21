@@ -1502,12 +1502,6 @@ impl Battle {
         if self.units[di].hp <= 0 || self.units[di].kind != KIND_BASE {
             return false;
         }
-        if !self.orders_allied(self.human_side, self.units[di].side)
-            && self.units[di].side != self.human_side
-        {
-            return false;
-        }
-        let (x, y) = (self.units[di].x, self.units[di].y);
         if self.facility_kind(dock) == Some(super::BuildingUse::Service) {
             if !self.enter(&[id], dock, super::BuildingUse::Service) {
                 return false;
@@ -1517,6 +1511,12 @@ impl Battle {
                 .push(OrderEffect::HarvestStop { unit: id });
             return true;
         }
+        if !self.orders_allied(self.human_side, self.units[di].side)
+            && self.units[di].side != self.human_side
+        {
+            return false;
+        }
+        let (x, y) = (self.units[di].x, self.units[di].y);
         // The economy reserves a refinery berth, not the building origin.
         // Finish the current drive segment before recalling or rerouting.
         if self.index_of(id).is_some_and(|i| self.agents[i].worker) {

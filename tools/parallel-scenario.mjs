@@ -234,6 +234,27 @@ export function lanScenario({ profile, ticks = 32, localRow }) {
     requests.push([side, { op: 'attack', ids: [tank.id], target: id },
       [5, ...selection(tank.id), ...word(id)]]);
   }
+  // A guest reserves its own depot. Every peer must retain the guest as
+  // issuer while the shared simulation advances under the host perspective.
+  const driver = humans.at(-2).side;
+  const yard = start.units.find(u => u.side === driver && u.kind === 2);
+  const depot = start.units.length + 1;
+  const damaged = depot + 1;
+  start.rules.BuildingTypes.push(['4', 'Depot']);
+  start.rules.VehicleTypes.push(['2', 'Rover']);
+  Object.assign(start.rules, sections({
+    Depot: { Strength: 800, UnitRepair: 'yes', NumberImpassableRows: 1 },
+    Rover: { Strength: 240, Speed: 7, Cost: 600 },
+  }));
+  start.rules.General.push(['RepairPercent', '15%'], ['RepairStep', '8']);
+  start.foundations = { [depot]: [3, 3] };
+  start.units.push(
+    { id: depot, kind: 2, side: driver, x: yard.x + 3, y: yard.y, hp: 800 },
+    { id: damaged, kind: 1, side: driver, x: yard.x + 6, y: yard.y + 1, hp: 232 });
+  start.types[depot] = 'Depot';
+  start.types[damaged] = 'Rover';
+  requests.push([driver, { op: 'enterFacility', ids: [damaged], target: depot },
+    [36, ...selection(damaged), ...word(depot)]]);
   const builder = humans.at(-1).side;
   const typeId = profile === 'ra2' ? 'NAPOWR' : 'YAPOWR';
   requests.push([builder, { op: 'build', typeId }, [18, 6, 0, ...Buffer.from(typeId)]]);
@@ -271,6 +292,10 @@ export function lanScenario({ profile, ticks = 32, localRow }) {
     }
     if (state.tick === 32) {
       assert.ok(live.get(own.id)?.x > own.x, label + ' second order did not apply');
+      if (local === driver) {
+        assert.equal(live.get(damaged)?.hp, 240, label + ' vehicle did not repair');
+        assert.equal(state.credits, 9997, label + ' wrong depot bill');
+      }
     }
   }
   return { requests, verify };

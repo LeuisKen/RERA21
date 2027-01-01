@@ -165,6 +165,14 @@ impl Game {
             MenuAction::Lan(_action) => {
                 self.show_load_error("LAN requires the desktop client.".into())
             }
+            MenuAction::Visit(page) => {
+                if self.cfg.interactive()
+                    && !page.open()
+                    && let Some(menu) = &mut self.menu
+                {
+                    menu.website_error();
+                }
+            }
             MenuAction::GameData => self.manage_assets(),
             MenuAction::Mods => self.manage_mods(None),
             MenuAction::SaveAssists => {

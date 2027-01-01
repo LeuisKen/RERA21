@@ -17,10 +17,10 @@ use super::Battle;
 
 impl Battle {
     /// Full simulation step used by [`Battle::tick`] after the ended-gate.
-    pub(super) fn run_tick_tasks(
+    pub(super) fn run_tick_tasks<F: FnMut(super::RepairAccount, u32) -> bool>(
         &mut self,
         explored: &dyn Fn(u8, i32, i32) -> bool,
-        apply: impl FnOnce(&mut Self),
+        apply: impl FnOnce(&mut Self) -> F,
     ) {
         // Admission is scoped to the issuing seat. During the shared step,
         // already-admitted boarding, capture and repair visits must continue
@@ -56,7 +56,7 @@ impl Battle {
             self.advance_scripted_warps();
         }
         self.tick_radiation(self.tick);
-        apply(self);
+        let mut debit = apply(self);
 
         // --- clocks / status (control ends with tick_status = 状态过期) ------
         // Detonate expired C4 before units act; hp=0 corpses skip fire and cull later.
@@ -86,7 +86,7 @@ impl Battle {
         self.tick_recruits();
         // Factory lane spawns via stacked occ insert; keep ability rows aligned.
         self.sync_binding_rows();
-        self.resolve_movement();
+        self.resolve_movement_with_accounts(&mut debit);
         self.finish_factory_arrivals();
         self.tick_hovercraft();
         self.reposition_obscured_vehicles();
@@ -100,7 +100,7 @@ impl Battle {
         self.tick_boarding();
         self.tick_engineers();
         self.tick_garrisons();
-        self.tick_entries();
+        self.tick_entries_with_accounts(&mut debit);
         self.target_watch_ready = false;
 
         // --- combat / projectiles / field -----------------------------------

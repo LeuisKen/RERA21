@@ -2824,6 +2824,11 @@ impl BattleSession {
         self.snapshot_shots(Vec::new(), Vec::new())
     }
 
+    pub fn is_service_depot(&self, target: u32) -> bool {
+        self.battle.as_ref().and_then(|b| b.facility_kind(target))
+            == Some(rera21_sim::battle::BuildingUse::Service)
+    }
+
     pub fn group_pointer(&self, ids: &[u32], target: u32) -> Option<MemberAction> {
         self.group_selection(ids, target)?
             .group_pointer(ids, target)
@@ -3442,6 +3447,7 @@ impl BattleSession {
         }
         // Profile flag only — never infer from economy / filename / faction.
         prepared.set_strict_garrison(profile.module.strict_garrison);
+        prepared.set_owner_only_depots(profile.module.owner_only_depots);
         prepared.set_aircraft_single_round(profile.module.aircraft_single_round);
         if let Some(rules) = &rules {
             prepared.set_aircraft_pose_dir(rules.general.audio_visual.pose_dir);
@@ -4320,6 +4326,11 @@ impl BattleSession {
         self.wings.stamp(&mut state, battle);
         self.stamp_humans(&mut state);
         self.stamp_sales(&mut state);
+        if let Some(mission) = &self.mission {
+            for plan in &mission.plans {
+                state.word(plan.credits);
+            }
+        }
         for ai in &self.opponents {
             ai.stamp_decisions(&mut state);
         }
@@ -4527,7 +4538,9 @@ impl BattleSession {
                     };
                     vision.is_none_or(|v| v.is_explored(x, y))
                 };
-                battle.tick_with_sight(&explored, |world| {
+                let mission = &mut self.mission;
+                let opponents = &mut self.opponents;
+                battle.tick_with_accounts(&explored, |world| {
                     self.wings.refresh_formations(world);
                     if let Some(rules) = rules {
                         self.support.discharge_clouds(world, rules);
@@ -4541,13 +4554,30 @@ impl BattleSession {
                             ),
                             &mut self.bindings,
                             &self.settlement,
-                            self.mission.as_mut().map(|mission| MissionHouses {
+                            mission.as_mut().map(|mission| MissionHouses {
                                 mission,
                                 registered: &mut self.registered_owners,
                             }),
                         );
                     }
                     world.sync_flight_ids(&mut self.next_id);
+                    move |account, cost| {
+                        use rera21_sim::battle::RepairAccount;
+                        let balance = match account {
+                            RepairAccount::CampaignHouse(slot) => {
+                                mission.as_mut().and_then(|m| m.house_balance_mut(slot))
+                            }
+                            RepairAccount::ComputerSeat(side) => opponents
+                                .iter_mut()
+                                .find(|o| o.side() == side)
+                                .map(|o| o.balance_mut()),
+                        };
+                        let Some(balance) = balance.filter(|b| **b >= cost) else {
+                            return false;
+                        };
+                        *balance -= cost;
+                        true
+                    }
                 });
                 battle.sync_flight_ids(&mut self.next_id);
                 Self::settle_refinery_transfers(battle, &mut self.opponents);
@@ -7382,6 +7412,13 @@ impl BattleSession {
 
     /// Field + ability clocks + mutation/survivor spawn drains.
     fn tick_session_bindings(&mut self) {
+        if let Some(battle) = self.battle.as_mut() {
+            // A vehicle that unfolds into a building changes its type.
+            for id in battle.take_converted() {
+                self.bindings
+                    .bind_unit(battle, self.rules.as_ref(), &self.unit_meta, id);
+            }
+        }
         if !self.bindings.is_live() {
             if let Some(battle) = self.battle.as_mut() {
                 collect_bridge_repairs(
@@ -7623,8 +7660,7 @@ impl BattleSession {
         let crew_key = self.bindings.abilities().crew_type_for_plan(&plan);
         let eng_key = self.bindings.abilities().engineer_type();
         for i in 0..count {
-            let use_eng = plan.last_is_engineer && i + 1 == count;
-            let key = if use_eng && eng_key > 0 {
+            let key = if plan.engineer == Some(i) && eng_key > 0 {
                 eng_key
             } else {
                 crew_key

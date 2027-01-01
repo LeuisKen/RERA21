@@ -38,10 +38,6 @@ pub enum BuildingUse {
 }
 
 impl BuildingUse {
-    fn allied_entry(self) -> bool {
-        matches!(self, Self::Service | Self::Armory)
-    }
-
     fn queued_ingress(self) -> bool {
         matches!(self, Self::BioReactor | Self::Armory | Self::Hospital)
     }
@@ -106,6 +102,7 @@ pub(super) struct Entries {
     /// Bound in acquisition order. Ownership and liveness are checked on delivery.
     pub(super) cloning_sites: Vec<u32>,
     recycle_at_cloning_sites: bool,
+    owner_only_depots: bool,
     pending: Vec<PendingEnter>,
     /// Number of queued depot exits in pending. Only these need a pre-drive visit.
     service_departures: usize,
@@ -154,9 +151,8 @@ impl Battle {
     /// The building owns the action. A client may supply only actors and target.
     pub fn facility_kind(&self, target: u32) -> Option<BuildingUse> {
         let i = self.index_of(target)?;
-        if self.service_owner(i, self.human_side)
-            && self.facility_structure_ok(i, BuildingUse::Service)
-        {
+        // A depot answers each vehicle's house, which can differ from the issuer.
+        if self.facility_structure_ok(i, BuildingUse::Service) {
             return Some(BuildingUse::Service);
         }
         let q = self.agents[i].quarters.as_ref()?;
@@ -174,7 +170,7 @@ impl Battle {
             return None;
         };
         ((self.units[i].side == self.human_side
-            || kind.allied_entry() && self.service_owner(i, self.human_side))
+            || kind == BuildingUse::Armory && self.allied(self.units[i].side, self.human_side))
             && self.facility_structure_ok(i, kind))
         .then_some(kind)
     }
@@ -199,7 +195,8 @@ impl Battle {
             let Some(ui) = self.index_of(id) else {
                 return false;
             };
-            if self.units[ui].side != self.human_side || !self.can_request_entry(ui, ti, kind, true)
+            if !self.entry_authorized(ui, kind, self.human_side, true)
+                || !self.can_request_entry(ui, ti, kind, true)
             {
                 return false;
             }
@@ -336,11 +333,16 @@ impl Battle {
     }
 
     /// Advance pending facility approaches and hospital heal timers.
+    #[cfg(test)]
     pub(super) fn tick_entries(&mut self) {
+        self.tick_entries_with_accounts(&mut |_, _| false);
+    }
+
+    pub(super) fn tick_entries_with_accounts(&mut self, debit: &mut super::DebitRepair<'_>) {
         self.prune_entry_state();
         self.tick_departures();
         self.tick_absorber_exits();
-        self.tick_pending_enters();
+        self.tick_pending_enters(debit);
         self.tick_hospital_jobs();
     }
 
@@ -481,8 +483,8 @@ impl Battle {
             return None;
         }
         if self.units[ti].side != side
-            && kind != BuildingUse::Garrison
-            && !(kind.allied_entry() && self.service_owner(ti, side))
+            && !matches!(kind, BuildingUse::Garrison | BuildingUse::Service)
+            && !(kind == BuildingUse::Armory && self.allied(self.units[ti].side, side))
         {
             return None;
         }
@@ -507,7 +509,7 @@ impl Battle {
             let mut need = 0u32;
             for &id in &batch {
                 let ui = self.index_of(id)?;
-                if self.units[ui].side != side {
+                if !self.entry_authorized(ui, kind, side, player) {
                     return None;
                 }
                 // New orders reject units already queued (own or other facility).
@@ -524,6 +526,15 @@ impl Battle {
             }
             Some(batch)
         }
+    }
+
+    fn entry_authorized(&self, ui: usize, kind: BuildingUse, issuer: u8, player: bool) -> bool {
+        // During a shared simulation step several human seats can be active.
+        // Only a campaign can grant command of an additional house.
+        if player && self.campaign && kind == BuildingUse::Service {
+            return self.player_controls_at(ui);
+        }
+        self.units[ui].side == issuer
     }
 
     fn can_request_entry(&self, ui: usize, ti: usize, kind: BuildingUse, playable: bool) -> bool {
@@ -595,9 +606,11 @@ impl Battle {
         if self.agents[ui].mobility == MOBILITY_FLY || self.agents[ui].motion.bridge_fall != 0 {
             return false;
         }
-        // A change of allegiance does not forbid industrial facilities.
-        let industrial = matches!(kind, BuildingUse::Grinder | BuildingUse::BioReactor);
-        if (!industrial && self.is_controlled(u.id)) || self.is_carried(u.id) {
+        let accepts_controlled = matches!(
+            kind,
+            BuildingUse::Service | BuildingUse::Grinder | BuildingUse::BioReactor
+        );
+        if self.is_carried(u.id) || (!accepts_controlled && self.is_controlled(u.id)) {
             return false;
         }
         if self.control_links().any(|(c, _)| c == u.id) {
@@ -913,10 +926,12 @@ impl Battle {
 
     fn valid_entry_contact(&self, pending: PendingEnter, ui: usize, ti: usize) -> bool {
         self.units[ui].hp > 0
-            && self.units[ui].side == pending.side
+            && self.entry_authorized(ui, pending.kind, pending.side, pending.player)
             && self.facility_structure_ok(ti, pending.kind)
-            && (self.units[ti].side == pending.side
-                || (pending.kind.allied_entry() && self.service_owner(ti, pending.side))
+            && (pending.kind == BuildingUse::Service
+                || self.units[ti].side == pending.side
+                || (pending.kind == BuildingUse::Armory
+                    && self.allied(self.units[ti].side, pending.side))
                 || (pending.kind == BuildingUse::Garrison && self.units[ti].side == SIDE_NEUTRAL))
             && self.facility_unit_ok(ui, ti, pending.kind, false)
     }
@@ -1029,7 +1044,7 @@ impl Battle {
         self.apply_enter_arrival(ui, ti, pending.kind)
     }
 
-    fn tick_pending_enters(&mut self) {
+    fn tick_pending_enters(&mut self, debit: &mut super::DebitRepair<'_>) {
         let mut i = 0;
         while i < self.entries.pending.len() {
             let pending = self.entries.pending[i];
@@ -1050,7 +1065,7 @@ impl Battle {
                 continue;
             }
             if pending.kind == BuildingUse::Service {
-                self.tick_service(ui, ti, i);
+                self.tick_service(ui, ti, i, debit);
                 i += 1;
                 continue;
             }
