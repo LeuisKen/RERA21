@@ -90,6 +90,26 @@ pub(super) struct Clip {
     pub failed: bool,
 }
 impl Clip {
+    /// A short silent sample without a file.
+    #[cfg(test)]
+    pub fn silent(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            data: Region {
+                path: Arc::default(),
+                offset: 0,
+                len: 0,
+            },
+            index: None,
+            cache: Some(Arc::new(Pcm {
+                hz: 22050,
+                channels: 1,
+                samples: vec![0; 64],
+            })),
+            failed: false,
+        }
+    }
+
     pub fn decode(&mut self) -> Option<Arc<Pcm>> {
         if let Some(cached) = &self.cache {
             return Some(cached.clone());

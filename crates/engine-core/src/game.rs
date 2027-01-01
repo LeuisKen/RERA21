@@ -2147,8 +2147,8 @@ impl Game {
             self.audio.general("guibuildsound");
             self.audio.general("scoldsound");
         }
-        if self.hud.take_tab_click() {
-            self.audio.general("guitabsound");
+        if let Some(key) = self.hud.take_button_sound() {
+            self.audio.general(key);
         }
         // HUD Menu / Continue mutate pause directly — align with Esc restore rules.
         if !was_menu && self.hud.menu {

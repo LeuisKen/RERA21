@@ -222,11 +222,15 @@ impl Game {
             NextObject | PreviousObject | TypeSelect | CombatantSelect | HealthNav
             | VeterancyNav => {
                 self.nav.follow = None;
+                let before = (cmd == TypeSelect).then(|| self.input.selected.clone());
                 self.select_command(cmd, shifted);
                 self.expand_waypoint_group();
                 if !self.input.selected.is_empty() {
                     self.plan.deselect();
-                    self.audio.selection(&self.input.selected);
+                    // This key adds to the selection. Without a new unit it is silent.
+                    if before.as_ref() != Some(&self.input.selected) {
+                        self.audio.selection(&self.input.selected);
+                    }
                 }
             }
             Tab(_) | ToggleRepair | ToggleSell | SidebarUp | SidebarDown => {

@@ -688,14 +688,17 @@ impl Battle {
             .is_some_and(|a| a.motion.descent.is_some())
     }
 
-    /// Report a completed production order at the building that delivered it.
-    /// A free copy leaves a doorway without completing another order.
-    pub fn note_unit_created(&mut self, producer: u32) {
+    /// Report a completed production order at the building that delivered it,
+    /// and at the finished unit. A free copy leaves a doorway without completing another order.
+    pub fn note_unit_created(&mut self, producer: u32, product: u32) {
         if let Some(i) = self.index_of(producer)
             && self.units[i].kind == KIND_BASE
             && self.units[i].hp > 0
         {
             self.emit_visual(i, super::CombatVisualKind::UnitCreated);
+        }
+        if let Some(i) = self.index_of(product) {
+            self.emit_visual(i, super::CombatVisualKind::ProductFinished);
         }
     }
 

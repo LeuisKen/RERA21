@@ -1466,12 +1466,16 @@ impl Battle {
                 .unwrap_or(0);
             self.rearm_weapon(ai, rider, from_id, to_id, &ballistics, rof);
             let _ = self.drain_attach(from_id, to_id, range_cells);
-            // Tracer still records a zero-flight shot for UI / feedback.
+            // Tracer still records a zero-flight shot for UI / feedback. The ray
+            // has its own sound, so the weapon does not report the shot.
             if index < self.shot_buf.len() {
                 self.shot_buf[index].flight = 0;
                 self.shot_buf[index].style = 0;
                 self.shot_buf[index].anim = ballistics.anim;
-                self.shot_buf[index].effect = effect;
+                self.shot_buf[index].effect = ShotEffect {
+                    report: None,
+                    ..effect
+                };
                 self.shot_buf[index].beam = ballistics.beam;
                 self.shot_buf[index].slot = slot;
                 self.shot_buf[index].yaw32 = yaw32;

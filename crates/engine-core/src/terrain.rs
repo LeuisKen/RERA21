@@ -37,7 +37,7 @@ const PICK_RADIUS: i32 = 3;
 const TERRAIN_TUNNEL: u8 = 5;
 const TERRAIN_ROCK1: u8 = 7;
 const TERRAIN_ROCK2: u8 = 8;
-const TERRAIN_WATER: u8 = 9;
+pub(crate) const TERRAIN_WATER: u8 = 9;
 const TERRAIN_CLIFF: u8 = 15;
 
 /// No cell / unmapped.
