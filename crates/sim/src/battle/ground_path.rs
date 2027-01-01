@@ -697,16 +697,12 @@ impl Battle {
         target: u32,
         immediate_walk: &mut bool,
     ) -> (Option<(i32, i32)>, bool) {
-        let Some(ti) = self.index_of(target) else {
+        let Some(ti) = self.reserved_ingress(ui, target) else {
             return (None, false);
         };
         let u = self.units[ui];
-        let t = self.units[ti];
         // Landing on the foundation ends an approach. A recruit starting
         // in its own doorway has not landed yet and can step inward.
-        if t.hp <= 0 || t.side != u.side {
-            return (None, false);
-        }
         if self.on_shelter_footprint(ui, ti) {
             if !self.leaving_producer(u.id) {
                 return (None, false);

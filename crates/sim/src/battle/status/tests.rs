@@ -151,6 +151,34 @@ fn magnetic_lift_moves_air_reservation_and_restores_original_drive() {
 }
 
 #[test]
+fn magnetic_transit_shares_air_columns_without_taking_parked_slots() {
+    let mut b = Battle::new(10, 4, vec![u(1, SIDE_PLAYER, KIND_TANK, 2, 1)], open(10, 4));
+    for (id, x) in [(2, 6), (3, 5)] {
+        assert!(b.reinforce_as(u(id, SIDE_ENEMY, KIND_TANK, x, 1), MOBILITY_FLY));
+    }
+    assert!(b.reinforce(u(4, SIDE_ENEMY, KIND_TANK, 6, 1)));
+    let start = b.cell_index(6, 1).unwrap();
+    let cross = b.cell_index(5, 1).unwrap();
+    assert!(!b.set_mobility(4, MOBILITY_FLY));
+    b.configure_magnetic_motion(4, [24, 8, 32, 8, 4, 0, 0]);
+    b.agents[0].order = Order::Attack { target: 4 };
+    assert!(b.status_magnetic_acquire(0, 3, 5000));
+    assert_eq!(b.layer_mark(start, MOBILITY_FLY), 2);
+    assert!(!b.status_magnetic_acquire(0, 3, 5000));
+    let mut passed = false;
+    for _ in 0..80 {
+        b.tick_status();
+        passed |= b.units[3].x == 5 && b.air_height(4) > 0;
+        assert_eq!(b.layer_mark(start, MOBILITY_FLY), 2);
+        assert_eq!(b.layer_mark(cross, MOBILITY_FLY), 3);
+    }
+    assert!(passed);
+    assert!(b.air_transit.is_empty());
+    assert_eq!((b.units[3].x, b.units[3].y, b.air_height(4)), (1, 1, 0));
+    assert_eq!(b.layer_mark(b.cell_index(1, 1).unwrap(), MOBILITY_LAND), 4);
+}
+
+#[test]
 fn magnetic_pull_accelerates_while_climbing_and_crosses_the_emitter() {
     let mut b = Battle::new(
         10,

@@ -2825,9 +2825,17 @@ impl BattleSession {
         self.snapshot_shots(Vec::new(), Vec::new())
     }
 
-    pub fn is_service_depot(&self, target: u32) -> bool {
-        self.battle.as_ref().and_then(|b| b.facility_kind(target))
-            == Some(rera21_sim::battle::BuildingUse::Service)
+    pub fn has_house_entry_rules(&self, target: u32) -> bool {
+        use rera21_sim::battle::BuildingUse;
+        self.battle.as_ref().is_some_and(|battle| {
+            // An allied bunker can still receive an approach order when
+            // its owner cannot be commanded by this player.
+            battle.quarters(target).is_some_and(|q| q.bunker)
+                || matches!(
+                    battle.facility_kind(target),
+                    Some(BuildingUse::Service | BuildingUse::BioReactor)
+                )
+        })
     }
 
     pub fn group_pointer(&self, ids: &[u32], target: u32) -> Option<MemberAction> {
@@ -6437,7 +6445,7 @@ impl BattleSession {
             return Err("invalid_request");
         };
         if let Some(host) = battle.bunker_host(id)
-            && !battle.is_controlled(id)
+            && battle.player_controls(id)
         {
             return battle
                 .exit_building(host)
@@ -6492,7 +6500,7 @@ impl BattleSession {
                 return None;
             }
             let captive = battle.is_controlled(id);
-            if (!captive && battle.bunker_host(id).is_some()) || battle.can_toggle_stance(id) {
+            if battle.bunker_host(id).is_some() || battle.can_toggle_stance(id) {
                 Some((id, Toggle))
             } else if captive {
                 None
@@ -9179,7 +9187,7 @@ fn prepare_battle(
             return Err("invalid_layout");
         }
     }
-    let mut infantry_spots = HashMap::<(i32, i32), (u8, usize, u8)>::new();
+    let mut infantry_spots = HashMap::<(i32, i32, bool), (u8, usize, u8)>::new();
     // MOBILITY_FLY mobiles only; ground (land/water/amphibious/buildings) stay in occupied.
     let mut air_occupied = HashSet::with_capacity(req.units.len());
     let mut deck_occupied = HashSet::with_capacity(req.bridge_units.len());
@@ -9227,9 +9235,7 @@ fn prepare_battle(
                 .and_then(|id| rules?.get(id))
                 .is_some_and(|t| t.kind == unit.kind && t.mobility != MOBILITY_FLY);
         if let Some(spot) = requested
-            && (!can_share
-                || on_deck.contains(&unit.id)
-                || !rera21_sim::map::occupancy::INFANTRY_SUB_CELLS.contains(&spot))
+            && (!can_share || !rera21_sim::map::occupancy::INFANTRY_SUB_CELLS.contains(&spot))
         {
             return Err("invalid_layout");
         }
@@ -9300,6 +9306,26 @@ fn prepare_battle(
             } else if unit.side > max_side {
                 return Err("invalid_units");
             }
+            let deck = on_deck.contains(&unit.id);
+            if can_share {
+                // The first soldier reserves the anchor on its physical
+                // layer below. Further soldiers share only that layer.
+                let key = (unit.x, unit.y, deck);
+                let reserved = requested.map_or(0, |spot| 1u8 << spot);
+                if let Some((side, count, mask)) = infantry_spots.get_mut(&key) {
+                    if *side != unit.side
+                        || *count >= OpeningBudget::INFANTRY_PER_CELL
+                        || *mask & reserved != 0
+                    {
+                        return Err("invalid_layout");
+                    }
+                    *count += 1;
+                    *mask |= reserved;
+                    pending.push((unit.clone(), type_id));
+                    continue;
+                }
+                infantry_spots.insert(key, (unit.side, 1, reserved));
+            }
             let air = unit_uses_air_layer(rules, type_id.as_deref(), unit.kind);
             if unit.kind == 2 {
                 // Ordinary buildings: claim only the anchor here. Full (W,H) goes into
@@ -9359,7 +9385,7 @@ fn prepare_battle(
                         },
                     );
                 }
-            } else if on_deck.contains(&unit.id) {
+            } else if deck {
                 claim_air_anchor_cell(
                     (unit.x, unit.y),
                     (width, height),
@@ -9388,24 +9414,6 @@ fn prepare_battle(
                     voids.as_deref(),
                     &mut occupied,
                 )?;
-            } else if can_share {
-                // Validate the first anchor exactly as for other ground units.
-                // Additional occupants must fit distinct spots of the same side.
-                let cell = (unit.x, unit.y);
-                let reserved = requested.map_or(0, |spot| 1u8 << spot);
-                if let Some((side, count, mask)) = infantry_spots.get_mut(&cell) {
-                    if *side != unit.side
-                        || *count >= OpeningBudget::INFANTRY_PER_CELL
-                        || *mask & reserved != 0
-                    {
-                        return Err("invalid_layout");
-                    }
-                    *count += 1;
-                    *mask |= reserved;
-                } else {
-                    claim_anchor_cell(cell, (width, height), cells, &blocked, &mut occupied)?;
-                    infantry_spots.insert(cell, (unit.side, 1, reserved));
-                }
             } else {
                 claim_anchor_cell(
                     (unit.x, unit.y),

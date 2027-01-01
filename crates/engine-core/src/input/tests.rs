@@ -734,6 +734,11 @@ fn shift_box_appends_union_and_drag_needs_drag_threshold() {
     assert!(input.selected.contains(&1), "shift box must not toggle off");
     assert!(input.selected.contains(&2), "shift box appends new hit");
     assert_eq!(input.selected, vec![1, 2]);
+    assert_eq!(input.selection_speaker, Some(2));
+    input.down(40, 40);
+    input.motion(100, 70);
+    let _ = input.up(100, 70, true, false, &st, &poses, None);
+    assert_eq!(input.selection_speaker, None);
 }
 
 #[test]
@@ -2054,6 +2059,86 @@ fn neutral_shelter_with_health(hp: i32) -> (BattleSession, BattleResponse) {
         "expected state, got {started:?}"
     );
     (session, started)
+}
+
+#[test]
+fn one_depot_click_sends_both_the_engineer_and_the_damaged_vehicle() {
+    use rera21_match::battle::OrderTarget;
+
+    for profile in ["ra2", "yuri"] {
+        let mut body = shelter_body(400);
+        body["profileId"] = profile.into();
+        body["rules"]["CIVH"] = serde_json::json!([
+            ["Strength", "800"],
+            ["UnitRepair", "yes"],
+            ["NumberImpassableRows", "1"],
+            ["Repairable", "yes"]
+        ]);
+        body["foundations"]["3"] = serde_json::json!([3, 3]);
+        body["units"][1]["side"] = 0.into();
+        body["units"][1]["hp"] = 180.into();
+        body["units"][2]["side"] = 0.into();
+        let mut session = BattleSession::new();
+        let state = session.handle(&serde_json::to_vec(&body).unwrap());
+        let BattleResponse::State { units, .. } = &state else {
+            panic!("{state:?}")
+        };
+        let depot = units.iter().find(|u| u.id == 3).unwrap();
+        let mut input = Input {
+            selected: vec![4, 2],
+            ..Default::default()
+        };
+        assert!(matches!(
+            input.target_action(depot, &session, None),
+            TargetAction::Group(crate::cursor::Icon::Enter)
+        ));
+        let order = input
+            .unit_order_on_map(Some(3), Some((5, 3)), &state, &session)
+            .unwrap();
+        assert!(matches!(&order, Request::GroupTarget { ids, target: 3 } if ids == &[4, 2]));
+        assert!(matches!(
+            session.dispatch(order),
+            BattleResponse::State { .. }
+        ));
+        for id in [2, 4] {
+            assert_eq!(
+                session.player_order_target(id),
+                Some(OrderTarget::Approach { target: 3 }),
+                "{profile}, actor {id}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_tank_approaches_an_allied_bunker_without_gaining_entry() {
+    let mut body = shelter_body(400);
+    body["profileId"] = "yuri".into();
+    body["campaign"] = true.into();
+    body["rules"]["CIVH"] = serde_json::json!([
+        ["Strength", "400"],
+        ["Bunker", "yes"],
+        ["NumberImpassableRows", "0"]
+    ]);
+    body["units"][1]["side"] = 0.into();
+    body["units"][2]["side"] = 2.into();
+    let mut session = BattleSession::new();
+    let state = session.handle(&serde_json::to_vec(&body).unwrap());
+    let BattleResponse::State { units, .. } = &state else {
+        panic!("{state:?}")
+    };
+    let bunker = units.iter().find(|u| u.id == 3).unwrap();
+    let mut input = Input {
+        selected: vec![2],
+        ..Default::default()
+    };
+    assert!(session.contextual_order(&[2], 3).is_none());
+    assert!(matches!(
+        input.target_action(bunker, &session, None),
+        TargetAction::Group(crate::cursor::Icon::Blocked)
+    ));
+    let order = input.unit_order_on_map(Some(3), Some((4, 2)), &state, &session);
+    assert!(matches!(order, Some(Request::GroupTarget { ids, target: 3 }) if ids == [2]));
 }
 
 #[test]

@@ -222,6 +222,9 @@ pub struct Input {
     pub mode: Mode,
     press: Option<FieldPress>,
     modifiers: PointerModifiers,
+    /// First new member encountered by the most recent pointer release,
+    /// before any command leader is moved to the front.
+    pub(crate) selection_speaker: Option<u32>,
     /// Last sole-selected id for MCV double-select deploy.
     last_select: Option<u32>,
     /// Skirmish friend/foe by side; `None` keeps legacy enemy=1.
@@ -445,6 +448,7 @@ impl Input {
         session: Option<&BattleSession>,
         sprite_hit: Option<PaintedPick>,
     ) -> Option<Request> {
+        self.selection_speaker = None;
         self.hover = (x, y);
         let press = self.press.take();
         self.drag = None;
@@ -697,20 +701,14 @@ impl Input {
             {
                 return TargetAction::Rescue;
             }
-            // A repair invitation takes precedence over a group's attack
-            // cursor. On refusal, even a single driver acts on its own treaties.
-            let depot = t.kind == KIND_BASE && session.is_service_depot(t.id);
-            let depot_order = if depot {
-                session.contextual_order(ids, t.id)
-            } else {
-                None
-            };
-            if (ids.len() == 1 || matches!(depot_order, Some(Request::EnterFacility { .. })))
-                && let Some(order) = depot_order
-            {
+            // A group click must retain every driver and engineer. A single
+            // driver still needs a group action when its invitation is refused.
+            let single_facility =
+                ids.len() == 1 && t.kind == KIND_BASE && session.has_house_entry_rules(t.id);
+            if single_facility && let Some(order) = session.contextual_order(ids, t.id) {
                 return TargetAction::Command(order);
             }
-            if (depot || ids.len() > 1)
+            if (single_facility || ids.len() > 1)
                 && (t.kind == KIND_BASE || civilian || self.is_hostile(t.side))
                 && let Some(action) = session.group_pointer(ids, t.id)
             {
@@ -726,15 +724,10 @@ impl Input {
                     Plant => Icon::Dynamite,
                     Disarm => Icon::Disarm,
                     Demolish | Sabotage => Icon::Demolish,
-                    Occupy | Capture | Infiltrate => Icon::Enter,
+                    Occupy | Capture | Infiltrate | EnterFacility => Icon::Enter,
                 });
             }
-            let order = if depot {
-                depot_order
-            } else {
-                session.contextual_order(ids, t.id)
-            };
-            if let Some(order) = order {
+            if !single_facility && let Some(order) = session.contextual_order(ids, t.id) {
                 return TargetAction::Command(order);
             }
             if t.kind == KIND_BASE && session.armory_refused(ids, t.id) {
@@ -1221,6 +1214,7 @@ impl Input {
             self.selected.retain(|id| *id != unit.id);
             self.last_select = None;
         } else if !self.selected.contains(&unit.id) {
+            self.selection_speaker = Some(unit.id);
             if self.prepends(unit) {
                 self.selected.insert(0, unit.id);
             } else {
@@ -1300,12 +1294,17 @@ impl Input {
             }
         }
         self.passenger_scratch.clear();
-        if caught && world.session.is_some() {
-            self.selected[start..].sort_by_cached_key(|id| {
-                unit_by_sorted_id(world.units, *id)
-                    .map(|u| (u.air_height > 0, i64::from(u.x) + i64::from(u.y)))
-            });
-            self.order_additions(world.units, start);
+        if caught {
+            if world.session.is_some() {
+                self.selected[start..].sort_by_cached_key(|id| {
+                    unit_by_sorted_id(world.units, *id)
+                        .map(|u| (u.air_height > 0, i64::from(u.x) + i64::from(u.y)))
+                });
+            }
+            self.selection_speaker = self.selected.get(start).copied();
+            if world.session.is_some() {
+                self.order_additions(world.units, start);
+            }
         }
         caught
     }

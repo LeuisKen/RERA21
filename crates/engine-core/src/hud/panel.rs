@@ -305,7 +305,7 @@ impl Default for Panel {
             scroll: 3,
             lines: true,
             tooltips: true,
-            show_hidden: false,
+            show_hidden: true,
         }
     }
 }
@@ -600,7 +600,9 @@ impl Hud {
             {
                 panel.scroll = 6 - rate.min(6);
             }
-            panel.show_hidden = crate::art::flag_yes(ini.get("Options", "ShowHidden"));
+            if let Some(enabled) = Library::show_hidden_setting(&ini) {
+                panel.show_hidden = enabled;
+            }
             panel.tooltips = ini.get("Options", "ToolTips").is_none_or(|s| {
                 !matches!(
                     s.trim().to_ascii_lowercase().as_str(),
@@ -1474,10 +1476,11 @@ mod tests {
         assert_eq!(tap(&mut h, 380, 525), PanelCommand::Lines(false));
         assert_eq!(tap(&mut h, 572, 525), PanelCommand::ToggleTips);
         assert!(!h.panel.tooltips);
-        assert_eq!(tap(&mut h, 380, 554), PanelCommand::ShowHidden(true));
         assert!(h.show_hidden());
         assert_eq!(tap(&mut h, 380, 554), PanelCommand::ShowHidden(false));
         assert!(!h.show_hidden());
+        assert_eq!(tap(&mut h, 380, 554), PanelCommand::ShowHidden(true));
+        assert!(h.show_hidden());
         assert_eq!(tap(&mut h, 1184, 265), PanelCommand::OpenKeys);
         assert!(h.panel_back());
         assert_eq!(h.panel.page, PanelPage::Controls);

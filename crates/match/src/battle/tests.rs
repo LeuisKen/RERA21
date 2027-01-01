@@ -9940,6 +9940,71 @@ fn opening_native_spots_accept_only_three_same_side_infantry() {
 }
 
 #[test]
+fn native_infantry_reserve_three_independent_spots_on_each_bridge_layer() {
+    for (profile, campaign) in [("ra2", true), ("yuri", false)] {
+        for overlay in [25, 83] {
+            let request = || {
+                let mut req: StartRequest =
+                    serde_json::from_value(opening_spot_fixture(profile)).unwrap();
+                req.campaign = campaign;
+                if campaign {
+                    req.skirmish_seats.clear();
+                }
+                req.bridge_units = vec![1, 2, 3];
+                req.infantry_spots = vec![(1, 4), (2, 2), (3, 3)];
+                req
+            };
+            let mut session = BattleSession::new();
+            let start = |session: &mut BattleSession, request| {
+                session.start_native(
+                    request,
+                    NativeOpening {
+                        playable: vec![true; 144],
+                        ground_levels: vec![0; 144],
+                        facings: &HashMap::new(),
+                        terrain: Vec::new(),
+                        overlays: Vec::new(),
+                        smudges: Vec::new(),
+                        ramps: Vec::new(),
+                        terrain_objects: Vec::new(),
+                        bridges: vec![(2, 2, overlay, 100)],
+                    },
+                )
+            };
+            let mut req = request();
+            let mut fourth = req.units[0].clone();
+            fourth.id = 5;
+            req.units.push(fourth.clone());
+            req.bridge_units.push(5);
+            assert_eq!(
+                start(&mut session, req),
+                BattleResponse::error("invalid_layout")
+            );
+            let mut req = request();
+            if overlay == 25 {
+                // A soldier in the underpass can use the same sub-cell.
+                req.units.push(fourth);
+                req.infantry_spots.push((5, 4));
+            }
+            let response = start(&mut session, req);
+            assert!(
+                matches!(response, BattleResponse::State { .. }),
+                "{response:?}"
+            );
+            let battle = session.battle.as_ref().unwrap();
+            for (id, spot) in [(1, 4), (2, 2), (3, 3)] {
+                assert!(battle.unit_on_bridge(id));
+                assert_eq!(session.infantry_sub_cell(id), Some(spot));
+            }
+            if overlay == 25 {
+                assert!(!battle.unit_on_bridge(5));
+                assert_eq!(session.infantry_sub_cell(5), Some(4));
+            }
+        }
+    }
+}
+
+#[test]
 fn opening_planned_spots_are_shared_by_native_and_wire_starts() {
     let mut session = BattleSession::new();
     for profile in ["ra2", "yuri"] {
