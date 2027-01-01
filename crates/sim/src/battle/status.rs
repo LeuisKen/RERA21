@@ -33,6 +33,9 @@ const PARASITE_LIMBO: (i32, i32) = (i32::MIN, i32::MIN);
 /// A live host can be contested again if a long flight outlasts this reservation.
 const BOARDING_WINDOW: u32 = 20;
 const FORCED_RELEASE_TICKS: u32 = 50;
+/// A flying craft checks at this interval that it still is above the building
+/// that it drains.
+const DRAIN_VISIT: u32 = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Release {
@@ -671,42 +674,20 @@ impl Battle {
             .any(|row| row.dropping && (row.attacker, row.victim) == (attacker, victim))
     }
 
-    /// Cell-targeted vertical weapons stop at the outer edge of their
-    /// reach. Flying into the foundation instead adds the roof height and
-    /// moves both the craft and the source of the attached effect.
+    /// A craft that flies drains a building from the air above it. Returns
+    /// the building's middle, where the craft stops before the shot.
     pub(in crate::battle) fn drain_station(
         &self,
         ai: usize,
         ti: usize,
         slot: u8,
-    ) -> Option<(i32, i32)> {
-        if self.agents[ai].mobility != MOBILITY_FLY
-            || self.units[ti].kind != KIND_BASE
-            || !self.is_drain_weapon(self.units[ai].id, slot)
-            || !self.drainable_target(ti)
-        {
-            return None;
-        }
-        let unit = self.units[ti];
-        let agent = &self.agents[ai];
-        if agent.ballistics[usize::from(slot)].cell_rangefinding
-            && let Some(spec) = agent.spec.as_ref()
-        {
-            let range = if slot == 0 {
-                spec.range_256
-            } else {
-                spec.secondary.as_ref()?.range_256
-            };
-            // The upper corner of the foundation projects to the roof.
-            // Resolve the diagonal offset in weapon units, before rounding
-            // to the grid, so shorter-ranged drains can still target the cell.
-            let squared = i64::from(range.max(0)).pow(2);
-            let offset = (squared / 2).isqrt() as i32 / 256;
-            let offset = offset.min(unit.x).min(unit.y);
-            return Some((unit.x - offset, unit.y - offset));
-        }
-        let (w, h) = self.structure_size(unit.id).unwrap_or((1, 1));
-        Some((unit.x + w / 2, unit.y + h / 2))
+    ) -> Option<[i32; 3]> {
+        let craft = &self.agents[ai];
+        ((craft.mobility == MOBILITY_FLY || craft.motion.jet != 0)
+            && self.units[ti].kind == KIND_BASE
+            && self.is_drain_weapon(self.units[ai].id, slot)
+            && self.drainable_target(ti))
+        .then(|| self.object_center_256(ti))
     }
 
     pub fn drain_links(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
@@ -1378,6 +1359,10 @@ impl Battle {
             .any(|d| !d.stopping && d.attacker == attacker && d.victim == victim)
         {
             return true;
+        }
+        // A building has room for one ray. A second craft gets nothing.
+        if (self.control.status.drains.iter()).any(|d| !d.stopping && d.victim == victim) {
+            return false;
         }
         // FreeAll: release outgoing MC held by the drain victim.
         if self.is_controlling(victim) {
@@ -2424,11 +2409,11 @@ impl Battle {
                             self.units[ti].x,
                             self.units[ti].y,
                         );
-                        let station = self.drain_station(ai, ti, 1);
-                        if let Some(spot) = station {
-                            spot != (self.units[ai].x, self.units[ai].y)
-                                || !matches!(self.agents[ai].order,
-                                    Order::Attack { target } | Order::Guard { target } if target == row.victim)
+                        // The shot that attaches the ray ends the attack order.
+                        // The ray lasts until the craft leaves the building.
+                        if self.agents[ai].mobility == MOBILITY_FLY {
+                            self.tick.is_multiple_of(DRAIN_VISIT)
+                                && !self.on_shelter_footprint(ai, ti)
                         } else {
                             dist > row.range
                         }

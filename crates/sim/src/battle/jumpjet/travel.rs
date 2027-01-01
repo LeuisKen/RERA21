@@ -356,12 +356,13 @@ impl Battle {
                 if gun.vertical_drop().is_some() && gun.minimum_256 == 0 {
                     return Some(RotorGoal::over(self.object_center_256(ti)));
                 }
+                if let Some(middle) = self.drain_station(ui, ti, slot) {
+                    return Some(RotorGoal::over(middle));
+                }
                 if self.in_attack_range(ui, ti, distance) {
                     return None;
                 }
-                Some(RotorGoal::centered(
-                    self.drain_station(ui, ti, slot).unwrap_or((t.x, t.y)),
-                ))
+                Some(RotorGoal::centered((t.x, t.y)))
             }
             Order::AttackGround { x, y, scenery } if profile.balloon_hover => {
                 if !self.entered_play_area(ui) || (scenery && !self.has_scenery(x, y)) {

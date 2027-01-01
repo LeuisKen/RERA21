@@ -5358,8 +5358,8 @@ impl Battle {
         } else {
             return false;
         };
-        if !control && let Some(spot) = self.drain_station(attacker, target, slot) {
-            return spot == (self.units[attacker].x, self.units[attacker].y);
+        if !control && self.drain_station(attacker, target, slot).is_some() {
+            return agent.mobility == MOBILITY_FLY && self.on_shelter_footprint(attacker, target);
         }
         let gun = &agent.ballistics[usize::from(slot)];
         if gun.cell_rangefinding && self.is_walking_infantry(attacker) && agent.move_cooldown != 0 {
