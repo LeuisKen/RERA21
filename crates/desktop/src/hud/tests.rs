@@ -3076,6 +3076,7 @@ fn tab_hotkey_only_navigates_populated_mobile_and_support_tabs() {
     for tab in [TAB_INFANTRY, TAB_VEHICLE, TAB_DEFENSE] {
         hud.tab_hotkey(tab, &state, &mut input);
         assert_eq!(hud.active_tab, tab);
+        assert!(!hud.take_tab_click());
         assert_eq!(input.mode, Mode::Normal);
         assert_eq!(input.selected, [5]);
     }
@@ -3121,6 +3122,7 @@ fn a_mission_and_a_click_open_only_tabs_that_have_items() {
         TAB_VEHICLE
     );
 
+    assert!(!hud.take_tab_click());
     let tabs: Vec<_> = hud
         .hits
         .iter()
@@ -3143,11 +3145,55 @@ fn a_mission_and_a_click_open_only_tabs_that_have_items() {
     for ((x, y), open) in [
         (empty, TAB_VEHICLE),
         ((tabs[0].1, tabs[0].2), TAB_STRUCTURES),
+        ((tabs[0].1, tabs[0].2), TAB_STRUCTURES),
     ] {
         hud.click(x, y, &state, &mut input, &mut speed, &land, &mut cam);
         assert_eq!(hud.active_tab, open);
+        assert_eq!(hud.take_tab_click(), (x, y) != empty);
+        assert!(!hud.take_tab_click());
     }
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn touch_tabs_emit_one_sound_per_enabled_tap() {
+    let (root, lib) = test_lib();
+    let land = empty_land(&lib);
+    let mut canvas = Canvas::new();
+    let mut hud = Hud::default();
+    let mut input = Input::default();
+    let panel = touch::Panel::new(CANVAS_W, false, false);
+    let field = CANVAS_W - panel.reserve();
+    hud.set_viewport(field, (field, CANVAS_H));
+    hud.set_touch_panel(Some(panel));
+    let state = state_with(
+        0,
+        10,
+        vec![structures_card("GAPOWR"), vehicle_card("MTNK", true)],
+    );
+    for (tab, enabled) in [
+        (TAB_VEHICLE, true),
+        (TAB_VEHICLE, true),
+        (TAB_INFANTRY, false),
+        (TAB_STRUCTURES, true),
+    ] {
+        hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+        let r = hud.touch.as_ref().unwrap().layout.unwrap().tabs[tab as usize];
+        let before = hud.active_tab;
+        hud.click(
+            r.x + r.w / 2,
+            r.y + r.h / 2,
+            &state,
+            &mut input,
+            &mut 4,
+            &land,
+            &mut (0, 0),
+        );
+        assert_eq!(hud.active_tab, if enabled { tab } else { before });
+        assert_eq!(hud.take_tab_click(), enabled);
+        assert!(!hud.take_tab_click());
+    }
+    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
