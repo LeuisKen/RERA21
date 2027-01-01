@@ -1,5 +1,6 @@
 mod charge_crew;
 mod crushing;
+mod guard_after_script;
 mod recycle;
 mod site_blast;
 mod soldier_facing;
