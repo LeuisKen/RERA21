@@ -113,6 +113,30 @@ fn wall_contact_uses_two_crossings_and_one_recoil() {
 }
 
 #[test]
+fn a_variable_speed_drive_destroys_the_wall_in_the_center_of_its_cell() {
+    use crate::battle::{NavalProfile, ShipRules};
+    let mut b = wall_run(true, 5);
+    assert!(b.configure_drive_accel(1, true, 30));
+    assert!(b.configure_naval(
+        1,
+        NavalProfile {
+            ship: Some(ShipRules::new(true, 30_000, 2_000, 500)),
+            ..NavalProfile::default()
+        }
+    ));
+    let (mut from, mut lifted) = (0, false);
+    while b.field_wall(3, 1).is_some() {
+        from = b.surface_position_at(0).0[0];
+        b.tick();
+        lifted |= b.vehicle_pitch_mrad_at(0) < 0;
+        assert!(b.tick_count() < 200);
+    }
+    let to = b.surface_position_at(0).0[0];
+    assert!(from <= 3 * 256 && 3 * 256 <= to, "{from} {to}");
+    assert!(lifted);
+}
+
+#[test]
 fn approaching_a_wall_is_not_permission_to_destroy_it() {
     for stop in [false, true] {
         let mut b = wall_run(true, if stop { 5 } else { 2 });

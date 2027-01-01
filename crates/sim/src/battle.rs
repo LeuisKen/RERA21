@@ -3854,7 +3854,8 @@ impl Battle {
                     motion.flags &= !FLAG_STEP_PENDING;
                     continue;
                 }
-                let wall_leg = self.prepare_wall_leg(ui, (nx, ny), ordinary && !on_bridge);
+                let on_ground = ordinary && !on_bridge;
+                let wall_leg = self.prepare_wall_leg(ui, (nx, ny), on_ground);
                 if !entering && exit.is_none() && !wall_leg {
                     self.admit_drive_bend(ui, (nx, ny));
                 }
@@ -3882,7 +3883,7 @@ impl Battle {
                         && !entering
                         && self.deck_mark(t, upper) != 0
                         && self.can_crush_cell(ui, t, upper);
-                    let wall = wall_leg && self.can_crush_wall_at(ui, nx, ny);
+                    let wall = on_ground && self.can_crush_wall_at(ui, nx, ny);
                     self.agents[ui].motion.crush_layer = (crush || wall).then_some(upper);
                     self.occ_vacate_ground(f, mode, mark);
                     if boarding_deck.is_some() {
