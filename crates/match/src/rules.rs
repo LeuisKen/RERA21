@@ -1760,7 +1760,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
                     .value(section, "Accelerates")
                     .is_none_or(|s| parse_bool(s, true))
             {
-                naval.ship = Some(throttle());
+                naval.ship = Some(throttle().with_wall_braking(lookup.base_game));
             }
             if harvester { 0 } else { 10 }
         }

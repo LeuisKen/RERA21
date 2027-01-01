@@ -423,6 +423,23 @@ fn foot_attack_exit_is_independent_of_initial_guard_and_yields_to_new_orders() {
 }
 
 #[test]
+fn magnetic_lift_follows_the_weapon_contact_until_it_is_released() {
+    let mut b = scene(None);
+    b.agents[0].scan.opportunity = 2;
+    b.configure_magnetic_motion(2, [500, 5, 14, 2, 5, 40, 150]);
+    assert_eq!(b.agents[0].order, Order::Idle);
+    assert_eq!(b.weapon_order(0), Order::Guard { target: 2 });
+    assert!(b.status_magnetic_acquire(0, 1, 5000));
+    b.tick_status();
+    assert_eq!(b.air_height(2), 5);
+    b.release_weapon_contact(0);
+    b.tick_status();
+    assert!(b.magnet_released(1, 2));
+    b.tick_status();
+    assert!(!b.is_magnet_lifted(2));
+}
+
+#[test]
 fn opportunity_fire_keeps_navigation_and_respects_search_deadlines() {
     for enabled in [false, true] {
         let mut b = scene(None);

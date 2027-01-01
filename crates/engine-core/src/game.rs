@@ -2423,7 +2423,8 @@ impl Game {
                 self.dispatch_at(order, None);
             }
         } else if self.input.mode == Mode::Normal {
-            self.audio.selection(&self.input.selected);
+            self.audio
+                .selection(self.input.selection_speaker.as_slice());
             // Explicit click / marquee, including a repeat of the same selection.
             self.target_lines.restart(self.tick());
         }

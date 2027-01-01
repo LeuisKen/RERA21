@@ -1549,7 +1549,7 @@ impl Battle {
 
     /// Set movement mode for a living unit. `mode`: 0 land, 1 water, 2 fly, 3 amphibious.
     /// `KIND_BASE` cannot fly. Cross-layer switches (ground ↔ air) refuse when the
-    /// destination layer is already held by another unit; same-layer swaps always ok.
+    /// destination is reserved, except for aircraft in transit. Same-layer swaps are allowed.
     pub fn set_mobility(&mut self, id: u32, mode: u8) -> bool {
         if mode > MOBILITY_AMPHIBIOUS {
             return false;
@@ -1581,7 +1581,12 @@ impl Battle {
             };
             let mark = (i as u32).saturating_add(1);
             let dest = self.layer_mark(c, mode);
-            if dest != 0 && dest != mark && !(new_air && self.agents[i].motion.jet != 0) {
+            // A lift enters an air column in transit. A docking or landing
+            // request still requires exclusive space on its destination layer.
+            if dest != 0
+                && dest != mark
+                && !(new_air && (self.agents[i].motion.jet != 0 || self.carried_by_magnet(id)))
+            {
                 return false;
             }
             self.invalidate_targeting_index();
@@ -5553,6 +5558,9 @@ impl Battle {
     fn accepts_move_destination(&self, ui: usize) -> bool {
         if self.offline_at(ui)
             || self.grip_blocks_action(ui)
+            // A lifted hull has one movement controller through touchdown.
+            // Scripted missions and computer orders share this check.
+            || (self.agents[ui].mobility == MOBILITY_FLY && self.carried_by_magnet(self.units[ui].id))
             || self.agents[ui].motion.bridge_fall != 0
             || self.bunker_vehicle_link(ui).is_some()
         {
@@ -5715,12 +5723,22 @@ impl Battle {
         if self.tick != 0 {
             return;
         }
+        // Skirmish spots were reserved before the bridge layers existed.
+        // Reapply both sets of preferences where a deck spans an underpass.
+        let needs_spot = |battle: &Self, u: Unit| {
+            battle.campaign
+                || u.side == SIDE_NEUTRAL
+                || battle
+                    .terrain_grid()
+                    .and_then(|grid| grid.get(u.x, u.y))
+                    .is_some_and(|cell| cell.is_high_bridge())
+        };
         for &(id, raw) in placements {
             let Some(i) = self.index_of(id) else {
                 continue;
             };
             let u = self.units[i];
-            if !self.campaign && u.side != SIDE_NEUTRAL {
+            if !needs_spot(self, u) {
                 continue;
             }
             if raw <= 4
@@ -5736,7 +5754,7 @@ impl Battle {
                 continue;
             };
             let u = self.units[i];
-            if !self.campaign && u.side != SIDE_NEUTRAL {
+            if !needs_spot(self, u) {
                 continue;
             }
             if raw > 4 || u.hp <= 0 || u.kind != KIND_INFANTRY {
