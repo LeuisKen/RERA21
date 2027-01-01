@@ -7366,6 +7366,13 @@ impl BattleSession {
 
     /// Field + ability clocks + mutation/survivor spawn drains.
     fn tick_session_bindings(&mut self) {
+        if let Some(battle) = self.battle.as_mut() {
+            // A vehicle that unfolds into a building changes its type.
+            for id in battle.take_converted() {
+                self.bindings
+                    .bind_unit(battle, self.rules.as_ref(), &self.unit_meta, id);
+            }
+        }
         if !self.bindings.is_live() {
             if let Some(battle) = self.battle.as_mut() {
                 collect_bridge_repairs(
@@ -7610,8 +7617,7 @@ impl BattleSession {
         let crew_key = self.bindings.abilities().crew_type_for_plan(&plan);
         let eng_key = self.bindings.abilities().engineer_type();
         for i in 0..count {
-            let use_eng = plan.last_is_engineer && i + 1 == count;
-            let key = if use_eng && eng_key > 0 {
+            let key = if plan.engineer == Some(i) && eng_key > 0 {
                 eng_key
             } else {
                 crew_key

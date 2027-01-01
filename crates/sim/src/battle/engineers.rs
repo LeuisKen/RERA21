@@ -951,9 +951,6 @@ impl Battle {
         self.set_auto_repair(building_id, false);
         self.transfer_owner(building_ui, new_side, house.map(|slot| (slot, new_side)));
         self.agents[building_ui].scan.retarget(self.tick);
-        if let Some(row) = self.abilities.rows.get_mut(building_ui) {
-            row.captured = true;
-        }
         self.clear_maneuver(building_ui);
 
         // Consume engineer this tick; cull_dead removes the corpse later.

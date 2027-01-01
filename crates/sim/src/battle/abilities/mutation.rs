@@ -39,8 +39,8 @@ pub struct SurvivorPlan {
     pub faction: u8,
     /// Count of ordinary crew infantry to spawn (≤5 buildings, ≤1 vehicles).
     pub crew_count: u8,
-    /// When true, replace the last spawn with an engineer (construction yard).
-    pub last_is_engineer: bool,
+    /// The one member who is an Engineer instead (construction yard).
+    pub engineer: Option<u8>,
     pub from_building: bool,
     pub source: u32,
 }

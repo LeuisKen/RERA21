@@ -84,6 +84,9 @@ impl Battle {
             // activate or vacate a site even within the same tactical side.
             let bound = self.agents[ui].house.is_some() || self.agents[ui].commissioned;
             if side != u.side || bound {
+                if let Some(row) = self.abilities.rows.get_mut(ui) {
+                    row.captured = true;
+                }
                 self.agents[ui].commissioned = self.is_combatant(side)
                     && !self
                         .owner_slot(side, house)
@@ -833,6 +836,12 @@ impl Battle {
         true
     }
 
+    /// Units that changed between a vehicle and a building since the last
+    /// call. They still have the rules of their former type.
+    pub fn take_converted(&mut self) -> Vec<u32> {
+        core::mem::take(&mut self.converted)
+    }
+
     /// Vehicle position relative to the deployed foundation's upper-left cell.
     /// Compact axes keep the origin. Wider axes use the next cell inwards.
     pub const fn deployment_pivot(w: i32, h: i32) -> (i32, i32) {
@@ -1181,6 +1190,10 @@ impl Battle {
                 },
             );
             self.agents[ui].catalog_index = None;
+            self.converted.push(id);
+            if let Some(row) = self.abilities.rows.get_mut(ui) {
+                row.captured = false;
+            }
         }
 
         self.units[ui].x = x;
