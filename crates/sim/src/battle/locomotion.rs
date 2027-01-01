@@ -1114,7 +1114,8 @@ impl Battle {
     /// handing the vehicle off to another cell. Nothing happens on the way.
     /// A rolling turn is one track across two cells, so the hull passes over
     /// whoever stands on its corner. Escape and death during travel release
-    /// the covered mark through ordinary occupancy updates.
+    /// the covered mark through ordinary occupancy updates. An occupant that
+    /// became friendly or invulnerable on the way stays below the hull.
     pub(in crate::battle) fn arrive_crush_stride(&mut self, ui: usize) {
         let a = &self.agents[ui];
         let Some(upper) = a.motion.crush_layer else {
@@ -1132,14 +1133,7 @@ impl Battle {
             && u.hp > 0
             && self.agents[ui].motion.bridge_fall == 0
         {
-            if !self.crush_at_contact(ui, cell, upper)
-                && self
-                    .covered_crush_target(cell, upper)
-                    .is_some_and(|i| self.units[i].hp > 0)
-            {
-                self.cancel_crush_stride(ui);
-                return;
-            }
+            self.crush_at_contact(ui, cell, upper);
             if !upper {
                 self.crush_wall_at_contact(ui, u.x, u.y);
             }

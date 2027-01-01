@@ -271,27 +271,44 @@ fn crush_leg(speed: u16) -> Battle {
 
 #[test]
 fn cancelled_crush_preserves_the_other_vehicle_and_its_mark() {
-    for interrupt in [true, false] {
-        let mut b = crush_leg(6);
-        if interrupt {
-            assert!(b.interrupt_move(1));
-        } else {
-            assert!(b.status_set_invulnerable(2, 100));
-        }
-        for _ in 0..24 {
-            b.tick();
-            assert_eq!(b.agents[0].motion.rock, Default::default());
-        }
-        assert_eq!(b.units[1].hp, default_hp(KIND_TANK));
-        assert_eq!(b.abilities.rows[0].veteran.xp, 0);
-        assert_eq!((b.deck_mark(0, false), b.deck_mark(1, false)), (1, 2));
-        assert!(b.occ_covered.is_empty());
+    let mut b = crush_leg(6);
+    assert!(b.interrupt_move(1));
+    for _ in 0..24 {
+        b.tick();
+        assert_eq!(b.agents[0].motion.rock, Default::default());
     }
+    assert_eq!(b.units[1].hp, default_hp(KIND_TANK));
+    assert_eq!(b.abilities.rows[0].veteran.xp, 0);
+    assert_eq!((b.deck_mark(0, false), b.deck_mark(1, false)), (1, 2));
+    assert!(b.occ_covered.is_empty());
+
     let mut b = crush_leg(6);
     b.units[0].hp = 0;
     b.tick();
     assert_eq!(b.units[0].id, 2);
     assert_eq!(b.deck_mark(1, false), 1);
+    assert!(b.occ_covered.is_empty());
+}
+
+#[test]
+fn a_protected_vehicle_stays_below_the_hull_and_keeps_its_cell() {
+    let mut b = crush_leg(6);
+    assert!(b.status_set_invulnerable(2, 100));
+    for _ in 0..24 {
+        b.tick();
+        assert_eq!(b.agents[0].motion.rock, Default::default());
+    }
+    assert_eq!(b.units[1].hp, default_hp(KIND_TANK));
+    assert_eq!(b.abilities.rows[0].veteran.xp, 0);
+    assert_eq!(b.surface_position_at(0).0, [256, 0, 0]);
+    assert_eq!((b.deck_mark(0, false), b.deck_mark(1, false)), (0, 1));
+    assert_eq!(b.occ_covered.get(&1), Some(&2));
+
+    assert_eq!(b.order_move(&[1], 0, 0, false), 1);
+    for _ in 0..40 {
+        b.tick();
+    }
+    assert_eq!((b.deck_mark(0, false), b.deck_mark(1, false)), (1, 2));
     assert!(b.occ_covered.is_empty());
 }
 
