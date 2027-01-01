@@ -2263,9 +2263,18 @@ fn touch_mixed_cards_and_clock_keep_hits_inside_the_grid_across_folds() {
         let clear_nav = nav_pixel(&c);
         hud.draw(&mut c, &lib, &state, &input, 4, &land, (0, 0));
         assert_eq!(nav_pixel(&c), clear_nav);
+        let mut positions = ["WIDE", "TALL", "ABSENT"].map(|name| {
+            let hit = find_build_hit(&hud, name);
+            (hit.y, hit.x, hit.w, hit.h)
+        });
+        positions.sort_unstable();
+        let [(top, left, width, height), second, third] = positions;
+        assert!(width > 120 && height > 96);
+        assert_eq!(second, (top, left + width, width, height));
+        assert_eq!(third, (top + height, left, width, height));
+        assert_eq!(left + 2 * width, g.nav[0].x);
         for name in ["WIDE", "TALL", "ABSENT"] {
             let hit = find_build_hit(&hud, name);
-            assert_eq!((hit.w, hit.h), (120, 96));
             assert!(hit.x + hit.w <= g.nav[0].x);
             assert!(hit.y + hit.h <= g.pages[0].y);
             let corner = hud.hit_at(hit.x + hit.w - 1, hit.y + hit.h - 1).unwrap();
@@ -4463,6 +4472,67 @@ fn touch_keys_repaint_on_same_palette_reload_and_keep_authored_flash_frames() {
     ));
     assert!(art.button(1, 0).is_none());
     assert!(art.button(99, 0).is_none());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn touch_tail_uses_only_visible_pixels_and_can_scroll_fully_into_view() {
+    let (root, lib) = test_lib();
+    let land = empty_land(&lib);
+    let mut c = Canvas::new();
+    for folded in [false, true] {
+        let mut hud = Hud::default();
+        let panel = touch::Panel::new(CANVAS_W, false, folded);
+        let field = CANVAS_W - panel.reserve();
+        hud.set_viewport(field, (field, CANVAS_H));
+        hud.set_touch_panel(Some(panel));
+        let mut input = Input::default();
+        let catalog = (0..21)
+            .map(|i| structures_card(&format!("ITEM{i:02}")))
+            .collect();
+        let state = state_with(1000, 0, catalog);
+        hud.draw(&mut c, &lib, &state, &input, 4, &land, (0, 0));
+        let grid = hud.catalog_grid.unwrap();
+        let page = hud.touch.as_ref().unwrap().layout.unwrap().pages[0];
+        let preview = &hud.hits[grid.first + grid.slots];
+        assert!(matches!(preview.kind, HitKind::Build { .. }));
+        assert!(preview.h > 0 && preview.h < grid.size.1);
+        assert_eq!(preview.y + preview.h, page.y);
+        let name = preview.type_id.clone();
+        let x = preview.x + preview.w / 2;
+        let right = preview.x + preview.w - 1;
+        let y = page.y - 1;
+        assert_eq!(hud.hit_at(x, y).unwrap().type_id, name);
+        assert!(matches!(
+            hud.hit_at(x, y + 1).unwrap().kind,
+            HitKind::PageDown
+        ));
+        let footer = sample_rgba(&c, x, y + 1);
+        input.hover = (x, y);
+        hud.draw(&mut c, &lib, &state, &input, 4, &land, (0, 0));
+        assert_eq!(sample_rgba(&c, right, y), hud.control_ink());
+        assert_eq!(sample_rgba(&c, x, y), hud.control_ink());
+        assert_eq!(sample_rgba(&c, x, y + 1), footer);
+        hud.page_offset = CAMEO_COLUMNS;
+        hud.sync_catalog_input(&state);
+        let full = find_build_hit(&hud, &name);
+        assert_eq!(full.h, grid.size.1);
+        assert!(full.y + full.h <= page.y);
+        hud.page_offset = usize::MAX;
+        hud.sync_catalog_input(&state);
+        assert_eq!(
+            hud.page_offset,
+            cameo_page_max_offset(21, grid.slots, CAMEO_COLUMNS)
+        );
+        assert!(matches!(
+            hud.hit_at(x, y + 1).unwrap().kind,
+            HitKind::Consume
+        ));
+        assert!(!matches!(
+            hud.hit_at(x, y).unwrap().kind,
+            HitKind::Build { .. }
+        ));
+    }
     let _ = fs::remove_dir_all(root);
 }
 

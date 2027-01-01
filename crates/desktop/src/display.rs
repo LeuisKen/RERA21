@@ -39,7 +39,11 @@ impl Default for DisplayChoice {
             monitor: 0,
             resolution: None,
             widescreen: true,
-            zoom_percent: 100,
+            zoom_percent: if cfg!(any(target_os = "ios", target_os = "android")) {
+                200
+            } else {
+                100
+            },
             wheel: WheelMode::Ctrl,
         }
     }

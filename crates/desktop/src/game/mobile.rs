@@ -38,6 +38,13 @@ const FLOAT: u8 = 29;
 const EDIT_OFFSET: u8 = 30;
 const MAP: u8 = EDIT_OFFSET + COMBAT + 1;
 const FOLD: u8 = MAP + 1;
+const LESS_TRANSPARENT: u8 = FOLD + 1;
+const MORE_TRANSPARENT: u8 = LESS_TRANSPARENT + 1;
+const MAX_TRANSPARENCY: u8 = 80;
+
+fn default_transparency() -> u8 {
+    50
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 const PREF_FILE: &str = "touch-controls.json";
@@ -45,6 +52,11 @@ const PREF_FILE: &str = "touch-controls.json";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Prefs {
     stick: bool,
+    #[serde(default = "default_transparency")]
+    transparency: u8,
+    /// Relative to the space available to the whole thumb cluster.
+    #[serde(default)]
+    stick_position: Option<[u16; 2]>,
     dock: u8,
     shortcuts: [u8; 16],
     count: usize,
@@ -66,6 +78,8 @@ impl Default for Prefs {
         shortcuts[..keys.len()].copy_from_slice(&keys);
         Self {
             stick: true,
+            transparency: default_transparency(),
+            stick_position: None,
             dock: 0,
             shortcuts,
             count: keys.len(),
@@ -80,6 +94,7 @@ impl Prefs {
     fn valid(&self) -> bool {
         self.count <= self.shortcuts.len()
             && self.dock < 3
+            && self.transparency <= MAX_TRANSPARENCY
             && self.shortcuts[..self.count]
                 .iter()
                 .enumerate()
@@ -138,7 +153,13 @@ struct Overlay {
     armed: Option<u8>,
 }
 
+struct StickDrag {
+    finger: Point,
+    center: Point,
+}
+
 pub(super) struct Controls {
+    drag: Option<StickDrag>,
     touch: Touch,
     chrome: Chrome,
     prefs: Prefs,
@@ -173,6 +194,7 @@ impl Controls {
         let now = Instant::now();
         let layout = panel.layout(&prefs, &Overlay::default());
         Self {
+            drag: None,
             touch: Touch::default(),
             chrome: Chrome::default(),
             prefs,
@@ -209,7 +231,42 @@ impl Controls {
         }
     }
 
+    fn drag_stick(&mut self, pos: Point, phase: Phase) {
+        match phase {
+            Phase::Start => {
+                self.drag = self.layout.stick.map(|(center, _)| StickDrag {
+                    finger: pos,
+                    center,
+                });
+            }
+            Phase::Move | Phase::End => {
+                let Some(drag) = &self.drag else { return };
+                let target = (
+                    drag.center.0 + pos.0 - drag.finger.0,
+                    drag.center.1 + pos.1 - drag.finger.1,
+                );
+                self.layout.move_stick(target);
+                if phase == Phase::End {
+                    if self
+                        .layout
+                        .stick
+                        .is_some_and(|(center, _)| center != drag.center)
+                    {
+                        self.prefs.stick_position = self.layout.stick_position();
+                        self.prefs.save();
+                    }
+                    self.drag = None;
+                }
+            }
+            Phase::Cancel => self.refresh(),
+        }
+    }
+
     fn refresh(&mut self) {
+        if self.drag.take().is_some() {
+            // The grip owned all contacts. Reflow invalidates its coordinate space.
+            self.touch.reset();
+        }
         self.layout = self.panel.layout(&self.prefs, &self.overlay);
         self.touch.retain_stick(self.layout.stick);
         if self.overlay.settings {
@@ -248,6 +305,9 @@ impl Controls {
     }
     fn clear(&mut self) {
         self.touch.reset();
+        if self.drag.is_some() {
+            self.refresh();
+        }
         self.disarm();
         self.carry = (0., 0.);
     }
@@ -407,6 +467,11 @@ impl Game {
 
     fn touch_action(&mut self, action: Action) {
         match action {
+            Action::StickDrag(p, phase) => {
+                if let Some(m) = self.mobile.as_mut() {
+                    m.drag_stick(p, phase);
+                }
+            }
             Action::Button(id, held) => self.control_button(id, held),
             Action::Tap(p, key) => {
                 let key = if self.battle_surface() && self.viewport.field.contains(p) {
@@ -549,6 +614,10 @@ impl Game {
             EDIT => overlay.editing = !overlay.editing,
             RESET => m.prefs = Prefs::default(),
             STICK => m.prefs.stick = !m.prefs.stick,
+            LESS_TRANSPARENT => m.prefs.transparency = m.prefs.transparency.saturating_sub(10),
+            MORE_TRANSPARENT => {
+                m.prefs.transparency = (m.prefs.transparency + 10).min(MAX_TRANSPARENCY)
+            }
             CYCLE | DOCK => {
                 m.prefs.dock = m.prefs.next_dock();
                 overlay.expanded = false;
@@ -616,6 +685,7 @@ impl Game {
             &m.layout,
             &m.prefs,
             &m.touch,
+            m.drag.is_some(),
             active,
             matches!(self.input.mode, Mode::Place(_)),
             theme,
@@ -654,6 +724,54 @@ mod tests {
         assert!(!prefs.valid());
         prefs.count = usize::MAX;
         assert!(!prefs.valid());
+    }
+
+    #[test]
+    fn existing_touch_settings_gain_a_translucent_stick_and_preserve_shortcuts() {
+        let old =
+            br#"{"stick":true,"dock":2,"shortcuts":[4,3,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"count":2}"#;
+        let p: Prefs = serde_json::from_slice(old).unwrap();
+        assert!(p.valid());
+        assert_eq!(p.transparency, 50);
+        assert_eq!(p.stick_position, None);
+        assert_eq!(&p.shortcuts[..p.count], &[4, 3]);
+        let mut c = Controls::new(p);
+        let before = c.layout.handle().unwrap();
+        c.drag_stick(before, Phase::Start);
+        c.drag_stick((before.0 + 55, before.1 - 40), Phase::Move);
+        assert_eq!(c.layout.handle(), Some((before.0 + 55, before.1 - 40)));
+        c.drag_stick((0, 0), Phase::Cancel);
+        assert_eq!(c.layout.handle(), Some(before));
+        assert_eq!(c.prefs, p);
+    }
+
+    #[test]
+    fn reflow_releases_the_handle_and_discards_only_the_pending_drag() {
+        let prefs = Prefs {
+            stick_position: Some([20_000, 45_000]),
+            ..Prefs::default()
+        };
+        let mut controls = Controls::new(prefs);
+        let pos = controls.layout.handle().unwrap();
+        controls
+            .touch
+            .handle(1, Phase::Start, pos, Zone::StickHandle, 0, |_| {});
+        controls.drag_stick(pos, Phase::Start);
+        controls.drag_stick((pos.0 + 40, pos.1 - 40), Phase::Move);
+        controls.geometry(2080);
+        assert!(controls.drag.is_none());
+        assert_eq!(controls.prefs, prefs);
+        let mut actions = Vec::new();
+        controls
+            .touch
+            .handle(1, Phase::End, pos, Zone::Field, 100, |a| actions.push(a));
+        controls
+            .touch
+            .handle(2, Phase::Start, pos, Zone::Field, 110, |a| actions.push(a));
+        controls
+            .touch
+            .handle(2, Phase::End, pos, Zone::Field, 140, |a| actions.push(a));
+        assert_eq!(actions, [Action::Tap(pos, None)]);
     }
 
     #[test]

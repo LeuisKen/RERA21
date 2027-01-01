@@ -104,9 +104,9 @@ fn cap(d: i32, theme: TouchTheme, pressed: bool) -> Image {
     })
 }
 
-fn wheel(theme: TouchTheme) -> Image {
+fn wheel(theme: TouchTheme, radius: i32) -> Image {
     let face = face_limit(theme);
-    disc(208, theme, move |x, y, t, b, g| {
+    disc(radius * 2, theme, move |x, y, t, b, g| {
         let (u, v) = (x.abs().max(y.abs()), x.abs().min(y.abs()));
         if t > 1.0 - bevel_depth(theme) * 0.16 {
             return bevel(theme, t, b, g);
@@ -167,9 +167,10 @@ fn wheel(theme: TouchTheme) -> Image {
     })
 }
 
-fn knob(theme: TouchTheme) -> Image {
+fn knob(theme: TouchTheme, radius: i32) -> Image {
     let face = face_limit(theme);
-    disc(94, theme, move |x, y, t, b, g| {
+    let half = (47 * radius + super::STICK_RADIUS / 2) / super::STICK_RADIUS;
+    disc(2 * half, theme, move |x, y, t, b, g| {
         if t > face {
             return bevel(theme, t, b, g);
         }
@@ -187,6 +188,75 @@ fn knob(theme: TouchTheme) -> Image {
             shine * shine * 0.41 + g,
         )
     })
+}
+
+/// 64px cardinal move pad: rim notches plus a four-way cross, accent when held.
+fn handle(theme: TouchTheme, pressed: bool) -> Image {
+    let face = face_limit(theme);
+    let ring = face + (1.0 - face) * 0.22;
+    disc(64, theme, move |x, y, t, b, g| {
+        let (u, v) = (x.abs().max(y.abs()), x.abs().min(y.abs()));
+        if t > face {
+            if pressed && (ring..0.97).contains(&t) {
+                return mix(theme.accent, theme.highlight, b * 0.7);
+            }
+            if ((face + 0.04)..(face + 0.17)).contains(&t) && v < 0.11 {
+                return mix(shadow(theme), theme.base, 0.58);
+            }
+            return bevel(theme, t, b, g);
+        }
+        if v < 0.20 && u > 0.10 {
+            let tip = mix(
+                theme.metal,
+                theme.highlight,
+                if pressed {
+                    0.62 + b * 0.28
+                } else {
+                    0.42 + b * 0.34
+                },
+            );
+            if u > 0.52 && v < (0.90 - u) * 0.80 {
+                return mix(tip, theme.highlight, 0.48 - v * 3.2);
+            }
+            if v < 0.125 {
+                return mix(
+                    shadow(theme),
+                    tip,
+                    0.28 + b * 0.18 + if pressed { 0.16 } else { 0. },
+                );
+            }
+            return mix(theme.metal, tip, 0.55 + b * 0.2);
+        }
+        if u - v < 0.04 && (0.16..face - 0.02).contains(&t) {
+            return mix(shadow(theme), theme.base, 0.40 + b * 0.12);
+        }
+        let lit = if pressed {
+            mix(theme.accent, theme.highlight, 0.35)
+        } else {
+            theme.base
+        };
+        let shine = (1. - ((x + 0.20).powi(2) + (y + 0.42).powi(2)) * 2.8).max(0.);
+        let face = mix(
+            mix(shadow(theme), lit, 0.78 - 0.35 * t * t + g),
+            theme.highlight,
+            shine * shine * 0.22,
+        );
+        if pressed {
+            mix(face, theme.accent, 0.10 + (1. - t) * 0.08)
+        } else {
+            face
+        }
+    })
+}
+
+fn attenuate(img: &mut Image, transparency: u8) {
+    let keep = 100u16 - u16::from(transparency);
+    if keep >= 100 {
+        return;
+    }
+    for px in crate::canvas::as_pixels_mut(&mut img.pixels) {
+        px[3] = ((u16::from(px[3]) * keep) / 100) as u8;
+    }
 }
 
 fn strip(theme: TouchTheme) -> Image {
@@ -213,16 +283,19 @@ fn strip(theme: TouchTheme) -> Image {
 pub(super) struct Art {
     pub theme: TouchTheme,
     pub diameter: i32,
+    pub transparency: u8,
     bar: Image,
     bolt: Image,
     pub wheel: Image,
     pub knob: Image,
+    handle: [Image; 2],
     cap: [Image; 2],
     marks: [Image; 15],
 }
 
 impl Art {
-    pub(super) fn new(theme: TouchTheme, diameter: i32) -> Self {
+    pub(super) fn new(theme: TouchTheme, diameter: i32, transparency: u8, radius: i32) -> Self {
+        let transparency = transparency.min(super::MAX_TRANSPARENCY);
         let marks = std::array::from_fn(|i| {
             let id = if i == 14 {
                 FLOAT
@@ -234,9 +307,16 @@ impl Art {
             glyph::make(id, diameter * 46 / 96, theme)
         });
         let dark = shadow(theme);
+        let mut wheel = wheel(theme, radius);
+        let mut knob = knob(theme, radius);
+        let mut grip = handle(theme, false);
+        attenuate(&mut grip, transparency);
+        attenuate(&mut wheel, transparency);
+        attenuate(&mut knob, transparency);
         Self {
             theme,
             diameter,
+            transparency,
             bar: strip(theme),
             bolt: disc(20, theme, move |x, y, t, b, g| {
                 if t > 0.81 || t < 0.64 && (x + y).abs() < 0.19 {
@@ -245,11 +325,16 @@ impl Art {
                     mix(theme.metal, theme.highlight, b * 0.86 + g)
                 }
             }),
-            wheel: wheel(theme),
-            knob: knob(theme),
+            wheel,
+            knob,
+            handle: [grip, handle(theme, true)],
             cap: [cap(diameter, theme, false), cap(diameter, theme, true)],
             marks,
         }
+    }
+
+    pub(super) fn grip(&self, c: &mut Canvas, (x, y): (i32, i32), down: bool) {
+        c.blit(&self.handle[down as usize], x - 32, y - 32);
     }
 
     pub(super) fn rail(&self, c: &mut Canvas, rect: Rect) {

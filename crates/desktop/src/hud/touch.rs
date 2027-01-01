@@ -2,7 +2,11 @@
 mod skin;
 #[cfg(test)]
 mod tests;
-use super::{Canvas, HitKind, Hud, Mode, SidebarReadout, as_pixels_mut, compact_time, region};
+use super::CameoSlot;
+use super::{
+    CAMEO_COLUMNS, CAMEO_FALLBACK_H, CAMEO_FALLBACK_W, Canvas, HitKind, Hud, Mode, SidebarReadout,
+    as_pixels_mut, compact_time, region,
+};
 use crate::menu::font::label;
 use crate::terrain::radar::WINDOW;
 use rera21_client::touch::Point;
@@ -69,6 +73,12 @@ impl Panel {
     }
 }
 
+const NAV_INSET: i32 = 82;
+const POWER_INSET: i32 = 6;
+fn card_height(w: i32) -> i32 {
+    (w * CAMEO_FALLBACK_H + CAMEO_FALLBACK_W / 2) / CAMEO_FALLBACK_W
+}
+
 // The map toggle releases its entire band. The bottom row of controls never moves.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Geometry {
@@ -90,11 +100,14 @@ impl Geometry {
         let y = p.safe[1];
         let bottom = super::CANVAS_H;
         let body = Rect::new(x, 0, p.reserve(), bottom);
-        // Reserve a complete production row before assigning space to the radar.
+        // Reserve enough height for one complete row even with the narrowest
+        // power strip. The actual card width is determined from the artwork.
         let room = bottom - y;
-        let full = 348 + WINDOW.1 * 2 + 44 + 108;
+        let widest = (w - NAV_INSET - POWER_INSET) / CAMEO_COLUMNS as i32;
+        let minimum = card_height(widest);
+        let full = 348 + WINDOW.1 * 2 + 44 + minimum;
         let scale = if room >= full { 2 } else { 1 };
-        let chrome = (room - WINDOW.1 * scale - 44 - 108).clamp(200, 348);
+        let chrome = (room - WINDOW.1 * scale - 44 - minimum).clamp(200, 348);
         let unit = |v: i32| v * chrome / 348;
         let header = Rect::new(x, y, w, unit(48));
         let top = Rect::line(x + 8, y + header.h, w - 16, unit(76));
@@ -117,7 +130,12 @@ impl Geometry {
         let grid = Rect::new(x, grid_y, w, pages[0].y - grid_y);
         let nav_h = ((grid.h - 24) / 2).clamp(0, 112);
         let nav = std::array::from_fn(|i| {
-            Rect::new(x + w - 82, grid.y + 8 + i as i32 * (nav_h + 8), 76, nav_h)
+            Rect::new(
+                x + w - NAV_INSET,
+                grid.y + 8 + i as i32 * (nav_h + 8),
+                76,
+                nav_h,
+            )
         });
         Self {
             body,
@@ -135,10 +153,26 @@ impl Geometry {
     pub(super) fn radar_scale(self) -> i32 {
         self.radar.map_or(1, |r| r.w / WINDOW.0)
     }
-    pub(super) fn slots(self, ch: i32) -> usize {
-        ((self.grid.h - 6 + 2 * super::CAMEO_ROW_GAP).max(0)
-            / (2 * (ch + super::CAMEO_ROW_GAP)).max(1)) as usize
-            * super::CAMEO_COLUMNS
+    pub(super) fn power(self, art_width: i32) -> Rect {
+        Rect::new(
+            self.grid.x + POWER_INSET,
+            self.grid.y + 8,
+            art_width.clamp(1, 12),
+            (self.grid.h - 16) / 2,
+        )
+    }
+
+    /// The strip width sets the scale of every row. Only complete rows count
+    /// towards a page, so the final cropped item can always scroll into view.
+    pub(super) fn cards(self, power: Rect) -> (usize, Rect) {
+        let right = self.nav[0].x;
+        let w = (right - (power.x + 2 * power.w)) / CAMEO_COLUMNS as i32;
+        let h = card_height(w);
+        if w < CAMEO_FALLBACK_W || h > self.grid.h {
+            return (0, Rect::default());
+        }
+        let first = Rect::new(right - w * CAMEO_COLUMNS as i32, self.grid.y, w, h);
+        ((self.grid.h / h) as usize * CAMEO_COLUMNS, first)
     }
 }
 
@@ -147,6 +181,7 @@ pub(super) struct Sidebar {
     panel: Panel,
     pub(super) layout: Option<Geometry>,
     skin: skin::Skin,
+    card: Option<Canvas>,
     funds: String,
     last_amount: Option<u32>,
 }
@@ -341,5 +376,90 @@ pub(super) fn double(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32) {
             pixels[dst + col * 2 + 1] = color;
         }
         pixels.copy_within(dst..dst + 2 * w, dst + c.w);
+    }
+}
+
+// A native-size surface keeps even a one-pixel preview from writing behind
+// the page buttons. Reuse it for every card including its clock and badges.
+fn card_canvas() -> Canvas {
+    let (w, h) = (CAMEO_FALLBACK_W as usize, CAMEO_FALLBACK_H as usize);
+    Canvas {
+        w,
+        h,
+        labels: Default::default(),
+        pixels: vec![0; w * h * 4],
+    }
+}
+
+impl Hud {
+    pub(super) fn paint_card(
+        &mut self,
+        c: &mut Canvas,
+        cell: CameoSlot,
+        full_height: i32,
+        kind: &HitKind,
+        draw: impl FnOnce(&mut Self, &mut Canvas, CameoSlot),
+    ) {
+        let Some(sidebar) = self.touch.as_mut().filter(|s| s.layout.is_some()) else {
+            draw(self, c, cell);
+            return;
+        };
+        let mut card = sidebar.card.take().unwrap_or_else(card_canvas);
+        let native = CameoSlot {
+            x: 0,
+            y: 0,
+            w: CAMEO_FALLBACK_W,
+            h: CAMEO_FALLBACK_H,
+            side: cell.side,
+        };
+        card.clear(self.touch_theme().0.base);
+        draw(self, &mut card, native);
+        self.draw_card_badge(&mut card, native, kind);
+        expand_card(
+            &card,
+            c,
+            Rect::new(cell.x, cell.y, cell.w, cell.h),
+            full_height,
+        );
+        self.touch.as_mut().unwrap().card = Some(card);
+    }
+}
+
+/// Sample only the visible prefix, using the same scale as a complete card.
+fn expand_card(src: &Canvas, c: &mut Canvas, r: Rect, full_height: i32) {
+    const W: usize = CAMEO_FALLBACK_W as usize;
+    const H: usize = CAMEO_FALLBACK_H as usize;
+    if r.x < 0
+        || r.y < 0
+        || r.w < W as i32
+        || r.h <= 0
+        || full_height < H as i32
+        || r.x + r.w > c.w as i32
+        || r.y + r.h > c.h as i32
+    {
+        return;
+    }
+    let (x, y, w, h) = (r.x as usize, r.y as usize, r.w as usize, r.h as usize);
+    let pixels = as_pixels_mut(&mut c.pixels);
+    let mut top = 0;
+    for (row, line) in crate::canvas::as_pixels(&src.pixels)
+        .chunks_exact(W)
+        .enumerate()
+    {
+        let bottom = (((row + 1) * full_height as usize + H / 2) / H).min(h);
+        let dst = (y + top) * c.w + x;
+        let mut left = 0;
+        for (col, &color) in line.iter().enumerate() {
+            let right = ((col + 1) * w + W / 2) / W;
+            pixels[dst + left..dst + right].fill(color);
+            left = right;
+        }
+        for copy in top + 1..bottom {
+            pixels.copy_within(dst..dst + w, (y + copy) * c.w + x);
+        }
+        if bottom == h {
+            break;
+        }
+        top = bottom;
     }
 }

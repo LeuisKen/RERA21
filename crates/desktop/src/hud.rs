@@ -718,13 +718,22 @@ impl Hud {
             || power.output.saturating_add(power.drain),
             |(session, _)| session.rated_power(),
         );
-        if let Some(g) = mobile {
-            let (x, y, h) = (g.grid.x + 5, g.grid.y + 8, (g.grid.h - 16) / 2);
-            self.draw_power_column(c, (x, y, h), power, rated, input.hover, now);
-            touch::double(c, x, y, self.art_w("powerp.shp", 8).min(12), h);
+        let touch_cards = if let Some(g) = mobile {
+            let meter = g.power(self.art_w("powerp.shp", 8));
+            self.draw_power_column(
+                c,
+                (meter.x, meter.y, meter.h),
+                power,
+                rated,
+                input.hover,
+                now,
+            );
+            touch::double(c, meter.x, meter.y, meter.w, meter.h);
+            Some(g.cards(meter))
         } else {
             self.draw_power_column(c, column, power, rated, input.hover, now);
-        }
+            None
+        };
         if visible && radar_live && !transmitting {
             let scale = mobile.map_or(1, |g| g.radar_scale());
             self.push_hit(region(
@@ -849,21 +858,21 @@ impl Hud {
 
             Some((repair_x, repair_y, repair_w, repair_h, sell_x, sell_w))
         };
-        let (cw, ch) = self.cameo_cell_size();
-        let (slots, card_ox, card_oy) = mobile.map_or(
+        let (slots, origin, size) = if let Some((slots, first)) = touch_cards {
+            (slots, (first.x, first.y), (first.w, first.h))
+        } else {
             (
-                2 * repeater_count,
-                sx + SIDEBAR_CARD_X,
-                first_repeater_y + SIDEBAR_CARD_Y,
-            ),
-            |g| (g.slots(ch), g.grid.x + 36, g.grid.y + 6),
-        );
+                CAMEO_COLUMNS * repeater_count,
+                (sx + SIDEBAR_CARD_X, first_repeater_y + SIDEBAR_CARD_Y),
+                self.cameo_cell_size(),
+            )
+        };
         let grid = CatalogGrid {
             first: self.hits.len(),
             slots,
             scroll_y: sidebar_end_y + PAGE_BUTTON_Y,
-            origin: (card_ox, card_oy),
-            size: (cw, ch),
+            origin,
+            size,
             tab: self.active_tab,
             page: self.page_offset,
         };
@@ -921,7 +930,7 @@ impl Hud {
             return radar_change;
         }
 
-        // Only cameos get a hover rim, above the clock and below the badges.
+        // Draw the rim after mobile card expansion so all four edges remain visible.
         let tip_geom = self
             .hit_at(input.hover.0, input.hover.1)
             .filter(|h| input.drag.is_none() && !h.catch_all && !h.title.is_empty())
@@ -1834,47 +1843,47 @@ impl Hud {
     }
 
     fn draw_build_badges(&self, c: &mut Canvas) {
-        let (ready_word, hold_word) = self.cameo_status_labels();
-        let font = self.assets.as_ref().and_then(|a| a.game_font.as_ref());
-        let scale = if self.touch.as_ref().and_then(|s| s.layout).is_some() {
-            2
-        } else {
-            1
-        };
+        // Mobile badges are already part of the scaled card under the hover rim.
+        if self.touch.as_ref().and_then(|s| s.layout).is_some() {
+            return;
+        }
         for hit in &self.hits {
-            let (ready, paused, count) = match hit.kind {
-                HitKind::Build {
-                    ready,
-                    paused,
-                    quantity,
-                    is_head,
-                    ..
-                } => (
-                    ready,
-                    paused,
-                    show_cameo_quantity(quantity, is_head).then_some(quantity),
-                ),
-                HitKind::Support { ready, paused, .. } => (ready, paused, None),
-                _ => continue,
+            let slot = CameoSlot {
+                x: hit.x,
+                y: hit.y,
+                w: hit.w,
+                h: hit.h,
+                side: self.side,
             };
-            let status = if ready {
-                Some(ready_word)
-            } else {
-                paused.then_some(hold_word)
-            };
-            if status.is_some() || count.is_some() {
-                let slot = CameoSlot {
-                    x: hit.x,
-                    y: hit.y,
-                    w: hit.w / scale,
-                    h: hit.h / scale,
-                    side: self.side,
-                };
-                slot.badges(c, status, count, font);
-            }
-            if scale == 2 {
-                touch::double(c, hit.x, hit.y, hit.w / 2, hit.h / 2);
-            }
+            self.draw_card_badge(c, slot, &hit.kind);
+        }
+    }
+
+    fn draw_card_badge(&self, c: &mut Canvas, slot: CameoSlot, kind: &HitKind) {
+        let (ready, paused, count) = match *kind {
+            HitKind::Build {
+                ready,
+                paused,
+                quantity,
+                is_head,
+                ..
+            } => (
+                ready,
+                paused,
+                show_cameo_quantity(quantity, is_head).then_some(quantity),
+            ),
+            HitKind::Support { ready, paused, .. } => (ready, paused, None),
+            _ => return,
+        };
+        let (ready_word, hold_word) = self.cameo_status_labels();
+        let status = if ready {
+            Some(ready_word)
+        } else {
+            paused.then_some(hold_word)
+        };
+        if status.is_some() || count.is_some() {
+            let font = self.assets.as_ref().and_then(|a| a.game_font.as_ref());
+            slot.badges(c, status, count, font);
         }
     }
 
@@ -1898,11 +1907,6 @@ impl Hud {
     }
 
     fn cameo_cell_size(&self) -> (i32, i32) {
-        // The touch grid shares a fixed cell with the mask, clock and hit box.
-        // An individual card's source dimensions must not reflow the next frame.
-        if self.touch.is_some() {
-            return (CAMEO_FALLBACK_W, CAMEO_FALLBACK_H);
-        }
         self.assets
             .as_ref()
             .and_then(|assets| assets.cameo_size)
@@ -2225,7 +2229,7 @@ impl Hud {
             first,
             slots,
             origin: (origin_x, origin_y),
-            size: (cw, ch),
+            size: (width, height),
             ..
         } = grid;
         let support_items: &[SupportView] = if self.active_tab == TAB_DEFENSE {
@@ -2275,34 +2279,55 @@ impl Hud {
             ..grid
         });
         let mobile = self.touch.as_ref().and_then(|s| s.layout);
-        let scale = if mobile.is_some() { 2 } else { 1 };
-        for slot in 0..slots {
+        // Keep a stable pair of extra hit slots for a partial row. Their
+        // contents can change on a tab switch before the next draw.
+        let clip = mobile.map(|g| g.pages[0].y);
+        let has_tail = slots > 0
+            && clip.is_some_and(|end| origin_y + height * ((slots / CAMEO_COLUMNS) as i32) < end);
+        let visible_slots = slots + usize::from(has_tail) * CAMEO_COLUMNS;
+        let (dx, dy) = if mobile.is_some() {
+            (width, height)
+        } else {
+            (
+                width + CAMEO_COLUMN_GAP + i32::from(self.side != 0),
+                height + CAMEO_ROW_GAP,
+            )
+        };
+        for slot in 0..visible_slots {
             let col = (slot % CAMEO_COLUMNS) as i32;
             let row = (slot / CAMEO_COLUMNS) as i32;
-            let x = origin_x + (CAMEO_COLUMN_GAP + i32::from(self.side != 0) + cw) * col * scale;
-            let y = origin_y + (CAMEO_ROW_GAP + ch) * row * scale;
+            let x = origin_x + dx * col;
+            let y = origin_y + dy * row;
             let cell = CameoSlot {
                 x,
                 y,
-                w: cw,
-                h: ch,
+                w: width,
+                h: clip.map_or(height, |end| height.min(end - y)),
                 side: self.side,
             };
             let index = self.page_offset + slot;
             if index < support_items.len() {
                 let key = self.support_order[index];
                 let item = &support_items[key];
+                let hit = self.support_hit(cell, key, item);
                 if let Some((c, lib)) = paint.as_mut() {
-                    self.blit_cameo_or_label(c, lib, &item.icon, false, x, y, cw, ch);
-                    if !item.ready {
-                        self.blit_cameo_clock(c, x, y, item.remaining, item.total);
-                    }
+                    self.paint_card(c, cell, height, &hit.kind, |hud, c, tile| {
+                        hud.blit_cameo_or_label(
+                            c, lib, &item.icon, false, tile.x, tile.y, tile.w, tile.h,
+                        );
+                        if !item.ready {
+                            hud.blit_cameo_clock(c, tile.x, tile.y, item.remaining, item.total);
+                        }
+                    });
                 }
-                self.set_slot(first + slot, self.support_hit(cell, key, item));
+                self.set_slot(first + slot, hit);
                 continue;
             }
             let Some(item) = items.get(index - support_items.len()) else {
-                self.set_slot(first + slot, region(x, y, cw, ch, HitKind::Consume, "", ""));
+                self.set_slot(
+                    first + slot,
+                    region(x, y, cell.w, cell.h, HitKind::Consume, "", ""),
+                );
                 continue;
             };
             let type_id = item.type_id.clone();
@@ -2311,28 +2336,41 @@ impl Hud {
             let paused = overlay.paused;
             let queued_count = overlay.queued_count;
             let ready = overlay.head.is_some_and(|h| h.ready);
+            let kind = HitKind::Build {
+                ready,
+                paused,
+                is_head,
+                queued: queued_count > 0,
+                quantity: queued_count,
+                enabled: item.enabled,
+            };
             if let Some((c, lib)) = paint.as_mut() {
-                let alternate = session.is_some_and(|s| s.veteran_cameo(&type_id));
-                self.blit_cameo_or_label(c, lib, &type_id, alternate, x, y, cw, ch);
-                if icon_flash_active(&mut self.icon_flashes, &type_id, tick) {
-                    let flash = if tick & 4 == 0 {
-                        [255, 240, 160, 110]
-                    } else {
-                        [255, 240, 160, 30]
-                    };
-                    c.rect(x, y, cw, ch, flash);
-                }
-                // The linked factory owns this slot until placement or delivery.
-                // Disabled neighbours use the original mask, never the ready item.
-                if !is_head
-                    && !item.enabled
-                    && let Some(mask) = self.assets.as_ref().and_then(|a| a.unavailable.as_ref())
-                {
-                    c.blit(mask, x, y);
-                }
-                if let Some(h) = overlay.head.filter(|h| !h.ready) {
-                    self.blit_cameo_clock(c, x, y, h.remaining, h.total);
-                }
+                self.paint_card(c, cell, height, &kind, |hud, c, tile| {
+                    let CameoSlot {
+                        x, y, w: cw, h: ch, ..
+                    } = tile;
+                    let alternate = session.is_some_and(|s| s.veteran_cameo(&type_id));
+                    hud.blit_cameo_or_label(c, lib, &type_id, alternate, x, y, cw, ch);
+                    if icon_flash_active(&mut hud.icon_flashes, &type_id, tick) {
+                        let flash = if tick & 4 == 0 {
+                            [255, 240, 160, 110]
+                        } else {
+                            [255, 240, 160, 30]
+                        };
+                        c.rect(x, y, cw, ch, flash);
+                    }
+                    // The linked factory owns this slot until placement or delivery.
+                    // Disabled neighbours use the original mask, never the ready item.
+                    if !is_head
+                        && !item.enabled
+                        && let Some(mask) = hud.assets.as_ref().and_then(|a| a.unavailable.as_ref())
+                    {
+                        c.blit(mask, x, y);
+                    }
+                    if let Some(h) = overlay.head.filter(|h| !h.ready) {
+                        hud.blit_cameo_clock(c, x, y, h.remaining, h.total);
+                    }
+                });
             }
             // Tip uses tech unlock, not queue-busy `enabled` (busy unlocked must not say 未解锁).
             let title = {
@@ -2356,16 +2394,9 @@ impl Hud {
                 HitRegion {
                     x,
                     y,
-                    w: cw,
-                    h: ch,
-                    kind: HitKind::Build {
-                        ready,
-                        paused,
-                        is_head,
-                        queued: queued_count > 0,
-                        quantity: queued_count,
-                        enabled: item.enabled,
-                    },
+                    w: width,
+                    h: cell.h,
+                    kind,
                     type_id,
                     title,
                     catch_all: false,
@@ -2373,12 +2404,6 @@ impl Hud {
             );
         }
 
-        if mobile.is_some() {
-            for hit in &mut self.hits[first..first + slots] {
-                hit.w *= scale;
-                hit.h *= scale;
-            }
-        }
         // The two controls immediately follow the slots in both the painted
         // and input-only layouts. Use this tab's actual strip, including support.
         let last = cameo::cameo_page_max_offset(total, slots, CAMEO_COLUMNS);
@@ -2430,7 +2455,7 @@ impl Hud {
                     &format!("{title}\n({disabled})"),
                 )
             };
-            self.set_slot(first + slots + i, hit);
+            self.set_slot(first + visible_slots + i, hit);
             x += w;
         }
     }

@@ -1,12 +1,13 @@
 //! Chrome draws the shared layout: rails, keys, stick and settings console.
 mod metal;
 
-use super::layout::{Key, Layout, MAX_SHORTCUTS, Rect};
+use super::layout::{Key, Layout, MAX_SHORTCUTS, Rect, STICK_RADIUS};
 // Constants are also visible to metal/glyph through this module.
 
 use super::{
     CANCEL, CLOSE, COMBAT, CYCLE, DEPLOY, DOCK, EDIT, EDIT_OFFSET, EVENT, FLOAT, FORCE, GUARD,
-    HOME, MOVE_ATTACK, PLAN, Prefs, SAME, SETTINGS, STICK, STOP, TEAM_FIRST, TEAM_LAST,
+    HOME, LESS_TRANSPARENT, MAX_TRANSPARENCY, MORE_TRANSPARENT, MOVE_ATTACK, PLAN, Prefs, SAME,
+    SETTINGS, STICK, STOP, TEAM_FIRST, TEAM_LAST,
 };
 use crate::{canvas::Canvas, hud::TouchTheme, menu::font::label};
 use metal::{Art, Color};
@@ -112,15 +113,26 @@ impl Chrome {
         layout: &Layout,
         prefs: &Prefs,
         touch: &Touch,
+        dragging: bool,
         active: Option<u8>,
         placing: bool,
         theme: TouchTheme,
         zh: bool,
     ) {
         let r = layout.bottom;
+        let radius = layout.stick.map_or(STICK_RADIUS, |(_, r)| r);
         let art = match &self.art {
-            Some(a) if a.theme == theme && a.diameter == layout.key_size => a,
-            _ => self.art.insert(Art::new(theme, layout.key_size)),
+            Some(a)
+                if a.theme == theme
+                    && a.diameter == layout.key_size
+                    && a.wheel.w == (2 * radius) as usize
+                    && a.transparency == prefs.transparency =>
+            {
+                a
+            }
+            _ => self
+                .art
+                .insert(Art::new(theme, layout.key_size, prefs.transparency, radius)),
         };
         if r.h != 0 {
             art.rail(c, r);
@@ -134,13 +146,18 @@ impl Chrome {
             return;
         }
         if let Some(((x, y), _)) = layout.stick {
-            c.blit(&art.wheel, x - 104, y - 104);
+            c.blit(&art.wheel, x - radius, y - radius);
+            let half = (art.knob.w / 2) as i32;
+            let excursion = radius as f32 * 42. / STICK_RADIUS as f32;
             let (dx, dy) = touch.stick();
             c.blit(
                 &art.knob,
-                x - 47 + (dx * 42.).round() as i32,
-                y - 47 + (dy * 42.).round() as i32,
+                x - half + (dx * excursion).round() as i32,
+                y - half + (dy * excursion).round() as i32,
             );
+        }
+        if let Some(center) = layout.handle() {
+            art.grip(c, center, dragging);
         }
         for &Key { id, rect } in &layout.keys[..layout.count] {
             let (x, y) = rect.center();
@@ -248,6 +265,50 @@ fn draw_settings(
         );
     }
     for &Key { id, rect } in &l.keys[..l.count] {
+        if id == LESS_TRANSPARENT || id == MORE_TRANSPARENT {
+            let lit = touch.held(id);
+            art.panel(c, rect, lit);
+            let minus = id == LESS_TRANSPARENT;
+            title(
+                c,
+                rect,
+                if minus { "−" } else { "+" },
+                40,
+                caption_ink(art.theme, lit),
+            );
+            if minus {
+                let y = rect.center().1;
+                label(
+                    c,
+                    s("透明程度", "Transparency"),
+                    r.x + 80,
+                    y - 16,
+                    rect.x - r.x - 90,
+                    32,
+                    false,
+                    art.theme.ink,
+                );
+                let gauge = rect.x - 190;
+                if gauge > r.x + 305 {
+                    for i in 0..(MAX_TRANSPARENCY / 10) {
+                        let color = if i < prefs.transparency / 10 {
+                            art.theme.highlight
+                        } else {
+                            art.theme.metal
+                        };
+                        c.rect(gauge + 21 * i32::from(i), y - 11, 16, 22, color);
+                    }
+                }
+                title(
+                    c,
+                    Rect::centered((rect.x + 143, y), 108, 42),
+                    &format!("{}%", prefs.transparency),
+                    32,
+                    art.theme.ink,
+                );
+            }
+            continue;
+        }
         if let Some(key) = id.checked_sub(EDIT_OFFSET) {
             let selected = prefs.shortcuts[..prefs.count.min(MAX_SHORTCUTS)].contains(&key);
             art.panel(c, rect, selected || touch.held(id));

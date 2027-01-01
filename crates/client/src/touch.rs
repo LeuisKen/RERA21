@@ -31,6 +31,8 @@ pub enum Zone {
     Ui,
     /// Center and motion radius, in the same space as the contact.
     Stick(Point, i32),
+    /// Grip that repositions the camera stick. It captures on contact.
+    StickHandle,
     Button(u8),
     Modifier(u8),
     Ignore,
@@ -63,6 +65,8 @@ pub enum Action {
     Radar(Point),
     /// Shortcut ID and whether the player held it for a long press.
     Button(u8, bool),
+    /// Absolute contact position, unclipped, for each phase of a handle drag.
+    StickDrag(Point, Phase),
 }
 
 // Logical pixels on the 960-high canvas, independent of the device scale.
@@ -86,6 +90,8 @@ enum Gesture {
     Idle,
     Single(Single),
     Pair(Pair),
+    /// Contact moving the stick. Other contacts stay inert until it ends.
+    Handle(u64),
 }
 
 struct Stick {
@@ -159,7 +165,7 @@ impl Touch {
         match &mut self.gesture {
             Gesture::Pair(pair) => pair.flush(&mut emit),
             Gesture::Single(single) => single.hold(now_ms, &mut emit),
-            Gesture::Idle => {}
+            Gesture::Idle | Gesture::Handle(_) => {}
         }
     }
 
@@ -179,7 +185,7 @@ impl Touch {
             return;
         }
         if phase == Phase::Cancel {
-            self.cancel(id, &mut emit);
+            self.cancel(id, pos, &mut emit);
             return;
         }
         if let Some(s) = &mut self.stick
@@ -220,6 +226,12 @@ impl Touch {
                     self.gesture = Gesture::Idle;
                 }
             }
+            Gesture::Handle(owner) if *owner == id => {
+                if phase == Phase::End {
+                    self.gesture = Gesture::Idle;
+                }
+                emit(Action::StickDrag(pos, phase));
+            }
             _ => {}
         }
     }
@@ -227,7 +239,12 @@ impl Touch {
     /// Hosts also cancel a single contact that slides off the canvas, so the
     /// others keep their roles. A system interruption cancels every contact
     /// in turn, in any order, or calls `reset`.
-    fn cancel(&mut self, id: u64, emit: &mut impl FnMut(Action)) {
+    fn cancel(&mut self, id: u64, pos: Point, emit: &mut impl FnMut(Action)) {
+        if matches!(self.gesture, Gesture::Handle(owner) if owner == id) {
+            self.gesture = Gesture::Idle;
+            emit(Action::StickDrag(pos, Phase::Cancel));
+            return;
+        }
         if self.stick.as_ref().is_some_and(|s| s.id == id) {
             // The stick captures no pointer, so there is nothing to abort.
             self.stick = None;
@@ -260,14 +277,30 @@ impl Touch {
             || match &self.gesture {
                 Gesture::Single(s) => s.id == id,
                 Gesture::Pair(p) => p.owns(id),
+                Gesture::Handle(owner) => *owner == id,
                 Gesture::Idle => false,
             }
     }
 
     fn start(&mut self, id: u64, pos: Point, zone: Zone, now: u64, emit: &mut impl FnMut(Action)) {
         match zone {
+            Zone::StickHandle => {
+                if matches!(self.gesture, Gesture::Handle(_)) {
+                    return;
+                }
+                // Withdraw every other contact, so none of them can move the
+                // camera or issue an order before this one lifts.
+                self.stick = None;
+                self.key = None;
+                if !matches!(self.gesture, Gesture::Idle) {
+                    emit(Action::Abort);
+                }
+                self.gesture = Gesture::Handle(id);
+                emit(Action::StickDrag(pos, Phase::Start));
+            }
             Zone::Stick(center, radius) => {
-                if self.stick.is_none() && radius > 0 {
+                if self.stick.is_none() && radius > 0 && !matches!(self.gesture, Gesture::Handle(_))
+                {
                     let mut stick = Stick {
                         id,
                         center,
@@ -457,7 +490,14 @@ impl Single {
                     ));
                 }
             }
-            Mode::Drag if self.zone == hit => emit(Action::DragEnd(self.pos)),
+            // A marquee keeps its capture over the HUD. Targeting or a menu that
+            // opened under the finger would read the release as a click.
+            Mode::Drag
+                if self.zone == hit
+                    || self.zone == Zone::Field && !matches!(hit, Zone::Aim | Zone::Ui) =>
+            {
+                emit(Action::DragEnd(self.pos));
+            }
             // The game can withdraw targeting while the finger is down. The
             // release would then be an ordinary click on the battlefield.
             Mode::Aim if self.zone == hit => emit(Action::AimEnd(self.pos)),

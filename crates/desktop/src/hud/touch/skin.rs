@@ -119,12 +119,14 @@ enum State {
     Idle,
     On,
     Dim,
+    Ready,
 }
 
 impl State {
     fn from_frame(frame: usize) -> Self {
         match frame {
             2 => Self::Dim,
+            3 => Self::Ready,
             1 | 4 => Self::On,
             _ => Self::Idle,
         }
@@ -135,6 +137,7 @@ impl State {
             Self::Idle => blend(p.shadow, p.theme.ink, 1.),
             Self::Dim => blend(p.shadow, p.theme.ink, 0.5),
             Self::On => p.theme.highlight,
+            Self::Ready => p.shadow,
         }
     }
 
@@ -143,6 +146,7 @@ impl State {
             Self::Idle => blend(p.shadow, p.theme.metal, 1.),
             Self::Dim => blend(p.shadow, p.theme.metal, 0.55),
             Self::On => blend(p.shadow, p.theme.accent, 1.),
+            Self::Ready => p.theme.highlight,
         }
     }
 }
@@ -320,7 +324,6 @@ fn key(
 ) -> Rgba {
     let dx = x.min(r.w - 1 - x);
     let dy = y.min(r.h - 1 - y);
-    let selected = state == State::On;
     let border = state.border(p);
     let edge = p.edge();
     let d = dx.min(dy).min(dx + dy - (p.bevel * 2 + 1));
@@ -344,7 +347,20 @@ fn key(
         p.theme.base,
         (1. - t * 0.76) * face + p.theme.texture(x, y),
     );
-    if selected {
+    if state == State::Ready {
+        // Use the tab's existing flash phase. Light the whole key, including
+        // skins that provide no separate frame for a completed item.
+        let shine = (1. - (t - 0.45).abs() * 2.).max(0.);
+        color = if d < edge + 3 {
+            p.theme.highlight
+        } else {
+            blend(
+                p.theme.accent,
+                p.theme.highlight,
+                0.16 + 0.48 * shine + p.theme.texture(x, y),
+            )
+        };
+    } else if state == State::On {
         color = blend(color, border, 0.20 + (t - 0.45).abs() * 0.48);
         if (dy < edge + 3 && dx > r.w / 8) || (dx < edge + 2 && dy > r.h / 6) {
             color = border;

@@ -448,7 +448,11 @@ impl Game {
             && !self.mission_locked()
             && self.press_origin.is_none()
         {
-            self.reframe(1., self.hover.filter(|&p| self.viewport.field.contains(p)));
+            let zoom = f64::from(DisplayChoice::default().zoom_percent) / 100.;
+            self.reframe(
+                zoom,
+                self.hover.filter(|&p| self.viewport.field.contains(p)),
+            );
         }
     }
     pub(super) fn touch_zoom(&mut self, ratio: f64, anchor: (i32, i32)) {

@@ -1,7 +1,7 @@
 //! Hit targets and control geometry share one layout in logical canvas coordinates.
 use super::{
-    CANCEL, CLOSE, CYCLE, DOCK, EDIT, EDIT_OFFSET, EVENT, FLOAT, FORCE, HOME, MENU, MOVE_ATTACK,
-    Prefs, RESET, SETTINGS, STICK, TEAM_FIRST,
+    CANCEL, CLOSE, CYCLE, DOCK, EDIT, EDIT_OFFSET, EVENT, FLOAT, FORCE, HOME, LESS_TRANSPARENT,
+    MENU, MORE_TRANSPARENT, MOVE_ATTACK, Prefs, RESET, SETTINGS, STICK, TEAM_FIRST,
 };
 use crate::canvas::Canvas;
 use rera21_client::touch::Zone;
@@ -52,6 +52,9 @@ pub(super) struct Layout {
     pub(super) dock: Rect,
     pub(super) key_size: i32,
     pub(super) stick: Option<((i32, i32), i32)>,
+    // Bounds of the stick center after reserving its handle and modifiers.
+    travel: Rect,
+    handle_dx: i32,
     pub(super) keys: [Key; MAX_SHORTCUTS + 8],
     pub(super) count: usize,
     pub(super) panel: Option<Rect>,
@@ -59,7 +62,39 @@ pub(super) struct Layout {
     pub(super) expanded: bool,
 }
 
+pub(super) const STICK_RADIUS: i32 = 104;
+const HANDLE_RADIUS: i32 = 40;
+
 impl Layout {
+    pub(super) fn handle(&self) -> Option<(i32, i32)> {
+        let ((x, y), r) = self.stick?;
+        Some((x - self.handle_dx, y - (r - 8)))
+    }
+
+    pub(super) fn move_stick(&mut self, (x, y): (i32, i32)) {
+        let Some((center, _)) = &mut self.stick else {
+            return;
+        };
+        let t = self.travel;
+        let next = (x.clamp(t.x, t.x + t.w), y.clamp(t.y, t.y + t.h));
+        // The three quick orders belong to the same movable control.
+        for key in &mut self.keys[..self.count] {
+            if key.id <= CANCEL {
+                key.rect.x += next.0 - center.0;
+                key.rect.y += next.1 - center.1;
+            }
+        }
+        *center = next;
+    }
+
+    pub(super) fn stick_position(&self) -> Option<[u16; 2]> {
+        let ((x, y), _) = self.stick?;
+        let t = self.travel;
+        let fraction =
+            |value: i32, extent: i32| ((value * 65535 + extent / 2) / extent.max(1)) as u16;
+        Some([fraction(x - t.x, t.w), fraction(y - t.y, t.h)])
+    }
+
     pub(super) fn new(
         width: i32,
         sidebar: i32,
@@ -84,6 +119,8 @@ impl Layout {
             dock: Rect::default(),
             key_size: 96,
             stick: None,
+            travel: Rect::default(),
+            handle_dx: 0,
             keys: [Key::default(); MAX_SHORTCUTS + 8],
             count: 0,
             panel: None,
@@ -106,7 +143,7 @@ impl Layout {
         }
         // Keep the upper thumb controls inside the unobstructed edge. The
         // bottom row can use the full span below the cutout.
-        let mut stick_left = if prefs.stick { (left - 38).max(0) } else { 0 };
+        let mut stick_left = if prefs.stick { left } else { 0 };
         let mut stick_base = layout.bottom.y;
         let mut row_pitch = 104;
         let nav_width = if sidebar == 0 { 102 } else { 0 };
@@ -249,9 +286,9 @@ impl Layout {
         if prefs.stick {
             let (x, y) = (
                 stick_left + scale(142, sx_scale),
-                stick_base - scale(188, sy_scale),
+                stick_base - scale(164, sy_scale),
             );
-            let radius = scale(104, sx_scale.min(sy_scale)).max(72);
+            let radius = scale(STICK_RADIUS, sx_scale.min(sy_scale)).max(72);
             layout.stick = Some(((x, y), radius));
             let size = scale(118, sx_scale.min(sy_scale)).max(72);
             for (id, cx, cy) in [
@@ -260,6 +297,25 @@ impl Layout {
                 (CANCEL, x + scale(154, sx_scale), y + scale(89, sy_scale)),
             ] {
                 layout.add(id, Rect::centered((cx, cy), size, size));
+            }
+            // The grip keeps its touch target even when the wheel has to shrink.
+            layout.handle_dx = (radius - 8).min(x - stick_left - HANDLE_RADIUS);
+            let min_x = stick_left + layout.handle_dx + HANDLE_RADIUS;
+            let min_y = top + scale(178, sy_scale) + size / 2;
+            let right = end - nav_width - scale(154, sx_scale) - (size + 1) / 2;
+            let bottom = stick_base - scale(89, sy_scale) - (size + 1) / 2;
+            layout.travel = Rect {
+                x: min_x,
+                y: min_y,
+                w: (right - min_x).max(0),
+                h: (bottom - min_y).max(0),
+            };
+            if let Some([u, v]) = prefs.stick_position {
+                let coord = |t: u16, extent| (i32::from(t) * extent + 32767) / 65535;
+                layout.move_stick((
+                    min_x + coord(u, layout.travel.w),
+                    min_y + coord(v, layout.travel.h),
+                ));
             }
         } else {
             // Derive all three hit boxes from one integer pitch so their
@@ -317,17 +373,30 @@ impl Layout {
                 );
             }
         } else {
-            let row = ((h - 132 - 140) / 3).clamp(72, 116);
-            for (i, id) in [STICK, DOCK, EDIT].into_iter().enumerate() {
-                self.add(
-                    id,
-                    Rect {
-                        x: r.x + 50,
-                        y: y(132) + i as i32 * row,
-                        w: w - 100,
-                        h: (row - 12).clamp(64, 96),
-                    },
-                );
+            let row = (y(528) - y(122)) / 4;
+            for (i, id) in [STICK, LESS_TRANSPARENT, DOCK, EDIT]
+                .into_iter()
+                .enumerate()
+            {
+                let mut rect = Rect {
+                    x: r.x + 50,
+                    y: y(122) + i as i32 * row,
+                    w: w - 100,
+                    h: row - 10,
+                };
+                if id == LESS_TRANSPARENT {
+                    let edge = rect.x + rect.w;
+                    rect.x = edge - 286;
+                    rect.w = 88;
+                    self.add(
+                        MORE_TRANSPARENT,
+                        Rect {
+                            x: edge - rect.w,
+                            ..rect
+                        },
+                    );
+                }
+                self.add(id, rect);
             }
         }
         let ids: &[u8] = if editing {
@@ -372,6 +441,11 @@ impl Layout {
                 Zone::Button(CLOSE)
             });
         }
+        if let Some((hx, hy)) = self.handle()
+            && (x - hx).pow(2) + (y - hy).pow(2) <= HANDLE_RADIUS.pow(2)
+        {
+            return Some(Zone::StickHandle);
+        }
         if let Some(((sx, sy), r)) = self.stick
             && (x - sx).pow(2) + (y - sy).pow(2) <= (r + 12).pow(2)
         {
@@ -392,6 +466,7 @@ mod tests {
             dock,
             count,
             shortcuts: std::array::from_fn(|i| TEAM_FIRST + i as u8),
+            ..Prefs::default()
         }
     }
 
@@ -553,6 +628,33 @@ mod tests {
                             );
                             assert_disjoint_and_safe(&layout, width, sidebar, safe);
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn drag_keeps_the_handle_and_orders_in_reach_and_round_trips() {
+        for (width, safe) in [
+            (1280, [240, 0, 240, 80]),
+            (2081, [152, 0, 76, 48]),
+            (2081, [0, 0, 152, 48]),
+            (1280, [0; 4]),
+        ] {
+            for dock in 0..=2 {
+                for sidebar in [0, 400 + safe[2]] {
+                    let mut p = prefs(true, dock, 16);
+                    let mut l = Layout::new(width, sidebar, safe, &p, false, false, true);
+                    for pos in [(0, 0), (0, 1000), (width, 0), (width, 1000), (601, 475)] {
+                        l.move_stick(pos);
+                        let (x, y) = l.handle().unwrap();
+                        assert!(x - HANDLE_RADIUS >= safe[0].max(l.dock.w));
+                        assert_eq!(l.hit(x, y), Some(Zone::StickHandle));
+                        assert_disjoint_and_safe(&l, width, sidebar, safe);
+                        p.stick_position = l.stick_position();
+                        let restored = Layout::new(width, sidebar, safe, &p, false, false, true);
+                        assert_eq!(restored.stick, l.stick);
                     }
                 }
             }

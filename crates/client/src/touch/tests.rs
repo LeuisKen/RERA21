@@ -56,10 +56,41 @@ fn empty_release_or_crossing_onto_hud_cannot_issue_tap() {
     r.event(2, End, A, Field, 10);
     r.event(1, End, B, Zone::Button(5), 20);
     r.event(1, End, B, Zone::Button(5), 21);
-    r.expect(&[DragStart(A), Drag(B), Abort]);
+    r.expect(&[DragStart(A), Drag(B), DragEnd(B)]);
+    r.event(2, Start, A, Field, 30);
+    r.event(2, End, (A.0 + 1, A.1), Zone::Scroll, 40);
     r.event(3, Start, A, Zone::Button(6), 50);
     r.event(3, End, B, Field, 51);
     r.expect(&[]);
+}
+
+#[test]
+fn field_marquee_keeps_capture_over_controls_until_release_or_cancel() {
+    for hud in [
+        Zone::Scroll,
+        Zone::Radar,
+        RadarAction,
+        Zone::Stick(B, 100),
+        Modifier(CANCEL),
+        Zone::Button(5),
+        Ignore,
+    ] {
+        let mut r = Replay::default();
+        r.event(1, Start, A, Field, 0);
+        r.event(1, Move, B, hud, 10);
+        r.event(1, End, B, hud, 20);
+        r.expect(&[DragStart(A), Drag(B), DragEnd(B)]);
+
+        r.event(1, Start, A, Field, 30);
+        r.event(1, Move, B, hud, 40);
+        r.event(1, Cancel, B, hud, 50);
+        r.event(1, End, B, hud, 60);
+        r.expect(&[DragStart(A), Drag(B), Abort]);
+
+        r.event(1, Start, A, Aim, 70);
+        r.event(1, End, B, hud, 80);
+        r.expect(&[Preview(A), Abort]);
+    }
 }
 
 #[test]
@@ -501,5 +532,29 @@ fn reflow_drops_only_a_moved_or_hidden_stick() {
         assert_eq!(r.input.stick(), (0., 0.));
         r.event(2, End, B, Field, 30);
         r.expect(&[Tap(B, None)]);
+    }
+}
+
+#[test]
+fn stick_handle_takes_immediate_exclusive_capture_until_lift_or_cancel() {
+    for phase in [End, Cancel] {
+        let mut r = Replay::default();
+        r.event(1, Start, (375, 260), Zone::Stick(A, 100), 0);
+        r.event(2, Start, A, Zone::StickHandle, 10);
+        assert_eq!(r.input.stick(), (0., 0.));
+        r.expect(&[StickDrag(A, Start)]);
+        r.event(2, Move, (301, 260), Field, 11);
+        r.event(3, Start, B, Zone::Scroll, 12);
+        r.event(4, Start, A, Zone::Stick(A, 100), 13);
+        r.event(4, Move, B, Field, 16);
+        r.frame(800);
+        assert_eq!(r.input.stick(), (0., 0.));
+        r.event(2, phase, B, Zone::Button(8), 825);
+        r.event(3, End, B, Zone::Scroll, 830);
+        r.event(2, End, B, Zone::Button(8), 840);
+        r.expect(&[StickDrag((301, 260), Move), StickDrag(B, phase)]);
+        r.event(2, Start, A, Field, 900);
+        r.event(2, End, A, Field, 940);
+        r.expect(&[Tap(A, None)]);
     }
 }
