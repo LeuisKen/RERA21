@@ -161,6 +161,10 @@ impl Battle {
         if !turn.scatter || !self.foot_sentry(i) {
             return;
         }
+        self.scatter_from_rest(i);
+    }
+
+    pub(super) fn scatter_from_rest(&mut self, i: usize) {
         match self.undirected_scatter(i, None) {
             Some(Scatter::Nearby(x, y)) => {
                 self.agents[i].order = Order::Move { x, y };

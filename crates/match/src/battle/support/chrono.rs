@@ -10,7 +10,7 @@ use crate::rules::Rules;
 
 // Blast, arm the departure timer on the next visit, expire it after
 // 60 ticks, then process the departure on the following visit.
-const DEPARTURE_TICKS: u32 = 1 + 60 + 1;
+const DEPARTURE_TICKS: u32 = 1 + Battle::CHRONO_TRANSIT_TICKS;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct ChronoGlobals {

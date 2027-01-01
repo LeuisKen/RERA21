@@ -74,11 +74,9 @@ impl Battle {
     pub(super) fn transfer_owner(&mut self, ui: usize, side: u8, house: Option<(u32, u8)>) {
         let u = self.units[ui];
         let changed = side != u.side || self.controlling_house(ui) != self.owner_slot(side, house);
-        // A new owner ends existing designations, even for observers still
-        // hostile to that owner. Initial mission bindings are not transfers.
-        if changed && (side != u.side || self.agents[ui].house.is_some()) {
-            self.expire_tracked_target(u.id);
-        }
+        // Initial mission bindings are not transfers. Expiry runs after the
+        // new owner is visible so Hunt can keep a still-hostile Attack.
+        let expire = changed && (side != u.side || self.agents[ui].house.is_some());
         let transfer = u.kind == KIND_BASE && changed;
         if transfer {
             self.dirty_grid(ui);
@@ -113,6 +111,9 @@ impl Battle {
         // in the same step should see the old owner credited for this disk.
         if side != u.side {
             self.restamp_sensor_id(u.id);
+        }
+        if expire {
+            self.recheck_target_owner(ui);
         }
     }
 }
@@ -281,6 +282,34 @@ impl Battle {
         self.can_place_water_ignoring(x, y, w, h, None)
     }
 
+    pub(super) fn staging_area(
+        &self,
+        (x, y): (i32, i32),
+        mode: u8,
+        speed: SpeedClass,
+        frame: u32,
+    ) -> Option<(i32, i32)> {
+        // A staging cell is the origin of an empty rectangle. Even an
+        // object occupying just one infantry position prevents assembly.
+        let mut probe = self.ground_mover_at(0, mode, None);
+        probe.speed = speed;
+        self.nearby_ground_for((x, y), &probe, None, 0, frame, |_, cx, cy| {
+            (cy..cy + 3)
+                .all(|ty| {
+                    (cx..cx + 3).all(|tx| {
+                        self.cell_index(tx, ty).is_some_and(|cell| {
+                            self.cell_playable(tx, ty)
+                                && self.layer_mark(cell, mode) == 0
+                                && !self.apron_held_where(tx, ty, |_| true)
+                                && self.terrain_object_mask(tx, ty).unwrap_or(0) == 0
+                                && self.ground_cell_ok_at(cell, false, &probe)
+                        })
+                    })
+                })
+                .then_some(false)
+        })
+    }
+
     /// Script gathering needs a clear 3x3 area for the leader's locomotor.
     /// Search in rings without changing the simulation random stream.
     pub fn team_assembly_cell(&self, leader: u32, x: i32, y: i32) -> Option<(i32, i32)> {
@@ -290,32 +319,8 @@ impl Battle {
         let ui = self.index_of(leader)?;
         let mode = self.agents[ui].mobility;
         if self.campaign && mode != MOBILITY_FLY {
-            // A staging cell is the origin of an empty rectangle. Even an
-            // object occupying just one infantry position prevents assembly.
-            let mut probe = self.ground_mover_at(0, mode, None);
-            probe.speed = self.ground_mover_at(leader, mode, Some(ui)).speed;
-            return self.nearby_ground_for(
-                (x, y),
-                &probe,
-                None,
-                0,
-                self.tick.saturating_sub(1),
-                |_, cx, cy| {
-                    (cy..cy + 3)
-                        .all(|ty| {
-                            (cx..cx + 3).all(|tx| {
-                                self.cell_index(tx, ty).is_some_and(|cell| {
-                                    self.cell_playable(tx, ty)
-                                        && self.layer_mark(cell, mode) == 0
-                                        && !self.apron_held_where(tx, ty, |_| true)
-                                        && self.terrain_object_mask(tx, ty).unwrap_or(0) == 0
-                                        && self.ground_cell_ok_at(cell, false, &probe)
-                                })
-                            })
-                        })
-                        .then_some(false)
-                },
-            );
+            let speed = self.ground_mover_at(leader, mode, Some(ui)).speed;
+            return self.staging_area((x, y), mode, speed, self.tick.saturating_sub(1));
         }
         let open = |&(cx, cy): &(i32, i32)| {
             (cy - 1..=cy + 1).all(|ty| {
@@ -703,6 +708,7 @@ impl Battle {
         if unit.side != SIDE_PLAYER || unit.hp <= 0 || unit.kind != KIND_BASE {
             return false;
         }
+        self.evacuate_airfield(id);
         self.clear_entries_for_building(id);
         let refresh = self.before_departure(ui);
         self.units[ui].hp = 0;
@@ -761,6 +767,7 @@ impl Battle {
             if self.units[i].hp <= 0 {
                 continue;
             }
+            self.evacuate_airfield(id);
             self.clear_entries_for_building(id);
             departures.push((self.units[i].side, self.before_departure(i)));
             self.units[i].hp = 0;

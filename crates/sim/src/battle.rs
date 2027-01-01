@@ -742,6 +742,7 @@ pub const MOBILITY_AMPHIBIOUS: u8 = 3;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MoveSource {
     Script,
+    DropRally,
     Player,
     Automatic,
 }
@@ -813,7 +814,6 @@ struct Agent {
     warp_until: u32,
     /// A field has reserved this unit but has not yet placed it.
     chrono_source: bool,
-    sphere_recovery: u32,
     /// A grip holds the hull. A sonic ejection disables the attacker instead.
     gripped: bool,
     disabled_until: u32,
@@ -963,7 +963,6 @@ fn idle_agent() -> Agent {
         walk_visited: false,
         warp_until: 0,
         chrono_source: false,
-        sphere_recovery: 0,
         gripped: false,
         disabled_until: 0,
         reentered: None,
@@ -1120,6 +1119,7 @@ pub struct Battle {
     side_rows: side_rows::SideRows,
     agents: Vec<Agent>,
     chrono: ChronoRules,
+    scripted_warps: Vec<effects::ScriptedWarp>,
     tick: u32,
     winner: Option<u8>,
     /// Units that a script team leads, in id order.
@@ -1336,6 +1336,7 @@ impl Battle {
             side_rows: Default::default(),
             agents,
             chrono: ChronoRules::default(),
+            scripted_warps: Vec::new(),
             tick: 0,
             winner: None,
             campaign: false,
@@ -2147,6 +2148,7 @@ impl Battle {
             KIND_BASE => {
                 // The foundation and type row still exist here. Selling,
                 // capturing and packing up never enter the lethal-hit path.
+                self.destroy_dock_contacts(ui);
                 self.admit_combat_loss(ui);
                 self.leave_rubble(ui);
                 if cause != LossCause::Forced {
@@ -2521,6 +2523,7 @@ impl Battle {
                 self.agents[i].order = Order::Move { x: dx, y: dy };
                 self.agents[i].retaliate = false;
                 self.agents[i].path_outside = false;
+                self.agents[i].outside_source = MoveSource::Player;
                 self.start_move_maneuver(i, selection.is_some());
                 self.mark_way(i, ordered);
                 self.agents[i].way.group_walk =
@@ -2789,7 +2792,7 @@ impl Battle {
         // A script moves the team toward one waypoint. Each locomotor
         // resolves occupancy at arrival, including shared infantry spots.
         // Losing a member must not remove the waypoint from the order.
-        let waypoint = source == MoveSource::Script;
+        let waypoint = matches!(source, MoveSource::Script | MoveSource::DropRally);
         if !waypoint {
             self.with_path_playable_gate(!allow_outside, |b| b.assign_move_destinations(x, y));
         }
@@ -2875,25 +2878,32 @@ impl Battle {
         self.issue_team_stop(side, ids);
     }
 
+    /// Dissolving the team does not revoke the individual landing routes.
+    pub fn disband_team(&mut self, side: u8, ids: &[u32]) {
+        if self.campaign && self.winner.is_none() {
+            self.reset_team_orders(side, ids, false, true);
+        }
+    }
+
     /// A timed script guard replaces navigation with local sentry duty.
     /// The team owns the countdown, each member owns its weapon and scan.
     pub fn script_guard(&mut self, side: u8, ids: &[u32]) {
         if !self.campaign || self.winner.is_some() {
             return;
         }
-        self.reset_team_orders(side, ids, true);
+        self.reset_team_orders(side, ids, true, false);
     }
 
     fn issue_team_stop(&mut self, side: u8, ids: &[u32]) {
-        self.reset_team_orders(side, ids, false);
+        self.reset_team_orders(side, ids, false, false);
     }
 
-    fn reset_team_orders(&mut self, side: u8, ids: &[u32], guard: bool) {
+    fn reset_team_orders(&mut self, side: u8, ids: &[u32], guard: bool, disband: bool) {
         self.order_ids.clear();
         for &id in ids {
             if let Some(i) = self.index_of(id) {
                 let u = self.units[i];
-                if u.side == side && u.hp > 0 {
+                if u.side == side && u.hp > 0 && !(disband && self.drop_rally_at(i)) {
                     self.order_ids.push(id);
                 }
             }
@@ -3594,7 +3604,12 @@ impl Battle {
                         } else if braced || (guard && !self.can_leave_underpass(ui, ti)) {
                             self.agents[ui].order = Order::Idle;
                             continue;
-                        } else if self.timed_ground_hunter(ui) {
+                        } else if self.timed_ground_hunter(ui)
+                            || matches!(
+                                self.agents[ui].maneuver,
+                                maneuvers::Maneuver::WaypointReply { .. }
+                            )
+                        {
                             self.agents[ui]
                                 .firing_goal
                                 .map(|(x, y)| (i32::from(x), i32::from(y)))

@@ -40,6 +40,7 @@ impl Sale {
         if !battle.begin_buildup(id, duration) {
             return None;
         }
+        battle.evacuate_airfield(id);
         battle.set_garrison_sale_pending(id, true);
         battle.set_auto_repair(id, false);
         let now = battle.tick_count();

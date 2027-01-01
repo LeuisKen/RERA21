@@ -1211,3 +1211,47 @@ fn armory_group_uses_one_course_and_does_not_auto_train_the_rest() {
     assert_eq!(b.veteran_level(3), Some(crate::battle::VeteranLevel::None));
     assert!(b.can_enter(&[3], 2, BuildingUse::Armory));
 }
+
+#[test]
+fn a_depot_loss_only_hits_a_linked_vehicle_inside_one_cell() {
+    for (x, linked, expected_loss) in [(4, true, true), (5, true, false), (4, false, false)] {
+        let mut b = service_fixture();
+        b.set_campaign(true);
+        if linked {
+            assert!(b.enter(&[2], 1, BuildingUse::Service));
+        }
+        b.units[1].x = x;
+        b.rebuild_occupancy();
+        b.scenario_destroy(&[1]);
+        assert_eq!(b.index_of(2).is_none(), expected_loss);
+    }
+}
+
+#[test]
+fn selling_a_depot_ends_the_visit_without_harming_the_vehicle() {
+    let mut b = service_fixture();
+    b.set_campaign(true);
+    assert!(b.enter(&[2], 1, BuildingUse::Service));
+    for _ in 0..80 {
+        b.tick();
+    }
+    assert_eq!(b.entry_destination(2), Some(1));
+    let before = b.units[b.index_of(2).unwrap()].hp;
+    assert_eq!(b.scenario_sell(&[1]), [1]);
+    assert_eq!(b.entry_destination(2), None);
+    assert_eq!(b.units[b.index_of(2).unwrap()].hp, before);
+}
+
+#[test]
+fn interrupted_reverse_construction_does_not_restore_repair_contact() {
+    let mut b = service_fixture();
+    b.set_campaign(true);
+    assert!(b.enter(&[2], 1, BuildingUse::Service));
+    for _ in 0..80 {
+        b.tick();
+    }
+    assert_eq!(b.entry_destination(2), Some(1));
+    assert!(b.begin_buildup(1, 20));
+    b.scenario_destroy(&[1]);
+    assert!(b.index_of(2).is_some());
+}

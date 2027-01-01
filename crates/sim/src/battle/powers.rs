@@ -21,6 +21,7 @@ enum DirectHit {
         ignore_defenses: bool,
     },
     Overload,
+    DockLoss,
 }
 
 impl Battle {
@@ -235,6 +236,16 @@ impl Battle {
         self.receive_direct_damage(ui, amount, DirectHit::Overload);
     }
 
+    /// A lost facility inflicts unsourced damage without a normal crew exit.
+    pub(super) fn damage_dock_client(&mut self, id: u32) {
+        let Some(ui) = self.index_of(id) else { return };
+        let damage = self.unit_max_hp(ui).saturating_mul(10);
+        if self.receive_direct_damage(ui, damage, DirectHit::DockLoss) > 0 && self.units[ui].hp == 0
+        {
+            self.record_fall(ui, 1, self.units[ui].side, super::LossCause::Forced);
+        }
+    }
+
     fn receive_direct_damage(&mut self, ui: usize, amount: i32, hit: DirectHit) -> i32 {
         let (firer_id, firer_side, ignore_defenses) = match hit {
             DirectHit::Power {
@@ -243,11 +254,12 @@ impl Battle {
                 ignore_defenses,
             } => (firer_id, firer_side, ignore_defenses),
             DirectHit::Overload => (0, 0, false),
+            DirectHit::DockLoss => (0, 0, true),
         };
         let id = self.units[ui].id;
         if amount <= 0
             || self.units[ui].hp <= 0
-            || self.status_invulnerable(id)
+            || (!matches!(hit, DirectHit::DockLoss) && self.status_invulnerable(id))
             || (!ignore_defenses && self.damage_immune(ui))
         {
             return 0;
@@ -277,7 +289,9 @@ impl Battle {
         // Immediate cloak / disguise reveal (SW may fire outside projectile drain).
         self.abilities_on_wound(ui, dealt);
         match hit {
-            DirectHit::Power { .. } => self.observe_hit(ui, before, after, firer_id),
+            DirectHit::Power { .. } | DirectHit::DockLoss => {
+                self.observe_hit(ui, before, after, firer_id)
+            }
             DirectHit::Overload => {
                 self.push_campaign_health_change_pre_clear(id, ui, before, after, true);
             }
@@ -530,6 +544,10 @@ impl Battle {
     pub(super) fn warp_site(&self, ui: usize, x: i32, y: i32) -> Option<(usize, bool)> {
         let id = self.units[ui].id;
         let (ci, deck) = self.move_surface(x, y, self.agents[ui].mobility, Some(id))?;
+        if self.agents[ui].mobility == MOBILITY_FLY {
+            let mark = self.layer_mark(ci, MOBILITY_FLY);
+            return (mark == 0 || mark == ui as u32 + 1).then_some((ci, false));
+        }
         let upper = deck && self.high_deck_at(ci);
         let mark = self.deck_mark(ci, upper);
         if mark != 0 && mark != ui as u32 + 1 || !upper && self.apron_east_held(x, y, None) {
@@ -555,13 +573,21 @@ impl Battle {
     }
 
     fn can_relocate(&self, ui: usize) -> bool {
+        self.can_warp(ui) && self.unit_mobile(ui) && self.agents[ui].mobility != MOBILITY_FLY
+    }
+
+    // A placement is external to the unit's own movement. Zero speed does
+    // not prevent a mission from moving a vehicle.
+    pub(super) fn can_warp(&self, ui: usize) -> bool {
         let u = self.units[ui];
         self.winner.is_none()
             && u.has_combat_position()
             && u.kind != KIND_BASE
-            && self.unit_mobile(ui)
+            && !self.parachuting_at(ui)
+            && self.agents[ui].motion.bridge_fall == 0
+            && self.bunker_vehicle_link(ui).is_none()
             && !self.is_carried(u.id)
-            && self.agents[ui].mobility != MOBILITY_FLY
+            && (self.agents[ui].mobility != MOBILITY_FLY || self.agents[ui].motion.jet != 0)
     }
 
     /// Return a new destination for the next visit only when placement
@@ -577,6 +603,16 @@ impl Battle {
         if !self.can_relocate(ui) {
             return None;
         }
+        self.settle_warp(ui, (x, y), retry_delay)
+    }
+
+    pub(super) fn settle_warp(
+        &mut self,
+        ui: usize,
+        (x, y): (i32, i32),
+        retry_delay: Option<u32>,
+    ) -> Option<(i32, i32)> {
+        let id = self.units[ui].id;
         self.ensure_occupancy();
         if retry_delay.is_none() {
             self.begin_warp(ui);
@@ -595,7 +631,9 @@ impl Battle {
             self.power_destroy(id, 0);
             return None;
         }
-        self.power_crush_at(x, y, id, 0);
+        if mode != MOBILITY_FLY {
+            self.power_crush_at(x, y, id, 0);
+        }
         if self.units[ui].hp <= 0 {
             return None;
         }
@@ -606,8 +644,11 @@ impl Battle {
             }
             return next;
         };
-        if let Some(delay) = retry_delay {
-            self.agents[ui].sphere_recovery = delay;
+        if self.units[ui].kind == KIND_INFANTRY
+            && mode != MOBILITY_FLY
+            && let Some(spot) = self.choose_infantry_spot(ui, (x, y), deck, 0, false)
+        {
+            self.set_unit_sub_cell(id, spot);
         }
         let position = self.finish_warp(ui, (x, y), ci, deck, false);
         // Both paths release the ring one tick after departure. A blocked
@@ -619,9 +660,7 @@ impl Battle {
                 defer_ring: retry_delay.is_none(),
             },
         );
-        self.agents[ui].warp_until = self
-            .tick
-            .saturating_add(self.agents[ui].sphere_recovery.max(1));
+        self.agents[ui].warp_until = self.tick.saturating_add(retry_delay.unwrap_or(0).max(1));
         self.resume_transferred_parasite(ui);
         None
     }

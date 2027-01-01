@@ -894,7 +894,13 @@ impl Battle {
                 || (!team && base.side != unit.side)
                 || base.hp <= 0
                 || base.kind != KIND_BASE
-                || self.building_up(pi) != matches!(origin, Interior::Selling(_))
+                // A placed building already has a doorway. Scripted squads
+                // can use it before the production queue opens.
+                || match origin {
+                    Interior::Reinforcement(_) => self.garrison_sale_pending(pi),
+                    Interior::Selling(_) => !self.building_up(pi),
+                    Interior::Barracks(_) | Interior::Depot(_) => self.building_up(pi),
+                }
             {
                 return false;
             }

@@ -581,7 +581,12 @@ impl Battle {
     pub fn script_move_settled(&self, id: u32) -> bool {
         self.index_of(id).is_some_and(|i| {
             let a = &self.agents[i];
-            if a.order != Order::Idle || self.hover_crossing(i) {
+            // A lost counterattack contact leaves an idle order until the
+            // next maneuver pass. The suspended waypoint still owns the unit.
+            if a.order != Order::Idle
+                || self.hover_crossing(i)
+                || matches!(a.maneuver, super::maneuvers::Maneuver::WaypointReply { .. })
+            {
                 return false;
             }
             if a.motion.jet == 0 {

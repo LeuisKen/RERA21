@@ -116,6 +116,15 @@ impl Flight {
 
 impl Battle {
     pub(in crate::battle) fn stamp_deck_flights(&self, stamp: &mut SyncStamp) {
+        for (&pad, airport) in &self.airfield.airports {
+            for dock in &airport.slots {
+                if let Some(id) = dock.contact {
+                    stamp.word(pad);
+                    stamp.word(dock.berth.slot.into());
+                    stamp.word(id);
+                }
+            }
+        }
         stamp.word(self.airfield.aircraft.len() as u32);
         for (&id, Aircraft { state, .. }) in &self.airfield.aircraft {
             stamp.word(id);

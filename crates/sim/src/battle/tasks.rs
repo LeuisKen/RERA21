@@ -48,6 +48,9 @@ impl Battle {
         // Pad ability rows for any append-only spawn that skipped insert hooks.
         self.sync_binding_rows();
 
+        if !self.scripted_warps.is_empty() {
+            self.advance_scripted_warps();
+        }
         self.tick_radiation(self.tick);
         apply(self);
 

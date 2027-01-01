@@ -1,5 +1,42 @@
-//! Chebyshev ring enumeration matching the legacy triple-loop spiral order.
-//! Yields in-map cells only; walks ring perimeters (no interior scan).
+//! Square and cell-spread enumeration for bounded placement and area effects.
+//! Square rings clip to the map. Disk offsets include off-map samples.
+
+/// Disk rows grouped by max(|x|, |y|) + min(|x|, |y|)/2.
+/// Exclude the preceding disk from each row. The first northern row
+/// runs east to west. Both placement and blast resolution observe this order.
+pub(super) fn spread_offsets(radius: i32) -> impl Iterator<Item = (i32, i32)> {
+    core::iter::once((0, 0)).chain((1..=radius).flat_map(|r| {
+        (-r..=r).flat_map(move |y| {
+            let edge = |n: i32| (n - y.abs() / 2).min(2 * (n - y.abs()) + 1);
+            let outer = edge(r);
+            let inner = edge(r - 1);
+            let left_end = if inner < 0 { outer + 1 } else { -inner };
+            let right_start = if inner < 0 { outer + 1 } else { inner + 1 };
+            (-outer..left_end)
+                .chain(right_start..=outer)
+                .map(move |x| (if r == 1 && y == -1 { -x } else { x }, y))
+        })
+    }))
+}
+
+/// Mission transfers use the common disk, then the beginning of a larger
+/// perimeter. The fringe sweeps columns in alternating hemispheres, starting
+/// with the two poles. Its caps are seven cells wide.
+pub(super) fn house_offsets() -> impl Iterator<Item = (i32, i32)> {
+    const SITES: usize = 351;
+    const INNER: i32 = 10;
+    const EXTENT: i32 = INNER + 1;
+    const DIAGONAL: i32 = 2 * EXTENT / 3;
+    let cap = (1..=DIAGONAL).map(|x| (x, if x <= 3 { EXTENT } else { EXTENT - x / 2 }));
+    let sides = (1..=DIAGONAL).rev().map(|y| (EXTENT - y / 2, y));
+    let fringe = cap
+        .chain(sides)
+        .flat_map(|(x, y)| [(-x, y), (x, y), (-x, -y), (x, -y)]);
+    spread_offsets(INNER)
+        .chain([(0, EXTENT), (0, -EXTENT)])
+        .chain(fringe)
+        .take(SITES)
+}
 
 /// Lazy Chebyshev rings around `(x, y)` clipped to `[0, width) × [0, height)`.
 ///
@@ -111,6 +148,21 @@ mod tests {
     use super::Rings;
     use alloc::collections::BTreeSet;
     use alloc::vec::Vec;
+
+    #[test]
+    fn house_fringe_starts_at_the_poles_and_finishes_on_a_side() {
+        let sites = super::house_offsets().collect::<Vec<_>>();
+        assert_eq!(sites.len(), 351);
+        assert_eq!(
+            &sites[309..315],
+            &[(0, 11), (0, -11), (-1, 11), (1, 11), (-1, -11), (1, -11)]
+        );
+        assert_eq!(sites.last(), Some(&(9, -5)));
+        assert_eq!(
+            sites.iter().copied().collect::<BTreeSet<_>>().len(),
+            sites.len()
+        );
+    }
 
     /// Legacy triple loop (including interior skips) for order oracle.
     fn legacy(x: i32, y: i32, width: i32, height: i32) -> Vec<(i32, i32)> {

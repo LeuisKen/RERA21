@@ -13,6 +13,7 @@ pub(super) struct DropTeam {
     owner: String,
     side: u8,
     released: Vec<u32>,
+    bound: usize,
     finished: Vec<u32>,
     falling: u32,
     pub(super) closed: bool,
@@ -133,6 +134,7 @@ impl Support {
                 owner: arrival.owner,
                 side: arrival.side,
                 released: Vec::new(),
+                bound: 0,
                 finished: Vec::new(),
                 falling: 0,
                 closed: false,
@@ -153,13 +155,17 @@ impl Support {
             registered.insert(id);
         }
         self.flights.teams.retain(|_, team| {
-            for id in team.released.drain(..) {
+            // A passenger can rally on earlier releases but never on cargo
+            // still aboard, even if several releases share a simulation step.
+            for n in team.bound..team.released.len() {
+                let id = team.released[n];
                 mission.bind_battle_owner(battle, id, &team.owner);
                 battle.assign_drop_mission(id, team.group != 0);
-                mission.tag_air_member(&team.lift, team.group, id);
+                mission.bind_air_member(&team.lift, team.group, &team.released[..=n], battle);
                 mission.claim_air_member(id);
                 registered.insert(id);
             }
+            team.bound = team.released.len();
             // Process each touchdown or casualty exactly once, in activation
             // order. A blocked outlet must not hold up survivors already down.
             for id in team.finished.drain(..) {

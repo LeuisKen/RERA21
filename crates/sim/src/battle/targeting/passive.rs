@@ -356,9 +356,18 @@ impl Battle {
         }
     }
 
-    /// An object can leave the map or change allegiance while its id stays
-    /// valid. Drop contacts immediately, including orders in untimed battles.
+    /// A departure invalidates every contact even if the id still resolves.
     pub(in crate::battle) fn expire_tracked_target(&mut self, target: u32) {
+        self.release_observers(target, None);
+    }
+
+    /// After a transfer a hunter can keep pursuing a live hostile.
+    pub(in crate::battle) fn recheck_target_owner(&mut self, ti: usize) {
+        let u = self.units[ti];
+        self.release_observers(u.id, u.has_combat_position().then_some(ti));
+    }
+
+    fn release_observers(&mut self, target: u32, transferred: Option<usize>) {
         if !self.target_watch_ready {
             self.target_watch.clear();
             for (unit, a) in self.units.iter().zip(&self.agents) {
@@ -399,6 +408,16 @@ impl Battle {
             }
             let a = &self.agents[i];
             if self.units[i].hp > 0 && a.scan.tracking(a.order) == Some(target) {
+                if a.hunting
+                    && matches!(a.order, Order::Attack { target: aim } if aim == target)
+                    && transferred.is_some_and(|ti| {
+                        self.combat_may_target(i, ti)
+                            && self.acquisition_candidate(i, ti)
+                            && self.can_engage_target(i, ti)
+                    })
+                {
+                    continue;
+                }
                 // Expiry can precede the next mission visit. Preserve any
                 // independent navigation before releasing the contact.
                 if matches!(a.order, Order::Attack { .. } | Order::Guard { .. }) {
@@ -655,9 +674,54 @@ impl Battle {
         ) && matches!(a.order, Order::Attack { target } if self.maneuver_target_valid(ui, target))
     }
 
+    fn waypoint_approach_target(&self, ui: usize) -> Option<usize> {
+        let Order::Attack { target } = self.agents[ui].order else {
+            return None;
+        };
+        let ti = self.index_of(target)?;
+        let (unit, foe) = (&self.units[ui], &self.units[ti]);
+        let distance = chebyshev(unit.x, unit.y, foe.x, foe.y);
+        (foe.has_combat_position()
+            && self.hostile_contact(ui, ti)
+            && self.tracked_target_visible(ui, ti)
+            && self.can_engage_target(ui, ti)
+            && !self.in_attack_range(ui, ti, distance)
+            && !self.below_weapon_minimum(ui, ti, distance))
+        .then_some(ti)
+    }
+
+    // A hit queues the team's route behind Attack. Only an Attack visit
+    // before the stride ends can replace that destination with a firing cell.
+    fn plan_waypoint_reply(&mut self, ui: usize) {
+        let a = &self.agents[ui];
+        if matches!(
+            a.maneuver,
+            super::super::maneuvers::Maneuver::WaypointReply { .. }
+        ) && a.firing_goal.is_none()
+            && !self.player_controls_at(ui)
+            && let Some(ti) = self.waypoint_approach_target(ui)
+        {
+            self.ensure_occupancy();
+            self.agents[ui].firing_goal = self.firing_approach(ui, ti, None, self.approach_reset);
+        }
+    }
+
     pub(in crate::battle) fn update_waypoint_reply(&mut self, ui: usize, x: i32, y: i32) {
         if self.keeps_patrol_reply(ui) {
             return;
+        }
+        let a = &self.agents[ui];
+        if let Some((gx, gy)) = a.firing_goal
+            && a.move_cooldown == 0
+            && (self.units[ui].x, self.units[ui].y) != (i32::from(gx), i32::from(gy))
+            && self.waypoint_approach_target(ui).is_some()
+        {
+            // This is a single detour. A newly blocked firing cell releases
+            // the pending route instead of stranding the team on Attack.
+            self.ensure_occupancy();
+            if self.hunt_cell_open(ui, (i32::from(gx), i32::from(gy))) {
+                return;
+            }
         }
         let a = &self.agents[ui];
         if a.move_cooldown == 0
@@ -787,6 +851,7 @@ impl Battle {
                 FootAttack::Committed
             };
         self.agents[ui].scan.visit = self.tick.saturating_add(delay.max(1));
+        self.plan_waypoint_reply(ui);
     }
 
     pub fn set_ground_move_ticks(&mut self, ticks: u32) {
@@ -907,6 +972,7 @@ impl Battle {
             if !a.sleeping && !a.hunting && self.tick >= a.scan.visit {
                 let delay = attack.saturating_add(self.scenario_rng.range(0..=2)).max(1);
                 a.scan.visit = self.tick.saturating_add(delay);
+                self.plan_waypoint_reply(i);
             }
             return;
         }

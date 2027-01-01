@@ -252,11 +252,16 @@ fn script_transport_lands_unloads_detaches_and_flies_back() {
 #[test]
 fn interrupted_waypoint_resumes_after_release_instead_of_advancing() {
     use rera21_sim::battle::WarheadEffects;
-    for already_moving in [false, true] {
+    for (line, already_moving) in [
+        ("3,0", false),
+        ("3,0", true),
+        ("16,0", false),
+        ("16,0", true),
+    ] {
         let mut teams = Teams::new(&sections(&[
             ("Waypoints", &[("0", "1010")]),
             ("ScriptTypes", &[("0", "route")]),
-            ("route", &[("0", "3,0"), ("1", "39,2")]),
+            ("route", &[("0", line), ("1", "39,2")]),
             ("TeamTypes", &[("0", "team")]),
             ("team", &[("Script", "route")]),
         ]));
@@ -268,6 +273,8 @@ fn interrupted_waypoint_resumes_after_release_instead_of_advancing() {
         let group = teams.start("team", SIDE_PLAYER);
         teams.attach(group, 1);
         let mut locals = HashMap::new();
+        // Between patrol scans, the route is the only active objective.
+        b.tick();
         if already_moving {
             teams.tick(&mut b, &mut locals);
             assert!(!b.order_idle(1));
@@ -582,6 +589,69 @@ fn team_airlift_guard_clock_and_ground_readiness_are_independent() {
             }
         ));
         assert!(!battle.order_idle(1));
+    }
+}
+
+#[test]
+fn airborne_team_reserves_each_post_at_release_and_preserves_individual_orders() {
+    use rera21_sim::battle::MOBILITY_LAND;
+
+    for (line, stray, expected) in [
+        ("11,13", 512, true),
+        ("11,5", 512, true),
+        ("5,10", 512, true),
+        ("11,13", 2048, false),
+        ("3,1", 512, false),
+    ] {
+        let mut teams = Teams::new(&sections(&[
+            ("Waypoints", &[("1", "10010")]),
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", line)]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]));
+        teams.stray = stray;
+        let group = teams.start_airlift("tm", SIDE_PLAYER);
+        let mut b = campaign_battle(vec![unit(1, SIDE_ENEMY, KIND_INFANTRY, 25, 25)]);
+        let mut reports = b.board_airlift(3);
+        let mut released = Vec::new();
+        for (id, x) in [(2, 4), (3, 6), (4, 11)] {
+            assert!(
+                b.release_paratrooper(
+                    unit(id, SIDE_PLAYER, KIND_INFANTRY, x, 4),
+                    MOBILITY_LAND,
+                    0,
+                    1024,
+                    false,
+                    &mut reports,
+                )
+                .is_some()
+            );
+            assert!(b.configure(id, mobile_spec(6)));
+            b.assign_drop_mission(id, true);
+            released.push(id);
+            teams.bind_air_member(group, "TM", &released, &mut b);
+            assert_eq!(b.drop_rally_pending(id), expected, "{line} {stray}");
+        }
+        for _ in 0..10 {
+            b.tick();
+        }
+        assert_eq!(b.units()[2].x, 6);
+        for id in [2, 3] {
+            assert!(!b.advance_paratrooper(id, 0));
+            teams.land_airlift_member(group, id, &mut b);
+        }
+        teams.release_team_through("tm", group, &mut b);
+        assert_eq!(b.drop_rally_pending(3), expected);
+        assert_eq!(b.drop_rally_pending(4), expected);
+        assert_eq!(b.order_move(&[4], 13, 4, false), 1);
+        assert!(!b.drop_rally_pending(4));
+        assert!(!b.advance_paratrooper(4, 0));
+        for _ in 0..50 {
+            b.tick();
+        }
+        assert_eq!(b.units()[2].x, if expected { 5 } else { 6 });
+        assert_eq!(b.units()[3].x, 13);
     }
 }
 
@@ -1190,6 +1260,65 @@ fn a_patrol_rescan_releases_only_the_former_shared_contact() {
         assert_eq!(teams.groups[&group].index, usize::from(independent));
         assert_eq!(b.script_waypoint_contact(SIDE_ENEMY, 2, false), independent);
     }
+}
+
+#[test]
+fn a_patrol_restores_a_missing_shared_order_while_the_leader_is_busy() {
+    let mut teams = Teams::new(&sections(&[
+        ("Waypoints", &[("0", "8020")]),
+        ("ScriptTypes", &[("0", "route")]),
+        ("route", &[("0", "16,0")]),
+        ("TeamTypes", &[("0", "squad")]),
+        ("squad", &[("Script", "route")]),
+    ]));
+    let group = teams.start("squad", SIDE_ENEMY);
+    teams.attach(group, 1);
+    teams.attach(group, 2);
+    let mut b = campaign_battle(vec![
+        unit(1, SIDE_ENEMY, KIND_TANK, 3, 8),
+        unit(2, SIDE_ENEMY, KIND_TANK, 3, 9),
+        unit(3, SIDE_PLAYER, KIND_BASE, 3, 7),
+    ]);
+    let mut locals = HashMap::new();
+    teams.tick(&mut b, &mut locals);
+    assert!(b.ai_team_attacking(SIDE_ENEMY, 1, 3));
+    assert!(b.ai_team_attacking(SIDE_ENEMY, 2, 3));
+    b.tick();
+    b.script_stop(SIDE_ENEMY, &[1]);
+    assert!(b.order_idle(1));
+    teams.tick(&mut b, &mut locals);
+    assert!(b.ai_team_attacking(SIDE_ENEMY, 1, 3));
+    assert!(b.ai_team_attacking(SIDE_ENEMY, 2, 3));
+}
+
+#[test]
+fn depleted_patrol_restarts_its_route_after_replacements_arrive() {
+    let mut teams = Teams::new(&catalog_move_patrol_jump());
+    let group = teams.start("tm", SIDE_ENEMY);
+    teams.attach(group, 1);
+    let mut b = campaign_battle(vec![
+        unit(1, SIDE_ENEMY, KIND_TANK, 3, 8),
+        unit(2, SIDE_ENEMY, KIND_TANK, 3, 9),
+    ]);
+    let g = teams.groups.get_mut(&group).unwrap();
+    g.index = 1;
+    g.phase = Phase::Patrolling {
+        x: 2,
+        y: 1,
+        issued: true,
+        contact: None,
+    };
+    teams.hold_for_replacements(group, &mut b, true, false);
+    teams.tick(&mut b, &mut HashMap::new());
+    assert!(b.order_idle(1));
+    teams.join_line(group, 2, &mut b, true);
+    teams.hold_for_replacements(group, &mut b, false, true);
+    teams.tick(&mut b, &mut HashMap::new());
+    assert_eq!(teams.groups[&group].index, 0);
+    assert!(matches!(
+        teams.groups[&group].phase,
+        Phase::Moving { x: 8, y: 5, .. }
+    ));
 }
 
 #[test]

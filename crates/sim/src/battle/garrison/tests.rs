@@ -2377,6 +2377,14 @@ fn garrison_launch_captures_each_occupant_before_rotation() {
         .as_mut()
         .unwrap()
         .building_reports = true;
+    // Occupancy alone cannot arm a shelter that uses building weapons.
+    b.bind_firing_port(shelter, 0);
+    assert!(!b.has_weapon(shelter));
+    assert!(b.is_carried(2));
+    assert!(b.is_carried(3));
+    b.agents[shelter].quarters.as_mut().unwrap().weapon = quarters_occupier(5, 10).weapon;
+    b.apply_occupy_fire(shelter);
+    assert!(b.has_weapon(shelter));
     b.agents[shelter].cooldown = 0;
     b.shot_buf.clear();
     b.collect_shot(shelter, 4, 7, 7);

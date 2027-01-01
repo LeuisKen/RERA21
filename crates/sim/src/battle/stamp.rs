@@ -67,6 +67,9 @@ impl Battle {
             state.word(u32::from(spot));
         }
         self.stamp_mission_visits(&mut state);
+        for transfer in &self.scripted_warps {
+            transfer.stamp(&mut state);
+        }
         for (&cell, waiting) in &self.door_crowds {
             state.word(cell as u32);
             state.word(waiting.len() as u32);

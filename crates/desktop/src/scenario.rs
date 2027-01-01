@@ -1266,6 +1266,7 @@ fn merge_section_entries(
     target: &mut Vec<(String, String)>,
     overlay: &[(String, String)],
 ) {
+    rera21_match::rules::discard_cleared_weapons(target);
     // Reloading a type resolves prior zero weights against the active defaults.
     // A zero written by the current section still wins, so do this before merging.
     target.retain(|(key, value)| {
@@ -1288,6 +1289,7 @@ fn merge_section_entries(
             && (key.eq_ignore_ascii_case("Scatter") || key.eq_ignore_ascii_case("Retaliate")))
             || (section.eq_ignore_ascii_case("CombatDamage")
                 && key.eq_ignore_ascii_case("PlayerScatter"))
+            || key.eq_ignore_ascii_case("ClearAllWeapons")
             || key.eq_ignore_ascii_case("LeaveRubble")
             || key.eq_ignore_ascii_case("IsRubble"))
             && rera21_match::rules::ini_flag(value).is_none()
@@ -1340,7 +1342,11 @@ fn selection_front_types(base: &Sections, map: &Sections) -> Vec<String> {
                 .and_then(|v| v.parse::<i32>().ok())
                 .is_some_and(|n| n > 0)
         };
-        if crate::art::flag_yes(get("ClearAllWeapons")) {
+        if field(current, "ClearAllWeapons")
+            .and_then(rera21_match::rules::ini_flag)
+            .or_else(|| field(previous, "ClearAllWeapons").and_then(rera21_match::rules::ini_flag))
+            .unwrap_or(false)
+        {
             return None;
         }
         if positive("TurretCount") {
@@ -1540,12 +1546,14 @@ fn apply_map_rules_overlay(base: Sections, map: &Sections) -> Sections {
                 base_index.insert(lower, id.to_owned());
                 continue;
             };
-            if let Some(fields) = out.get_mut(key)
-                && !fields
+            if let Some(fields) = out.get_mut(key) {
+                rera21_match::rules::discard_cleared_weapons(fields);
+                if !fields
                     .iter()
                     .any(|(k, _)| k.eq_ignore_ascii_case("TechLevel"))
-            {
-                fields.push(("TechLevel".into(), "-1".into()));
+                {
+                    fields.push(("TechLevel".into(), "-1".into()));
+                }
             }
         }
         out.insert(name, entries);

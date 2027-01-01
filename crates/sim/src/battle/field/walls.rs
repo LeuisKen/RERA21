@@ -1,6 +1,7 @@
 //! Wall purchases become terrain overlays. A placed segment belongs to a
 //! house, but its art connects to the same material even across ownership.
 use super::{Battle, Field, FieldOverlay};
+use crate::battle::rings::spread_offsets;
 
 /// Clockwise, in the low-bit order used by the wall art.
 const DIRECTIONS: [(i16, i16); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
@@ -83,25 +84,25 @@ impl Battle {
         }
         // Integer form of trunc(CellSpread + 0.99) for a fixed-point spread.
         let radius = (i32::from(spread) + 253) / 256;
-        visit_blast(radius, |dx, dy| {
+        for (dx, dy) in spread_offsets(radius) {
             let (cx, cy) = (x + dx, y + dy);
             if !self
                 .terrain_grid()
                 .and_then(|g| g.get(cx, cy))
                 .is_some_and(|c| c.wall)
             {
-                return;
+                continue;
             }
             let Some(segment) = self.field_wall(cx, cy).copied() else {
-                return;
+                continue;
             };
             let Some(material) = self.wall_type(segment.overlay_id) else {
-                return;
+                continue;
             };
             if !wood_only || material.wood {
                 self.hit_wall(segment, material, damage);
             }
-        });
+        }
     }
 
     fn hit_wall(&mut self, segment: FieldOverlay, wall: WallMaterial, damage: i32) {
@@ -307,33 +308,6 @@ impl Battle {
     }
 }
 
-/// Each ring has distance max(|x|,|y|) + min(|x|,|y|)/2. Subtract the
-/// previous disk row by row so area work stays quadratic without a table.
-fn visit_blast(radius: i32, mut emit: impl FnMut(i32, i32)) {
-    emit(0, 0);
-    for r in 1..=radius {
-        for y in -r..=r {
-            let edge = |n: i32| (n - y.abs() / 2).min(2 * (n - y.abs()) + 1);
-            let outer = edge(r);
-            let inner = edge(r - 1);
-            if r == 1 && y == -1 {
-                // First north row is visited right to left, including RNG.
-                for x in (-outer..=outer).rev() {
-                    emit(x, y);
-                }
-            } else if inner < 0 {
-                for x in -outer..=outer {
-                    emit(x, y);
-                }
-            } else {
-                for x in (-outer..-inner).chain(inner + 1..=outer) {
-                    emit(x, y);
-                }
-            }
-        }
-    }
-}
-
 fn visit_gaps(spans: [u16; 4], x: i32, y: i32, mut emit: impl FnMut(i32, i32)) {
     for ((dx, dy), len) in DIRECTIONS.into_iter().zip(spans) {
         for d in 1..=len {
@@ -481,7 +455,7 @@ mod tests {
         b.wall_blast((5, 5), 256, 150, false);
         assert!(b.field_overlays().is_empty());
         let mut cells = Vec::new();
-        visit_blast(10, |x, y| cells.push((x, y)));
+        cells.extend(spread_offsets(10));
         assert_eq!(&cells[..4], &[(0, 0), (1, -1), (0, -1), (-1, -1)]);
         assert_eq!(cells.len(), 309);
         cells.sort_unstable();

@@ -154,11 +154,20 @@ fn both_commands_can_fire_at_a_near_destination_after_braking() {
     }
 }
 
+// Move the stationary contact between two exact cells without advancing the
+// flyer or creating a timed mission transfer.
+fn reposition_contact(b: &mut Battle, x: i32, y: i32) {
+    let ui = b.index_of(2).unwrap();
+    b.ensure_occupancy();
+    let (cell, deck) = b.warp_site(ui, x, y).unwrap();
+    b.commit_warp(ui, (x, y), cell, deck, false, None);
+}
+
 #[test]
 fn an_expired_target_does_not_clear_or_redraw_the_flight_leg() {
     let mut b = contact();
     let spot = b.agents[0].motion.jet_leg.to_spot;
-    assert_eq!(b.scenario_teleport(&[2], 0, 0), vec![2]);
+    reposition_contact(&mut b, 0, 0);
     b.tick();
     assert_eq!(b.agents[0].scan.flight, FlightContact::Lost);
     let rng = b.scenario_rng.clone();
@@ -166,7 +175,7 @@ fn an_expired_target_does_not_clear_or_redraw_the_flight_leg() {
     assert!(b.prepare_hover_move(0, profile));
     assert_eq!(b.scenario_rng, rng);
     assert_eq!(b.agents[0].motion.jet_leg.to_spot, spot);
-    assert_eq!(b.scenario_teleport(&[2], 10, ROW), vec![2]);
+    reposition_contact(&mut b, 10, ROW);
     b.tick();
     assert_eq!(b.agents[0].scan.flight, FlightContact::Queued(2));
     assert_eq!(b.agents[0].order, Order::Move { x: FAR, y: ROW });
@@ -193,7 +202,7 @@ fn stop_and_new_orders_discard_the_queued_contact() {
         }
         assert_eq!(b.agents[0].scan.flight, FlightContact::None);
         assert_eq!(b.agents[0].maneuver, Maneuver::None);
-        assert_eq!(b.scenario_teleport(&[2], 0, 0), vec![2]);
+        reposition_contact(&mut b, 0, 0);
         for _ in 0..20 {
             b.tick();
             assert_ne!(b.agents[0].order, Order::Move { x: FAR, y: ROW });

@@ -240,7 +240,11 @@ fn only_eligible_foot_units_go_down_and_human_navigation_delays_down() {
     assert!(b.unit_panicked(1));
     b.visit_infantry_posture(0);
     assert_eq!(b.infantry_posture(1), None);
-    b.abilities.rows[0].fearless = false;
+    // The frightened unit may have started a scatter stride. Exercise
+    // stance eligibility on a fresh, stationary walker.
+    let mut b = scene();
+    b.tick = 1;
+    b.set_infantry_fear(0, FEAR_LIMIT);
     b.configure_infantry_posture(1, false, false);
     b.visit_infantry_posture(0);
     assert_eq!(b.infantry_posture(1), None);
@@ -566,4 +570,117 @@ fn ground_cover_without_crawl_depends_on_the_ruleset() {
         b.visit_infantry_posture(0);
         assert!(!b.agents[0].motion.posture.prone);
     }
+}
+
+#[test]
+fn fearful_infantry_scatter_only_above_the_decayed_threshold_when_free() {
+    for (fraidycat, fear, scatter) in [
+        (true, PRONE_THRESHOLD + 1, false),
+        (true, PRONE_THRESHOLD + 2, true),
+        (false, FEAR_LIMIT, false),
+    ] {
+        let mut b = sentry();
+        b.configure_infantry_posture(1, true, fraidycat);
+        b.set_infantry_fear(0, fear);
+        let start = (b.units[0].x, b.units[0].y);
+        b.visit_infantry_posture(0);
+        assert_eq!(
+            b.agents[0].move_cooldown != 0
+                || matches!(b.agents[0].order, Order::Move { .. })
+                || start != (b.units[0].x, b.units[0].y),
+            scatter
+        );
+    }
+}
+
+#[test]
+fn script_panic_respects_navigation_and_can_be_cleared_before_arrival() {
+    let mut b = sentry();
+    b.configure_infantry_posture(1, false, true);
+    let route = Order::Move { x: 5, y: 2 };
+    b.agents[0].order = route;
+    assert!(b.set_script_panic(SIDE_PLAYER, 1, true));
+    b.visit_infantry_posture(0);
+    assert_eq!(b.agents[0].order, route);
+    assert!(b.set_script_panic(SIDE_PLAYER, 1, false));
+    b.agents[0].order = Order::Idle;
+    b.visit_infantry_posture(0);
+    assert_eq!(b.agents[0].order, Order::Idle);
+    assert_eq!(b.agents[0].move_cooldown, 0);
+}
+
+#[test]
+fn scripted_reply_can_redirect_a_stride_only_on_an_attack_visit() {
+    use crate::battle::{MoveSource, Order};
+    for (due, player) in [(false, false), (true, false), (true, true)] {
+        let mut b = sentry_at(6);
+        let (side, foe) = if player {
+            (SIDE_PLAYER, SIDE_ENEMY)
+        } else {
+            (SIDE_ENEMY, SIDE_PLAYER)
+        };
+        b.assign_side(0, side);
+        b.assign_side(1, foe);
+        b.agents[0].order = Order::Move { x: 0, y: 1 };
+        b.agents[0].outside_source = MoveSource::Script;
+        b.agents[0].firing_goal = Some((0, 0));
+        assert!(b.script_answer_fire(side, 1, 2, foe, false));
+        assert!(!b.script_waypoint_contact(side, 1, false));
+        b.agents[0].scan.visit = b.tick + u32::from(!due);
+        b.visit_foot_attack_mission(0);
+        assert_eq!(b.agents[0].firing_goal.is_some(), due && !player);
+        b.update_waypoint_reply(0, 0, 1);
+        if due && !player {
+            assert_eq!(b.agents[0].order, Order::Attack { target: 2 });
+            assert_eq!(b.scenario_transfer(&[2], side), [2]);
+            assert!(!b.script_move_settled(1));
+            assert!(!b.script_arrived(1, (0, 1), 2 * 256));
+            b.update_waypoint_reply(0, 0, 1);
+        }
+        assert_eq!(b.agents[0].order, Order::Move { x: 0, y: 1 });
+        assert_eq!(b.agents[0].firing_goal, None);
+    }
+}
+
+#[test]
+fn blocked_reply_cell_releases_the_pending_route() {
+    use crate::battle::{MoveSource, Order};
+    let mut b = sentry_at(6);
+    b.assign_side(0, SIDE_ENEMY);
+    b.assign_side(1, SIDE_PLAYER);
+    let route = Order::Move { x: 0, y: 1 };
+    b.agents[0].order = route;
+    b.agents[0].outside_source = MoveSource::Script;
+    assert!(b.script_answer_fire(SIDE_ENEMY, 1, 2, SIDE_PLAYER, false));
+    b.agents[0].scan.visit = b.tick;
+    b.visit_foot_attack_mission(0);
+    let (x, y) = b.agents[0].firing_goal.unwrap();
+    let mut area = vec![true; 32];
+    area[usize::from(y) * 8 + usize::from(x)] = false;
+    assert!(b.set_playable(area));
+    b.update_waypoint_reply(0, 0, 1);
+    assert_eq!(b.agents[0].order, route);
+    assert_eq!(b.agents[0].firing_goal, None);
+}
+
+#[test]
+fn waypoint_reply_resumes_when_the_target_enters_the_minimum_range() {
+    use crate::battle::{MoveSource, Order};
+    let mut b = sentry_at(6);
+    b.assign_side(0, SIDE_ENEMY);
+    b.assign_side(1, SIDE_PLAYER);
+    b.agents[0].ballistics[0].minimum_256 = 2 * 256;
+    let route = Order::Move { x: 0, y: 1 };
+    b.agents[0].order = route;
+    b.agents[0].outside_source = MoveSource::Script;
+    assert!(b.script_answer_fire(SIDE_ENEMY, 1, 2, SIDE_PLAYER, false));
+    b.agents[0].scan.visit = b.tick;
+    b.visit_foot_attack_mission(0);
+    assert!(b.agents[0].firing_goal.is_some());
+    b.units[1].x = 2;
+    assert!(b.below_weapon_minimum(0, 1, 1));
+    b.update_waypoint_reply(0, 0, 1);
+    assert_eq!(b.agents[0].order, route);
+    assert_eq!(b.agents[0].firing_goal, None);
+    assert!(b.shots().is_empty());
 }

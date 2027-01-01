@@ -116,6 +116,40 @@ impl Battle {
         super::range_square(distance) < limit
     }
 
+    /// A descending member measures Stray in three dimensions. Navigation
+    /// accepts the destination immediately but cannot advance until touchdown.
+    pub fn script_drop_rally(&mut self, side: u8, id: u32, released: &[u32], stray: u32) {
+        let Some(i) = self.index_of(id) else { return };
+        if !self.campaign
+            || self.winner.is_some()
+            || self.units[i].side != side
+            || self.units[i].hp <= 0
+            || !self.parachuting_at(i)
+            || !self.accepts_move_destination(i)
+            || self.agents[i].order != Order::Idle
+        {
+            return;
+        }
+        let Some((x, y, zone)) = self.team_rally_zone(side, released) else {
+            return;
+        };
+        let limit = (u64::from(stray) + 1).saturating_pow(2);
+        if !Self::within_rally_zone(self.object_center_256(i), zone, limit) {
+            self.order_ids.clear();
+            self.order_ids.push(id);
+            self.commit_side_move(x, y, super::MoveSource::DropRally);
+        }
+    }
+
+    pub(super) fn drop_rally_at(&self, i: usize) -> bool {
+        self.agents[i].outside_source == super::MoveSource::DropRally
+            && matches!(self.agents[i].order, Order::Move { .. })
+    }
+
+    pub fn drop_rally_pending(&self, id: u32) -> bool {
+        self.index_of(id).is_some_and(|i| self.drop_rally_at(i))
+    }
+
     /// A timed guard reasserts its post after local scatter. Keep the
     /// member's weapon and scan clocks, and leave independent patrols alone.
     pub fn maintain_script_guard(&mut self, side: u8, members: &[u32], stray: u32) {
@@ -394,6 +428,11 @@ impl Battle {
         {
             return false;
         }
+        if matches!(self.agents[i].maneuver, Maneuver::WaypointReply { .. })
+            && !self.maneuver_target_valid(i, target)
+        {
+            return false;
+        }
         if dispatch && matches!(self.agents[i].order, Order::Move { .. }) {
             self.script_stop(side, &[id]);
             self.agents[i].order = Order::Guard { target };
@@ -434,6 +473,7 @@ impl Battle {
             return false;
         }
         self.stop_ground_track(i);
+        self.agents[i].firing_goal = None;
         self.begin_counterattack(i, source);
         self.agents[i].maneuver = Maneuver::WaypointReply {
             x,
@@ -1153,7 +1193,9 @@ impl Battle {
             return;
         }
         match mission {
-            MISSION_HUNT if engineer => self.begin_hunt(ui),
+            // Campaign Hunt stays active across contact loss and changes
+            // of ownership. Skirmish teams have an explicit opponent instead.
+            MISSION_HUNT if engineer || (self.campaign && foe.is_some()) => self.begin_hunt(ui),
             MISSION_SLEEP | MISSION_WAIT | MISSION_STOP => {
                 self.agents[ui].order = Order::Idle;
                 self.agents[ui].retaliate = false;

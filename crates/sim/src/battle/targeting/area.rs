@@ -56,9 +56,17 @@ impl Battle {
             && a.engineer_target.is_none()
             && a.garrison_target.is_none()
             && self.computer_controlled(i);
-        if self.abilities.rows[i].guard_area {
+        // Members waiting for slower teammates keep a local guard. An
+        // explicit area order still owns its post; only the default changes.
+        let area = self.abilities.rows[i].guard_area;
+        if area
+            && self
+                .script_members
+                .binary_search(&self.units[i].id)
+                .is_err()
+        {
             self.begin_area_watch(i, self.tick);
-        } else if (idle_engineer || (self.campaign && self.commanded_by_person(i)))
+        } else if (area || idle_engineer || (self.campaign && self.commanded_by_person(i)))
             && let Some(rate) = self.infantry_guard_ticks
             && (a.mobility != MOBILITY_FLY || self.has_weapon(i))
         {

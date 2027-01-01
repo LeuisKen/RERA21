@@ -999,6 +999,10 @@ impl Support {
         self.granted
     }
 
+    pub(super) fn chrono_recovery(&self) -> u32 {
+        self.globals.chrono.delay
+    }
+
     pub(super) fn chrono_preview(&self, key: &str, destination: bool) -> Option<(f32, u32)> {
         let source = self
             .catalog

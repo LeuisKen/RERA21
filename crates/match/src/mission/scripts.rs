@@ -359,6 +359,34 @@ impl Group {
         self.deploy_retry.retain(|&m| m != id);
     }
 
+    /// A grip can reject a route at dispatch or erase it in transit. Only
+    /// the released member needs a fresh order. Peers keep their paths.
+    fn route_blocked(
+        &mut self,
+        battle: &mut Battle,
+        (x, y): (i32, i32),
+        issued: bool,
+        check_channel: bool,
+    ) -> bool {
+        if issued {
+            for &id in &self.suspended_movers {
+                if self.members.binary_search(&id).is_ok() && !battle.script_move_suspended(id) {
+                    battle.script_move(self.side, &[id], x, y);
+                }
+            }
+        }
+        let mut waiting = false;
+        self.suspended_movers.clear();
+        for &id in &self.members {
+            if battle.script_move_suspended(id) {
+                self.suspended_movers.push(id);
+            } else if issued && check_channel && !waiting {
+                waiting = battle.script_waiting_for_channel(id);
+            }
+        }
+        issued && (waiting || !self.suspended_movers.is_empty())
+    }
+
     fn alive(&self) -> bool {
         !self.done && (self.in_transit || !self.members.is_empty())
     }
@@ -731,7 +759,7 @@ impl Teams {
         if let Some([x, y]) = rally {
             if replacement {
                 battle.script_move(side, &[id], x / 256, y / 256);
-            } else {
+            } else if !battle.drop_rally_pending(id) {
                 // Only the arrival needs to join a guard already in progress.
                 battle.script_stop(side, &[id]);
                 battle.script_gather(side, &[id], (x / 256, y / 256), self.stray, false, true);
@@ -865,17 +893,14 @@ impl Teams {
         if g.assembly == Assembly::Replacing {
             if complete {
                 g.assembly = Assembly::Ready;
-                match &mut g.phase {
-                    Phase::Gathering { issued, .. }
-                    | Phase::Moving { issued, .. }
-                    | Phase::Patrolling { issued, .. }
-                    | Phase::Bombarding { issued, .. }
-                    | Phase::Attacking { issued, .. } => *issued = false,
-                    _ => {}
-                }
             }
         } else if hold && !complete {
             battle.script_stop(g.side, &g.members);
+            // Deactivation ends the old route. A full roster starts again at
+            // line zero; neither a stale contact nor a guard timer survives.
+            g.index = 0;
+            g.phase = Phase::Ready;
+            g.suspended_movers.clear();
             g.assembly = Assembly::Replacing;
         }
     }
@@ -1072,7 +1097,7 @@ impl Teams {
                 }
                 if !self.scratch_members.is_empty() {
                     let members = std::mem::take(&mut self.scratch_members);
-                    battle.script_stop(g.side, &members);
+                    battle.disband_team(g.side, &members);
                     battle.dismiss_aircraft(&members);
                     for &uid in &members {
                         self.unit_group.remove(&uid);
@@ -1095,12 +1120,29 @@ impl Teams {
 
     // Cargo receives its tag when the object is created. It does not join
     // the ground roster until a successful, unclaimed touchdown.
-    pub(super) fn tag_air_member(&mut self, group: u32, team: &str, id: u32) {
+    pub(super) fn bind_air_member(
+        &mut self,
+        group: u32,
+        team: &str,
+        released: &[u32],
+        battle: &mut Battle,
+    ) {
+        let Some(&id) = released.last() else { return };
         if group != 0
             && let Some(spec) = self.teams.get(team)
             && spec.tag.is_some()
         {
             self.pending_tags.push((group, id, spec.idx));
+        }
+        // A guard or mission assignment has no waypoint of its own. Its
+        // landing order is fixed at release, independently of the team clock.
+        if let Some(g) = self.groups.get(&group)
+            && g.in_transit
+            && !g.done
+            && let Some(line) = self.scripts[g.script].actions.get(g.index)
+            && matches!(line.kind, ACT_GUARD | ACT_ASSIGN_MISSION)
+        {
+            battle.script_drop_rally(g.side, id, released, self.stray);
         }
     }
 
@@ -1268,19 +1310,14 @@ impl Teams {
         self.scratch_ids.clear();
         self.unit_group
             .retain(|_, gid| self.groups.contains_key(gid));
-        self.publish_player_members(battle);
+        self.publish_members(battle);
     }
 
-    /// Automatic searches of a unit that the player commands leave harmless
-    /// buildings alone. A script that leads the unit lifts that restriction.
-    fn publish_player_members(&mut self, battle: &mut Battle) {
+    /// A script owns the default watch of computer recruits as well as the
+    /// target permissions of units belonging to a human house.
+    fn publish_members(&mut self, battle: &mut Battle) {
         self.scratch_ids.clear();
-        self.scratch_ids.extend(
-            self.unit_group
-                .keys()
-                .copied()
-                .filter(|&id| battle.player_controls(id)),
-        );
+        self.scratch_ids.extend(self.unit_group.keys().copied());
         self.scratch_ids.sort_unstable();
         battle.set_script_members(&self.scratch_ids);
         self.scratch_ids.clear();
@@ -1395,13 +1432,7 @@ impl Teams {
         // roster, then gather within the configured radius before line zero.
         if let Some(g) = self.groups.get_mut(&group_id) {
             match g.assembly {
-                Assembly::Replacing => {
-                    if let Phase::Guarding { end_tick } = &mut g.phase {
-                        *end_tick = end_tick.saturating_add(1);
-                    }
-                    return false;
-                }
-                Assembly::Filling => return false,
+                Assembly::Replacing | Assembly::Filling => return false,
                 // Membership changed during this visit. Recount before the
                 // next visit's gathering orders. The script has its own turn.
                 Assembly::Joined => {
@@ -1526,20 +1557,27 @@ impl Teams {
                     battle.script_release_patrol_contact(side, members, previous);
                 }
                 if let Some(target) = current {
-                    if contact != current || team_all_idle(battle, members) {
-                        self.scratch_members.clear();
-                        self.scratch_members.extend(
-                            members
-                                .iter()
-                                .copied()
-                                .filter(|&id| !battle.script_patrol_reply(id)),
-                        );
+                    // One member can lose its own order while the rest keep
+                    // fighting. Reissuing to the whole patrol cancels aiming.
+                    group.suspended_movers.clear();
+                    self.scratch_members.clear();
+                    self.scratch_members
+                        .extend(members.iter().copied().filter(|&id| {
+                            (contact != current || battle.order_idle(id))
+                                && !battle.script_move_suspended(id)
+                                && !battle.script_patrol_reply(id)
+                        }));
+                    if !self.scratch_members.is_empty() {
                         battle.script_attack(side, &self.scratch_members, target);
                     }
                 } else {
+                    let dispatch = !issued || contact.is_some();
+                    if group.route_blocked(battle, (x, y), !dispatch, false) {
+                        return false;
+                    }
+                    let members = &group.members;
                     // Releasing a contact restores the waypoint. Test the same
                     // arrival radius as a move before issuing any new orders.
-                    let dispatch = !issued || contact.is_some();
                     let members = if self.teams.get(&group.team).is_some_and(|t| t.aggressive) {
                         self.scratch_members.clear();
                         self.scratch_members.extend(
@@ -1574,7 +1612,7 @@ impl Teams {
                         send_fighters_back(battle, side, members, (x, y), self.stray);
                         team_arrived(battle, members, (x, y), self.stray)
                     };
-                    if arrived && !in_transit {
+                    if arrived && !in_transit && group.suspended_movers.is_empty() {
                         group.index = index.saturating_add(1);
                         group.phase = Phase::Ready;
                         return false;
@@ -1639,25 +1677,8 @@ impl Teams {
                 let Some(g) = self.groups.get_mut(&group_id) else {
                     return false;
                 };
-                if issued {
-                    for &id in &g.suspended_movers {
-                        if g.members.binary_search(&id).is_ok() && !battle.script_move_suspended(id)
-                        {
-                            battle.script_move(side, &[id], x, y);
-                        }
-                    }
-                }
                 let waypoint = self.scripts[script_idx].actions[index].kind == ACT_MOVE_WAYPOINT;
-                let mut waiting = false;
-                g.suspended_movers.clear();
-                for &id in &g.members {
-                    if battle.script_move_suspended(id) {
-                        g.suspended_movers.push(id);
-                    } else if issued && waypoint && !waiting {
-                        waiting = battle.script_waiting_for_channel(id);
-                    }
-                }
-                if issued && (waiting || !g.suspended_movers.is_empty()) {
+                if g.route_blocked(battle, (x, y), issued, waypoint) {
                     return false;
                 }
                 if waypoint && self.teams.get(&g.team).is_some_and(|team| team.aggressive) {
@@ -2959,7 +2980,8 @@ impl Teams {
                 if !self.scratch_ids.is_empty() {
                     let ids = std::mem::take(&mut self.scratch_ids);
                     // scenario_transfer clears stale orders; do not detach script binding.
-                    let transferred = battle.scenario_transfer(&ids, new_side);
+                    let transferred =
+                        battle.scenario_transfer_to_house(&ids, new_side, Some(slot as u32));
                     for &id in &transferred {
                         // OwnerChanged only when a prior House was registered and differs.
                         let differed = fx
