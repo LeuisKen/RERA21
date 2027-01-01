@@ -117,6 +117,45 @@ pub(super) fn bevel(c: &mut Canvas, (x, y, w, h): Rect) {
     c.outline(x + 1, y + 1, w - 1, h - 1, shade);
 }
 
+pub(super) fn button(c: &mut Canvas, rect: Rect, name: &str, hover: (i32, i32), enabled: bool) {
+    let (x, y, w, h) = rect;
+    let hot = enabled && contains(hover, rect);
+    c.rect(x, y, w, h, [10, 6, 6, 255]);
+    bevel(c, rect);
+    let red = if hot {
+        218
+    } else if enabled {
+        144
+    } else {
+        39
+    };
+    for dy in 2..h - 2 {
+        let light = red * (h - (h - 1 - 2 * dy).abs()) / h;
+        c.rect(
+            x + 3,
+            y + dy,
+            w - 6,
+            1,
+            [
+                (red / 6 + light) as u8,
+                if hot { (light / 3) as u8 } else { 5 },
+                4,
+                255,
+            ],
+        );
+    }
+    font::label(
+        c,
+        name,
+        x + 2,
+        y + (h - 13) / 2,
+        w - 4,
+        13,
+        true,
+        if enabled { INK } else { [157, 157, 147, 255] },
+    );
+}
+
 pub(crate) fn slider(
     c: &mut Canvas,
     bar: Rect,

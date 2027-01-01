@@ -87,10 +87,32 @@ fn lan_room(cfg: &Config, local: usize, ready: bool) -> crate::lan::View {
             map: cfg.map.clone(),
             setup,
             speed: cfg.speed,
-            address: "192.168.1.32".into(),
+            address: "192.168.1.32:32121 [fd00::1]:32121".into(),
             capacity: 2,
         }),
         ..Default::default()
+    }
+}
+
+#[test]
+fn lan_address_presses_do_not_edit_seats_or_survive_replacing_the_target() {
+    let assets = tempfile::tempdir().unwrap();
+    let lib = open_yuri_lib(assets.path());
+    for local in [0, 1] {
+        let mut cfg = base_cfg(assets.path());
+        let mut menu = Menu::new(&lib, &cfg);
+        menu.update_lan(lan_room(&cfg, local, true), &mut cfg);
+        let snapshot = cfg.clone();
+        let (x, y) = phys_of_logic(322, 445);
+        assert!(!menu.pointer("down", x, y, &mut cfg, &lib));
+        assert!(menu.setup_press.is_none());
+        let mut next = lan_room(&cfg, local, true);
+        next.room.as_mut().unwrap().address = "10.1.1.1:32121".into();
+        menu.update_lan(next, &mut cfg);
+        assert!(!menu.pointer("up", x, y, &mut cfg, &lib));
+        assert!(menu.take_action().is_none());
+        assert_eq!(cfg, snapshot);
+        assert!(menu.row_enabled(1, &cfg));
     }
 }
 

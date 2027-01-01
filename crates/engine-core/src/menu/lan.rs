@@ -15,6 +15,7 @@ const ADDRESS: Rect = (176, 369, 404, 28);
 const PASSWORD: Rect = (176, 410, 404, 28);
 const PASSWORD_BYTES: usize = 64;
 const TEXT: u32 = 15;
+mod addresses;
 mod view;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -27,6 +28,7 @@ pub(super) struct Lobby {
     english: bool,
     view: View,
     list: List,
+    addresses: addresses::Addresses,
     pressed: Option<Pick>,
     field: Option<Field>,
     address: Name,
@@ -44,6 +46,7 @@ impl Lobby {
             english,
             view: View::default(),
             list: List::default(),
+            addresses: addresses::Addresses::default(),
             pressed: None,
             field: None,
             address: Name::new(ADDRESS, TEXT, Some(128)),
@@ -78,6 +81,12 @@ impl Lobby {
 
     pub(super) fn cancel_press(&mut self) {
         self.pressed = None;
+        self.addresses.cancel();
+    }
+
+    pub(super) fn copy_pointer(&mut self, action: &str, xy: (i32, i32), now: u128) -> bool {
+        self.addresses
+            .pointer(action, xy, now, crate::clipboard::write)
     }
 
     pub(super) fn scroll(&mut self, lines: f32) {
@@ -389,6 +398,14 @@ impl Menu {
                 self.lan.cancel_press();
                 self.set_page("setup");
             }
+            if self
+                .panel
+                .room
+                .as_ref()
+                .is_none_or(|old| old.address != room.address)
+            {
+                self.lan.addresses = addresses::Addresses::new(&room.address);
+            }
             let map_changed = self.maps.name(false) != room.map;
             let reset = entering
                 || map_changed
@@ -407,6 +424,7 @@ impl Menu {
                         || ready(old) != ready(&room)
                 });
             if changed {
+                self.lan.cancel_press();
                 self.panel.close();
                 self.setup_press = None;
                 self.press_rail = false;

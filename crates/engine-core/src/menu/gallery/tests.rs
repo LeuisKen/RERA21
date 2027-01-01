@@ -187,10 +187,19 @@ fn missing_assets_disable_all_media_rows() {
     assert!(!g.available(Slot::Trailer));
     assert!(!g.available(Slot::Intro));
     assert!(!g.available(Slot::Credits));
-    let rows = g.rail_rows();
+    let rows = g.rail_rows(|zh, _| zh);
     assert_eq!(rows.len(), 4);
     assert!(!rows[0].2 && !rows[1].2 && !rows[2].2);
     assert!(rows[3].2);
+    assert_eq!(
+        g.rail_rows(|_, en| en),
+        [
+            (0, "Trailer", false),
+            (1, "Intro", false),
+            (2, "Credits", false),
+            (8, "Back", true)
+        ]
+    );
     assert!(!g.playing());
     assert!(!g.play(&lib, Slot::Intro, 0));
     let _ = fs::remove_dir_all(&root);

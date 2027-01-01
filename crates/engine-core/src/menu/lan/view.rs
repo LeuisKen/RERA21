@@ -10,7 +10,7 @@ use crate::menu::{
 use rera21_profiles::seats::SessionKind;
 
 const PANEL: Rect = (34, 28, 564, 510);
-const PAPER: [u8; 4] = [239, 228, 200, 255];
+pub(super) const PAPER: [u8; 4] = [239, 228, 200, 255];
 const BACKGROUND: [u8; 4] = [8, 5, 6, 226];
 
 impl Lobby {
@@ -287,7 +287,13 @@ impl Lobby {
         label_wrap(c, hint, 53, 459, 526, 68, 15, PAPER);
     }
 
-    pub(in crate::menu) fn draw_room(&self, c: &mut Canvas, room: &Room) {
+    pub(in crate::menu) fn draw_room(
+        &self,
+        c: &mut Canvas,
+        room: &Room,
+        hover: (i32, i32),
+        now: u128,
+    ) {
         c.rect(30, 403, 570, 148, BACKGROUND);
         bevel(c, (30, 403, 570, 148));
         let humans = SessionKind::Online.capacity(room.capacity, room.capacity);
@@ -303,7 +309,7 @@ impl Lobby {
             self.t("玩家", "Players"),
             room.players.len(),
         );
-        label(c, &group, 46, 417, 245, 15, false, YELLOW);
+        label(c, &group, 46, 412, 245, 15, false, YELLOW);
         let who = room.players.iter().find(|p| p.row == room.local);
         if let Some(me) = who {
             let name = format!(
@@ -312,44 +318,16 @@ impl Lobby {
                 room.local + 1,
                 me.name
             );
-            label(c, &name, 297, 417, 286, 15, false, YELLOW);
+            label(c, &name, 297, 412, 286, 15, false, YELLOW);
         }
-        // Keep each socket address intact so guests can transcribe it. The
-        // transport reports up to two IPv4 addresses and one IPv6 address.
-        label(c, self.t("主机地址", "Host"), 46, 443, 65, 14, false, PAPER);
-        let (v6, v4): (Vec<_>, Vec<_>) = room
-            .address
-            .split_whitespace()
-            .partition(|address| address.starts_with('['));
-        if v4.is_empty() && v6.is_empty() {
-            label(
-                c,
-                self.t("未检测到地址", "No address detected"),
-                116,
-                443,
-                467,
-                14,
-                false,
-                TRACK,
-            );
-        } else {
-            for (i, addresses) in [v4, v6].iter().filter(|list| !list.is_empty()).enumerate() {
-                label(
-                    c,
-                    &addresses.join("    "),
-                    116,
-                    443 + i as i32 * 19,
-                    467,
-                    14,
-                    false,
-                    PAPER,
-                );
-            }
-        }
+        self.draw_addresses(c, hover, now);
         let status = if !self.view.status.is_empty() {
             &self.view.status
         } else if room.local == 0 {
-            self.t("将主机地址发给其他玩家。更换地图或修改规则后，玩家需要重新准备。", "Share the address with other players. Changing the map or rules resets guest readiness.")
+            self.t(
+                "点击地址复制并发给其他玩家。更换地图或修改规则后，玩家需要重新准备。",
+                "Click an address to copy it. Changing the map or rules resets guest readiness.",
+            )
         } else if ready(room) {
             self.t(
                 "已准备，正在等待房主开始游戏。",
@@ -361,6 +339,6 @@ impl Lobby {
                 "Choose your country, color, start and team, then select Ready.",
             )
         };
-        label_wrap(c, status, 46, 490, 537, 54, 15, TRACK);
+        label_wrap(c, status, 46, 499, 537, 44, 15, TRACK);
     }
 }

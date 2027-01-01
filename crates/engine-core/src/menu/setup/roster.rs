@@ -8,7 +8,10 @@ use super::{
     team_limit,
 };
 use crate::canvas::Canvas;
-use crate::menu::{dialogs::bevel, font::label};
+use crate::menu::{
+    dialogs::{bevel, button},
+    font::label,
+};
 use crate::seat_color;
 use rera21_profiles::seats::{COLOR_COUNT, MAX_TEAMS, TARGET_TEAM_SIZE};
 use std::ops::Range;
@@ -69,45 +72,6 @@ fn roster_tab(page: usize, n: usize) -> Rect {
     let (x, y, w, h) = INDEX;
     let edge = |i: usize| i as i32 * w / n.div_ceil(COMPACT_ROWS) as i32;
     (x + edge(page), y, edge(page + 1) - edge(page), h)
-}
-
-fn button(c: &mut Canvas, rect: Rect, name: &str, hover: (i32, i32), enabled: bool) {
-    let (x, y, w, h) = rect;
-    let hot = enabled && contains(hover, rect);
-    c.rect(x, y, w, h, BLACK);
-    bevel(c, rect);
-    let red = if hot {
-        218
-    } else if enabled {
-        144
-    } else {
-        39
-    };
-    for dy in 2..h - 2 {
-        let light = red * (h - (h - 1 - 2 * dy).abs()) / h;
-        c.rect(
-            x + 3,
-            y + dy,
-            w - 6,
-            1,
-            [
-                (red / 6 + light) as u8,
-                if hot { (light / 3) as u8 } else { 5 },
-                4,
-                255,
-            ],
-        );
-    }
-    label(
-        c,
-        name,
-        x + 2,
-        y + (h - 13) / 2,
-        w - 4,
-        13,
-        true,
-        if enabled { YELLOW } else { DIM },
-    );
 }
 
 impl Roster {

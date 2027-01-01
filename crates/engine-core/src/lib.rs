@@ -9,6 +9,7 @@ mod bottom;
 mod branding;
 mod campaign;
 mod canvas;
+mod clipboard;
 mod commands;
 mod config;
 mod cursor;

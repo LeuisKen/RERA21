@@ -229,6 +229,7 @@ impl Skin {
             page,
             "main"
                 | "single"
+                | "gallery"
                 | "multiplayer"
                 | "lan"
                 | "results"
@@ -343,12 +344,12 @@ impl Skin {
                 );
             }
             if nav.show_labels && occupied[row] {
-                let multiplayer = nav.lan_room
-                    || matches!(page, "multiplayer" | "lan")
-                    || (page == "main" && row == 1);
-                let ink = if multiplayer && frame == FRAME_HOT && self.sdbtnanm.len() > FRAME_HOT {
+                let menu_highlight = nav.lan_room
+                    || matches!(page, "main" | "single" | "gallery" | "multiplayer" | "lan");
+                let ink = if menu_highlight && frame == FRAME_HOT && self.sdbtnanm.len() > FRAME_HOT
+                {
                     [59, 12, 0, 255]
-                } else if multiplayer && !enabled[row] {
+                } else if menu_highlight && !enabled[row] {
                     super::dialogs::TRACK
                 } else {
                     YELLOW

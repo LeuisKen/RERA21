@@ -51,7 +51,7 @@ fn restart(profile: ProfileId, roots: &[PathBuf]) -> Game {
 }
 
 fn manage(game: &mut Game, profile: ProfileId, roots: &[PathBuf]) {
-    press(game, 1140, 689);
+    open_game_data(game, &mut Canvas::new());
     let page = game.asset_page.as_mut().unwrap();
     assert_eq!(page.profile, profile);
     assert_eq!(page.return_roots, roots);
