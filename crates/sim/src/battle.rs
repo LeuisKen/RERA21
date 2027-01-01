@@ -3434,9 +3434,6 @@ impl Battle {
             if !self.unit_mobile(ui) {
                 continue;
             }
-            if self.agents[ui].move_cooldown == 0 && self.agents[ui].motion.crush_layer.is_some() {
-                self.arrive_crush_stride(ui);
-            }
             // War-factory delivery drives its own lane steps; keep any player order.
             if self.factory_delivering(ui) {
                 continue;
@@ -3447,6 +3444,8 @@ impl Battle {
             if self.agents[ui].motion.sail.needs_update() && self.advance_ship(ui) {
                 continue;
             }
+            // Hovercraft and variable-speed drives have paid for this step.
+            self.arrive_crush_stride(ui);
             if self.agents[ui].stance.is_some()
                 && self.transitioning_on_foot(ui)
                 && !self.continuing_foot_approach(ui)
@@ -3855,7 +3854,8 @@ impl Battle {
                     motion.flags &= !FLAG_STEP_PENDING;
                     continue;
                 }
-                let wall_leg = self.prepare_wall_leg(ui, (nx, ny), ordinary && !on_bridge);
+                let on_ground = ordinary && !on_bridge;
+                let wall_leg = self.prepare_wall_leg(ui, (nx, ny), on_ground);
                 if !entering && exit.is_none() && !wall_leg {
                     self.admit_drive_bend(ui, (nx, ny));
                 }
@@ -3881,10 +3881,9 @@ impl Battle {
                     let crush = !infantry
                         && mode != MOBILITY_FLY
                         && !entering
-                        && exit.is_none()
                         && self.deck_mark(t, upper) != 0
                         && self.can_crush_cell(ui, t, upper);
-                    let wall = wall_leg && self.can_crush_wall_at(ui, nx, ny);
+                    let wall = on_ground && self.can_crush_wall_at(ui, nx, ny);
                     self.agents[ui].motion.crush_layer = (crush || wall).then_some(upper);
                     self.occ_vacate_ground(f, mode, mark);
                     if boarding_deck.is_some() {
@@ -3957,11 +3956,7 @@ impl Battle {
                 if self.agents[ui].motion.wall_crossing {
                     self.check_wall_crossing(ui);
                 }
-                if self.agents[ui].motion.crush_layer.is_some()
-                    && self.agents[ui].move_cooldown == 0
-                {
-                    self.arrive_crush_stride(ui);
-                }
+                self.arrive_crush_stride(ui);
                 if !self.has_hover_travel(ui)
                     && !self.agents[ui].motion.sail.underway()
                     && !matches!(

@@ -196,7 +196,7 @@ impl Battle {
     /// destination is reserved for destruction. A bend cannot bypass it.
     pub(super) fn prepare_wall_leg(&mut self, i: usize, at: (i32, i32), ground: bool) -> bool {
         self.agents[i].motion.wall_crossing = false;
-        if !ground || !self.fixed_ground_drive(i) {
+        if !ground || !self.is_ground_drive(i) {
             return false;
         }
         let profile = self.unit_crush_profile(i);

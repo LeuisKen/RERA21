@@ -299,6 +299,11 @@ impl Track {
         self.bend.is_some_and(|b| b.second)
     }
 
+    /// The first leg of a turn ends on the corner, halfway along the track.
+    pub(super) fn entering(self) -> bool {
+        self.bend.is_some_and(|b| !b.second)
+    }
+
     pub(super) fn bending(self) -> bool {
         self.bend.is_some()
     }
@@ -512,6 +517,8 @@ impl Battle {
         if !self.ground_drive_edge_open(ui, next) {
             self.agents[ui].motion.carry = 0;
             self.agents[ui].motion.pace = 0;
+            // The hull settles on the corner instead of passing over it.
+            self.arrive_crush_stride(ui);
             return None;
         }
         bend.second = true;
