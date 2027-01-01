@@ -224,7 +224,7 @@ impl RoundBatch<'_> {
             Some(MaskedLaunch {
                 shot: &r.shot,
                 type_id: &rules?.get_by_index(r.key)?.id,
-                side: r.side,
+                side: self.session.view_side(r.side),
                 muzzle: r.muzzle,
                 rider: r.rider,
                 occupant: r.occupant,
@@ -239,7 +239,10 @@ impl RoundBatch<'_> {
 
 impl BattleSession {
     pub fn drain_masked_explosions(&mut self) -> impl Iterator<Item = CombatEffect> + '_ {
-        self.underlay.effects.drain(..)
+        self.underlay
+            .effects
+            .drain(..)
+            .map(Self::project_effect(self.local_side))
     }
 }
 

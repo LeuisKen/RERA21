@@ -1376,6 +1376,7 @@ fn opening_refunds_credit_the_actual_accounts_once_and_validate_seats() {
 
 #[cfg(test)]
 mod humans {
+    mod presentation;
     use super::*;
     use crate::battle::Request;
 
@@ -1687,8 +1688,22 @@ mod humans {
 
     #[test]
     fn cheers_use_live_infantry_and_per_side_cooldowns() {
-        let start = room();
+        let mut start = room();
+        start["rules"]["General"] = json!([["MaximumCheerRate", "101"]]);
+        // Keep the guard at (5, 7) out of combat while the initial timer runs.
+        for unit in start["units"].as_array_mut().unwrap() {
+            if unit["id"] == 2 {
+                unit["x"] = json!(28);
+                unit["y"] = json!(26);
+            }
+        }
         let mut peers = [open(&start, 0), open(&start, 1), open(&start, 4)];
+        advance(&mut peers, 1);
+        for peer in &mut peers {
+            assert!(!peer.cheer_human(4));
+            assert!(!peer.cheer_human(1));
+        }
+        advance(&mut peers, 1);
         for peer in &mut peers {
             assert!(peer.cheer_human(4));
             assert_eq!(peer.cheer_age(25), Some(0));

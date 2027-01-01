@@ -2190,7 +2190,7 @@ impl BattleSession {
                     start: point(source)?,
                     end: point(target)?,
                     owner: (
-                        unit_by_sorted_id(battle.units(), source)?.side,
+                        self.view_side(unit_by_sorted_id(battle.units(), source)?.side),
                         battle.mission_house(source),
                     ),
                     port,
@@ -4777,7 +4777,8 @@ impl BattleSession {
     pub fn drain_combat_visuals(
         &mut self,
     ) -> impl Iterator<Item = (CombatVisual, Option<String>)> + '_ {
-        self.visuals.drain(..).map(|(event, name, _)| (event, name))
+        self.drain_combat_effects()
+            .map(|(event, name, _)| (event, name))
     }
 
     fn collect_facility_cues(&mut self) {
@@ -4920,7 +4921,26 @@ impl BattleSession {
     pub fn drain_combat_effects(
         &mut self,
     ) -> impl Iterator<Item = (CombatVisual, Option<String>, Option<debris::Loss>)> + '_ {
-        self.visuals.drain(..)
+        self.visuals
+            .drain(..)
+            .map(Self::project_effect(self.local_side))
+    }
+
+    // Project only the presentation copy, after visibility and ownership checks.
+    fn project_effect(viewer: u8) -> impl FnMut(CombatEffect) -> CombatEffect {
+        move |(mut event, name, loss)| {
+            event.side = Self::project_side(viewer, event.side);
+            match &mut event.kind {
+                CombatVisualKind::ControlTaken {
+                    previous_side: side,
+                }
+                | CombatVisualKind::InfantryMutation { owner: side, .. } => {
+                    *side = Self::project_side(viewer, *side);
+                }
+                _ => {}
+            }
+            (event, name, loss)
+        }
     }
 
     pub fn configure_impact_timing(&mut self, mut lifetime: impl FnMut(&str) -> u32) {
@@ -8067,12 +8087,20 @@ impl BattleSession {
     /// Build a state response from FX that were already shroud-filtered (or empty).
     fn project_snapshot(
         &self,
-        shots: Vec<ShotDto>,
-        impacts: Vec<ShotDto>,
+        mut shots: Vec<ShotDto>,
+        mut impacts: Vec<ShotDto>,
         buffers: SnapshotBuffers,
         mut masked: Option<&mut Vec<(usize, u32)>>,
     ) -> BattleResponse {
         let battle = self.battle.as_ref().expect("session present");
+        if self.local_side != SIDE_PLAYER {
+            for shot in shots.iter_mut().chain(&mut impacts) {
+                if let Some((side, _)) = shot.laser.as_mut().and_then(|laser| laser.owner.as_mut())
+                {
+                    *side = self.view_side(*side);
+                }
+            }
+        }
         let SnapshotBuffers {
             mut units,
             mut depleted,
