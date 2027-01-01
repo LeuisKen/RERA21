@@ -3434,9 +3434,6 @@ impl Battle {
             if !self.unit_mobile(ui) {
                 continue;
             }
-            if self.agents[ui].move_cooldown == 0 && self.agents[ui].motion.crush_layer.is_some() {
-                self.arrive_crush_stride(ui);
-            }
             // War-factory delivery drives its own lane steps; keep any player order.
             if self.factory_delivering(ui) {
                 continue;
@@ -3447,6 +3444,8 @@ impl Battle {
             if self.agents[ui].motion.sail.needs_update() && self.advance_ship(ui) {
                 continue;
             }
+            // Hovercraft and variable-speed drives have paid for this step.
+            self.arrive_crush_stride(ui);
             if self.agents[ui].stance.is_some()
                 && self.transitioning_on_foot(ui)
                 && !self.continuing_foot_approach(ui)
@@ -3881,7 +3880,6 @@ impl Battle {
                     let crush = !infantry
                         && mode != MOBILITY_FLY
                         && !entering
-                        && exit.is_none()
                         && self.deck_mark(t, upper) != 0
                         && self.can_crush_cell(ui, t, upper);
                     let wall = wall_leg && self.can_crush_wall_at(ui, nx, ny);
@@ -3957,11 +3955,7 @@ impl Battle {
                 if self.agents[ui].motion.wall_crossing {
                     self.check_wall_crossing(ui);
                 }
-                if self.agents[ui].motion.crush_layer.is_some()
-                    && self.agents[ui].move_cooldown == 0
-                {
-                    self.arrive_crush_stride(ui);
-                }
+                self.arrive_crush_stride(ui);
                 if !self.has_hover_travel(ui)
                     && !self.agents[ui].motion.sail.underway()
                     && !matches!(

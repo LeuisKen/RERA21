@@ -1110,13 +1110,19 @@ impl Battle {
     }
 
     /// A drive path reserves the destination at the start of the leg.
-    /// Resolve the actual occupants once the track reaches it, before
-    /// handing the vehicle off to another cell. Escape and death during
-    /// travel release the covered mark through ordinary occupancy updates.
+    /// Resolve the actual occupants once the track ends there, before
+    /// handing the vehicle off to another cell. Nothing happens on the way.
+    /// A rolling turn is one track across two cells, so the hull passes over
+    /// whoever stands on its corner. Escape and death during travel release
+    /// the covered mark through ordinary occupancy updates.
     pub(in crate::battle) fn arrive_crush_stride(&mut self, ui: usize) {
-        let Some(upper) = self.agents[ui].motion.crush_layer else {
+        let a = &self.agents[ui];
+        let Some(upper) = a.motion.crush_layer else {
             return;
         };
+        if a.move_cooldown != 0 || a.motion.track.entering() {
+            return;
+        }
         let u = self.units[ui];
         let Some(cell) = self.cell_index(u.x, u.y) else {
             return;
