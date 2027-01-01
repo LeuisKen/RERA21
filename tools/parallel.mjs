@@ -109,10 +109,10 @@ async function browser() {
       } catch (e) { fail(e); }
     } else {
       let file;
-      if (['/tools/parallel-browser.mjs', '/tools/movie-browser.mjs', '/web/rera21-match.mjs', '/web/battle-worker.mjs'].includes(req.url)) {
+      if (['/tools/parallel-browser.mjs', '/tools/movie-browser.mjs'].includes(req.url)) {
         file = req.url.slice(1);
       } else if (req.url === '/serial/serial.wasm' || req.url === '/stalled/serial.wasm' ||
-        /^\/pkg\/(?:media\.wasm|rera21-movie\.mjs|threaded\.js|threaded_bg\.wasm|serial\.wasm|snippets\/[\w-]+\/(?:src\/)?[\w.-]+\.js)$/.test(req.url)) {
+        /^\/pkg\/(?:media\.wasm|rera21-(?:movie|match)\.mjs|battle-worker\.mjs|threaded\.js|threaded_bg\.wasm|serial\.wasm|snippets\/[\w-]+\/(?:src\/)?[\w.-]+\.js)$/.test(req.url)) {
         file = join(target, 'web', req.url.slice(req.url.indexOf('/', 1) + 1));
       }
       if (!file) return res.writeHead(404).end();

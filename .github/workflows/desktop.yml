@@ -7,7 +7,8 @@ on:
     paths:
       - '.github/workflows/desktop.yml'
       - 'tools/release/**'
-      - 'crates/desktop/build.rs'
+      - 'crates/client-core/build.rs'
+      - 'apps/desktop/build.rs'
       - 'Cargo.toml'
       - 'Cargo.lock'
 

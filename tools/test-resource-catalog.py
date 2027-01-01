@@ -141,7 +141,7 @@ class Handler(BaseHTTPRequestHandler):
 def main(args):
     if args and args[0] != "--":
         sys.exit("Usage: python3 tools/test-resource-catalog.py [-- command ...]")
-    cmd = args[1:] or ["cargo", "test", "--locked", "-p", "rera21-desktop",
+    cmd = args[1:] or ["cargo", "test", "--locked", "-p", "rera21-client-core",
                        "loopback_signed_catalog", "--", "--ignored"]
     with TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         folder = Path(tmp)

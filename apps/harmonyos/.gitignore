@@ -1,0 +1,12 @@
+.idea/
+.hvigor/
+oh_modules/
+build/
+local.properties
+*.p12
+*.p7b
+*.cer
+*.csr
+*.hap
+/entry/src/main/resources/rawfile/play/
+/AppScope/resources/base/media/app_icon.png

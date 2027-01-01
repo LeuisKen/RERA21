@@ -1,5 +1,5 @@
 import { checkMovies } from './movie-browser.mjs';
-import { createBattleClient } from '/web/rera21-match.mjs';
+import { createBattleClient } from '/pkg/rera21-match.mjs';
 
 async function digest(state) {
   const bytes = new TextEncoder().encode(JSON.stringify(state));

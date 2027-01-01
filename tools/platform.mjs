@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { createMatchClient } from '../web/rera21-match.mjs';
+import { createMatchClient } from '../sdk/web/rera21-match.mjs';
 
 const profile = process.argv.includes('--release') ? 'release' : 'debug';
 const { target_directory: target } = JSON.parse(execFileSync('cargo', [
