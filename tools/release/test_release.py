@@ -23,7 +23,7 @@ class ReleaseTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.addCleanup(os.chdir, Path.cwd())
         os.chdir(tmp.name)
-        self.core = Path("crates/client-core")
+        self.core = Path("crates/engine-core")
         self.core.mkdir(parents=True)
         self.notes = Path("tools/release/NOTES.md")
         self.notes.parent.mkdir(parents=True)

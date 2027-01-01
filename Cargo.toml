@@ -3,7 +3,7 @@ resolver = "3"
 members = [
     "crates/parallel", "crates/sim", "crates/trace", "crates/probe", "crates/match", "crates/profiles",
     "crates/assets", "crates/render-api", "crates/client", "crates/render-wgpu",
-    "crates/media", "crates/client-core",
+    "crates/media", "crates/engine-core",
     "apps/desktop", "apps/ios", "apps/android",
 ]
 

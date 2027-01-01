@@ -14,7 +14,7 @@ SNAP=artifacts/desktop-smoke.png
 usage() {
   printf '%s\n' "usage: sh tools/check-desktop.sh [--source-only] [--test] [--window [desktop-args...]]"
   printf '%s\n' "  default       pattern check, then cargo check --locked --offline --all-targets -p rera21-desktop -p rera21-client-core -p rera21-client -p rera21-match"
-  printf '%s\n' "  --source-only pattern check only (no compile); scans apps/desktop and crates/{client-core,client,sim,match}/src *.rs"
+  printf '%s\n' "  --source-only pattern check only (no compile); scans apps/desktop and crates/{engine-core,client,sim,match}/src *.rs"
   printf '%s\n' "  --test        cargo test --locked --offline -p rera21-desktop -p rera21-client-core -p rera21-client -p rera21-match -p rera21-sim"
   printf '%s\n' "  --window      sh tools/desktop.sh --direct --frames 90 --snapshot $SNAP [desktop-args...]"
   printf '%s\n' "                remaining args after --window are passed through (e.g. --assets DIR)"
@@ -25,7 +25,7 @@ usage() {
 run_source_check() {
   printf 'stage source: pattern check (long numeric literals need review; not binary analysis)\n'
 
-  for root in apps/desktop/src crates/client-core/src crates/client/src crates/sim/src crates/match/src; do
+  for root in apps/desktop/src crates/engine-core/src crates/client/src crates/sim/src crates/match/src; do
     if [ ! -d "$root" ]; then
       printf 'fail source: missing directory %s\n' "$root" >&2
       exit 1
@@ -39,7 +39,7 @@ run_source_check() {
   }
   trap 'rm -f "$list_file"' EXIT
   set +e
-  find apps/desktop/src crates/client-core/src crates/client/src crates/sim/src crates/match/src \
+  find apps/desktop/src crates/engine-core/src crates/client/src crates/sim/src crates/match/src \
     -type f -name '*.rs' -print >"$list_file"
   find_rc=$?
   set -e

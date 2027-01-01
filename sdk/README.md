@@ -16,7 +16,7 @@ not imply device or store certification.
 
 ## Choose an integration layer
 
-* For the full client, start with the closest host above. [Client core](../crates/client-core/src/lib.rs)
+* For the full client, start with the closest host above. [Engine core](../crates/engine-core/src/lib.rs)
   owns game sessions, menus, HUD, rendering and mixing. Native hosts share a
   window and presentation loop. Web hosts drive the worker. Configure native
   callbacks before entering the event loop. Give the client only files that
@@ -40,7 +40,7 @@ protect interactive controls while the HUD can continue to the screen edge.
 Platform code must not synthesize a second mouse action for a consumed touch.
 
 The official gesture state machine lives in [touch.rs](../crates/client/src/touch.rs).
-Presentation and game-specific actions live in [client core](../crates/client-core/src/hud).
+Presentation and game-specific actions live in [engine core](../crates/engine-core/src/hud).
 Only ordered gameplay commands enter the simulation. Device coordinates,
 local time, orientation, frame rate and layout preferences stay on the client.
 

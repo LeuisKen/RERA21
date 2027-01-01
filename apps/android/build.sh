@@ -44,7 +44,7 @@ fi
 mkdir "$tmp/gen" "$tmp/classes" "$tmp/dex"
 cp -R res "$tmp/res"
 mkdir -p "$tmp/res/drawable-nodpi"
-cp "$root/crates/client-core/branding/Icon.png" "$tmp/res/drawable-nodpi/app_icon.png"
+cp "$root/crates/engine-core/branding/Icon.png" "$tmp/res/drawable-nodpi/app_icon.png"
 "$tools/aapt2" compile --dir "$tmp/res" -o "$tmp/res.zip"
 "$tools/aapt2" link -I "$platform" --manifest "$manifest" --version-code "$code" \
     --version-name "${version:?Set RERA21_VERSION}" --java "$tmp/gen" -o "$tmp/base.apk" "$tmp/res.zip"

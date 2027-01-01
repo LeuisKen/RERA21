@@ -35,7 +35,7 @@ if (existsSync(output)) {
 }
 const media = join(here, 'AppScope/resources/base/media');
 mkdirSync(media, { recursive: true });
-copyFileSync(join(root, 'crates/client-core/branding/Icon.png'), join(media, 'app_icon.png'));
+copyFileSync(join(root, 'crates/engine-core/branding/Icon.png'), join(media, 'app_icon.png'));
 mkdirSync(output, { recursive: true });
 for (const name of ASSETS) copyFileSync(join(source, name), join(output, name));
 console.log('Staged ' + ASSETS.length + ' Web client files in ' + output);

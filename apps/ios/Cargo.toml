@@ -15,4 +15,4 @@ todo = "deny"
 unimplemented = "deny"
 
 [target.'cfg(target_os = "ios")'.dependencies]
-rera21-client-core = { path = "../../crates/client-core" }
+rera21-client-core = { path = "../../crates/engine-core" }
