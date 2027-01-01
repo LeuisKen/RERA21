@@ -529,6 +529,9 @@ impl BattleSession {
     }
 
     pub fn cheer_player(&mut self, units: &[UnitDto]) {
+        if self.planning_locked() {
+            return;
+        }
         let ids: Vec<_> = units
             .iter()
             .filter(|u| u.side == SIDE_PLAYER && u.kind == 0 && u.hp > 0 && !u.sortie)

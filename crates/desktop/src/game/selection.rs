@@ -277,7 +277,7 @@ impl Game {
     }
 
     pub(super) fn center_selection(&mut self) {
-        if self.camera_locked() {
+        if self.mission_locked() {
             return;
         }
         let Some(BattleResponse::State { units, .. }) = self.state.as_ref() else {
@@ -311,7 +311,7 @@ impl Game {
     }
     pub(super) fn follow_camera(&mut self) {
         let Some(id) = self.nav.follow else { return };
-        if self.camera_locked() || self.key_pan != (0, 0) {
+        if self.mission_locked() || self.key_pan != (0, 0) {
             self.nav.follow = None;
             return;
         }

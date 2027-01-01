@@ -973,18 +973,18 @@ impl Teams {
             return Vec::new();
         }
         let mut ids = Vec::new();
-        let mut seen = HashSet::new();
         for (&gid, g) in &self.groups {
             if g.done || g.team != key {
                 continue;
             }
             for &uid in &g.members {
-                if self.unit_group.get(&uid) == Some(&gid) && seen.insert(uid) {
+                if self.unit_group.get(&uid) == Some(&gid) {
                     ids.push(uid);
                 }
             }
         }
         ids.sort_unstable();
+        ids.dedup();
         ids
     }
 
@@ -2401,8 +2401,6 @@ impl Teams {
             ACT_FLASH => {
                 // Instance members only (not other same-TeamType groups); fog-safe
                 // flash_until, never a hidden-unit coordinate array cue.
-                // Param 0: one click pulse via snapshot (exclusive end tick+1), not map
-                // 104/131 positive-duration flash. Positive param keeps authored length.
                 if self.load_bound_members(group_id) {
                     let members = std::mem::take(&mut self.scratch_members);
                     self.scratch_ids.clear();
@@ -2421,15 +2419,8 @@ impl Teams {
                             }
                         }
                     }
-                    if action.param >= 0 {
-                        let duration = if action.param > 0 {
-                            action.param as u32
-                        } else {
-                            1
-                        };
-                        let ids = std::mem::take(&mut self.scratch_ids);
-                        fx.flashes.flash_ids(&ids, fx.tick, duration);
-                        self.scratch_ids = ids;
+                    if let Ok(duration) = u32::try_from(action.param) {
+                        fx.flashes.flash_ids(&self.scratch_ids, fx.tick, duration);
                     }
                     self.scratch_members = members;
                     self.scratch_ids.clear();

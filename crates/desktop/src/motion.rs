@@ -27,8 +27,7 @@ type DrivePair = ([(i16, i16); 2], Option<[i32; 2]>);
 /// Matches terrain isometric half-height so deck elev shares the cell `z` scale.
 const TILE_HALF_H: i32 = 15;
 const FACINGS: u8 = 8;
-/// A flash counts down one per step and lights the body while the second bit
-/// of the count is set. Map `flash_until` only arms the pulse.
+/// Length of a click flash. A scripted one runs until `flash_until` instead.
 const FLASH_TICKS: u32 = 7;
 /// Extra brightness in Q8: a lit body is drawn about twice as bright.
 const FLASH_Q8_ON: u8 = 255;
@@ -111,7 +110,7 @@ pub struct Pose {
     pub facing: u8,
     /// Ground infantry carry the one-based action tick until the strip is known.
     pub frame: u32,
-    /// Target-click body highlight in Q8 (`0` off, `128` = 0.5); never map-duration glow.
+    /// Body highlight in Q8 (`0` off, `128` = 0.5) from a click or a scripted flash.
     pub flash_q8: u8,
     /// Offset from the rendered foot to the projected occupied cell.
     /// Keep both in the displayed snapshot when simulation runs ahead.
@@ -144,7 +143,7 @@ impl Pose {
     }
 
     /// Round absolute height once for the hull and once for its contact shadow.
-    fn apply_hover(&mut self, floor: i32, clearance: u32) {
+    pub(crate) fn apply_hover(&mut self, floor: i32, clearance: u32) {
         let z = f64::from(floor);
         let lift = height_pixels(z + f64::from(clearance)) - height_pixels(z);
         self.y -= lift;
@@ -175,9 +174,8 @@ struct Track {
     moving: bool,
     kind: u8,
     type_id: String,
-    /// Last `flash_until` that armed a click play (`0` = never).
-    flash_armed: u32,
     /// Sim tick when the current click flash started; `None` when idle.
+    /// Scripted flashes never touch it.
     flash_start: Option<u32>,
     /// Generation stamped by the latest [`Motion::update`] that listed this id.
     /// Not sim tick: same tick may sync more than once as fog lists change.
@@ -478,6 +476,11 @@ impl Motion {
                     0u8,
                 ),
             };
+            // The end tick alone gives the phase, so a unit discovered halfway
+            // through joins the running flash for the rest of its duration.
+            // The unit has already consumed its countdown step before drawing.
+            let remaining = unit.flash_until.saturating_sub(tick.saturating_add(1));
+            let flash_q8 = flash_q8.max(flash_q8_left(remaining));
             let mut map_foot = (mx, my);
             let (sx, sy, shadow_drop) = if unit.kind == KIND_INFANTRY && unit.air_height != 0 {
                 let ([a, b], _) = offsets.unwrap_or(([(0, 0); 2], None));
@@ -585,35 +588,16 @@ impl Motion {
         }
     }
 
-    /// Arm a short target-click flash from a new valid `flash_until` pulse.
-    ///
-    /// Map duration is only the exclusive-end trigger; it never drives a sustained
-    /// veteran/elite glow. Identical `flash_until` does not replay; in-flight pulses
-    /// of the same kind do not reset. Skip-frame safe via absolute start tick.
-    fn sync_flash(track: &mut Track, tick: u32, unit: &UnitDto) {
+    /// Retire a finished click flash. Skip-frame safe via absolute start tick.
+    fn sync_flash(track: &mut Track, tick: u32) {
         if let Some(start) = track.flash_start
             && flash_finished(start, tick)
         {
             track.flash_start = None;
         }
-        if track.flash_start.is_some() {
-            // Running: remember a later exclusive end without restarting the play.
-            if unit.flash_until > track.flash_armed {
-                track.flash_armed = unit.flash_until;
-            }
-            return;
-        }
-        if unit.hp <= 0 {
-            return;
-        }
-        // Exclusive end: `flash_until > tick` is live; same armed value never replays.
-        if unit.flash_until > tick && unit.flash_until != track.flash_armed {
-            track.flash_start = Some(tick);
-            track.flash_armed = unit.flash_until;
-        }
     }
 
-    fn sync_actions(track: &mut Track, tick: u32, unit: &UnitDto, walk: Option<(u32, u8)>) {
+    fn sync_actions(track: &mut Track, tick: u32, walk: Option<(u32, u8)>) {
         if let Some((age, facing)) = walk {
             track.walk_tick = age.saturating_add(1);
             track.facing = facing;
@@ -622,7 +606,7 @@ impl Motion {
             track.idle_since = tick;
             track.walk_tick = 0;
         }
-        Self::sync_flash(track, tick, unit);
+        Self::sync_flash(track, tick);
     }
 
     /// Apply every row, returning true only on this ID's first visit in the snapshot.
@@ -648,7 +632,7 @@ impl Motion {
                 track.to_spot = spot;
                 track.idle_since = tick;
                 track.seen_gen = visit_id;
-                Self::sync_actions(track, tick, unit, walk);
+                Self::sync_actions(track, tick, walk);
                 return first_visit;
             }
             if track.cell_x == unit.x && track.cell_y == unit.y {
@@ -668,7 +652,7 @@ impl Motion {
                     track.stride_dur = 0;
                     track.from_elev = elev;
                 }
-                Self::sync_actions(track, tick, unit, walk);
+                Self::sync_actions(track, tick, walk);
                 return first_visit;
             }
             track.idle_since = tick;
@@ -693,7 +677,7 @@ impl Motion {
                 track.moving = false;
                 track.kind = kind;
                 // Same type (case-insensitive): keep stored uppercase String.
-                Self::sync_actions(track, tick, unit, walk);
+                Self::sync_actions(track, tick, walk);
                 return first_visit;
             }
             let old_x = track.cell_x;
@@ -743,7 +727,7 @@ impl Motion {
                 track.moving = true;
             }
             track.kind = kind;
-            Self::sync_actions(track, tick, unit, walk);
+            Self::sync_actions(track, tick, walk);
             first_visit
         } else {
             // First Track: optional barracks door seed when birth cell was skipped.
@@ -780,7 +764,7 @@ impl Motion {
             track.to_spot = spot;
             track.idle_since = tick;
             track.seen_gen = visit_id;
-            Self::sync_actions(&mut track, tick, unit, walk);
+            Self::sync_actions(&mut track, tick, walk);
             self.tracks.insert(unit.id, track);
             true
         }
@@ -831,7 +815,6 @@ impl Track {
             moving: false,
             kind: unit.kind,
             type_id,
-            flash_armed: 0,
             flash_start: None,
             seen_gen: 0,
         }
@@ -862,7 +845,6 @@ impl Track {
             moving: seed.moving,
             kind: unit.kind,
             type_id,
-            flash_armed: 0,
             flash_start: None,
             seen_gen: 0,
         }
@@ -874,8 +856,13 @@ fn flash_finished(start: u32, tick: u32) -> bool {
 }
 
 fn flash_q8_at(start: u32, tick: u32) -> u8 {
-    let remaining = FLASH_TICKS.saturating_sub(tick.saturating_sub(start));
-    if remaining & 2 != 0 { FLASH_Q8_ON } else { 0 }
+    flash_q8_left(FLASH_TICKS.saturating_sub(tick.saturating_sub(start)))
+}
+
+/// Every flash counts down one per logic step and lights the body while the
+/// second bit of the count is set: two bright steps, then two normal ones.
+fn flash_q8_left(left: u32) -> u8 {
+    if left & 2 != 0 { FLASH_Q8_ON } else { 0 }
 }
 
 fn sample_track(track: &Track, tick: u32, frac: f64, unit: &UnitDto) -> (f64, f64, f64, u8, u32) {
@@ -936,7 +923,7 @@ fn map_to_screen(land: &Terrain, rx: f64, ry: f64, cam: (i32, i32), elev: f64) -
 
 /// Project before camera translation. The horizontal difference is signed:
 /// either side of the map diagonal discards the same fractional magnitude.
-fn drive_to_screen(
+pub(crate) fn drive_to_screen(
     land: &Terrain,
     (rx, ry): (f64, f64),
     floor: Option<[i32; 2]>,

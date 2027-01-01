@@ -3558,7 +3558,7 @@ fn enter_nearest_half_cell_center_prefers_closer_not_larger_id() {
 }
 
 #[test]
-fn flash_param_zero_click_pulse_instance_bound_only() {
+fn flash_param_zero_leaves_members_dark() {
     let secs = sections(&[
         ("ScriptTypes", &[("0", "scFlash"), ("1", "scIdle")]),
         ("scFlash", &[("0", "50,0"), ("1", "5,5")]),
@@ -3592,7 +3592,7 @@ fn flash_param_zero_click_pulse_instance_bound_only() {
     let mut cues = Vec::new();
     let mut cue_seq = 0u32;
     let mut locals = HashMap::new();
-    let tick = battle.tick_count();
+    flashes.flash_ids(&[1, 2, 3], battle.tick_count(), 60);
     {
         let mut fx = ScriptFx {
             owner_by_unit: &mut owner_by_unit,
@@ -3609,13 +3609,12 @@ fn flash_param_zero_click_pulse_instance_bound_only() {
         };
         run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
     };
-    // Param 0 arms a one-tick exclusive click pulse (not a map-duration extend).
-    assert_eq!(flashes.flash_until(1), tick.saturating_add(1));
-    assert_eq!(flashes.flash_until(2), tick.saturating_add(1));
+    assert_eq!(flashes.flash_until(1), 0);
+    assert_eq!(flashes.flash_until(2), 0);
     assert_eq!(
         flashes.flash_until(3),
-        0,
-        "sibling TeamType instance must stay dark on param-0 pulse"
+        battle.tick_count() + 60,
+        "other instances keep their own countdown"
     );
     assert!(cues.is_empty(), "flash must not emit coordinate cues");
 }

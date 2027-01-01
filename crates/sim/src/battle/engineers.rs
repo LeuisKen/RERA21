@@ -142,7 +142,7 @@ impl Battle {
 
     // Campaign allies do not run the enemy guard AI. Their scripted orders
     // still use computer capture and repair rules throughout the visit.
-    fn computer_engineer(&self, ui: usize) -> bool {
+    pub(super) fn computer_engineer(&self, ui: usize) -> bool {
         self.computer_controlled(ui)
             || (self.campaign && self.units[ui].side == SIDE_ALLY && !self.player_controls_at(ui))
     }

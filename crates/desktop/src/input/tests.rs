@@ -528,6 +528,37 @@ fn marquee_and_interruption_release_the_icon_without_losing_inspection() {
 }
 
 #[test]
+fn mission_lock_ends_sidebar_targeting_without_clearing_selection() {
+    let mut input = Input {
+        selected: vec![3, 8],
+        mode: Mode::Repair,
+        inspected: Some(3),
+        ..Default::default()
+    };
+    input.begin_press(10, 10, crate::cursor::Icon::Repair(true));
+    input.abort_press();
+    input.end_sidebar_targeting();
+    assert_eq!(input.mode, Mode::Normal);
+    assert_eq!(input.selected, vec![3, 8]);
+    assert_eq!(input.inspected, Some(3));
+    for mode in [
+        Mode::Sell,
+        Mode::Place("power".into()),
+        Mode::Support("strike".into()),
+        Mode::ChronoTarget {
+            key: "transfer".into(),
+            source: [1, 2],
+            tick: 10,
+        },
+    ] {
+        input.mode = mode;
+        input.end_sidebar_targeting();
+        assert_eq!(input.mode, Mode::Normal);
+        assert_eq!(input.selected, [3, 8]);
+    }
+}
+
+#[test]
 fn click_jitter_under_drag_threshold_still_issues_move() {
     let mut input = Input {
         selected: vec![1],

@@ -124,6 +124,8 @@ pub(super) struct Motion {
     pub(super) walk: Option<walking::Walk>,
     /// [`super::locomotion::LocomotorKind`] as `u8` (Foot = 0).
     pub kind: u8,
+    /// An involuntary sidestep is not available to this locomotor.
+    pub(super) fixed_route: bool,
     /// [`super::locomotion::MoveZone`] as `u8` (Ground = 0).
     pub zone: u8,
     /// Fixed-speed ground Drive stores a signed track balance (`i16` bits).
@@ -385,6 +387,7 @@ impl Battle {
             walk_arrival: 0,
             walk: self.agents[i].motion.walk.map(|_| Default::default()),
             kind,
+            fixed_route: self.agents[i].motion.fixed_route,
             zone,
             carry: 0,
             pace: 0,

@@ -719,6 +719,7 @@ fn blank_condition_overrides_keep_the_previous_layer() {
 
 #[test]
 fn wound_flags_follow_the_rules_and_map_reads() {
+    use rera21_match::rules::RecruitMission::{AreaGuard, Guard, Harvest, Sticky, Unload};
     let sections = |bytes: &[u8]| ini_to_sections(&Ini::parse(bytes).unwrap());
     let load = |base, map| {
         Rules::new(&apply_map_rules_overlay(base, &map))
@@ -726,16 +727,38 @@ fn wound_flags_follow_the_rules_and_map_reads() {
             .combat
     };
     let empty = load(Sections::new(), Sections::new());
-    assert!(!empty.player_scatter && empty.guard_scatter && empty.guard_retaliate);
+    assert!(
+        !empty.player_scatter
+            && empty.mission_responses.scatter(Guard)
+            && empty.mission_responses.retaliate(Guard)
+    );
     let first = sections(b"[combatdamage]\nPlayerScatter=Y\n[GUARD]\nScatter=f\nRetaliate=0\n");
     let flags = load(Sections::new(), first.clone());
-    assert!(flags.player_scatter && !flags.guard_scatter && !flags.guard_retaliate);
+    assert!(
+        flags.player_scatter
+            && !flags.mission_responses.scatter(Guard)
+            && !flags.mission_responses.retaliate(Guard)
+    );
     let blank = sections(b"[CombatDamage]\nPlayerScatter=\n[Guard]\nScatter=off\nRetaliate=\n");
     let flags = load(first.clone(), blank);
-    assert!(flags.player_scatter && !flags.guard_scatter && !flags.guard_retaliate);
+    assert!(
+        flags.player_scatter
+            && !flags.mission_responses.scatter(Guard)
+            && !flags.mission_responses.retaliate(Guard)
+    );
     let changed = sections(b"[CombatDamage]\nPlayerScatter=n\n[Guard]\nScatter=1\nRetaliate=t\n");
     let flags = load(first, changed);
-    assert!(!flags.player_scatter && flags.guard_scatter && flags.guard_retaliate);
+    assert!(
+        !flags.player_scatter
+            && flags.mission_responses.scatter(Guard)
+            && flags.mission_responses.retaliate(Guard)
+    );
+    let base = sections(b"[Sticky]\nScatter=no\n[Harvest]\nScatter=no\n[Unload]\nRetaliate=n\n");
+    let map = sections(b"[STICKY]\nScatter=?\n[Harvest]\nScatter=y\n[Unload]\nRetaliate=\n[Area Guard]\nScatter=0\n");
+    let flags = load(base, map).mission_responses;
+    assert!(!flags.scatter(Sticky) && !flags.scatter(AreaGuard));
+    assert!(flags.scatter(Guard) && flags.scatter(Harvest));
+    assert!(!flags.retaliate(Unload) && flags.retaliate(Sticky));
 }
 
 #[test]

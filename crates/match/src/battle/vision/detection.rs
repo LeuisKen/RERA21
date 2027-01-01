@@ -80,9 +80,10 @@ pub(in crate::battle) fn visible_at(
         && !sight_contributor
         && let Some((x, y)) = battle.sight_cell(index)
         && !v.is_explored(x, y)
-        && !battle.structure_size(unit.id).is_some_and(|(w, h)| {
-            (0..h).any(|dy| (0..w).any(|dx| v.is_explored(unit.x + dx, unit.y + dy)))
-        })
+        && !(unit.kind == rera21_sim::battle::KIND_BASE
+            && battle.structure_size(unit.id).is_some_and(|(w, h)| {
+                (0..h).any(|dy| (0..w).any(|dx| v.is_explored(unit.x + dx, unit.y + dy)))
+            }))
     {
         return false;
     }
@@ -270,7 +271,7 @@ mod tests {
     }
 
     #[test]
-    fn ground_visibility_changes_on_arrival_not_reservation() {
+    fn ground_visibility_tracks_the_centre_without_moving_the_sight_source() {
         use rera21_sim::battle::{KIND_TANK, LocomotorKind, TARGETS_ALL, UnitSpec};
         for (kind, loco) in [
             (KIND_INFANTRY, LocomotorKind::Foot),
@@ -313,9 +314,22 @@ mod tests {
                 |b: &Battle, layer: &VisionState| visible_at(b, 0, SIDE_ENEMY, Some(layer), false);
             assert!(seen(&b, &from));
             assert!(!seen(&b, &to));
+            let mut crossed_before_arrival = false;
             for _ in 0..b.stride_ticks(1) {
                 b.tick();
+                let ([x, _, _], _) = b.surface_position(1).unwrap();
+                let crossed = x >= 256 + 128;
+                assert_eq!(seen(&b, &to), crossed);
+                assert_eq!(seen(&b, &from), !crossed);
+                if crossed && x < 512 {
+                    assert_eq!(b.sight_origin(0).unwrap()[0], 1);
+                    crossed_before_arrival = true;
+                }
             }
+            assert!(
+                crossed_before_arrival,
+                "kind {kind} should cross mid-stride"
+            );
             assert!(!seen(&b, &from));
             assert!(seen(&b, &to));
         }

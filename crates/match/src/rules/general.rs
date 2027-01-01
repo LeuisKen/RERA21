@@ -2,7 +2,9 @@
 //! capture, cloak, and bunker overlays. Flat `Rules` fields stay for existing
 //! callers; new consumers should prefer [`General`].
 
-use rera21_sim::battle::{ChronoRules, ElevationModel, RadiationRules, VeteranRate, VeteranRules};
+use rera21_sim::battle::{
+    ChronoRules, ElevationModel, MissionResponses, RadiationRules, VeteranRate, VeteranRules,
+};
 
 use super::{
     SectionIndex, clamp_name, ini_flag, parse_bool, parse_i32_floor, parse_list,
@@ -106,8 +108,7 @@ pub struct VeteranGlobals {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CombatGlobals {
     pub player_scatter: bool,
-    pub guard_scatter: bool,
-    pub guard_retaliate: bool,
+    pub mission_responses: MissionResponses,
     pub c4_delay_ticks: u32,
     pub c4_warhead: String,
     pub occupy_weapon_range_cells: i32,
@@ -135,12 +136,20 @@ pub struct CombatGlobals {
     pub psychic_reveal_radius: u16,
 }
 
+impl CombatGlobals {
+    /// A numeric Scatter key in a non-mission section uses a different parser.
+    pub fn is_mission_section(section: &str) -> bool {
+        super::ai_plan::RECRUIT_MISSIONS
+            .iter()
+            .any(|(name, _)| section.eq_ignore_ascii_case(name))
+    }
+}
+
 impl Default for CombatGlobals {
     fn default() -> Self {
         Self {
             player_scatter: false,
-            guard_scatter: true,
-            guard_retaliate: true,
+            mission_responses: Default::default(),
             c4_delay_ticks: 0,
             c4_warhead: String::new(),
             occupy_weapon_range_cells: DEFAULT_OCCUPY_RANGE_CELLS,
@@ -1410,14 +1419,13 @@ fn parse_combat(lookup: &SectionIndex<'_>) -> CombatGlobals {
             .value("CombatDamage", "PlayerScatter")
             .and_then(ini_flag)
             .unwrap_or(false),
-        guard_scatter: lookup
-            .value("Guard", "Scatter")
-            .and_then(ini_flag)
-            .unwrap_or(true),
-        guard_retaliate: lookup
-            .value("Guard", "Retaliate")
-            .and_then(ini_flag)
-            .unwrap_or(true),
+        mission_responses: super::ai_plan::RECRUIT_MISSIONS.into_iter().fold(
+            MissionResponses::default(),
+            |responses, (name, mission)| {
+                let permitted = |key| lookup.value(name, key).and_then(ini_flag).unwrap_or(true);
+                responses.with(mission, permitted("Scatter"), permitted("Retaliate"))
+            },
+        ),
         c4_delay_ticks: parse_nonneg_minutes_ticks_900(
             lookup.value("CombatDamage", "C4Delay").unwrap_or(""),
         )

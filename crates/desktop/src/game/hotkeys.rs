@@ -75,6 +75,9 @@ impl Game {
         if down && (self.results_key(chord) || self.panel_chord(chord)) {
             return;
         }
+        // Releases always consume the original stroke, even if a modifier was
+        // released first. Entering the lock has already cleared earlier presses.
+        let locked = down && self.mission_locked();
         let now = self.hud.ui_now();
         let slot = &mut self.held.strokes[chord.index()];
         let stroke = if down {
@@ -83,11 +86,14 @@ impl Game {
             }
             let Some((command, release)) = self.bindings.lookup(chord) else {
                 // Preserve all ten control groups and customized bindings.
-                if chord.zoom_reset() {
+                if !locked && chord.zoom_reset() {
                     self.reset_zoom();
                 }
                 return;
             };
+            if locked && !matches!(command, Command::Options | Command::ScreenCapture) {
+                return;
+            }
             let stroke = Stroke {
                 command,
                 release,
@@ -115,7 +121,7 @@ impl Game {
         }
         if !stroke.release && stroke.command == Command::PlanningMode {
             if down {
-                if !self.hud.menu && !self.hud.paused {
+                if !self.hud.menu && !self.hud.paused && !self.mission_locked() {
                     self.audio.general("startplanningmodesound");
                     self.plan.begin(now, false);
                 }
@@ -152,7 +158,7 @@ impl Game {
             self.capture_requested = true;
             return;
         }
-        if self.hud.menu || self.hud.paused {
+        if self.hud.menu || self.hud.paused || self.mission_locked() {
             return;
         }
         if self.plan.active {
@@ -182,8 +188,6 @@ impl Game {
         }
         match cmd {
             Speed(delta) => self.adjust_speed(delta.into()),
-            CenterBase | CenterView | View(_) | CenterOnRadarEvent | Follow
-                if self.camera_locked() => {}
             CenterBase => {
                 self.nav.follow = None;
                 self.focus_player_base_cam();

@@ -389,6 +389,35 @@ fn scripted_visit(prepare: impl Fn(&mut Battle)) -> (bool, i32, Option<u32>) {
 }
 
 #[test]
+fn allied_engineer_starts_searching_only_after_a_guard_wound() {
+    use crate::battle::{CombatDamage, MissionResponses, RecruitMission};
+    for (mission, hunts) in [(5, true), (11, true), (6, false)] {
+        let mut b = guarded_engineer(7);
+        b.set_house_alliance(20, 10, true);
+        b.units[0].side = SIDE_ALLY;
+        b.assign_mission_house(1, 20);
+        b.units[1].side = SIDE_ENEMY;
+        b.assign_mission_house(2, 30);
+        b.set_combat_damage(CombatDamage {
+            mission_responses: MissionResponses::default()
+                .with(RecruitMission::Guard, false, true)
+                .with(RecruitMission::AreaGuard, false, true)
+                .with(RecruitMission::Sticky, false, true),
+            ..Default::default()
+        });
+        b.script_assign(SIDE_ALLY, &[1], mission);
+        for _ in 0..46 {
+            b.tick();
+        }
+        assert_eq!(b.agents[0].engineer_target, None);
+        b.scatter_on_wound(0, 2, SIDE_ENEMY);
+        assert_eq!(b.agents[0].hunting, hunts);
+        b.tick();
+        assert_eq!(b.agents[0].engineer_target, hunts.then_some(2));
+    }
+}
+
+#[test]
 fn a_computer_ally_can_send_engineers_without_granting_player_control() {
     for repair in [false, true] {
         let mut b = guarded_engineer(9);

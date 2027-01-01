@@ -324,6 +324,12 @@ pub fn hover_rate(max_speed: u16, secs: u16) -> u16 {
 impl Battle {
     /// Bind locomotor kind on a living unit. Resets carry/pace; keeps scale/zone/flags.
     pub fn configure_locomotor(&mut self, id: u32, kind: LocomotorKind) -> bool {
+        self.configure_travel(id, kind, false)
+    }
+
+    /// An ordinary drive can also serve a train or a harvester with a
+    /// return warp. Preserve the limits on involuntary movement.
+    pub fn configure_travel(&mut self, id: u32, kind: LocomotorKind, fixed_route: bool) -> bool {
         let Some(i) = self.index_of(id) else {
             return false;
         };
@@ -332,6 +338,7 @@ impl Battle {
         }
         self.bind_hover(id, kind);
         self.agents[i].motion.kind = kind as u8;
+        self.agents[i].motion.fixed_route = fixed_route;
         self.agents[i].motion.walk = (kind == LocomotorKind::Foot
             && self.units[i].kind == KIND_INFANTRY)
             .then(Default::default);

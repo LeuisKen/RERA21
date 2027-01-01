@@ -444,7 +444,10 @@ fn body_facing_uses_scripted_yaw_else_travel_pose() {
         occupied: false,
     };
     let infantry = unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0, "E1");
-    assert_eq!(unit_body_facing(None, &infantry, &pose), (travel, None));
+    assert_eq!(
+        unit_body_facing(None, &infantry, &pose, None),
+        (travel, None)
+    );
 }
 
 #[test]
@@ -1798,7 +1801,7 @@ fn hover_and_draw_share_vehicle_chassis_and_turret_inputs() {
     };
     // No session: no turret / chassis leak; travel facing only.
     assert_eq!(unit_turret_yaw(None, &vehicle), None);
-    assert_eq!(unit_body_facing(None, &vehicle, &pose), (2, None));
+    assert_eq!(unit_body_facing(None, &vehicle, &pose, None), (2, None));
     assert_eq!(unit_turret_yaw(None, &infantry), None);
     // Scripted mid-angle + turret would both flow through unit_sprite (visibility
     // already gated inside session.scripted_body_yaw32 / turret_yaw32).

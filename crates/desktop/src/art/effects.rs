@@ -1,5 +1,7 @@
 //! World animations from the mounted SHP files. Only a visible frame is
 //! decoded, and identical effects share the same cropped RGBA images.
+mod attachments;
+pub(crate) use attachments::{Anchor, AttachmentLayer};
 mod debris;
 pub(crate) use debris::LossArt;
 mod detail;
@@ -541,7 +543,7 @@ pub(super) struct Effects {
     drawn: Option<Vec<Drawn>>,
     fires: Option<Vec<Option<Rc<Clip>>>>,
     bomb: Option<Option<Rc<Clip>>>,
-    attached: [Option<Option<Rc<Clip>>>; 3],
+    attached: [Option<Option<attachments::Style>>; 3],
     link_frames: Option<u32>,
     control_offsets: Box<[(String, ControlOffsets)]>,
     flicker: u32,
@@ -549,7 +551,6 @@ pub(super) struct Effects {
     placements: Placements,
     moves: Vec<MoveFlash>,
     sounds: Vec<(AnimationKey, Rc<Clip>, (i32, i32))>,
-    audible_attachments: [bool; 3],
 }
 
 // Once confirmed, finish the current pass through the authored loop and
@@ -648,17 +649,26 @@ fn fire_clip(ini: &Ini, name: &str, count: u32) -> DamageFireClip {
     }
 }
 
-/// The screen offset is converted to a world displacement before projection.
-/// Truncating the absolute position preserves the cell seam on either side.
-fn fire_position((x, y): (i32, i32), (dx, dy): (i32, i32)) -> (i32, i32) {
+struct FireProjection {
+    offset: (i32, i32),
+    cell: (i32, i32),
+}
+
+/// Fire sockets originate at the north vertex of the anchor cell. The
+/// displaced world point selects both the screen position and the local light.
+fn fire_position((x, y): (i32, i32), (dx, dy): (i32, i32)) -> FireProjection {
     let u = (2 * dy + dx) * 256 / 60;
     let v = (2 * dy - dx) * 256 / 60;
     let sx = (x - y) * 30;
     let sy = (x + y) * 15;
-    (
-        (sx * 256 + (u - v) * 30) / 256 - sx,
-        ((sy - 15) * 256 + (u + v) * 15) / 256 - sy,
-    )
+    FireProjection {
+        // Truncating the absolute position preserves the seam on either side.
+        offset: (
+            (sx * 256 + (u - v) * 30) / 256 - sx,
+            ((sy - 15) * 256 + (u + v) * 15) / 256 - sy,
+        ),
+        cell: (x + u.div_euclid(256), y + v.div_euclid(256)),
+    }
 }
 
 fn center(w: i32, h: i32) -> (i32, i32) {
@@ -1124,6 +1134,29 @@ impl Art {
         loss: Option<&rera21_match::battle::debris::Loss>,
         land: Option<&Terrain>,
     ) {
+        self.enqueue_combat_effect(lib, event, tid, loss, land, false);
+    }
+
+    pub(crate) fn note_masked_explosion(
+        &mut self,
+        lib: &Library,
+        event: CombatVisual,
+        tid: Option<&str>,
+        loss: Option<&rera21_match::battle::debris::Loss>,
+        land: Option<&Terrain>,
+    ) {
+        self.enqueue_combat_effect(lib, event, tid, loss, land, true);
+    }
+
+    fn enqueue_combat_effect(
+        &mut self,
+        lib: &Library,
+        event: CombatVisual,
+        tid: Option<&str>,
+        loss: Option<&rera21_match::battle::debris::Loss>,
+        land: Option<&Terrain>,
+        masked: bool,
+    ) {
         let clip = match event.kind {
             CombatVisualKind::Power(phase) => self.power_clip(lib, phase),
             // Self-warp and sphere relocation use the same configured ring
@@ -1291,7 +1324,7 @@ impl Art {
                 {
                     self.effects.victims.push(playing)
                 }
-                _ if playing.clip.above_fog => self.effects.top.push(playing),
+                _ if !masked && playing.clip.above_fog => self.effects.top.push(playing),
                 _ => self.effects.active.push(playing),
             }
         }
@@ -1396,47 +1429,6 @@ impl Art {
         self.effects.link_frames
     }
 
-    pub(crate) fn paint_attached(
-        &mut self,
-        c: &mut Canvas,
-        lib: &Library,
-        id: u32,
-        tick: u32,
-        pos: (i32, i32),
-        kind: Attachment,
-    ) {
-        let index = kind as usize;
-        if self.effects.attached[index].is_none() {
-            let key = match kind {
-                Attachment::Controlled => "ControlledAnimationType",
-                Attachment::Drain => "DrainAnimationType",
-                Attachment::Permanent => "PermaControlledAnimationType",
-            };
-            let name = self
-                .rules
-                .get("CombatDamage", key)
-                .map(|s| s.trim().to_owned());
-            self.effects.audible_attachments[index] = name.as_ref().is_some_and(|name| {
-                ["StartSound", "Report", "StopSound"]
-                    .iter()
-                    .any(|key| self.art_ini.get(name, key).is_some())
-            });
-            self.effects.attached[index] = Some(name.and_then(|n| self.clip(lib, &n)));
-        }
-        if let Some(Some(clip)) = &self.effects.attached[index]
-            && let Some(frame) = clip.index(tick, true)
-        {
-            if self.effects.audible_attachments[index] {
-                self.effects.sounds.push((
-                    AnimationKey::Attachment(id, index as u8),
-                    Rc::clone(clip),
-                    pos,
-                ));
-            }
-            paint(c, &mut self.effects.drawn, clip, id, frame, pos.0, pos.1);
-        }
-    }
-
     pub(crate) fn paint_charge(
         &mut self,
         c: &mut Canvas,
@@ -1507,9 +1499,10 @@ impl Art {
         c: &mut Canvas,
         lib: &Library,
         unit: &UnitDto,
-        session: &BattleSession,
+        view: &View<'_>,
         pos: (i32, i32),
     ) {
+        let Some(session) = view.session else { return };
         let mut flames = session.damage_fires(unit.id).peekable();
         if flames.peek().is_none() {
             return;
@@ -1529,18 +1522,21 @@ impl Art {
             let Some(Some(clip)) = fires.get(flame.style) else {
                 continue;
             };
-            let (dx, dy) = fire_position((unit.x, unit.y), flame.offset);
+            let FireProjection {
+                offset: (dx, dy),
+                cell: (x, y),
+            } = fire_position((unit.x, unit.y), flame.offset);
             let at = (pos.0 + dx, pos.1 + dy);
             fx.sounds
                 .push((AnimationKey::Fire(flame.animation), Rc::clone(clip), at));
-            paint(
+            paint_at(
                 c,
                 &mut fx.drawn,
                 clip,
                 unit.id,
                 flame.frame as usize,
-                at.0,
-                at.1,
+                at,
+                Some((view, view.ground(x, y))),
             );
         }
     }
@@ -1740,8 +1736,11 @@ mod tests {
         let ini = Ini::parse(b"[F]\nRate=450\nShadow=yes\nLoopCount=-1\n").unwrap();
         let clip = fire_clip(&ini, "F", 60);
         assert_eq!((clip.frames, clip.ticks_per_frame, clip.loops), (30, 2, -1));
-        assert_eq!(fire_position((53, 68), (-20, 32)), (-20, 16));
-        assert_eq!(fire_position((53, 68), (3, 12)), (4, -4));
+        let left = fire_position((53, 68), (-20, 32));
+        let right = fire_position((53, 68), (3, 12));
+        assert_eq!((left.offset, left.cell), ((-20, 16), (53, 69)));
+        assert_eq!((right.offset, right.cell), ((4, -4), (53, 68)));
+        assert_eq!(fire_position((53, 68), (0, -1)).cell, (52, 67));
     }
 
     #[test]

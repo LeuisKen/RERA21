@@ -352,7 +352,7 @@ fn sidebar_scroll_uses_rows_and_stops_at_the_top() {
 #[test]
 fn pressing_one_control_does_not_activate_a_neighbour_or_replacement() {
     let mut hud = Hud::default();
-    let press = hud.begin_control(1145, 35).expect("menu");
+    let press = hud.begin_control(1145, 35, false).expect("menu");
     assert!(!press.on_press());
     assert!(hud.still_over_control(&press, 1145, 35));
     assert!(!hud.still_over_control(&press, 1234, 34));
@@ -1385,6 +1385,123 @@ fn repair_and_sell_toggle_modes() {
 }
 
 #[test]
+fn mission_input_lock_blocks_sidebar_but_keeps_options_menu() {
+    let (root, lib) = test_lib();
+    let land = empty_land(&lib);
+    let mut state = state_with(0, 0, Vec::new());
+    if let BattleResponse::State { mission, .. } = &mut state {
+        let mut status = mission_radar_offline(false);
+        status.input_locked = true;
+        *mission = Some(Box::new(status));
+    }
+    let mut hud = Hud::default();
+    let mut input = Input::default();
+    let mut speed = 4u32;
+    let mut cam = (0, 0);
+    let mut canvas = Canvas::new();
+    hud.draw(&mut canvas, &lib, &state, &input, speed, &land, cam);
+
+    let repair = hud
+        .hits
+        .iter()
+        .find(|h| matches!(h.kind, HitKind::Repair))
+        .cloned()
+        .expect("repair hit");
+    let _ = hud.click(
+        repair.x, repair.y, &state, &mut input, &mut speed, &land, &mut cam,
+    );
+    assert_eq!(
+        input.mode,
+        Mode::Normal,
+        "repair must stay inert while locked"
+    );
+
+    let sell = hud
+        .hits
+        .iter()
+        .find(|h| matches!(h.kind, HitKind::Sell))
+        .cloned()
+        .expect("sell hit");
+    let _ = hud.click(
+        sell.x, sell.y, &state, &mut input, &mut speed, &land, &mut cam,
+    );
+    assert_eq!(
+        input.mode,
+        Mode::Normal,
+        "sell must stay inert while locked"
+    );
+
+    assert!(
+        !hud.tab_hotkey(TAB_STRUCTURES, &state, &mut input),
+        "sidebar tabs must not arm placement while locked"
+    );
+    assert!(
+        hud.right_click(repair.x, repair.y, &state, false, &mut input)
+            .is_none()
+    );
+
+    let options = hud
+        .hits
+        .iter()
+        .find(|h| matches!(h.kind, HitKind::Options))
+        .cloned()
+        .expect("options hit");
+    assert!(hud.begin_control(options.x, options.y, true).is_some());
+    assert!(hud.begin_control(repair.x, repair.y, true).is_none());
+    let _ = hud.click(
+        options.x, options.y, &state, &mut input, &mut speed, &land, &mut cam,
+    );
+    assert!(hud.menu, "Options crest still opens the menu during a lock");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn mission_input_lock_suppresses_field_name_tips() {
+    let mut hud = Hud::default();
+    let mut c = Canvas::new();
+    let mut input = Input::default();
+    input.hover = (40, 40);
+    let (root, lib) = test_lib();
+    let land = empty_land(&lib);
+    let mut state = state_with(0, 0, Vec::new());
+    if let BattleResponse::State { units, mission, .. } = &mut state {
+        units.push(UnitDto {
+            id: 7,
+            ..radar_building_unit()
+        });
+        let mut status = mission_radar_offline(false);
+        status.input_locked = true;
+        *mission = Some(Box::new(status));
+    }
+    let t = Instant::now();
+    hud.set_capture_time(t);
+    hud.draw_field_tip(&mut c, input.hover, 7, "A", None);
+    hud.set_capture_time(t + TIP_SHOW_DELAY);
+    hud.tip = "Sample".into();
+    hud.draw_field_tip(&mut c, input.hover, 7, "A", None);
+    assert!(hud.tip_bounds.is_some());
+    hud.draw_battle(
+        &mut c,
+        &lib,
+        &state,
+        &input,
+        4,
+        &land,
+        (0, 0),
+        None,
+        Some(7),
+        SidebarReadout::Funds,
+        None,
+    );
+    assert!(
+        hud.tip.is_empty() && hud.tip_bounds.is_none(),
+        "field names stay hidden while input is locked"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn cameo_name_prefers_art_cameo_field() {
     let art = Ini::parse(b"[GAPOWR]\nCameo=gapowricon\n[GAAIRC]\nCameo=gaairicon\n").unwrap();
     let rules = Ini::default();
@@ -1471,12 +1588,12 @@ fn changing_tabs_between_paints_rebinds_controls_before_mouse_capture() {
     let count = hud.hits.len();
     let cell = find_build_hit(&hud, "PLANT");
     let (x, y) = (cell.x + cell.w / 2, cell.y + cell.h / 2);
-    let previous = hud.begin_control(x, y).unwrap();
+    let previous = hud.begin_control(x, y, false).unwrap();
     assert!(previous.on_press());
     hud.sidebar_command(crate::commands::Command::Tab(TAB_DEFENSE), &mut input);
     hud.sync_catalog_input(&state);
     assert!(!hud.still_over_control(&previous, x, y));
-    let current = hud.begin_control(x, y).unwrap();
+    let current = hud.begin_control(x, y, false).unwrap();
     assert!(hud.still_over_control(&current, x, y));
     assert!(matches!(
         hud.click(x, y, &state, &mut input, &mut speed, &land, &mut cam),

@@ -271,7 +271,11 @@ fn gas_scatter_honors_the_receivers_guard_and_human_settings() {
         let mut b = Battle::new(9, 9, vec![u(1, side, KIND_INFANTRY, 4, 4)], vec![false; 81]);
         b.set_campaign(true);
         b.set_combat_damage(CombatDamage {
-            guard_scatter: scatter,
+            mission_responses: crate::battle::MissionResponses::default().with(
+                crate::battle::RecruitMission::Guard,
+                scatter,
+                true,
+            ),
             player_scatter: false,
             ..Default::default()
         });

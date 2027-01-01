@@ -115,6 +115,8 @@ pub struct ClassicRts {
     pub scripted_construction: bool,
     /// Mission triggers can transfer a house's mobile units to a waypoint.
     pub scripted_teleport: bool,
+    /// Mission triggers can highlight buildings belonging to one house (action 131).
+    pub scripted_building_flash: bool,
     /// Keep units engaged in facility entry, siphoning, bunkering or a lift out of teams.
     pub exclude_engaged_recruits: bool,
     /// Campaign houses can choose the next product on every simulation step.
@@ -197,6 +199,7 @@ pub const RA2: Profile<ClassicRts> = Profile {
         extended_cell_entry: false,
         scripted_construction: false,
         scripted_teleport: false,
+        scripted_building_flash: false,
         exclude_engaged_recruits: false,
         continuous_production: true,
         parachute_section: "AudioVisual",
@@ -232,6 +235,7 @@ pub const YURI: Profile<ClassicRts> = Profile {
         extended_cell_entry: true,
         scripted_construction: true,
         scripted_teleport: true,
+        scripted_building_flash: true,
         exclude_engaged_recruits: true,
         continuous_production: false,
         parachute_section: "General",

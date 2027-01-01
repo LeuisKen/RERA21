@@ -1,11 +1,77 @@
 //! Attached status markers follow the visible carrier, including movement.
 
 use super::{KIND_BASE, Snapshot, unit_by_id, unit_in_view};
-use crate::art::{Art, Attachment, Fuse};
+use crate::art::{Anchor, Art, Attachment, AttachmentLayer, Fuse};
 use crate::canvas::Canvas;
 use crate::library::Library;
 use crate::motion::Pose;
 use rera21_match::battle::BattleSession;
+
+pub(super) fn queue_attachments(
+    layer: &mut AttachmentLayer,
+    lib: &Library,
+    art: &mut Art,
+    units: &[rera21_match::battle::UnitDto],
+    poses: &[Pose],
+    view: &super::View<'_>,
+    size: (i32, i32),
+) {
+    let Some(session) = view.session else { return };
+    let temporary = session
+        .visible_control_markers()
+        .map(|(_, id, age)| (id, age, Attachment::Controlled));
+    let permanent = session
+        .visible_permanent_control()
+        .map(|(id, age)| (id, age, Attachment::Permanent));
+    let drains = session
+        .visible_timed_drains()
+        .map(|(source, _, age)| (source, age, Attachment::Drain));
+    for (id, age, kind) in temporary.chain(permanent).chain(drains) {
+        let Some(pose) = crate::input::pose_by_id(poses, id) else {
+            continue;
+        };
+        let Some(unit) = unit_by_id(units, id) else {
+            continue;
+        };
+        let tid = super::unit_type_id_ref(unit);
+        let Some(([x, y, floor], _)) = session.surface_position(id) else {
+            continue;
+        };
+        // Positions are relative to cell centres. A moving carrier may
+        // already reserve another cell while crossing a local light.
+        let mut cell = ((x + 128).div_euclid(256), (y + 128).div_euclid(256));
+        let structure = unit.kind == KIND_BASE;
+        let (center, offset) = if matches!(kind, Attachment::Drain) {
+            ((pose.x, pose.y), 0)
+        } else if structure {
+            let (w, h, height) = art.building_shape(tid);
+            cell = (unit.x + w / 2, unit.y + h / 2);
+            (
+                (pose.x + (w - h) * 15, pose.y + (w + h - 2) * 15 / 2),
+                15 * height,
+            )
+        } else {
+            let z = floor.saturating_add_unsigned(unit.air_height);
+            ((pose.x, pose.y), art.control_offsets(tid).lifts(z).0)
+        };
+        let lift = crate::motion::height_pixels(f64::from(floor)) + pose.shadow_drop;
+        layer.queue(
+            art,
+            lib,
+            view,
+            size,
+            Anchor {
+                id,
+                age,
+                kind,
+                position: (center.0, center.1.saturating_sub(offset)),
+                lift: lift.saturating_add(offset),
+                cell: view.ground(cell.0, cell.1),
+                structure,
+            },
+        );
+    }
+}
 
 pub(super) fn draw_charges(
     c: &mut Canvas,
@@ -15,47 +81,6 @@ pub(super) fn draw_charges(
     poses: &[Pose],
     session: &BattleSession,
 ) {
-    let temporary = session
-        .visible_control_markers()
-        .map(|(_, id, age)| (id, age, Attachment::Controlled));
-    let permanent = session
-        .visible_permanent_control()
-        .map(|(id, age)| (id, age, Attachment::Permanent));
-    for (id, age, attachment) in temporary.chain(permanent) {
-        let Some(pose) = crate::input::pose_by_id(poses, id) else {
-            continue;
-        };
-        let Some(unit) = unit_by_id(snap.units, id) else {
-            continue;
-        };
-        let tid = super::unit_type_id_ref(unit);
-        let floor = session.surface_position(id).map_or(0, |(p, _)| p[2]);
-        let z = floor.saturating_add_unsigned(unit.air_height);
-        let (ring_lift, _) = art.control_offsets(tid).lifts(z);
-        let (center, ring_lift) = if unit.kind == KIND_BASE {
-            let (w, h, height) = art.building_shape(tid);
-            (
-                (pose.x + (w - h) * 15, pose.y + (w + h - 2) * 15 / 2),
-                15 * height,
-            )
-        } else {
-            ((pose.x, pose.y), ring_lift)
-        };
-        let position = (center.0, center.1.saturating_sub(ring_lift));
-        art.paint_attached(c, lib, id, age, position, attachment);
-    }
-    for (source, _) in session.visible_drains() {
-        if let Some(pose) = crate::input::pose_by_id(poses, source) {
-            art.paint_attached(
-                c,
-                lib,
-                source,
-                snap.tick,
-                (pose.x, pose.y),
-                Attachment::Drain,
-            );
-        }
-    }
     for pose in poses {
         let Some(left) = session.charge_ticks(pose.id) else {
             continue;

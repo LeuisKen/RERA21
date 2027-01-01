@@ -295,7 +295,7 @@ impl Battle {
             state.word(scan.fire_at);
             state.word(scan.firing_at_id);
             state.optional(scan.discharge_slot.map(u32::from));
-            state.word(scan.errand as u32);
+            state.word(scan.errand as u32 | (u32::from(a.waiting_harvest) << 8));
             if let Some(g) = a.ground_guard {
                 state.word(1);
                 state.word(g.rate);
@@ -438,6 +438,7 @@ impl Battle {
         let Some(i) = self.index_of(id) else { return };
         if self.units[i].kind != KIND_BASE && self.agents[i].mobility != super::super::MOBILITY_FLY
         {
+            self.agents[i].waiting_harvest = false;
             self.agents[i].ground_guard = Some(GroundGuard::new(rate));
         }
     }
@@ -470,6 +471,7 @@ impl Battle {
         // A parked sentry polls for a nearby hover station. The area mission
         // owns both the search and the approach, including the first lift.
         a.motion.parked_guard = false;
+        a.waiting_harvest = false;
         a.ground_guard = Some(GroundGuard {
             watch,
             ..GroundGuard::new(self.area_guard_ticks)
@@ -555,6 +557,7 @@ impl Battle {
             return;
         }
         let a = &mut self.agents[i];
+        a.waiting_harvest = false;
         if a.ground_guard.is_none_or(|guard| guard.watch != watch) {
             a.ground_guard = Some(GroundGuard {
                 watch,
@@ -583,6 +586,23 @@ impl Battle {
             a.ground_guard = Some(GroundGuard::new(rate));
             a.scan.visit = self.tick.saturating_add(1);
         }
+    }
+
+    /// A stopped worker owns Guard until an ore order is accepted. Relinquish
+    /// that watch without changing the drive segment, reload or cargo.
+    pub fn resume_worker_harvest(&mut self, id: u32) {
+        if let Some(i) = self.index_of(id)
+            && self.agents[i].worker
+        {
+            self.retire_worker_watch(i);
+        }
+    }
+
+    fn retire_worker_watch(&mut self, i: usize) {
+        if self.agents[i].ground_guard.take().is_some() {
+            self.set_sentry_post(i, None);
+        }
+        self.agents[i].waiting_harvest = false;
     }
 
     /// Acquiring a target or moving aside after a hit is still part of Guard.
@@ -628,6 +648,7 @@ impl Battle {
             return false;
         }
         if resume(self, self.computer_controlled(i)) {
+            self.retire_worker_watch(i);
             return true;
         }
         if let Some(guard) = self.agents[i].ground_guard.as_mut() {
@@ -1484,7 +1505,14 @@ impl Battle {
         {
             return;
         }
-        if !self.computer_controlled(ui)
+        // Campaign allies can be driven into Hunt by a wound. They do
+        // not initiate the enemy's routine Guard searches.
+        let autonomous = if hunt {
+            self.computer_engineer(ui)
+        } else {
+            self.computer_controlled(ui)
+        };
+        if !autonomous
             || !self.is_walking_infantry(ui)
             || self.is_berserk(self.units[ui].id)
             || self.facility_contact(self.units[ui].id)

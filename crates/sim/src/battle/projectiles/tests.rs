@@ -4838,7 +4838,9 @@ fn generator_drain_is_not_refinery_income_and_stop_releases_the_grid() {
     );
     b.configure_drain_target(2, false, true);
     let initial = b.credits();
+    b.tick = 37;
     assert!(b.drain_attach(1, 2, 2));
+    assert_eq!(b.timed_drain_links().next(), Some((1, 2, 0)));
     assert!(b.grid_drained(SIDE_ENEMY));
     assert!(!b.grid_drained(SIDE_PLAYER));
     for _ in 0..64 {
@@ -4846,10 +4848,15 @@ fn generator_drain_is_not_refinery_income_and_stop_releases_the_grid() {
         b.tick_status();
     }
     assert_eq!(b.credits(), initial);
+    assert!(b.drain_attach(1, 2, 2));
+    assert_eq!(b.timed_drain_links().next(), Some((1, 2, 64)));
     assert!(b.drain_stop(1));
+    assert_eq!(b.timed_drain_links().next(), None);
     b.tick_status();
     assert!(!b.grid_drained(SIDE_ENEMY));
     assert!(!b.is_drain_victim(2));
+    assert!(b.drain_attach(1, 2, 2));
+    assert_eq!(b.timed_drain_links().next(), Some((1, 2, 0)));
 }
 
 #[test]

@@ -866,6 +866,7 @@ impl Harvest {
             let Some(miner) = self.miners.get_mut(&id) else {
                 continue;
             };
+            b.resume_worker_harvest(id);
             if miner.profile.is_some() && b.another_vehicle_on_ore(id, x, y) {
                 miner.release_job(tick);
                 miner.phase = Phase::MoveToClaim;
@@ -1206,9 +1207,11 @@ impl Harvest {
         self.register_miners(b, rules, meta, tick, |_, side| side != SIDE_PLAYER);
         self.docks.rebuild_index(b, &self.roster);
         for id in orders {
-            if let Some(miner) = self.miners.get_mut(id)
-                && miner.phase == Phase::Idle
-            {
+            let Some(miner) = self.miners.get_mut(id) else {
+                b.wait_for_harvest(*id);
+                continue;
+            };
+            if miner.phase == Phase::Idle {
                 // A map house cannot dispatch its placed harvester to
                 // another house's refinery, even on a shared tactical side.
                 if b.mission_house(*id).is_some()
@@ -1323,6 +1326,7 @@ impl Harvest {
                     // The cell entered by this stride can start Harvest. Stop
                     // does not grant a search of neighbouring cells.
                     if self.field.stock(step.pos) > 0 && !miner.is_full() {
+                        b.resume_worker_harvest(id);
                         miner.phase = Phase::Idle;
                         miner.clock = WorkClock::Restart(tick.saturating_add(1));
                         miner.last_scan_tick = None;

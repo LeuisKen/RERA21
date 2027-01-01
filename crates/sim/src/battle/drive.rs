@@ -663,14 +663,38 @@ impl Battle {
         None
     }
 
-    /// Ground visibility follows the last arrival, independent of which cell
-    /// the mover has reserved. No terrain or height sample is needed here.
+    /// The viewer can identify a body once its centre crosses a cell edge.
+    /// This is independent of both its movement reservation and its own sight.
     pub fn sight_cell(&self, ui: usize) -> Option<(i32, i32)> {
         let unit = self.units.get(ui)?;
-        Some(
-            self.sight_departure(ui)
-                .map_or((unit.x, unit.y), |(x, y, _)| (x, y)),
-        )
+        if unit.kind == super::KIND_BASE {
+            return Some((unit.x, unit.y));
+        }
+        let (x, y) = self.surface_sample(ui).offset;
+        Some((
+            unit.x + (i32::from(x) + 128).div_euclid(256),
+            unit.y + (i32::from(y) + 128).div_euclid(256),
+        ))
+    }
+
+    /// Coarse culling needs only the altitude, before projecting two contact points.
+    pub fn sprite_air_height_at(&self, ui: usize) -> u32 {
+        self.agents.get(ui).map_or(0, |a| a.motion.air_height)
+    }
+
+    /// Resolve motion once for a drawing candidate, independent of the viewer.
+    pub fn sprite_track_at(&self, ui: usize) -> Option<(Option<DriveSamples>, i32, u32, bool)> {
+        let agent = self.agents.get(ui)?;
+        let track = self.drive_samples_at(ui);
+        let floor = track
+            .and_then(|t| t.heights)
+            .map_or_else(|| self.surface_position_at(ui).0[2], |h| h[0]);
+        Some((
+            track,
+            floor,
+            self.hover_clearance_at(ui) as u32,
+            agent.sortie_home != 0,
+        ))
     }
 
     /// Cell and world height at the last ground arrival. Reserving the
@@ -813,7 +837,11 @@ impl Battle {
 
     /// Drive interpolation samples use the same floor as projectile targeting.
     pub fn drive_samples(&self, id: u32) -> Option<DriveSamples> {
-        let i = self.index_of(id)?;
+        self.drive_samples_at(self.index_of(id)?)
+    }
+
+    fn drive_samples_at(&self, i: usize) -> Option<DriveSamples> {
+        let id = self.units[i].id;
         let samples = self.travel_samples_with(i, Track::display_sample)?;
         // An aircraft is drawn above the exact point below it, which is also
         // where its wreck starts to fall.

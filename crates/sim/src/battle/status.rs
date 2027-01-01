@@ -207,6 +207,8 @@ struct DrainLink {
     victim: u32,
     range: i32,
     next_credit: u32,
+    /// Visual clock only. A payment or a repeated attack must not rewind it.
+    started: u32,
     stopping: bool,
 }
 
@@ -707,12 +709,17 @@ impl Battle {
     }
 
     pub fn drain_links(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.timed_drain_links().map(|(from, to, _)| (from, to))
+    }
+
+    /// Active endpoints and elapsed simulation steps since attachment.
+    pub fn timed_drain_links(&self) -> impl Iterator<Item = (u32, u32, u32)> + '_ {
         self.control
             .status
             .drains
             .iter()
             .filter(|d| !d.stopping)
-            .map(|d| (d.attacker, d.victim))
+            .map(|d| (d.attacker, d.victim, self.tick.saturating_sub(d.started)))
     }
 
     pub fn grid_drained(&self, side: u8) -> bool {
@@ -1388,6 +1395,7 @@ impl Battle {
             victim,
             range: range.max(0),
             next_credit: next,
+            started: self.tick,
             stopping: false,
         });
         true

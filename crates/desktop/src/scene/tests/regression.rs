@@ -145,3 +145,29 @@ fn buildings_leave_the_ground_layer_at_their_own_margin() {
     ];
     assert_eq!(layers(&poses, &units, &[], &[]), (vec![1, 4], 2));
 }
+
+#[test]
+fn masked_aircraft_and_bridge_traffic_share_depth_but_cannot_be_picked() {
+    let poses = [pick_pose(1, 20, 40)];
+    let units = [body(1, KIND_VEHICLE)];
+    let masked = [
+        (pick_pose(2, 20, 30), flyer(2, AIR_LAYER)),
+        (pick_pose(3, 20, 60), body(3, KIND_VEHICLE)),
+    ];
+    assert_eq!(layers(&poses, &units, &masked, &[3]), (vec![1, 3, 2], 1));
+    let art = Art::bare_beams_host();
+    let (order, _) = visible_order(&poses, &units, &masked, &art, (VIEW_W, VIEW_H), |u| {
+        u.id == 3
+    });
+    let mut input = Input::default();
+    input.hover = (20, 60);
+    let mut hover = HoverPick::new(&input, (VIEW_W, VIEW_H));
+    hover.rank_ground(1, &order, 0);
+    assert!(hover.front.is_none());
+    hover.front = Some(2);
+    assert!(
+        hover
+            .resolve(&order, &HashMap::new(), &HashSet::new(), |_, _, _| true)
+            .is_none()
+    );
+}

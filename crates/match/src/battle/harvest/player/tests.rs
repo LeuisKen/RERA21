@@ -219,6 +219,10 @@ fn stop_at_rest_holds_placed_and_cutting_workers_until_reordered() {
         );
     }
     assert_eq!(s.harvest.miners[&1].cargo, 17);
+    assert!(
+        s.battle.as_ref().unwrap().inventory_mission(1)
+            == Some(rera21_sim::battle::RecruitMission::Harvest)
+    );
     send(&mut s, stop());
     hold(&mut s, 17);
     send(&mut s, stop());
@@ -271,6 +275,7 @@ fn stop_during_drive_keeps_the_stride_and_restarts_harvest_after_arrival() {
     let b = s.battle.as_ref().unwrap();
     let unit = unit_by_sorted_id(b.units(), 1).unwrap();
     assert_eq!((unit.x, unit.y), (10, 11));
+    assert!(b.inventory_mission(1) == Some(rera21_sim::battle::RecruitMission::Harvest));
     assert_eq!(
         s.harvest.miners[&1].clock,
         WorkClock::Restart(b.tick_count() + 1)

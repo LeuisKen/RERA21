@@ -1284,12 +1284,13 @@ fn merge_section_entries(
             continue;
         }
         // Mission flags inherit on an empty or unrecognized boolean. Scatter
-        // also exists as a numeric setting outside the Guard section.
-        if ((section.eq_ignore_ascii_case("Guard")
-            && (key.eq_ignore_ascii_case("Scatter") || key.eq_ignore_ascii_case("Retaliate")))
+        // also exists as a numeric setting outside the mission sections.
+        if (((key.eq_ignore_ascii_case("Scatter") || key.eq_ignore_ascii_case("Retaliate"))
+            && rera21_match::rules::CombatGlobals::is_mission_section(section))
             || (section.eq_ignore_ascii_case("CombatDamage")
                 && key.eq_ignore_ascii_case("PlayerScatter"))
             || key.eq_ignore_ascii_case("ClearAllWeapons")
+            || key.eq_ignore_ascii_case("IsTrain")
             || key.eq_ignore_ascii_case("LeaveRubble")
             || key.eq_ignore_ascii_case("IsRubble"))
             && rera21_match::rules::ini_flag(value).is_none()
@@ -1515,8 +1516,9 @@ fn apply_map_rules_overlay(base: Sections, map: &Sections) -> Sections {
         }
         if !matches!(
             lower.as_str(),
-            "specialflags" | "audiovisual" | "guard" | "combatdamage"
-        ) && !new_type_ids.contains(&lower)
+            "specialflags" | "audiovisual" | "combatdamage"
+        ) && !rera21_match::rules::CombatGlobals::is_mission_section(&lower)
+            && !new_type_ids.contains(&lower)
         {
             continue;
         }

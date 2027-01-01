@@ -27,6 +27,7 @@ pub use general::{
 };
 pub(crate) use land::LAND_SECTIONS;
 pub use land::buildable_terrain;
+pub use rera21_sim::battle::RecruitMission;
 pub(crate) use resource_economy::ResourceFlags;
 pub(crate) use teams::SkirmishTeam;
 pub use weapons::{WarheadProfile, WeaponFlags, WeaponIndex, crew_occupy_weapon_name};
@@ -1097,6 +1098,8 @@ pub struct Techno {
     pub movement_scale: u8,
     /// Handles sharing a scale still have different facing and terrain rules.
     pub locomotor: Option<LocomotorKind>,
+    /// Trains and teleporting vehicles do not scatter when wounded.
+    pub fixed_route: bool,
     pub speed_class: Option<rera21_sim::map::terrain::SpeedClass>,
     pub jumpjet: Option<rera21_sim::battle::JumpjetProfile>,
     /// Movement controls for a temporary lift on an otherwise grounded machine.
@@ -1690,8 +1693,15 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         from_aircraft,
     );
     let motor = lookup.value(section, "Locomotor").unwrap_or("").trim();
-    let (movement_scale, locomotor) = travel_locomotor(
-        motor,
+    let (movement_scale, motor_kind) = parse_locomotor(motor);
+    let fixed_route = kind == rera21_sim::battle::KIND_TANK
+        && (motor_kind == Some(LocomotorKind::Chrono)
+            || lookup
+                .value(section, "IsTrain")
+                .and_then(ini_flag)
+                .unwrap_or(false));
+    let locomotor = travel_locomotor(
+        motor_kind,
         harvester && kind == 1 && is_explicit_yes(lookup.value(section, "Teleporter")),
     );
     let speed_class = speed_class.or_else(|| {
@@ -1945,6 +1955,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         wing,
         movement_scale,
         locomotor,
+        fixed_route,
         speed_class,
         jumpjet,
         drive_acceleration,
@@ -3292,13 +3303,12 @@ fn jumpjet_profile(
 /// Mobility: 0 land, 1 water, 2 fly, 3 amphibious.
 /// Flight wins, followed by amphibious and hover movement. A vessel that
 /// can use beaches still belongs to the water layer.
-fn travel_locomotor(motor: &str, recall: bool) -> (u8, Option<LocomotorKind>) {
-    let (scale, kind) = parse_locomotor(motor);
+fn travel_locomotor(kind: Option<LocomotorKind>, recall: bool) -> Option<LocomotorKind> {
     // Teleporting harvesters still drive between ordinary destinations.
     if recall && kind == Some(LocomotorKind::Chrono) {
-        (scale, Some(LocomotorKind::Drive))
+        Some(LocomotorKind::Drive)
     } else {
-        (scale, kind)
+        kind
     }
 }
 
@@ -3336,7 +3346,7 @@ pub fn inherited_drive_speed(entries: &[(String, String)]) -> Option<&'static st
     let mobility = mobility_for(get("MovementZone"), get("SpeedType"), flag("Naval"), false);
     let recall =
         (flag("Harvester") || flag("ResourceGatherer")) && is_explicit_yes(Some(get("Teleporter")));
-    let (_, motor) = travel_locomotor(get("Locomotor"), recall);
+    let motor = travel_locomotor(parse_locomotor(get("Locomotor")).1, recall);
     match drive_gear(mobility, motor, flag("Crusher"))? {
         SpeedClass::Track => Some("Track"),
         SpeedClass::Wheel => Some("Wheel"),

@@ -1464,6 +1464,7 @@ impl Mission {
         self.world.extended_cell_entry = module.extended_cell_entry;
         self.scripted_construction = module.scripted_construction;
         self.scripted_teleport = module.scripted_teleport;
+        self.scripted_building_flash = module.scripted_building_flash;
         self.recruits.exclude_engaged = module.exclude_engaged_recruits;
     }
 

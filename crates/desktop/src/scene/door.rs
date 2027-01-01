@@ -257,7 +257,7 @@ pub(super) fn blit_factory_door_sandwich(
         if !vtype.is_empty() && !is_synthetic(vtype) {
             let sprite = if roof {
                 // Use the flight controller's live yaw and HVA phase during the lift.
-                super::unit_sprite(lib, art, ctx.view, ctx.poses, vehicle, vpose, None)
+                super::unit_sprite(lib, art, ctx.view, ctx.poses, vehicle, vpose, (None, None))
             } else {
                 art.sprite(
                     lib,

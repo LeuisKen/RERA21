@@ -589,7 +589,7 @@ impl Game {
         }
         let zone = self.viewport.field.zone(x, y, self.hud.menu);
         let (fx, fy) = self.viewport.field.point((x, y));
-        let block_field = self.hud.menu || self.hud.paused;
+        let block_field = self.hud.paused || self.mission_locked();
         self.input.hover = (fx, fy);
         if zone == PressOrigin::Hud
             && matches!(action, "down" | "up" | "rightdown" | "right")
@@ -626,6 +626,7 @@ impl Game {
                         }
                     }
                     PressOrigin::Hud => self.begin_hud_press(x, y),
+                    PressOrigin::Bar if block_field => None,
                     PressOrigin::Bar => Some(Capture::Bar((x, y))),
                 };
             }
@@ -688,13 +689,14 @@ impl Game {
             },
             "rightdown" | "right" => {
                 if zone == PressOrigin::Bar {
-                    if let Some(crate::commands::Command::Team(_, n)) =
-                        self.bar.as_ref().and_then(|bar| bar.hit(x, y))
+                    if !block_field
+                        && let Some(crate::commands::Command::Team(_, n)) =
+                            self.bar.as_ref().and_then(|bar| bar.hit(x, y))
                     {
                         self.input.groups[n as usize].clear();
                         self.nav.group = None;
                     }
-                } else if zone == PressOrigin::Hud {
+                } else if zone == PressOrigin::Hud && !self.mission_locked() {
                     if let Some(spot) = self.radar_spot(x, y) {
                         self.center_radar_spot(spot);
                     } else if let Some(request) = self
@@ -735,7 +737,7 @@ impl Game {
             self.shell_key(if up { "ArrowUp" } else { "ArrowDown" });
         } else if self.hud.menu {
             self.hud.panel_wheel(up);
-        } else if !self.hud.paused {
+        } else if !self.hud.paused && !self.mission_locked() {
             self.hud.scroll_sidebar(up);
         }
     }
@@ -1758,7 +1760,7 @@ impl Game {
             }
             return;
         }
-        if self.input.mode != Mode::Normal {
+        if !self.mission_locked() && self.input.mode != Mode::Normal {
             self.input.mode = Mode::Normal;
             return;
         }
@@ -1843,12 +1845,18 @@ impl Game {
         self.cfg.set_local_speed(next);
     }
 
-    fn camera_locked(&self) -> bool {
-        matches!(&self.state, Some(BattleResponse::State { mission: Some(m), .. }) if m.input_locked)
+    fn mission_locked(&self) -> bool {
+        self.state
+            .as_ref()
+            .is_some_and(crate::hud::mission_input_locked)
+    }
+
+    fn battle_hover(&self) -> Option<(i32, i32)> {
+        self.hover.filter(|_| !self.mission_locked())
     }
 
     fn pan_cam(&mut self, dx: i32, dy: i32) {
-        if self.in_shell() || self.hud.menu || self.camera_locked() {
+        if self.in_shell() || self.hud.menu || self.mission_locked() {
             return;
         }
         self.nav.follow = None;
@@ -1865,7 +1873,7 @@ impl Game {
     }
 
     fn apply_edge_scroll(&mut self, dt_ms: f64) {
-        if self.camera_locked() {
+        if self.mission_locked() {
             self.mouse_scroll.stop();
             return;
         }
@@ -1954,7 +1962,8 @@ impl Game {
     }
 
     fn begin_hud_press(&mut self, x: i32, y: i32) -> Option<Capture> {
-        if let Some(spot) = self.radar_spot(x, y) {
+        let locked = self.mission_locked();
+        if !locked && let Some(spot) = self.radar_spot(x, y) {
             if let Some(power) = self.radar_power(spot) {
                 return Some(Capture::RadarPower(power.key.to_owned()));
             }
@@ -1964,7 +1973,7 @@ impl Game {
             self.center_radar_spot(spot);
             return None;
         }
-        let press = self.hud.begin_control(x, y)?;
+        let press = self.hud.begin_control(x, y, locked)?;
         if press.on_press() {
             self.hud_pointer(x, y);
         }
@@ -1984,7 +1993,7 @@ impl Game {
         let Mode::Support(key) = &self.input.mode else {
             return None;
         };
-        if self.hud.paused {
+        if self.hud.paused || self.mission_locked() {
             return None;
         }
         let land = self.land.as_ref()?;
@@ -2004,6 +2013,7 @@ impl Game {
     /// Unit order that a click on the small map gives, with the input state after it.
     fn radar_order(&self, spot: RadarSpot) -> Option<(Input, Request)> {
         if self.hud.paused
+            || self.mission_locked()
             || self.input.selected.is_empty()
             || !matches!(self.input.mode, Mode::Normal | Mode::AttackMove)
         {
@@ -2017,7 +2027,7 @@ impl Game {
     }
 
     fn center_radar_spot(&mut self, spot: RadarSpot) {
-        if !self.camera_locked()
+        if !self.mission_locked()
             && let Some(land) = &self.land
         {
             self.nav.follow = None;
@@ -2120,7 +2130,7 @@ impl Game {
         if was_menu != self.hud.menu || was_paused != self.hud.paused {
             self.sync_match_time();
         }
-        if self.camera_locked() {
+        if self.mission_locked() {
             self.cam = cam_before;
         }
         // A mission can leave the view outside the open area until it moves.
@@ -2544,6 +2554,16 @@ impl Game {
                     for wake in session.drain_wakes() {
                         art.note_wake(&self.lib, wake);
                     }
+                    // These blasts can reach lit pixels. They carry no notices or sounds.
+                    for (event, tid, loss) in session.drain_masked_explosions() {
+                        art.note_masked_explosion(
+                            &self.lib,
+                            event,
+                            tid.as_deref(),
+                            loss.as_ref(),
+                            Some(land),
+                        );
+                    }
                     for (event, tid, loss) in session.drain_combat_effects() {
                         if let rera21_match::battle::CombatVisualKind::BunkerWalls {
                             raised: true,
@@ -2596,8 +2616,21 @@ impl Game {
                     self.match_time.sample(self.hud.ui_now(), false);
                 }
                 // Audio, motion and effects above compare both generations.
+                let was_input_locked = self
+                    .state
+                    .as_ref()
+                    .is_some_and(crate::hud::mission_input_locked);
                 if let Some(previous) = self.state.replace(resp) {
                     session.recycle_response(previous);
+                }
+                if self.mission_locked() && !was_input_locked && !self.closing() {
+                    self.abort_field_gesture();
+                    self.clear_keys();
+                    self.hud.clear_hover_tip_state();
+                    self.body_hit = None;
+                    if self.lib.profile() == ProfileId::Yuri {
+                        self.input.end_sidebar_targeting();
+                    }
                 }
                 self.message = None;
                 if clear_trail {
@@ -2662,6 +2695,11 @@ impl Game {
     }
 
     pub fn draw_pointer(&mut self, c: &mut Canvas, pos: (i32, i32), elapsed_ms: f64) -> bool {
+        // Mission lock hides the pointer (OS cursor stays hidden via `true`).
+        // Endgame / pause / menu keep an arrow; closing() already owns endgame input.
+        if self.mission_locked() && !self.hud.menu && !self.hud.paused && !self.closing() {
+            return true;
+        }
         let icon = if self.in_shell() || self.is_loading() || self.hud.menu || self.hud.paused {
             crate::cursor::Icon::Arrow
         } else {
@@ -2677,7 +2715,7 @@ impl Game {
     fn field_icon(&self, hovered: Option<u32>, cam: (i32, i32)) -> crate::cursor::Icon {
         use crate::cursor::Icon;
         let (Some((x, y)), Some(land), Some(BattleResponse::State { units, cargo, .. })) =
-            (self.hover, self.land.as_ref(), self.state.as_ref())
+            (self.battle_hover(), self.land.as_ref(), self.state.as_ref())
         else {
             return Icon::Arrow;
         };
@@ -2882,7 +2920,7 @@ impl Game {
     pub(crate) fn presented(&mut self) {
         if self.views.publish() {
             self.body_hit = self
-                .hover
+                .battle_hover()
                 .filter(|&pt| self.input.drag.is_none() && self.viewport.field.contains(pt))
                 .map(|pt| {
                     let (x, y) = self.viewport.field.point(pt);
@@ -2930,6 +2968,7 @@ impl Game {
         }
         let alpha = self.clock.alpha();
         let mut list = std::mem::take(&mut self.views.list);
+        list.alpha = alpha;
         let start = self.cfg.frames.map(|_| Instant::now());
         self.motion.sample_frame(
             self.state.as_ref().unwrap(),
@@ -2964,7 +3003,7 @@ impl Game {
             .set_show_hidden(self.hud.show_hidden());
         self.art.as_mut().unwrap().animation_speed = self.clock.speed();
         self.fog.set_raster(c);
-        self.input.hover = self.viewport.field.hover(self.hover);
+        self.input.hover = self.viewport.field.hover(self.battle_hover());
         let hovered = scene::draw(
             c,
             &self.lib,
@@ -3024,7 +3063,11 @@ impl Game {
             let c = buffer.as_mut().unwrap_or(&mut *c);
             let Some(view) = self
                 .views
-                .take_current(self.tick(), cam, self.viewport.field.hover(self.hover))
+                .take_current(
+                    self.tick(),
+                    cam,
+                    self.viewport.field.hover(self.battle_hover()),
+                )
                 .or_else(|| self.paint_world(c, cam))
             else {
                 return false;
@@ -3124,7 +3167,7 @@ impl Game {
                     .and_then(BattleSession::local_radar_online),
             );
         }
-        let field_target = self.hover.and_then(|(x, y)| {
+        let field_target = self.battle_hover().and_then(|(x, y)| {
             if self.viewport.field.zone(x, y, self.hud.menu) == PressOrigin::Field
                 && self.input.drag.is_none()
                 && self.press_origin.is_none()
@@ -3137,7 +3180,7 @@ impl Game {
             }
         });
         let world_hover = self.input.hover;
-        self.input.hover = self.hover.unwrap_or((-1, -1));
+        self.input.hover = self.battle_hover().unwrap_or((-1, -1));
         let radar_change = self.hud.draw_battle(
             c,
             &self.lib,

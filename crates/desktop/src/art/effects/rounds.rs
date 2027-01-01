@@ -6,7 +6,7 @@ use crate::canvas::{as_pixels, as_pixels_mut};
 use crate::motion::{height_pixels, project_leptons};
 use crate::scene::View;
 use rera21_assets::{ini::Ini, pal::Palette};
-use rera21_match::battle::{MissileSample, RoundBatch, RoundHold, ShotDto, UnitDto};
+use rera21_match::battle::{MaskedLaunch, MissileSample, RoundBatch, RoundHold, ShotDto, UnitDto};
 use std::{cell::OnceCell, collections::HashMap, rc::Rc};
 
 mod discharge;
@@ -517,17 +517,26 @@ impl Art {
         lib: &Library,
         land: &Terrain,
         units: &[UnitDto],
-        shot: &ShotDto,
+        (shot, masked): (&ShotDto, Option<MaskedLaunch<'_>>),
         delta: (i32, i32, i32),
         batch: &RoundBatch<'_>,
     ) {
         if shot.beam.is_some() || shot.from == 0 {
             return;
         }
-        let firer = unit(units, shot.from);
-        let side = firer.map_or(0, |u| u.side);
-        // The rider that fired from a port of its carrier.
-        let port = batch.port_shooter(shot);
+        // Port assignments can rotate during a batch. A covered round
+        // carries the same firing type and rank captured at release.
+        let (side, kind, port) = if let Some(r) = masked {
+            let port = (r.rider || r.occupant.is_some()).then_some((r.type_id, r.occupant));
+            (r.side, Some(r.type_id), port)
+        } else {
+            let firer = unit(units, shot.from);
+            (
+                firer.map_or(0, |u| u.side),
+                firer.and_then(|u| u.type_id.as_deref()),
+                batch.port_shooter(shot),
+            )
+        };
         let (tid, rider, weapon) = match port {
             Some((tid, Some(elite))) => (
                 tid,
@@ -540,10 +549,7 @@ impl Art {
                 },
             ),
             _ => {
-                let Some(tid) = port
-                    .map(|p| p.0)
-                    .or_else(|| firer.and_then(|u| u.type_id.as_deref()))
-                else {
+                let Some(tid) = port.map(|p| p.0).or(kind) else {
                     return;
                 };
                 (
@@ -560,22 +566,11 @@ impl Art {
         };
         let house = || batch.source_house(shot.from);
         let plan = self.round_plan(lib, tid.trim(), rider, weapon, side, house);
-        let at = if let Some([x, y, z]) = shot.projectile_position {
-            (f64::from(x), f64::from(z), f64::from(y))
-        } else {
-            let (x, z, y) = flight_origin(
-                land,
-                shot.x,
-                shot.y,
-                shot.source_lift,
-                shot.source_air_height,
-            );
-            (
-                x + f64::from(delta.0),
-                z + f64::from(delta.1),
-                y + f64::from(delta.2),
-            )
-        };
+        let at = Self::release_point(land, shot, delta);
+        if masked.is_some_and(|r| !r.muzzle) {
+            self.start_flight(land, shot, side, at, plan);
+            return;
+        }
         let index = flash_index(shot.yaw32, plan.flashes.len());
         if let Some(Some(clip)) = plan.flashes.get(index) {
             let (x, y) = project(at);
@@ -597,7 +592,9 @@ impl Art {
             let origin = [at.0, at.2, at.1].map(|v| v as i32);
             self.throw_sparks(style, shot.from, shot.tick, origin, floor as i32);
         }
-        if let Some(alternate) = plan.bolt {
+        if masked.is_none()
+            && let Some(alternate) = plan.bolt
+        {
             let target = flight_origin(
                 land,
                 shot.tx,
@@ -610,6 +607,36 @@ impl Art {
                 .bolts
                 .push(Discharge::new(shot.tick, shot.from, at, target, alternate));
         }
+        self.start_flight(land, shot, side, at, plan);
+    }
+
+    fn release_point(land: &Terrain, shot: &ShotDto, delta: (i32, i32, i32)) -> World {
+        if let Some([x, y, z]) = shot.projectile_position {
+            (f64::from(x), f64::from(z), f64::from(y))
+        } else {
+            let (x, z, y) = flight_origin(
+                land,
+                shot.x,
+                shot.y,
+                shot.source_lift,
+                shot.source_air_height,
+            );
+            (
+                x + f64::from(delta.0),
+                z + f64::from(delta.1),
+                y + f64::from(delta.2),
+            )
+        }
+    }
+
+    fn start_flight(
+        &mut self,
+        land: &Terrain,
+        shot: &ShotDto,
+        side: u8,
+        at: World,
+        plan: Rc<Plan>,
+    ) {
         if shot.flight == 0
             || (plan.voxel.is_none()
                 && plan.body.is_none()
@@ -677,6 +704,7 @@ impl Art {
         contacts.clear();
         let intercepted = impacts
             .iter()
+            .chain(batch.masked_contacts())
             .filter(|hit| hit.style == 1 && hit.projectile_position.is_some());
         contacts.extend(intercepted.map(|hit| {
             let launched = hit.tick.saturating_sub(u32::from(hit.flight));
@@ -688,14 +716,17 @@ impl Art {
         flying.retain_mut(|round| {
             let key = (round.tick, round.id, round.slot);
             let hidden = batch.obscured(key);
-            if let Some(alive) =
-                round.progress_samples(now, batch.visible, hidden, |sample| match sample {
+            if let Some(alive) = round.progress_samples(
+                now,
+                batch.artwork_samples(),
+                hidden,
+                |sample| match sample {
                     Trail::Line(segment) => self.effects.rounds.lines.push(segment),
                     Trail::Smoke(kind, at, tick, id) => {
                         self.trail_particle(lib, kind, at, tick, id)
                     }
-                })
-            {
+                },
+            ) {
                 return alive && contacts.binary_search(&key).is_err();
             }
             if contacts.binary_search(&key).is_ok() {
@@ -706,7 +737,7 @@ impl Art {
             {
                 round.aim = flight_origin(land, u.x, u.y, lift, u.air_height);
             }
-            round.progress_with_holds(now, batch.holds, |sample| match sample {
+            round.progress_with_holds(now, batch.artwork_holds(), |sample| match sample {
                 Trail::Line(segment) => self.effects.rounds.lines.push(segment),
                 Trail::Smoke(kind, at, tick, id) => self.trail_particle(lib, kind, at, tick, id),
             })
@@ -733,11 +764,17 @@ impl Art {
         &mut self,
         c: &mut Canvas,
         lib: &Library,
-        land: &Terrain,
-        cam: Point,
-        now: u32,
+        view: &View<'_>,
+        rows: &[(u16, u16)],
         surface: bool,
     ) {
+        let (land, now) = (view.land, view.tick);
+        let size = c.field_size();
+        let pad = crate::scene::UNIT_VIEW_PAD;
+        let uncovered = |x: i32, y: i32| {
+            crate::scene::unit_near_view(x, y, size)
+                && !crate::decor::shrouded(rows, x - pad, y - pad, 2 * pad, 2 * pad, size.0)
+        };
         let flying = std::mem::take(&mut self.effects.rounds.flying);
         for round in &flying {
             let Some(model) = round.plan.voxel.as_ref() else {
@@ -749,8 +786,22 @@ impl Art {
             {
                 continue;
             }
+            // Cull before trigonometry, model lookup and voxel rasterization.
+            // An elevated round can leave its shadow on explored ground.
+            let (x, y) = view.on_canvas(project(round.at));
+            if !(-pad..=size.0 + pad).contains(&x) {
+                continue;
+            }
+            let body = uncovered(x, y);
+            let shadow_lift = if model.shadow {
+                shadow_lift(land, round.at).filter(|lift| uncovered(x, y + lift))
+            } else {
+                None
+            };
+            if !body && shadow_lift.is_none() {
+                continue;
+            }
             let next = round.direction.unwrap_or(round.aim);
-            let (x, y) = project(round.at);
             let dx = next.0 - round.at.0;
             let dy = next.2 - round.at.2;
             let dz = next.1 - round.at.1;
@@ -772,23 +823,13 @@ impl Art {
                 stance: None,
                 idle: None,
             };
-            for shadow in [true, false] {
-                if shadow && !model.shadow {
-                    continue;
-                }
-                let lift = if shadow {
-                    let Some(lift) = shadow_lift(land, round.at) else {
-                        continue;
-                    };
-                    lift
-                } else {
-                    0
-                };
+            for (shadow, lift) in [(true, shadow_lift), (false, body.then_some(0))] {
+                let Some(lift) = lift else { continue };
                 let clock = crate::art::Playback::of(now, round.id);
                 if let Some((img, ox, oy)) =
                     self.flight_sprite(lib, &model.model, clock, pose, None, shadow)
                 {
-                    c.blit(img, x + 556 - cam.0 + ox, y + 480 - cam.1 + oy + lift);
+                    c.blit(img, x + ox, y + oy + lift);
                 }
             }
         }
