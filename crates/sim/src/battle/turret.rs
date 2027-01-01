@@ -46,6 +46,8 @@ pub(super) struct Turret {
     /// None skips motion reporting entirely for mounts without a listener.
     reported_turn: Option<bool>,
     aim: Option<VehicleAim>,
+    /// The mount turns all the time. Neither a target nor the hull steers it.
+    spins: bool,
     guard_delay: u16,
     last_fire: u32,
 }
@@ -186,6 +188,16 @@ impl DriveTurn {
     }
 }
 
+/// The bearing of a spinning turret one step later. Each step asks for 1/32 of
+/// the circle clockwise. A turn rate below that slows the spin down.
+pub(super) fn spun_yaw(yaw32: u16, step32: u16) -> u16 {
+    let from = DriveTurn::heading(yaw32);
+    let to = (from.wrapping_add(0x80) & 0xff00).wrapping_add(0x0800);
+    let mut turn = DriveTurn::begin(from, to, step32);
+    turn.advance();
+    DriveTurn::yaw_from_raw(turn.sample(to))
+}
+
 /// Hull facing / scripted body turn. Absent ⇒ no body-turn binding (turret hull
 /// may still track displacement via [`Turret::body_yaw32`] alone).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -273,6 +285,7 @@ impl Battle {
                     mount_heading: DriveTurn::heading(hull),
                     reported_turn: None,
                     aim: None,
+                    spins: false,
                     guard_delay: 36,
                     last_fire: 0,
                 });
@@ -280,6 +293,19 @@ impl Battle {
         }
         self.agents[i].refresh_gunner_aim();
         true
+    }
+
+    pub fn configure_turret_spin(&mut self, id: u32, spins: bool) {
+        if let Some(i) = self.index_of(id)
+            && let Some(turret) = &mut self.agents[i].turret
+        {
+            turret.spins = spins;
+        }
+    }
+
+    /// Turn rate of a turret that spins all the time.
+    pub(super) fn turret_spin(&self, ui: usize) -> Option<u16> {
+        self.agents[ui].turret.filter(|t| t.spins).map(|t| t.step32)
     }
 
     /// Subscribe once. Rebinding a weapon while turning preserves the current edge.
@@ -983,6 +1009,9 @@ impl Battle {
                 continue;
             }
             if let Some(turret) = self.agents[ui].turret {
+                if turret.spins {
+                    continue;
+                }
                 let drive = self.is_ground_drive(ui);
                 let parked = drive
                     && self.agents[ui].move_cooldown == 0
@@ -1277,6 +1306,7 @@ impl Battle {
     /// Body completes only on a later check once already facing — arrival tick
     /// stays `turning`.
     pub(super) fn turn_turrets(&mut self) {
+        self.spin_wreck_turrets();
         for ui in 0..self.units.len() {
             if self.units[ui].hp <= 0 {
                 continue;
@@ -1286,7 +1316,10 @@ impl Battle {
             let stationary = self.units[ui].kind == KIND_BASE;
             let idle = matches!(self.weapon_order(ui), Order::Idle);
             if let Some(tur) = self.agents[ui].turret.as_mut() {
-                if tur.aim.is_some() {
+                if tur.spins {
+                    tur.yaw32 = spun_yaw(tur.yaw32, tur.step32);
+                    tur.desired_yaw32 = tur.yaw32;
+                } else if tur.aim.is_some() {
                     tur.advance_contact(self.tick, idle);
                 } else if stationary {
                     tur.travel.advance();

@@ -3,6 +3,7 @@
 
 use super::descent::Drift;
 use crate::battle::airfield::steering::Glide;
+use crate::battle::turret::spun_yaw;
 use crate::battle::{Battle, CombatVisualKind, CrashPayload, Unit, VeteranLevel};
 
 #[derive(Clone, Copy, Debug)]
@@ -44,6 +45,8 @@ pub(in crate::battle) struct Wreck {
     pitch: i32,
     thrust: Option<Thrust>,
     glide: Option<Glide>,
+    /// Turn rate of a turret that spins all the time, also during the fall.
+    turret_spin: Option<u16>,
     elite: bool,
 }
 
@@ -170,8 +173,19 @@ impl Battle {
             pitch,
             thrust,
             glide,
+            turret_spin: self.turret_spin(ui),
             elite: self.veteran_level(unit.id) == Some(VeteranLevel::Elite),
         });
+    }
+
+    /// A falling vehicle keeps its turret spin. This runs in the turret pass,
+    /// so a vehicle that is shot down in this step does not miss a turn.
+    pub(in crate::battle) fn spin_wreck_turrets(&mut self) {
+        for row in &mut self.wrecks {
+            if let (Some(rate), Some(yaw)) = (row.turret_spin, &mut row.pose.turret) {
+                *yaw = spun_yaw(*yaw, rate);
+            }
+        }
     }
 
     pub(in crate::battle) fn advance_wrecks(&mut self) {

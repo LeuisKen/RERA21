@@ -104,6 +104,7 @@ fn techno(id: &str, power: i32, factory: &str) -> Techno {
         can_be_occupied: false,
         construction_yard: false,
         turret: None,
+        turret_spins: false,
         turret_rotate_sound: false,
         pips_draw_for_all: false,
         body_turn: None,
