@@ -1,0 +1,297 @@
+//! Chrome draws the shared layout: rails, keys, stick and settings console.
+mod metal;
+
+use super::layout::{Key, Layout, MAX_SHORTCUTS, Rect};
+// Constants are also visible to metal/glyph through this module.
+
+use super::{
+    CANCEL, CLOSE, COMBAT, DEPLOY, DOCK, EDIT, EDIT_OFFSET, EVENT, FLOAT, FORCE, GUARD, HOME,
+    MOVE_ATTACK, PLAN, Prefs, SAME, SETTINGS, SIDEBAR, STICK, STOP, TEAM_FIRST, TEAM_LAST,
+};
+use crate::{canvas::Canvas, menu::font::label};
+use metal::{Art, Color};
+use rera21_client::touch::Touch;
+
+const GOLD: Color = [255, 226, 159, 255];
+fn caption(id: u8, zh: bool) -> &'static str {
+    const ZH: [&str; 29] = [
+        "移攻",
+        "强制",
+        "取消",
+        "队1",
+        "队2",
+        "队3",
+        "队4",
+        "队5",
+        "队6",
+        "队7",
+        "队8",
+        "队9",
+        "队10",
+        "同类",
+        "部署",
+        "警戒",
+        "停止",
+        "路径",
+        "战斗",
+        "侧栏",
+        "设置",
+        "回家",
+        "事件",
+        "虚拟摇杆",
+        "快捷栏位置",
+        "游戏菜单",
+        "恢复默认",
+        "编辑快捷栏",
+        "完成",
+    ];
+    const EN: [&str; 29] = [
+        "A-Move",
+        "Force",
+        "Cancel",
+        "Team 1",
+        "Team 2",
+        "Team 3",
+        "Team 4",
+        "Team 5",
+        "Team 6",
+        "Team 7",
+        "Team 8",
+        "Team 9",
+        "Team 10",
+        "Type",
+        "Deploy",
+        "Guard",
+        "Stop",
+        "Plan",
+        "Combat",
+        "Panel",
+        "Setup",
+        "Base",
+        "Event",
+        "Camera stick",
+        "Shortcut bar",
+        "Game menu",
+        "Reset",
+        "Edit shortcuts",
+        "Done",
+    ];
+    (if zh { ZH } else { EN })
+        .get(usize::from(id))
+        .copied()
+        .unwrap_or("")
+}
+
+fn title(c: &mut Canvas, rect: Rect, text: &str, size: i32, color: Color) {
+    let (_, y) = rect.center();
+    label(
+        c,
+        text,
+        rect.x,
+        y - size / 2,
+        rect.w,
+        size as u32,
+        true,
+        color,
+    );
+}
+
+#[derive(Default)]
+pub(super) struct Chrome {
+    art: Option<Art>,
+}
+
+impl Chrome {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw(
+        &mut self,
+        c: &mut Canvas,
+        layout: &Layout,
+        prefs: &Prefs,
+        touch: &Touch,
+        active: Option<u8>,
+        side: u8,
+        zh: bool,
+    ) {
+        let r = layout.bottom;
+        let art = match &self.art {
+            Some(a) if a.side == side && a.diameter == layout.key_size => a,
+            _ => self.art.insert(Art::new(side, layout.key_size)),
+        };
+        art.rail(c, r, layout.safe_bottom);
+        if let Some(panel) = layout.panel {
+            draw_settings(c, art, panel, layout, prefs, touch, zh);
+            return;
+        }
+        if layout.dock.w > 0 {
+            art.panel(c, layout.dock, false);
+        }
+        if let Some(((x, y), _)) = layout.stick {
+            c.blit(&art.wheel, x - 104, y - 104);
+            let (dx, dy) = touch.stick();
+            c.blit(
+                &art.knob,
+                x - 47 + (dx * 42.).round() as i32,
+                y - 47 + (dy * 42.).round() as i32,
+            );
+        }
+        for &Key { id, rect } in &layout.keys[..layout.count] {
+            let (x, y) = rect.center();
+            let down = touch.held(id) || active == Some(id) || id == FLOAT && layout.expanded;
+            art.key(c, id, (x, y), down);
+            let size = if zh { 26 } else { 20 } * layout.key_size / 96;
+            title(
+                c,
+                Rect::centered(
+                    (x, y + layout.key_size * 19 / 96),
+                    layout.key_size - 6,
+                    size,
+                ),
+                if id == FLOAT {
+                    match (layout.expanded, zh) {
+                        (true, true) => "收起",
+                        (true, false) => "Hide",
+                        (false, true) => "展开",
+                        (false, false) => "Show",
+                    }
+                } else {
+                    caption(id, zh)
+                },
+                size,
+                if down { [255, 251, 215, 255] } else { GOLD },
+            );
+        }
+        if let Some((_, text)) = [
+            (
+                MOVE_ATTACK,
+                if zh {
+                    "点击目的地，沿途攻击"
+                } else {
+                    "Tap a destination to attack on the way"
+                },
+            ),
+            (
+                FORCE,
+                if zh {
+                    "点击目标，强制攻击"
+                } else {
+                    "Tap a target to force fire"
+                },
+            ),
+            (
+                CANCEL,
+                if zh {
+                    "取消当前指令"
+                } else {
+                    "Cancel the current order"
+                },
+            ),
+        ]
+        .into_iter()
+        .find(|(id, _)| touch.held(*id) || active == Some(*id))
+        {
+            let center = (r.w / 2, 76);
+            let msg = Rect::centered(center, if zh { 420 } else { 660 }, 78);
+            art.panel(c, msg, false);
+            title(c, msg, text, 30, GOLD);
+        }
+    }
+}
+
+fn draw_settings(
+    c: &mut Canvas,
+    art: &Art,
+    r: Rect,
+    l: &Layout,
+    prefs: &Prefs,
+    touch: &Touch,
+    zh: bool,
+) {
+    c.rect(0, 0, c.w as i32, c.h as i32, [0, 0, 0, 118]);
+    let s = |cn, en| if zh { cn } else { en };
+    art.console(c, r);
+    let (x, _) = r.center();
+    title(
+        c,
+        Rect::centered((x, r.y + 62), r.w - 80, 60),
+        if l.editing {
+            caption(EDIT, zh)
+        } else {
+            s("触控设置", "Touch controls")
+        },
+        42,
+        GOLD,
+    );
+
+    if l.editing {
+        title(
+            c,
+            Rect::centered((x, r.y + 152), r.w - 80, 48),
+            s(
+                "点亮或移除快捷键，依次排列",
+                "Tap to add or remove buttons in order",
+            ),
+            30,
+            art.p.ink,
+        );
+    }
+    for &Key { id, rect } in &l.keys[..l.count] {
+        if let Some(key) = id.checked_sub(EDIT_OFFSET) {
+            let selected = prefs.shortcuts[..prefs.count.min(MAX_SHORTCUTS)].contains(&key);
+            art.panel(c, rect, selected || touch.held(id));
+            let (x, y) = rect.center();
+            art.key(c, key, (x, y), selected || touch.held(id));
+            title(
+                c,
+                Rect::centered((x, y + 19), 92, 24),
+                caption(key, zh),
+                if zh { 24 } else { 20 },
+                GOLD,
+            );
+            continue;
+        }
+        let lit = touch.held(id) || id == CLOSE;
+        art.panel(c, rect, lit);
+        let value = match id {
+            STICK => Some(if prefs.stick {
+                s("开启", "On")
+            } else {
+                s("关闭", "Off")
+            }),
+            DOCK => Some(match prefs.dock {
+                1 => s("左侧", "Left"),
+                2 => s("悬浮", "Floating"),
+                _ => s("底部", "Bottom"),
+            }),
+            EDIT if !l.editing => Some(s("编辑", "Edit")),
+            _ => None,
+        };
+        if let Some(v) = value {
+            art.selector(c, rect, id == EDIT);
+            label(
+                c,
+                caption(id, zh),
+                rect.x + 30,
+                rect.y + (rect.h - 32) / 2,
+                rect.w - 280,
+                32,
+                false,
+                GOLD,
+            );
+            title(
+                c,
+                Rect::centered((rect.x + rect.w - 135, rect.center().1), 154, 48),
+                v,
+                32,
+                art.p.ink,
+            );
+        } else {
+            let text = if id == EDIT {
+                s("返回", "Back")
+            } else {
+                caption(id, zh)
+            };
+            title(c, rect, text, 30, GOLD);
+        }
+    }
+}

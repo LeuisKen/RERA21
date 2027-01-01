@@ -6,6 +6,7 @@ mod debrief;
 #[cfg(test)]
 mod defeat_tests;
 mod hotkeys;
+mod mobile;
 mod pace;
 mod panels;
 mod plan;
@@ -61,19 +62,7 @@ const MAX_STEP_BATCH: u32 = 8;
 use crate::config::MAX_SPEED;
 pub(crate) const BAR_Y0: i32 = 928;
 
-/// Where the active left-button gesture began (blocks cross-HUD misfires).
-#[cfg(any(target_os = "ios", test))]
-#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TouchZone {
-    Field,
-    FieldAiming,
-    Sidebar,
-    Radar,
-    ScrollableUi,
-    Other,
-}
-
+/// Where the active left-button gesture began.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PressOrigin {
     Field,
@@ -108,6 +97,7 @@ impl RadarPower<'_> {
 pub struct Game {
     pub(crate) display: crate::display::DisplayState,
     viewport: viewport::Viewport,
+    mobile: Option<Box<mobile::Controls>>,
     pub quit: bool,
     pub(crate) asset_page: Option<Box<Page>>,
     audio: crate::audio::Audio,
@@ -378,6 +368,7 @@ impl Game {
         let mut game = Box::new(Self {
             display: crate::display::DisplayState::load(),
             viewport: viewport::Viewport::default(),
+            mobile: cfg!(any(target_os = "ios", target_os = "android")).then(Box::default),
             quit: false,
             asset_page,
             intro_pending: menu.is_some(),
@@ -464,6 +455,10 @@ impl Game {
 
     fn replace_game(&mut self, mut next: Box<Self>) {
         std::mem::swap(&mut self.display, &mut next.display);
+        if self.mobile.is_some() {
+            self.cancel_contacts();
+            next.mobile = self.mobile.take();
+        }
         *self = *next;
     }
 
@@ -558,69 +553,6 @@ impl Game {
         self.pointer_modifiers(false, false, false);
         self.input.hover = (-1, -1);
         self.body_hit = None;
-    }
-
-    /// Clear hover after a touch lift so releasing near a screen edge does not
-    /// trigger persistent desktop edge scrolling.
-    #[cfg(target_os = "ios")]
-    pub(crate) fn clear_touch_hover(&mut self) {
-        self.hover = None;
-        self.mouse_scroll.stop();
-    }
-
-    #[cfg(target_os = "ios")]
-    pub(crate) fn touch_zone(&self, x: i32, y: i32) -> TouchZone {
-        if self.results.is_some() || self.in_shell() || self.hud.menu {
-            return TouchZone::ScrollableUi;
-        }
-        match self.viewport.field.zone(x, y, self.hud.menu) {
-            PressOrigin::Field => {
-                if self.input.mode != crate::input::Mode::Normal {
-                    TouchZone::FieldAiming
-                } else {
-                    TouchZone::Field
-                }
-            }
-            PressOrigin::Hud => {
-                if self.radar_spot(x, y).is_some() {
-                    TouchZone::Radar
-                } else {
-                    TouchZone::Sidebar
-                }
-            }
-            PressOrigin::Bar => TouchZone::Other,
-        }
-    }
-
-    #[cfg(target_os = "ios")]
-    pub(crate) fn touch_has_radar_action(&self, x: i32, y: i32) -> bool {
-        let Some(spot) = self.radar_spot(x, y) else {
-            return false;
-        };
-        self.radar_power(spot).is_some() || self.radar_order(spot).is_some()
-    }
-
-    #[cfg(target_os = "ios")]
-    pub(crate) fn touch_radar_pan(&mut self, x: i32, y: i32) -> bool {
-        let Some(spot) = self.radar_spot(x, y) else {
-            return false;
-        };
-        self.center_radar_spot(spot);
-        true
-    }
-
-    #[cfg(target_os = "ios")]
-    pub(crate) fn touch_pan(&mut self, from: (i32, i32), to: (i32, i32)) {
-        let (fx0, fy0) = self.viewport.field.point(from);
-        let (fx1, fy1) = self.viewport.field.point(to);
-        self.pan_cam(fx0 - fx1, fy0 - fy1);
-    }
-
-    #[cfg(target_os = "ios")]
-    pub(crate) fn touch_scroll(&mut self, lines: f32) {
-        if lines.is_finite() && lines != 0. {
-            self.wheel(lines);
-        }
     }
 
     /// A scripted right click is a complete down/up pair. Live input sends
@@ -850,6 +782,7 @@ impl Game {
     /// every frame so a command cannot repeat one pose and skip the next.
     #[must_use]
     pub(crate) fn frame(&mut self, dt_ms: f64, c: &mut Canvas) -> Option<BattleFrame> {
+        self.touch_frame();
         if let Some(page) = &mut self.asset_page {
             if let Some(outcome) = page.frame(c) {
                 self.asset_outcome(outcome);
@@ -3236,7 +3169,9 @@ impl Game {
         scene::Profile::timed(scale, || self.viewport.finish(buffer, c));
 
         // Bottom bar above the scene, under the menu overlay drawn by Hud.
-        if let Some(bar) = self.bar.as_ref() {
+        if self.mobile.is_none()
+            && let Some(bar) = self.bar.as_ref()
+        {
             let pressed = match self.press_origin.as_ref() {
                 Some(Capture::Bar((x, y)))
                     if self
@@ -3272,6 +3207,10 @@ impl Game {
         });
         let world_hover = self.input.hover;
         self.input.hover = self.battle_hover().unwrap_or((-1, -1));
+        let touch_labels = self.mobile.is_some() && !self.hud.menu && c.labels.active;
+        if touch_labels {
+            c.labels.active = false;
+        }
         let radar_change = self.hud.draw_battle(
             c,
             &self.lib,
@@ -3287,7 +3226,11 @@ impl Game {
             SidebarReadout::for_seat(observer, self.show_clock, elapsed),
             self.session.as_deref().zip(self.art.as_deref()),
         );
+        if touch_labels {
+            c.labels.active = true;
+        }
         self.input.hover = world_hover;
+        self.draw_controls(c);
         if !self.hud.menu
             && let Some(rising) = self
                 .session

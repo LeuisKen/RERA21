@@ -10,6 +10,7 @@ use crate::{
     pointer,
     present::{self, CONTENT_HEIGHT as HEIGHT, CONTENT_WIDTH as WIDTH},
 };
+use rera21_client::touch::Phase;
 use wasm_bindgen::prelude::*;
 use web_time::Instant;
 
@@ -25,6 +26,10 @@ extern "C" {
     fn fail(text: &str);
     #[wasm_bindgen(js_namespace=globalThis,js_name=fontData,catch)]
     fn font() -> Result<Vec<u8>, JsValue>;
+    #[wasm_bindgen(js_namespace=globalThis,js_name=touchSettings)]
+    pub(crate) fn touch_settings() -> Option<String>;
+    #[wasm_bindgen(js_namespace=globalThis,js_name=storeTouchSettings)]
+    pub(crate) fn store_touch_settings(json: &str);
 }
 
 pub(crate) fn host_files() -> Result<Vec<(String, u64)>, String> {
@@ -128,6 +133,28 @@ impl Client {
         self.rgba.pixels.as_ptr() as usize
     }
 
+    /// Browser pointer IDs are numbers. Widen them only after crossing Wasm.
+    pub fn contact(&mut self, id: u32, phase: u8, x: f64, y: f64) {
+        if self.hidden.is_some() {
+            return;
+        }
+        let (phase, pos) = match (phase, present::logical(WIDTH, HEIGHT, x, y)) {
+            (0, Some(p)) => (Phase::Start, p),
+            (1, Some(p)) => (Phase::Move, p),
+            (2, Some(p)) => (Phase::End, p),
+            _ => (Phase::Cancel, (0, 0)),
+        };
+        if phase == Phase::Start {
+            self.point = None;
+            self.painted = false;
+        }
+        self.game.contact(u64::from(id), phase, pos);
+    }
+
+    pub fn use_mouse(&mut self) {
+        self.game.use_mouse();
+    }
+
     /// Absolute coordinates and movement deltas use the same backing pixels.
     /// A button edge under lock uses the last virtual position, never the
     /// stationary DOM cursor. Bit 0=Shift, 1=Ctrl, 2=Alt.
@@ -174,6 +201,7 @@ impl Client {
         }
     }
     pub fn reset_input(&mut self) {
+        self.game.cancel_contacts();
         self.leave();
         self.game.clear_keys();
     }

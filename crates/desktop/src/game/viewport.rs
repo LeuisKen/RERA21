@@ -14,6 +14,8 @@ const FOOT: i32 = BATTLE_H - BAR_Y0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Field {
     pub(super) width: i32,
+    reserve: i32,
+    margins: [i32; 4],
     raster: Point,
 }
 
@@ -21,13 +23,24 @@ impl Default for Field {
     fn default() -> Self {
         Self {
             width: BATTLE_W,
+            reserve: SIDE,
+            margins: [0; 4],
             raster: (BATTLE_W, BAR_Y0),
         }
     }
 }
 
 impl Field {
+    #[cfg(test)]
     fn layout(surface: (u32, u32), choice: DisplayChoice, zoom: f64) -> Self {
+        Self::with_controls(surface, choice, zoom, None)
+    }
+    fn with_controls(
+        surface: (u32, u32),
+        choice: DisplayChoice,
+        zoom: f64,
+        controls: Option<&mut super::mobile::Controls>,
+    ) -> Self {
         let (w, h) = choice.resolution.unwrap_or(surface);
         // Bound pathological aspect ratios during live resize to the device's
         // portable texture extent. Taller windows retain the classic safe area.
@@ -38,7 +51,8 @@ impl Field {
         } else {
             BATTLE_W + SIDE
         };
-        let width = full - SIDE;
+        let (reserve, margins) = controls.map_or((SIDE, [0; 4]), |c| c.geometry(full));
+        let width = full - reserve;
         let ratio = choice
             .resolution
             .map_or(1., |(_, h)| f64::from(h) / f64::from(BATTLE_H))
@@ -49,6 +63,8 @@ impl Field {
         let pixels = |v| (f64::from(v) * ratio).round().max(1.) as i32;
         Self {
             width,
+            reserve,
+            margins,
             raster: (pixels(width), pixels(BAR_Y0)),
         }
     }
@@ -105,8 +121,25 @@ impl Field {
     }
 
     pub(super) fn limits(self, land: &Terrain) -> (Point, Point) {
-        let (lo, hi) = land.camera_limits(self.raster);
-        (field_centered_camera(lo), field_centered_camera(hi))
+        // The camera centre is expressed in the full raster. Clamp the
+        // unobstructed region instead, so edge cells remain reachable.
+        let (size, offset) = self.visible_region();
+        let (lo, hi) = land.camera_limits(size);
+        let center = |(x, y)| field_centered_camera((x + offset.0, y + offset.1));
+        (center(lo), center(hi))
+    }
+
+    fn visible_region(self) -> (Point, Point) {
+        let axis = |start: i32, end: i32, logical: i32, raster: i32| {
+            let scale = |v: i32| (v.min(logical / 2) * raster + logical / 2) / logical;
+            let left = scale(start);
+            let size = (raster - left - scale(end)).max(1);
+            (size, raster / 2 - left - size / 2)
+        };
+        let [left, top, right, bottom] = self.margins;
+        let x = axis(left, right, self.width, self.raster.0);
+        let y = axis(top, bottom, BAR_Y0, self.raster.1);
+        ((x.0, y.0), (x.1, y.1))
     }
 
     fn anchor_to(
@@ -189,7 +222,7 @@ impl Viewport {
     }
     pub(super) fn buffer(&mut self) -> Option<Canvas> {
         let (w, h) = self.field.raster;
-        if (w, h) == (self.field.width, BAR_Y0) {
+        if self.field.reserve == SIDE && (w, h) == (self.field.width, BAR_Y0) {
             return None;
         }
         let mut c = self.scratch.take().unwrap_or_default();
@@ -221,6 +254,17 @@ fn scale_field(
     (width, height): (usize, usize),
     columns: &mut Vec<Tap>,
 ) {
+    if (w, h) == (width, height) {
+        for (source, dest) in c
+            .pixels
+            .chunks_exact(c.w * 4)
+            .zip(out.pixels.chunks_exact_mut(out.w * 4))
+            .take(h)
+        {
+            dest[..w * 4].copy_from_slice(&source[..w * 4]);
+        }
+        return;
+    }
     // When both axes shrink exactly by two, tap() always gives 128 on
     // each axis. Sum all four samples before rounding, including RGB
     // under transparent pixels. Row strides still include the sidebar.
@@ -281,7 +325,7 @@ fn scale_field(
 }
 
 impl Game {
-    fn battle_surface(&self) -> bool {
+    pub(super) fn battle_surface(&self) -> bool {
         self.session.is_some()
             && !self.is_loading()
             && !self.hud.menu
@@ -301,12 +345,13 @@ impl Game {
     }
 
     pub(super) fn begin_view(&mut self) {
+        self.reset_controls();
         let surface = self.viewport.surface;
         let choice = self.display.applied();
         let zoom = f64::from(choice.zoom_percent) / 100.;
         self.viewport = Viewport {
             surface,
-            field: Field::layout(surface, choice, zoom),
+            field: Field::with_controls(surface, choice, zoom, self.mobile.as_deref_mut()),
             zoom: Some(zoom),
             ..Default::default()
         };
@@ -314,9 +359,14 @@ impl Game {
 
     pub(super) fn sync_field(&mut self, c: &mut Canvas) {
         let zoom = self.viewport.zoom.unwrap_or(1.);
+        if let Some(m) = &mut self.mobile {
+            m.set_transmission(self.hud.transmitting());
+        }
         self.reframe(zoom, None);
+        self.hud
+            .set_touch_panel(self.mobile.as_ref().map(|m| m.panel));
         c.resize(
-            (self.viewport.field.width + SIDE) as usize,
+            (self.viewport.field.width + self.viewport.field.reserve) as usize,
             BATTLE_H as usize,
         );
     }
@@ -335,7 +385,12 @@ impl Game {
     fn reframe(&mut self, zoom: f64, pointer: Option<Point>) {
         let old = self.viewport.field;
         self.viewport.zoom = Some(zoom);
-        let field = Field::layout(self.viewport.surface, self.display.applied(), zoom);
+        let field = Field::with_controls(
+            self.viewport.surface,
+            self.display.applied(),
+            zoom,
+            self.mobile.as_deref_mut(),
+        );
         if old == field {
             return;
         }
@@ -396,8 +451,7 @@ impl Game {
             self.reframe(1., self.hover.filter(|&p| self.viewport.field.contains(p)));
         }
     }
-    #[cfg(target_os = "ios")]
-    pub(crate) fn touch_zoom(&mut self, ratio: f64, anchor: (i32, i32)) {
+    pub(super) fn touch_zoom(&mut self, ratio: f64, anchor: (i32, i32)) {
         if !ratio.is_finite()
             || ratio <= 0.
             || !self.battle_surface()
@@ -415,6 +469,22 @@ impl Game {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn controls_leave_edge_targets_reachable_across_zoom_levels() {
+        for zoom in [0.5, 1.0, 2.0] {
+            let field = Field::layout((1920, 960), DisplayChoice::default(), zoom);
+            assert_eq!(field.visible_region(), (field.raster, (0, 0)));
+            let narrow = Field {
+                margins: [360, 0, 100, 80],
+                ..field
+            };
+            let (size, offset) = narrow.visible_region();
+            let px = |v: f64| (v / zoom) as i32;
+            assert_eq!(size, (field.raster.0 - px(460.), field.raster.1 - px(80.)));
+            assert_eq!(offset, (-px(130.), px(40.)));
+        }
+    }
+
     #[test]
     fn widescreen_and_zoom_keep_pointer_inside_visible_field() {
         for zoom in [0.5, 0.75, 1., 1.25, 2., 4.] {

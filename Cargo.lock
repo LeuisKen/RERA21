@@ -1985,6 +1985,7 @@ dependencies = [
  "png",
  "pollster",
  "rera21-assets",
+ "rera21-client",
  "rera21-match",
  "rera21-media",
  "rera21-profiles",

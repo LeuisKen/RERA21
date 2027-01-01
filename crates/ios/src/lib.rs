@@ -150,6 +150,11 @@ mod ios_bridge {
     }
 
     #[unsafe(no_mangle)]
+    pub extern "C" fn rera21_ios_update_touch_insets(left: i32, top: i32, right: i32, bottom: i32) {
+        rera21_client_core::set_touch_insets([left, top, right, bottom]);
+    }
+
+    #[unsafe(no_mangle)]
     pub extern "C" fn rera21_ios_deliver_picked_path(path: *const c_char) {
         if path.is_null() {
             return;

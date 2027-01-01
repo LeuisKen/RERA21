@@ -61,3 +61,19 @@ pub(crate) fn take_picked_paths() -> Vec<PathBuf> {
     };
     queue.drain(..).collect()
 }
+
+#[cfg(target_os = "ios")]
+thread_local! {
+    static TOUCH_INSETS: std::cell::Cell<[i32; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+
+/// Visible control margins in logical canvas pixels, in left/top/right/bottom order.
+#[cfg(target_os = "ios")]
+pub fn set_touch_insets(insets: [i32; 4]) {
+    TOUCH_INSETS.set(insets.map(|edge| edge.clamp(0, 240)));
+}
+
+#[cfg(target_os = "ios")]
+pub(crate) fn touch_insets() -> [i32; 4] {
+    TOUCH_INSETS.get()
+}

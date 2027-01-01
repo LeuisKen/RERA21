@@ -126,6 +126,8 @@ migrateLegacySavesIfNeeded(in: dataURL, to: savesURL)
 relocateSandboxContainerPaths(in: dataURL, liveDocumentsPath: documentsURL.resolvingSymlinksInPath().path)
 PlatformBridge.restoreSecurityScopedBookmarks()
 FontResolver.configureEnvironment()
-AudioSessionManager.shared.configure()
+if ProcessInfo.processInfo.environment["RERA21_AUDIO"] != "silent" {
+    AudioSessionManager.shared.configure()
+}
 
 rera21_ios_main()

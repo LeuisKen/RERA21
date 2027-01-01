@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { attachInput } from './input.mjs';
+import { attachInput, readControls, saveControls } from './input.mjs';
 
 const preference = 'rera21.pointerLock';
 const escape = { key: 'Escape', code: 'Escape' };
@@ -212,7 +212,7 @@ test('an unfocused battlefield ignores scroll and zoom input', t => {
   assert.deepEqual(b.packets, [{ focus: false }]);
 });
 
-test('touch and pen stay absolute and a secondary touch cannot cancel the primary drag', t => {
+test('all touch IDs reach the gesture recognizer and pen stays absolute', t => {
   const b = setup(t);
   b.frame();
   const touch = { pointerType: 'touch', pointerId: 23 };
@@ -227,11 +227,87 @@ test('touch and pen stay absolute and a secondary touch cannot cancel the primar
   b.fire('pointercancel', { pointerType: 'pen', pointerId: 31 });
   b.fire('pointerup', { pointerType: 'pen', pointerId: 31 });
   assert.equal(b.requests.length, 0);
-  assert.deepEqual(b.captures, [23, 31]);
+  assert.deepEqual(b.captures, [23, 24, 31]);
   assert.deepEqual(b.packets, [
-    { pointer: ['down', 200, 150, false, 0] }, { pointer: ['up', 200, 150, false, 0] },
+    { contact: [23, 'start', 200, 150] }, { contact: [24, 'start', 200, 150] },
+    { contact: [24, 'move', 200, 150] }, { contact: [24, 'cancel', 200, 150] },
+    { contact: [23, 'end', 200, 150] },
     { pointer: ['down', 200, 150, false, 0] }, { leave: true }
   ]);
+});
+
+test('a captured touch outside the canvas or with lost capture cannot click', t => {
+  const b = setup(t);
+  b.frame();
+  const touch = { pointerType: 'touch' };
+  b.fire('pointerdown', touch);
+  b.fire('pointermove', { ...touch, clientX: 660 });
+  b.fire('pointerup', touch);
+  b.fire('pointerleave', touch);
+  b.fire('pointerdown', touch);
+  b.fire('lostpointercapture', touch);
+  b.fire('pointerup', touch);
+  assert.deepEqual(b.packets, [
+    { contact: [7, 'start', 200, 150] }, { contact: [7, 'cancel', 1280, 150] },
+    { contact: [7, 'start', 200, 150] }, { contact: [7, 'cancel', 200, 150] }
+  ]);
+});
+
+test('touch withdraws a pending mouse lock without sending Escape', async t => {
+  const b = setup(t);
+  b.frame();
+  b.fire('pointerdown');
+  b.fire('pointerup');
+  b.packets.length = 0;
+  b.fire('pointerdown', { pointerType: 'touch' });
+  await b.grant();
+  assert.equal(b.state.exits, 1);
+  b.unlocked();
+  b.fire('pointerup', { pointerType: 'touch' });
+  assert.deepEqual(b.packets, [
+    { contact: [7, 'start', 200, 150] }, { contact: [7, 'end', 200, 150] }
+  ]);
+});
+
+test('touch settings survive reloads independently of pointer lock and tolerate denied storage', t => {
+  const b = setup(t, { off: true });
+  assert.equal(readControls(), undefined);
+  const saved = JSON.stringify({ stick: true, dock: 1 });
+  saveControls(saved);
+  saveControls({ dock: 2 });
+  saveControls('x'.repeat(4097));
+  assert.equal(readControls(), saved);
+  assert.equal(b.values.get(preference), 'off');
+  b.values.set('rera21.touch.v1', 'x'.repeat(4097));
+  assert.equal(readControls(), undefined);
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true, get() { throw new Error('storage access denied'); }
+  });
+  assert.doesNotThrow(() => saveControls(saved));
+  assert.equal(readControls(), undefined);
+});
+
+test('blur drops contact IDs and only a physical mouse can switch back and lock', t => {
+  const b = setup(t);
+  b.frame();
+  const touch = { pointerType: 'touch' };
+  assert.ok(b.fire('pointerdown', touch).defaultPrevented);
+  dispatch(b.window, 'blur');
+  dispatch(b.window, 'focus');
+  b.frame();
+  b.fire('pointerup', touch);
+  b.fire('pointermove', { sourceCapabilities: { firesTouchEvents: true } });
+  b.fire('pointerdown', { sourceCapabilities: { firesTouchEvents: true } });
+  b.fire('pointerup', { sourceCapabilities: { firesTouchEvents: true } });
+  assert.deepEqual(b.packets, [
+    { contact: [7, 'start', 200, 150] }, { focus: false }, { focus: true }
+  ]);
+  assert.equal(b.requests.length, 0);
+  b.fire('pointerdown');
+  assert.deepEqual(b.packets.slice(-2), [
+    { mouse: true }, { pointer: ['down', 200, 150, false, 0] }
+  ]);
+  assert.equal(b.requests.length, 1);
 });
 
 test('a saved opt-out persists until enabled, and disabling a lock never acts like Escape', async t => {

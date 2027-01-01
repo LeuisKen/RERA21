@@ -72,6 +72,7 @@ struct FieldPress {
     origin: (i32, i32),
     icon: crate::cursor::Icon,
     dragging: bool,
+    selection_only: bool,
 }
 
 impl FieldPress {
@@ -279,8 +280,17 @@ impl Input {
             origin: (x, y),
             icon,
             dragging: false,
+            selection_only: false,
         });
         self.drag = None;
+    }
+
+    /// A dedicated box-select gesture must never become an order on empty terrain.
+    pub(crate) fn commit_marquee(&mut self) {
+        if let Some(press) = &mut self.press {
+            press.dragging = true;
+            press.selection_only = true;
+        }
     }
 
     pub(crate) fn held_icon(&self) -> Option<crate::cursor::Icon> {
@@ -464,7 +474,7 @@ impl Input {
         let end = self.field.clip((x, y));
         let drag = press.filter(|p| self.mode == Mode::Normal && p.is_drag(x, y, self.field));
         if let Some(press) = &drag
-            && (self.box_select(press.origin, end, shift, &world) || shift)
+            && (self.box_select(press.origin, end, shift, &world) || shift || press.selection_only)
         {
             if !self.selected.is_empty() {
                 self.inspected = None;

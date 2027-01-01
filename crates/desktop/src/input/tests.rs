@@ -212,6 +212,30 @@ fn empty_drag_preserves_group_and_subsequent_box_replaces_it() {
 }
 
 #[test]
+fn committed_marquee_never_falls_through_to_a_move() {
+    let mut input = Input {
+        selected: vec![1],
+        ..Default::default()
+    };
+    let st = state(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0)]);
+    let poses = [pose(1, 100, 100)];
+    input.down(800, 500);
+    input.commit_marquee();
+    input.motion(600, 480);
+    assert!(
+        input
+            .up(600, 480, false, false, &st, &poses, Some((5, 6)))
+            .is_none()
+    );
+    assert_eq!(input.selected, [1]);
+    input.down(600, 480);
+    assert!(matches!(
+        input.up(600, 480, false, false, &st, &poses, Some((5, 6))),
+        Some(Request::Move { .. })
+    ));
+}
+
+#[test]
 fn empty_bands_dispatch_at_release_even_after_long_flicks() {
     let mut input = Input {
         selected: vec![1, 2],

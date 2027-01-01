@@ -11,6 +11,22 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     private weak var activeScene: UIWindowScene?
     private var postedResumedForScene = false
 
+    /// The rendering window can be created before the scene is connected, retaining the
+    /// screen's portrait insets even in landscape. Sample a scene-native window while
+    /// hidden, only on scene changes. It never hosts content, receives input or becomes key.
+    private func updateTouchInsets(for scene: UIWindowScene) {
+        let reference = UIWindow(windowScene: scene)
+        let height = reference.bounds.height
+        guard height > 0 else { return }
+        let insets = reference.safeAreaInsets
+        func logical(_ value: CGFloat) -> Int32 {
+            Int32((max(0, value) * 960 / height).rounded(.up))
+        }
+        rera21_ios_update_touch_insets(
+            logical(insets.left), logical(insets.top), logical(insets.right), logical(insets.bottom)
+        )
+    }
+
     func scene(
         _ scene: UIScene,
         willConnectTo session: UISceneSession,
@@ -31,6 +47,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         if let pending = Self.pendingWindow {
             attach(window: pending, to: windowScene)
         }
+        updateTouchInsets(for: windowScene)
         if !postedResumedForScene {
             postedResumedForScene = true
             NotificationCenter.default.post(
@@ -76,6 +93,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             rootView.contentScaleFactor = windowScene.screen.scale
             rootView.setNeedsLayout()
         }
+        updateTouchInsets(for: windowScene)
     }
 
     fileprivate func attach(view: UIView) {
@@ -103,6 +121,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         }
         winitWindow.makeKeyAndVisible()
         self.window = winitWindow
+        updateTouchInsets(for: windowScene)
         NSLog(
             "RERA21 SceneDelegate: attached WinitUIWindow \(Int(bounds.width))x\(Int(bounds.height))@\(Int(windowScene.screen.scale))x"
         )
@@ -113,6 +132,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 public func rera21_ios_attach_view(_ uiViewPtr: UnsafeMutableRawPointer?) {
     guard let uiViewPtr else { return }
     let view = Unmanaged<UIView>.fromOpaque(uiViewPtr).takeUnretainedValue()
+    view.isMultipleTouchEnabled = true
     if let delegate = SceneDelegate.shared {
         delegate.attach(view: view)
     } else if let winitWindow = view.window {

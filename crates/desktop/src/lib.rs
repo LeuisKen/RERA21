@@ -50,6 +50,8 @@ mod pointer;
 pub use browser::Client;
 #[cfg(target_arch = "wasm32")]
 use browser::{host_audio, host_files, host_font, host_read};
+#[cfg(target_os = "ios")]
+pub use host_hooks::set_touch_insets;
 #[cfg(not(target_arch = "wasm32"))]
 pub use host_hooks::{push_picked_path, set_clipboard_reader, set_file_picker};
 #[cfg(not(target_arch = "wasm32"))]
