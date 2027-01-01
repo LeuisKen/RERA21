@@ -208,6 +208,14 @@ Merge release changes and `tools/release/NOTES.md` into `main` by pull request. 
 
 The workflow injects the pushed tag as `RERA21_RELEASE_VERSION`. Both games, the CLI, archive names and release notes use that tag. To test locally, set the variable for both the Cargo build and the packaging command. Changing it at launch has no effect. Run `python3 -B tools/release/test_release.py` to check version labels, release eligibility and archive manifests without publishing.
 
+### Who handles client updates?
+
+**Visit Website** opens [rera21.org](https://rera21.org/). When a standalone desktop release reaches the main menu, it checks [latest.json](https://rera21.org/latest.json) in the background. The website generates this feed from the same stable release as the download page. The `version` field is a three-part number such as `0.0.10`. A newer version adds **Get Update** to the menu. It opens the [official download page](https://rera21.org/download/) only when clicked. The client never installs files or follows links supplied by the feed.
+
+To let a match platform manage updates, pass `--external-updates` to the desktop process or set `RERA21_EXTERNAL_UPDATES=1` in its environment. Both disable the request and notice for that session, including after switching games. The website button stays available.
+
+Checks run only at the main menu. If the client is current it checks again after 24 hours. Failed checks retry after one hour. These timers and detected offers last until exit. Development builds, direct matches, scripted runs, Web and mobile hosts skip this check.
+
 ### How do I check Rust changes quickly?
 
 The first command scans Rust source without building. It returns a nonzero status on patterns that need review, including long numeric literals. The second command runs Clippy and may compile dependencies. The full suite in `./tools/check.sh` also requires Node.js 22 or newer. On Linux, building the desktop client requires `libasound2-dev` and `pkg-config`, and one of its tests needs a Chinese font. Install `fonts-wqy-microhei` or `fonts-noto-cjk`, or set `RERA21_FONT` to the path of a Chinese font file. The client does not search for other installed fonts. To run part of the suite, pass stage names, for example `./tools/check.sh test compare-match`.

@@ -1409,6 +1409,14 @@ impl Game {
         self.startup.is_some() || self.saves.loading()
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    pub(crate) fn main_menu_mut(&mut self) -> Option<&mut Menu> {
+        if self.intro_pending || self.report_page() != "main" {
+            return None;
+        }
+        self.menu.as_deref_mut()
+    }
+
     fn report_page(&self) -> &str {
         if self.asset_page.is_some() {
             return "game-data";

@@ -18,8 +18,11 @@ button:disabled {opacity:.55; cursor:default}
 main {display:flex; align-items:center; justify-content:center; overflow:hidden; position:relative; container-type:size}
 canvas {width:min(100cqw,133.33333cqh); height:auto; aspect-ratio:4/3; display:block; outline:none; touch-action:none}
 canvas.playing {cursor:none}
-form,output {position:absolute; padding:22px 26px; max-width:min(460px,94%); background:#16181c;
+form,output,dialog {position:absolute; padding:22px 26px; max-width:min(460px,94%); background:#16181c;
   border:1px solid #393a3d; border-radius:8px; max-height:100%; overflow:auto}
+dialog {color:inherit; user-select:text}
+dialog::backdrop {background:#0009}
+dialog a {color:#9fc7ff; user-select:all}
 output {text-align:center; overflow-wrap:anywhere}
 h1 {font-size:21px; margin:0}
 p {color:#c5c6cb; line-height:1.7}

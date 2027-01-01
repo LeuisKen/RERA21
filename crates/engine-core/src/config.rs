@@ -359,6 +359,7 @@ impl Difficulty {
 /// Process options survive resource selection and never come from a save file.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct LobbyLaunch {
+    pub(crate) external_updates: bool,
     temporary: bool,
     speed: Option<u32>,
     faction: Option<u8>,
@@ -439,6 +440,8 @@ impl Config {
             crate::settings::directory().as_deref(),
         )
         .map(|mut cfg| {
+            cfg.lobby_launch.external_updates |=
+                env::var_os("RERA21_EXTERNAL_UPDATES").is_some_and(|v| v == "1");
             cfg.setup.assists = crate::settings::load_assists();
             cfg
         })
@@ -545,6 +548,7 @@ pub(crate) fn parse_with_profile(
     let mut requested_faction = None;
     let mut speed = None;
     let mut direct = false;
+    let mut external_updates = false;
     let mut offscreen = false;
     let mut frames = None;
     let mut snapshot = None;
@@ -578,6 +582,7 @@ pub(crate) fn parse_with_profile(
                 difficulty = parse_difficulty(&flag["--difficulty=".len()..])?;
             }
             "--direct" => direct = true,
+            "--external-updates" => external_updates = true,
             "--manage-assets" => manage = true,
             "--manage-mods" => manage_mods = true,
             "--vanilla" => vanilla = true,
@@ -756,6 +761,7 @@ pub(crate) fn parse_with_profile(
     }
     // Profile default only when `--map` was omitted; never rewrite an explicit path.
     let lobby_launch = LobbyLaunch {
+        external_updates,
         temporary: map.is_some() || campaign,
         speed,
         faction: requested_faction,
@@ -974,6 +980,7 @@ Options:
   --campaign            Treat map as a campaign mission
   --difficulty LEVEL    Campaign difficulty (easy, normal or hard, default normal)
   --direct              Skip the menu and start immediately
+  --external-updates    Leave updates to the launcher (or RERA21_EXTERNAL_UPDATES=1)
   --speed N             Playback gear 0..{MAX_SPEED} (campaign {DEFAULT_CAMPAIGN_SPEED}, skirmish {DEFAULT_SPEED}, {MAX_SPEED} unlimited)
   --faction N           Player side 0..1 (ra2) or 0..2 (yuri). Defaults to the campaign side or {DEFAULT_FACTION}
   --frames N            Exit after N presented frames

@@ -166,6 +166,20 @@ public final class MainActivity extends NativeActivity {
         return text == null ? null : text.toString();
     }
 
+    private boolean openWebsite() {
+        if (isFinishing() || isDestroyed()) return false;
+        // JNI runs on the game thread. Use the application context so this
+        // request does not need to wait for an Activity UI callback.
+        Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse("https://rera21.org/"));
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            getApplicationContext().startActivity(intent);
+            return true;
+        } catch (ActivityNotFoundException | SecurityException error) {
+            return false;
+        }
+    }
+
     private void pick(boolean folder, boolean zipOnly) {
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed() || picking || copy != null) return;
