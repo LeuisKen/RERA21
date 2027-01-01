@@ -93,13 +93,6 @@ impl Battle {
         ti: usize,
     ) -> Option<Cell> {
         let t = self.units[ti];
-        if self.agents[ai].mobility == crate::battle::MOBILITY_FLY
-            && t.kind == KIND_BASE
-            && let Some((slot, _)) = self.select_engage_weapon(ai, ti)
-            && let Some(station) = self.drain_station(ai, ti, slot)
-        {
-            return Some(station);
-        }
         // A sentry needs a separate destination even with a continuous
         // weapon range. The occupied victim is not the end of its route.
         let sentry = matches!(self.agents[ai].order, Order::Guard { .. }) && self.is_area_watch(ai);
