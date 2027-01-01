@@ -5558,6 +5558,9 @@ impl Battle {
     fn accepts_move_destination(&self, ui: usize) -> bool {
         if self.offline_at(ui)
             || self.grip_blocks_action(ui)
+            // A lifted hull has one movement controller through touchdown.
+            // Scripted missions and computer orders share this check.
+            || (self.agents[ui].mobility == MOBILITY_FLY && self.carried_by_magnet(self.units[ui].id))
             || self.agents[ui].motion.bridge_fall != 0
             || self.bunker_vehicle_link(ui).is_some()
         {

@@ -1184,6 +1184,7 @@ impl Battle {
             self.control.status.magnets.pop();
             return false;
         }
+        self.release_factory_product(ti);
         self.interrupt_move(victim);
         self.move_airframe_column(ti, cx, cy);
         true
