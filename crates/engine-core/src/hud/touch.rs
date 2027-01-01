@@ -420,7 +420,7 @@ impl Hud {
         &mut self,
         c: &mut Canvas,
         cell: CameoSlot,
-        full_height: i32,
+        clip: std::ops::Range<i32>,
         kind: &HitKind,
         draw: impl FnOnce(&mut Self, &mut Canvas, CameoSlot),
     ) {
@@ -439,37 +439,29 @@ impl Hud {
         card.clear(self.touch_theme().0.base);
         draw(self, &mut card, native);
         self.draw_card_badge(&mut card, native, kind);
-        expand_card(
-            &card,
-            c,
-            Rect::new(cell.x, cell.y, cell.w, cell.h),
-            full_height,
-        );
+        expand_card(&card, c, Rect::new(cell.x, cell.y, cell.w, cell.h), clip);
         self.touch.as_mut().unwrap().card = Some(card);
     }
 }
 
-/// Sample only the visible prefix, using the same scale as a complete card.
-fn expand_card(src: &Canvas, c: &mut Canvas, r: Rect, full_height: i32) {
+/// Scale relative to the full card origin, even when either edge is clipped.
+fn expand_card(src: &Canvas, c: &mut Canvas, r: Rect, clip: std::ops::Range<i32>) {
     const W: usize = CAMEO_FALLBACK_W as usize;
     const H: usize = CAMEO_FALLBACK_H as usize;
-    if r.x < 0
-        || r.y < 0
-        || r.w < W as i32
-        || r.h <= 0
-        || full_height < H as i32
-        || r.x + r.w > c.w as i32
-        || r.y + r.h > c.h as i32
-    {
+    let mut top = r.y.max(clip.start).max(0);
+    let end = (r.y + r.h).min(clip.end).min(c.h as i32);
+    if top >= end || r.x < 0 || r.w < W as i32 || r.h < H as i32 || r.x + r.w > c.w as i32 {
         return;
     }
-    let (x, y, w, h) = (r.x as usize, r.y as usize, r.w as usize, r.h as usize);
+    let (x, w, h) = (r.x as usize, r.w as usize, r.h as usize);
     let pixels = as_pixels_mut(&mut c.pixels);
-    let mut top = 0;
     let (rows, _) = crate::canvas::as_pixels(&src.pixels).as_chunks::<W>();
     for (row, line) in rows.iter().enumerate() {
-        let bottom = (((row + 1) * full_height as usize + H / 2) / H).min(h);
-        let dst = (y + top) * c.w + x;
+        let bottom = (r.y + (((row + 1) * h + H / 2) / H) as i32).min(end);
+        if bottom <= top {
+            continue;
+        }
+        let dst = top as usize * c.w + x;
         let mut left = 0;
         for (col, &color) in line.iter().enumerate() {
             let right = ((col + 1) * w + W / 2) / W;
@@ -477,9 +469,9 @@ fn expand_card(src: &Canvas, c: &mut Canvas, r: Rect, full_height: i32) {
             left = right;
         }
         for copy in top + 1..bottom {
-            pixels.copy_within(dst..dst + w, (y + copy) * c.w + x);
+            pixels.copy_within(dst..dst + w, copy as usize * c.w + x);
         }
-        if bottom == h {
+        if bottom == end {
             break;
         }
         top = bottom;

@@ -4599,6 +4599,121 @@ fn touch_tail_uses_only_visible_pixels_and_can_scroll_fully_into_view() {
 }
 
 #[test]
+fn touch_scroll_clips_both_edges_and_only_pages_snap_to_rows() {
+    let (root, lib) = test_lib();
+    let land = empty_land(&lib);
+    let mut c = Canvas::new();
+    let mut input = Input::default();
+    let state = state_with(
+        1000,
+        0,
+        (0..43)
+            .map(|i| structures_card(&format!("U{i:02}")))
+            .collect(),
+    );
+    for (columns, folded) in (1..=3).flat_map(|n| [(n, false), (n, true)]) {
+        let mut hud = Hud::default();
+        let panel = touch::Panel::new(CANVAS_W, false, folded).with_columns(columns);
+        let field = CANVAS_W - panel.reserve();
+        hud.set_viewport(0, field, (field, CANVAS_H));
+        hud.set_touch_panel(Some(panel));
+        hud.draw(&mut c, &lib, &state, &input, 4, &land, (0, 0));
+        let grid = hud.catalog_grid.unwrap();
+        let (x, top) = grid.origin;
+        let height = grid.size.1;
+        let buttons = hud.touch.as_ref().unwrap().layout.unwrap().pages;
+        let end = buttons[0].y;
+        let step = usize::from(columns);
+        let first = hud.hits[grid.first].type_id.clone();
+        let second = hud.hits[grid.first + step].type_id.clone();
+        let count = hud.hits.len();
+        // The next tap may arrive before another paint.
+        hud.scroll_cards(height - 1);
+        hud.sync_catalog_input(&state);
+        assert_eq!(hud.hits.len(), count);
+        assert_eq!(hud.hit_at(x, top).unwrap().type_id, first);
+        assert_eq!(hud.hit_at(x, top + 1).unwrap().type_id, second);
+        assert_eq!(find_build_hit(&hud, &first).h, 1);
+        assert!(!matches!(
+            hud.hit_at(x, top - 1).unwrap().kind,
+            HitKind::Build { .. }
+        ));
+        assert!(matches!(
+            hud.hit_at(x, end - 1).unwrap().kind,
+            HitKind::Build { .. }
+        ));
+        assert!(matches!(
+            hud.hit_at(x, end).unwrap().kind,
+            HitKind::PageDown
+        ));
+        hud.scroll_cards(2);
+        hud.draw(&mut c, &lib, &state, &input, 4, &land, (0, 0));
+        assert_eq!(hud.page_offset, step);
+        assert_eq!(find_build_hit(&hud, &second).h, height - 1);
+        let press = |hud: &mut Hud, input: &mut Input, i: usize| {
+            let b = buttons[i];
+            hud.click(b.x + 1, b.y + 1, &state, input, &mut 4, &land, &mut (0, 0));
+            hud.sync_catalog_input(&state);
+        };
+        press(&mut hud, &mut input, 1);
+        assert_eq!(hud.page_offset, step);
+        assert_eq!(find_build_hit(&hud, &second).h, height);
+        hud.scroll_cards(-1);
+        hud.sync_catalog_input(&state);
+        press(&mut hud, &mut input, 0);
+        assert_eq!(hud.page_offset, step);
+        assert_eq!(find_build_hit(&hud, &second).h, height);
+        hud.scroll_cards(i32::MAX);
+        hud.sync_catalog_input(&state);
+        let last = hud.hit_at(x, end - 1).unwrap();
+        assert_eq!(last.y + last.h, end);
+        assert_eq!(last.h, height);
+        assert!(matches!(last.kind, HitKind::Build { .. }));
+        hud.scroll_cards(-1);
+        hud.sync_catalog_input(&state);
+        assert_eq!(hud.hit_at(x, end - 1).unwrap().h, height - 1);
+        hud.scroll_cards(i32::MIN);
+        hud.sync_catalog_input(&state);
+        assert_eq!(find_build_hit(&hud, &first).h, height);
+        assert_eq!(hud.hits.len(), count);
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn touch_scroll_preserves_partial_row_across_zoom_and_resets_on_tab_change() {
+    let (root, lib) = test_lib();
+    let land = empty_land(&lib);
+    let mut hud = Hud::default();
+    let mut c = Canvas::new();
+    let mut input = Input::default();
+    let catalog = (0..43)
+        .map(|i| structures_card(&format!("U{i:02}")))
+        .chain([vehicle_card("TRUCK", true)])
+        .collect();
+    let state = state_with(1000, 0, catalog);
+    let panel = touch::Panel::new(CANVAS_W, false, false);
+    let field = CANVAS_W - panel.reserve();
+    hud.set_viewport(0, field, (field, CANVAS_H));
+    hud.set_touch_panel(Some(panel));
+    hud.draw(&mut c, &lib, &state, &input, 4, &land, (0, 0));
+    hud.scroll_wheel(-0.5);
+    for columns in [2, 1, 3] {
+        hud.set_touch_panel(Some(panel.with_columns(columns)));
+        hud.draw(&mut c, &lib, &state, &input, 4, &land, (0, 0));
+        let grid = hud.catalog_grid.unwrap();
+        assert!((2 * hud.hits[grid.first].h - grid.size.1).abs() <= 3);
+    }
+    hud.sidebar_command(crate::commands::Command::Tab(TAB_VEHICLE), &mut input);
+    hud.sync_catalog_input(&state);
+    let grid = hud.catalog_grid.unwrap();
+    assert_eq!(find_build_hit(&hud, "TRUCK").h, grid.size.1);
+    hud.scroll_cards(40);
+    assert_eq!(hud.row_inset.pixels, 0);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn touch_zoom_keeps_the_first_unit_visible_and_rebinds_support_hits() {
     let (root, lib) = test_lib();
     let land = empty_land(&lib);

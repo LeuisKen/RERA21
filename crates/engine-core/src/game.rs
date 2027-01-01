@@ -755,7 +755,7 @@ impl Game {
         } else if self.hud.menu {
             self.hud.panel_wheel(up);
         } else if !self.hud.paused && !self.mission_locked() {
-            self.hud.scroll_sidebar(up);
+            self.hud.scroll_wheel(lines);
         }
     }
 

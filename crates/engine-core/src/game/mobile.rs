@@ -568,10 +568,15 @@ impl Game {
                     }
                 }
             }
+            Action::ScrollCards(delta) => {
+                if self.battle_surface() && !self.hud.paused && !self.mission_locked() {
+                    self.hud.scroll_cards(delta);
+                }
+            }
             Action::Scroll(lines) => {
                 if self.in_shell() || self.results.is_some() {
                     self.wheel(lines);
-                } else {
+                } else if !self.battle_surface() {
                     for _ in 0..lines.abs() as usize {
                         self.wheel(lines.signum());
                     }

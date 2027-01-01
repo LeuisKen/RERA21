@@ -611,6 +611,42 @@ fn production_pair_ignores_two_finger_scroll_taps_and_cancelled_pinches() {
 }
 
 #[test]
+fn production_drag_tracks_every_pixel_from_touch_down_through_release() {
+    let mut r = Replay::default();
+    let grid = Zone::Production;
+    r.event(1, Start, A, grid, 0);
+    r.event(1, Move, (300, 246), grid, 10);
+    r.expect(&[]);
+    r.event(1, Move, (300, 245), grid, 15);
+    r.event(1, Move, (300, 244), grid, 18);
+    r.event(1, Move, (301, 244), grid, 20);
+    r.frame(600);
+    r.expect(&[ScrollCards(15), ScrollCards(1)]);
+    r.event(1, Move, (302, 253), Field, 605);
+    r.event(1, End, (302, 252), Field, 620);
+    r.frame(640);
+    r.expect(&[ScrollCards(-9), ScrollCards(1)]);
+    r.event(2, Start, A, grid, 660);
+    r.event(2, End, (301, 250), grid, 670);
+    r.expect(&[Tap(A, None)]);
+}
+
+#[test]
+fn production_drag_yields_to_pinch_without_replaying_scroll_or_tap() {
+    let mut r = Replay::default();
+    let grid = Zone::Production;
+    r.event(1, Start, A, grid, 0);
+    r.event(1, Move, (300, 229), grid, 10);
+    r.event(2, Start, (500, 229), grid, 20);
+    r.event(1, Move, (300, 225), grid, 25);
+    r.event(2, Move, (435, 229), grid, 30);
+    r.frame(40);
+    r.event(2, End, (435, 229), grid, 50);
+    r.event(1, End, A, grid, 60);
+    r.expect(&[ScrollCards(31), ResizeCards { enlarge: false }]);
+}
+
+#[test]
 fn production_card_retains_scroll_long_press_and_cancel() {
     let grid = Zone::Production;
     let mut r = Replay::default();
@@ -623,5 +659,5 @@ fn production_card_retains_scroll_long_press_and_cancel() {
     r.event(4, Start, B, grid, 590);
     r.event(4, End, B, grid, 600);
     r.event(3, End, A, Modifier(CANCEL), 610);
-    r.expect(&[Action::Scroll(-1.), Right(B), Right(B)]);
+    r.expect(&[ScrollCards(60), Right(B), Right(B)]);
 }

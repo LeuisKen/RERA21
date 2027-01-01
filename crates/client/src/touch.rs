@@ -25,7 +25,7 @@ pub enum Zone {
     Radar,
     /// Radar location with a possible command. A drag still pans.
     RadarAction,
-    /// A vertically scrollable control such as a production column.
+    /// A control that scrolls in whole rows.
     Scroll,
     /// The production grid scrolls with one finger and resizes with two.
     Production,
@@ -71,6 +71,8 @@ pub enum Action {
     ResizeCards {
         enlarge: bool,
     },
+    /// Production strip offset in logical pixels. Swiping up advances the strip.
+    ScrollCards(i32),
     Scroll(f32),
     Radar(Point),
     /// Shortcut ID and whether the player held it for a long press.
@@ -484,6 +486,13 @@ impl Single {
             Mode::Drag => emit(Action::Drag(p)),
             Mode::Aim if hit.world() => emit(Action::Preview(p)),
             Mode::Radar if hit.radar() => emit(Action::Radar(p)),
+            Mode::Scroll(last) if self.zone == Zone::Production => {
+                let delta = last.saturating_sub(p.1);
+                if delta != 0 {
+                    *last = p.1;
+                    emit(Action::ScrollCards(delta));
+                }
+            }
             Mode::Scroll(last) => {
                 let lines = (p.1 - *last) / SCROLL_ROW;
                 if lines != 0 {
