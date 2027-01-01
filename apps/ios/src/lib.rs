@@ -40,6 +40,7 @@ mod ios_bridge {
         ) -> i32;
         fn rera21_ios_paste_text(out_buf: *mut u8, buf_cap: u32) -> i32;
         fn rera21_ios_pick_path(folder: bool, zip_only: bool);
+        fn rera21_ios_open_website() -> bool;
     }
 
     struct CoreTextPlatformFont;
@@ -143,6 +144,10 @@ mod ios_bridge {
         }
     }
 
+    fn open_website() -> bool {
+        unsafe { rera21_ios_open_website() }
+    }
+
     fn attach_winit_view(view_ptr: usize) {
         unsafe {
             rera21_ios_attach_view(view_ptr as *mut c_void);
@@ -172,6 +177,7 @@ mod ios_bridge {
         rera21_engine_core::set_platform_font(Arc::new(CoreTextPlatformFont));
         rera21_engine_core::set_clipboard_reader(read_clipboard);
         rera21_engine_core::set_file_picker(trigger_file_picker);
+        rera21_engine_core::set_website_opener(open_website);
         if let Err(err) = rera21_engine_core::run_native_with_window_hook(attach_winit_view) {
             eprintln!("rera21_ios_main failed: {err}");
         }

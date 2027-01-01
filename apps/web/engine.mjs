@@ -5,6 +5,7 @@ import { mountFiles } from './resources.mjs';
 let unlockHandled = false;
 const touchPhase = { start: 0, move: 1, end: 2, cancel: 3 };
 let module, game, context, active = true, sound = false, failed = false;
+globalThis.visitWebsite = () => postMessage({ visitWebsite: true });
 globalThis.logFault = text => { throw Error(text); };
 globalThis.audioSamples = (samples, rate) => {
   if (!sound || !active || !samples.length) return;

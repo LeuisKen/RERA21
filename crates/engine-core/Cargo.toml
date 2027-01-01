@@ -56,6 +56,7 @@ wgpu = { version = "25.0.2", default-features = false, features = ["gles"] }
 winit = { version = "=0.30.13", default-features = false, features = ["x11"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
+semver = "1"
 rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
 arboard = { version = "3.6", default-features = false }
 

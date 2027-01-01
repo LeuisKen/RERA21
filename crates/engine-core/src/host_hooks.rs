@@ -31,6 +31,23 @@ static FILE_PICKER: Mutex<Option<FilePicker>> = Mutex::new(None);
 static MAP_CHOICE: Mutex<Option<std::sync::mpsc::Sender<PathBuf>>> = Mutex::new(None);
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
+static WEBSITE_OPENER: Mutex<Option<fn() -> bool>> = Mutex::new(None);
+
+/// Register the host's action for visiting the project website.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub fn set_website_opener(opener: fn() -> bool) {
+    if let Ok(mut slot) = WEBSITE_OPENER.lock() {
+        *slot = Some(opener);
+    }
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn open_website() -> bool {
+    let opener = WEBSITE_OPENER.lock().ok().and_then(|slot| *slot);
+    opener.is_some_and(|open| open())
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
 pub(crate) fn pick_map(folder: bool) -> Option<std::sync::mpsc::Receiver<PathBuf>> {
     let picker = FILE_PICKER.lock().ok().and_then(|slot| *slot)?;
     let (tx, rx) = std::sync::mpsc::channel();

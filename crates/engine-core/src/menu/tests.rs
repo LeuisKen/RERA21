@@ -237,6 +237,7 @@ fn desktop_rail_groups_match_actions_for_both_profiles() {
                 (2, menu.lan.t("選項", "Options"), true),
                 (3, menu.lan.t("遊戲資源", "Game Resources"), true),
                 (4, menu.lan.t("MOD 管理", "Mod Manager"), true),
+                (5, menu.lan.t("访问官网", "Visit Website"), true),
                 (7, menu.lan.t("全屏", "Fullscreen"), true),
                 (8, menu.lan.t("退出遊戲", "Exit Game"), true),
             ]
@@ -252,17 +253,33 @@ fn desktop_rail_groups_match_actions_for_both_profiles() {
             )
         };
         assert!(hint(7).contains("F11") && hint(7).contains("Alt+Enter"));
-        assert!(hint(5).is_empty() && hint(6).is_empty());
+        assert!(hint(5).contains("rera21.org") && hint(6).is_empty());
 
         assert!(!click_rail(&mut menu, &mut cfg, &lib, 3));
         assert!(matches!(menu.take_action(), Some(MenuAction::GameData)));
         assert!(!click_rail(&mut menu, &mut cfg, &lib, 4));
         assert!(matches!(menu.take_action(), Some(MenuAction::Mods)));
-        for gap in [5, 6] {
-            assert!(!click_rail(&mut menu, &mut cfg, &lib, gap));
-            assert!(!menu.cues.button);
-            assert!(menu.take_action().is_none());
-        }
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, MAIN_WEBSITE));
+        assert!(matches!(
+            menu.take_action(),
+            Some(MenuAction::Visit(crate::website::Page::Home))
+        ));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, MAIN_UPDATE));
+        assert!(!menu.cues.button);
+        assert!(menu.take_action().is_none());
+
+        let (x, y) = phys_of_logic(700, 220 + 42 * MAIN_UPDATE as i32);
+        assert!(!menu.pointer("down", x, y, &mut cfg, &lib));
+        menu.offer_update("0.0.10");
+        assert!(!menu.pointer("up", x, y, &mut cfg, &lib));
+        assert!(menu.take_action().is_none());
+        assert!(menu.update_notice.as_deref().unwrap().contains("v0.0.10"));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, MAIN_UPDATE));
+        assert!(matches!(
+            menu.take_action(),
+            Some(MenuAction::Visit(crate::website::Page::Downloads))
+        ));
+        assert_eq!(menu.page(), "main");
         assert!(!click_rail(&mut menu, &mut cfg, &lib, 0));
         let rows = menu.rail_rows(&cfg, &menu.maps, false);
         assert_eq!(
@@ -1499,7 +1516,10 @@ fn movie_skip_hint_on_gallery_and_briefing_accepts_clicks_away_from_hint() {
         assert!(rest.iter().all(|&v| v == 255));
     };
 
+    assert!(!click_rail(&mut menu, &mut cfg, &lib, 0));
+    assert_eq!(menu.page(), "single");
     assert!(!click_rail(&mut menu, &mut cfg, &lib, 3));
+    assert_eq!(menu.page(), "gallery");
     assert!(!click_rail(&mut menu, &mut cfg, &lib, 1));
     assert!(menu.gallery.playing());
     check_frame(&mut menu, &cfg);

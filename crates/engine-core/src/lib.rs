@@ -43,6 +43,7 @@ mod scene;
 mod seat_color;
 mod settings;
 mod terrain;
+mod website;
 
 #[cfg(target_arch = "wasm32")]
 mod browser;
@@ -54,10 +55,10 @@ pub use browser::Client;
 use browser::{host_audio, host_files, host_font, host_read};
 #[cfg(target_os = "android")]
 pub use host_hooks::set_android_resumed;
-#[cfg(any(target_os = "ios", target_os = "android"))]
-pub use host_hooks::set_touch_insets;
 #[cfg(not(target_arch = "wasm32"))]
 pub use host_hooks::{push_picked_path, set_clipboard_reader, set_file_picker};
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub use host_hooks::{set_touch_insets, set_website_opener};
 #[cfg(not(target_arch = "wasm32"))]
 pub use menu::font::{FontMetrics, PlatformFont, RasterGlyph, set_platform_font};
 

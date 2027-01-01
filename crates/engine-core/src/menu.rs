@@ -48,6 +48,8 @@ const RAIL_ROW_H: i32 = 42;
 const MAIN_OPTIONS: usize = if cfg!(target_arch = "wasm32") { 1 } else { 2 };
 const MAIN_GAME_DATA: usize = MAIN_OPTIONS + 1;
 const MAIN_MODS: usize = MAIN_OPTIONS + 2;
+const MAIN_WEBSITE: usize = MAIN_MODS + 1;
+const MAIN_UPDATE: usize = MAIN_WEBSITE + 1;
 const MAIN_FULLSCREEN: usize = BTN_ROWS - 2;
 /// Row-8 center y = 199 + 8×42 + 21. Tests only.
 #[cfg(test)]
@@ -122,6 +124,7 @@ impl NavAnim {
 }
 
 pub(crate) enum MenuAction {
+    Visit(crate::website::Page),
     Lan(crate::lan::Action),
     GameData,
     Mods,
@@ -159,6 +162,7 @@ pub struct Menu {
     // Editing the lobby may also commit a player name on focus loss.
     pending_skirmish: Option<Skirmish>,
     error: Option<String>,
+    update_notice: Option<String>,
     gallery: Gallery,
     logic: Canvas,
     hover: (i32, i32),
@@ -227,6 +231,7 @@ impl Menu {
             pending_action: None,
             pending_skirmish: None,
             error: None,
+            update_notice: None,
             gallery: Gallery::new(lib, &cfg.profile),
             logic: Canvas {
                 labels: Default::default(),
@@ -302,6 +307,29 @@ impl Menu {
         });
         self.saves.open(Storage::Load, rows, "", "");
     }
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    pub(crate) fn offer_update(&mut self, version: &str) {
+        self.update_notice.get_or_insert_with(|| {
+            let title = self.lan.t("新版本可用", "Update available");
+            let action = self.lan.t(
+                "点击「下载新版」前往官网下载。",
+                "Choose Get Update to visit the download page.",
+            );
+            format!("{title}  v{version}    {action}")
+        });
+    }
+
+    pub(crate) fn website_error(&mut self) {
+        self.show_error(
+            self.lan
+                .t(
+                    "无法打开浏览器，请访问 rera21.org",
+                    "Open rera21.org in your browser.",
+                )
+                .into(),
+        );
+    }
+
     pub(crate) fn show_error(&mut self, err: String) {
         self.error = Some(err);
     }
@@ -521,7 +549,13 @@ impl Menu {
             &rows,
             logic_hover,
             pressed,
-            self.error.as_deref().unwrap_or(&hint),
+            self.error.as_deref().unwrap_or_else(|| {
+                if self.page == "main" && hint.is_empty() {
+                    self.update_notice.as_deref().unwrap_or_default()
+                } else {
+                    &hint
+                }
+            }),
             rail_nav,
         );
 
@@ -752,8 +786,9 @@ impl Menu {
                 }
                 if in_rail(lx, ly) {
                     self.press_rail = true;
-                    self.press_row = rail_row_at(lx, ly);
-                    self.cues.button = self.press_row.is_some_and(|row| self.row_enabled(row, cfg));
+                    // A newly available action cannot inherit a press on an empty row.
+                    self.press_row = rail_row_at(lx, ly).filter(|&row| self.row_enabled(row, cfg));
+                    self.cues.button = self.press_row.is_some();
                     self.panel.close();
                 } else {
                     self.press_rail = false;
@@ -974,6 +1009,15 @@ impl Menu {
                 }
                 MAIN_GAME_DATA => {
                     self.pending_action = Some(MenuAction::GameData);
+                    false
+                }
+                MAIN_WEBSITE | MAIN_UPDATE => {
+                    let destination = if row == MAIN_UPDATE {
+                        crate::website::Page::Downloads
+                    } else {
+                        crate::website::Page::Home
+                    };
+                    self.pending_action = Some(MenuAction::Visit(destination));
                     false
                 }
                 MAIN_MODS => {
@@ -1590,7 +1634,11 @@ impl Menu {
                     (MAIN_OPTIONS, lan.t(page_title("options"), "Options"), true),
                     (MAIN_GAME_DATA, lan.t("遊戲資源", "Game Resources"), true),
                     (MAIN_MODS, lan.t("MOD 管理", "Mod Manager"), true),
+                    (MAIN_WEBSITE, lan.t("访问官网", "Visit Website"), true),
                 ];
+                if self.update_notice.is_some() {
+                    rows.push((MAIN_UPDATE, lan.t("下载新版", "Get Update"), true));
+                }
                 // Web and mobile hosts own their window mode.
                 if !cfg!(any(
                     target_arch = "wasm32",
@@ -1746,6 +1794,13 @@ fn hover_hint(
         ("main", MAIN_MODS) => lan
             .t("匯入、切換或停用 MOD", "Import, switch or disable mods.")
             .into(),
+        ("main", MAIN_WEBSITE) => lan
+            .t(
+                "在浏览器中访问 rera21.org",
+                "Visit rera21.org in your browser.",
+            )
+            .into(),
+        ("main", MAIN_UPDATE) => String::new(),
         ("main", MAIN_FULLSCREEN) => lan
             .t(
                 "切換全屏與視窗模式（F11 或 Alt+Enter）",

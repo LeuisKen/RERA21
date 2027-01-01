@@ -4,6 +4,8 @@
 mod branding;
 mod displays;
 mod title;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+mod updates;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -58,6 +60,8 @@ pub fn run(
     let capture_frames = plan_capture_frames(&script, frames_limit.is_some(), snapshot.is_some());
 
     let title = title::Title::new(cfg.interactive(), cfg.direct);
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    let updates = updates::Check::new(&cfg, crate::BUILD_LABEL);
     let game = Game::new_boxed(cfg)?;
 
     // Only `--frames` measurement keeps wall samples; capacity is the bound.
@@ -69,6 +73,8 @@ pub fn run(
     let mut app = Box::new(App {
         title,
         displays: displays::Displays::default(),
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        updates,
         game,
         #[cfg(target_os = "ios")]
         on_window_ready,
@@ -203,6 +209,8 @@ impl Visibility {
 struct App {
     title: title::Title,
     displays: displays::Displays,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    updates: Option<updates::Check>,
     game: Box<Game>,
     #[cfg(target_os = "ios")]
     on_window_ready: Option<fn(usize)>,
@@ -768,6 +776,13 @@ impl App {
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         self.poll_picked_path();
         self.prepare_surface(false);
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        if let Some(check) = &mut self.updates
+            && let Some(menu) = self.game.main_menu_mut()
+            && let Some(version) = check.poll(Instant::now())
+        {
+            menu.offer_update(version);
+        }
         self.canvas.labels.begin();
         let after_submit = self.game.frame(wall_ms, &mut self.canvas);
         // Setup can install a new library during this frame. Replace the old

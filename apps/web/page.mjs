@@ -42,6 +42,9 @@ function play(pcm, rate) {
 }
 
 const main = $('main');
+const website = $('#website');
+$('#website button').onclick = () => website.close();
+website.onclose = () => canvas.focus();
 const fullscreen = main.requestFullscreen || main.webkitRequestFullscreen;
 $('#full').disabled = !fullscreen;
 $('#full').onclick = () => {
@@ -111,6 +114,17 @@ function start(files, font) {
   worker.onerror = e => stop(e.message || '无法启动游戏线程');
   worker.onmessage = ({ data: m }) => {
     if (m.error) return stop(m.error);
+    if (m.visitWebsite && live && active && !stopped) {
+      const tab = window.open('about:blank', '_blank');
+      if (tab) {
+        tab.opener = null;
+        tab.location.replace('https://rera21.org/');
+      } else {
+        // Worker events may arrive after the browser's user activation expires.
+        website.showModal();
+      }
+      return;
+    }
     if (m.controls !== undefined) saveControls(m.controls);
     if (m.ready) {
       document.title = [m.label, $('#' + profile).textContent, 'Web'].join(' · ');
