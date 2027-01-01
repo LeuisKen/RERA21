@@ -57,6 +57,7 @@ pub(crate) use opponent::under_strength;
 mod orders;
 use rera21_parallel as parallel;
 mod reinforcement;
+mod response;
 mod score;
 mod settlement;
 pub use score::SkirmishResult;

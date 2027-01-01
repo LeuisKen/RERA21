@@ -32,13 +32,15 @@ use super::factory::{
 };
 use super::gatherers::{GathererPolicy, OreFleet, starts_in_vain};
 use super::live::LiveBattle;
+use super::response::{
+    Answered, DefenseSelection, combat_speed_lepton, commit, defense_score, response_budget,
+};
 use super::sale::{Sale, SaleOrder};
 use super::{Battle, Rules, Techno, Unit, UnitMeta, advance_next_id, configure_techno};
 
 use self::defense::{
-    DefenseBuilding, DefenseChoice, DefenseSelection, DefenseType, accumulate_force,
-    choose_defense, combat_range_lepton, combat_speed_lepton, defense_score, force_category,
-    posed_threat, response_budget,
+    DefenseBuilding, DefenseChoice, DefenseType, accumulate_force, choose_defense, force_category,
+    posed_threat,
 };
 use self::strategy::seat_in_range;
 use self::strategy::{
@@ -145,7 +147,7 @@ pub(super) struct Opponent {
     /// Production bias / emergency / building-attack latch.
     strategy: HouseStrategy,
     /// Entries expire when the attacker is eligible to trigger a response again.
-    defense_cd: Vec<(u32, u32)>,
+    answered: Answered,
     response_roles: Vec<(u32, bool)>,
     defenses: Vec<DefenseBuilding>,
     defense_choices: Vec<DefenseType>,
@@ -1212,15 +1214,11 @@ impl Opponent {
                     continue;
                 }
                 if !roles_ready {
-                    self.defense_cd.retain(|&(_, until)| tick < until);
+                    self.answered.expire(tick);
                     self.triggers.response_roles(&mut self.response_roles);
                     roles_ready = true;
                 }
-                if !self
-                    .defense_cd
-                    .iter()
-                    .any(|&(id, until)| id == hit.firer_id && tick < until)
-                {
+                if !self.answered.contains(hit.firer_id, tick) {
                     self.respond_to_hit(b, rules, meta, share, hit.victim_id, hit.firer_id);
                 }
             }
@@ -1643,7 +1641,7 @@ impl Opponent {
                     let Some(distance) = b.response_distance(self.side, id, attacker) else {
                         continue;
                     };
-                    let range = combat_range_lepton(b.current_weapon_range_256(id).unwrap_or(0));
+                    let range = b.current_weapon_range_256(id).unwrap_or(0).max(0);
                     defense_score(distance, range, combat_speed_lepton(t.speed), threat)
                 };
                 selection.consider(id, score, kind == KIND_INFANTRY, false);
@@ -1652,31 +1650,15 @@ impl Opponent {
                 }
             }
         }
-        let mut committed = 0i32;
-        for &(id, _) in &selection.ranked()[..usize::from(selection.len())] {
-            let Some(t) = super::techno_for(meta, rules, id) else {
-                continue;
-            };
-            if !self
-                .triggers
+        let sufficient = commit(selection.ranked(), selection.budget(), |id| {
+            let t = super::techno_for(meta, rules, id)?;
+            self.triggers
                 .respond(b, self.side, id, attacker, victim, role(id) == Some(true))
-            {
-                continue;
-            }
-            committed = committed.saturating_add(techno_posed_threat(t));
-            if committed > selection.budget() {
-                let until = b.tick_count().saturating_add(self.kit.defense_delay);
-                self.push_defense_cd(attacker, until);
-                break;
-            }
-        }
-    }
-
-    fn push_defense_cd(&mut self, attacker_id: u32, until: u32) {
-        if let Some(slot) = self.defense_cd.iter_mut().find(|s| s.0 == attacker_id) {
-            slot.1 = until;
-        } else {
-            self.defense_cd.push((attacker_id, until));
+                .then(|| techno_posed_threat(t))
+        });
+        if sufficient {
+            let until = b.tick_count().saturating_add(self.kit.defense_delay);
+            self.answered.insert(attacker, until);
         }
     }
 

@@ -1419,16 +1419,12 @@ fn mixed_recruit_spends_exact_budget_on_the_requested_types() {
 }
 
 #[test]
-fn distinct_attackers_and_plan_nodes_retain_the_first_and_last() {
+fn plan_nodes_and_lost_buildings_retain_the_first_and_last() {
     let mut ai = Opponent::new(1_000);
     for id in 1..=96 {
-        ai.push_defense_cd(id, id + 225);
         ai.remember_plan_id(id);
         ai.threat.note_lost_building(id, 4, 1, 2);
     }
-    ai.push_defense_cd(1, 500);
-    assert_eq!(ai.defense_cd.len(), 96);
-    assert_eq!(ai.defense_cd[0], (1, 500));
     assert_eq!(ai.plan_ids.len(), 96);
     assert_eq!((ai.plan_ids[0], ai.plan_ids[95]), (1, 96));
     for id in 1..=96 {
