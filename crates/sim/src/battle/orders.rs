@@ -10,7 +10,10 @@ use alloc::vec::Vec;
 
 use crate::orders::{OrderFocus, OrderKind, OrderSpec};
 
-use super::{Battle, KIND_BASE, Order, SIDE_NEUTRAL, SIDE_PLAYER, maneuvers::Maneuver};
+use super::{
+    Battle, KIND_BASE, Order, SIDE_NEUTRAL, SIDE_PLAYER, maneuvers::Maneuver,
+    scenario::RecruitMission,
+};
 
 // Local object interactions have no wire discriminant. Keep the capability
 // chosen at issue time so a captured target cannot turn a shot into a repair.
@@ -91,7 +94,7 @@ pub struct OrderBank {
     ally_pairs: Vec<(u8, u8)>,
     next_sequence: u64,
     cheer_ready_at: u32,
-    cheer_cooldown: Option<u32>,
+    cheer_cooldown: u32,
     pending_total: u32,
 }
 
@@ -175,9 +178,11 @@ impl OrderBank {
 }
 
 impl Battle {
-    /// Shared player cooldown, in simulation ticks.
+    /// The cheer key waits this many steps after each accepted press. Its
+    /// clock already runs for 100 steps when the match starts.
     pub fn set_cheer_cooldown(&mut self, ticks: u32) {
-        self.order_bank.cheer_cooldown = Some(ticks);
+        self.order_bank.cheer_cooldown = ticks;
+        self.order_bank.cheer_ready_at = ticks.saturating_add(1).saturating_sub(100);
     }
 
     /// Filter the request in place for script and boarding interruptions.
@@ -654,71 +659,50 @@ impl Battle {
         )
     }
 
-    /// Cheer idle living infantry. Campaign (any house) skips the player-only
-    /// admit path; player UI selections still share one cooldown latch.
-    pub fn order_cheer(&mut self, ids: &[u32]) -> u32 {
-        if self.winner.is_some() || ids.is_empty() {
-            return 0;
+    /// The cheer key. Each accepted press starts the waiting time, also when
+    /// no soldier is able to cheer. A map trigger calls [`Self::cheer`] and
+    /// neither waits nor starts the time.
+    pub fn order_cheer(&mut self, ids: &[u32]) -> bool {
+        if self.winner.is_some() || self.tick < self.order_bank.cheer_ready_at {
+            return false;
         }
-        let mut all_player = true;
-        let mut any = false;
+        self.order_bank.cheer_ready_at = self
+            .tick
+            .saturating_add(self.order_bank.cheer_cooldown)
+            .saturating_add(1);
+        self.cheer(ids);
+        true
+    }
+
+    /// Soldiers on guard raise their arms. The others ignore it.
+    pub fn cheer(&mut self, ids: &[u32]) {
         for &id in ids {
-            let Some(i) = self.index_of(id) else {
-                continue;
-            };
-            let u = self.units[i];
-            if u.hp <= 0 || u.kind != super::KIND_INFANTRY {
-                continue;
-            }
-            any = true;
-            if u.side != SIDE_PLAYER {
-                all_player = false;
+            if let Some(i) = self.index_of(id)
+                && self.can_cheer(i)
+            {
+                self.agents[i].cheered = Some(self.tick);
+                self.order_bank
+                    .effects
+                    .push(OrderEffect::Cheer { unit: id });
             }
         }
-        if !any {
-            return 0;
-        }
-        // Player UI cheer: one shared cooldown (baseline cheerCooldownTicks).
-        // Campaign trigger 113 does not gate on cooldown.
-        if all_player && self.tick < self.order_bank.cheer_ready_at {
-            return 0;
-        }
-        let mut accepted = 0u32;
-        for &id in ids {
-            if self.cheer_one(id) {
-                accepted = accepted.saturating_add(1);
-            }
-        }
-        if accepted > 0 && all_player {
-            self.order_bank.cheer_ready_at = self
-                .tick
-                .saturating_add(self.order_bank.cheer_cooldown.unwrap_or(300));
-        }
-        accepted
+    }
+
+    fn can_cheer(&self, i: usize) -> bool {
+        let unit = &self.units[i];
+        unit.kind == super::KIND_INFANTRY
+            && matches!(
+                self.inventory_mission(unit.id),
+                Some(RecruitMission::Guard | RecruitMission::AreaGuard)
+            )
+            && self.at_rest(i)
+            && !self.swimming(unit.id)
     }
 
     /// Steps since the unit last started to cheer.
     pub fn cheer_age(&self, id: u32) -> Option<u32> {
         self.tick
             .checked_sub(self.agents[self.index_of(id)?].cheered?)
-    }
-
-    /// Idle-only infantry cheer pulse (no cooldown mutate).
-    fn cheer_one(&mut self, id: u32) -> bool {
-        if !self.unit_order_idle(id) {
-            return false;
-        }
-        let Some(i) = self.index_of(id) else {
-            return false;
-        };
-        if self.units[i].kind != super::KIND_INFANTRY || self.units[i].hp <= 0 {
-            return false;
-        }
-        self.agents[i].cheered = Some(self.tick);
-        self.order_bank
-            .effects
-            .push(OrderEffect::Cheer { unit: id });
-        true
     }
 
     pub fn order_deploy(&mut self, id: u32) -> u32 {
@@ -1103,7 +1087,7 @@ impl Battle {
             OrderKind::Occupy => self.exec_occupy(id, spec.focus),
             OrderKind::Deploy | OrderKind::DeploySelected => self.exec_deploy(id),
             OrderKind::Stop => self.exec_stop(id),
-            OrderKind::Cheer => self.exec_cheer(id),
+            OrderKind::Cheer => self.order_cheer(&[id]),
             OrderKind::Dock => self.exec_dock(id, spec.focus),
             OrderKind::Gather => self.exec_gather(id, spec.focus),
             OrderKind::Repair => self.exec_repair(id, spec.focus),
@@ -1529,27 +1513,6 @@ impl Battle {
                 .push(OrderEffect::RallyReset { building: id });
         }
         true
-    }
-
-    fn exec_cheer(&mut self, id: u32) -> bool {
-        // Single-id path (queued / resolve): still honour shared player cooldown.
-        if self.living_player(id) && self.tick < self.order_bank.cheer_ready_at {
-            return false;
-        }
-        if !self.cheer_one(id) {
-            return false;
-        }
-        if self.living_player(id) {
-            self.order_bank.cheer_ready_at = self
-                .tick
-                .saturating_add(self.order_bank.cheer_cooldown.unwrap_or(300));
-        }
-        true
-    }
-
-    /// Whether the unit's agent order is Idle (campaign cheer / queue gate).
-    pub fn order_is_idle(&self, id: u32) -> bool {
-        self.unit_order_idle(id)
     }
 
     fn living_player(&self, id: u32) -> bool {
