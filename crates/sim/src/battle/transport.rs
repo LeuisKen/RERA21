@@ -1220,8 +1220,9 @@ impl Battle {
         self.cull_passengers_without_escape(&[]);
     }
 
-    /// Direct destruction and deletion suppress escape on the listed carriers.
-    /// An unsourced blast can still leave survivors in another transport.
+    /// Direct destruction and deletion suppress escape on the listed carriers,
+    /// except for the garrison of a building. An unsourced blast can still
+    /// leave survivors in another transport.
     pub(super) fn cull_passengers_without_escape(&mut self, forced: &[u32]) {
         if self.transport.cargo.is_empty() && self.transport.pending.is_empty() {
             return;
@@ -1299,8 +1300,7 @@ impl Battle {
     }
 
     fn release_dying_cargo(&mut self, carrier: u32, cx: i32, cy: i32, mobility: u8, forced: bool) {
-        let mut kill_all = forced
-            || mobility == MOBILITY_FLY
+        let mut kill_all = mobility == MOBILITY_FLY
             || self
                 .index_of(carrier)
                 .is_some_and(|i| self.explodes_on_loss(i));
@@ -1315,9 +1315,9 @@ impl Battle {
             // A destroyed shelter cannot retry or eject through its rubble.
             kill_all = true;
         }
-        // A garrison walks out above. Nobody else leaves a building that an
-        // explosive charge has destroyed.
-        kill_all |= self.demolitions.iter().any(|d| d.target == carrier);
+        // A garrison walks out above. Nobody else leaves a carrier that a script
+        // has destroyed, or a building that an explosive charge has destroyed.
+        kill_all |= forced || self.demolitions.iter().any(|d| d.target == carrier);
         self.ensure_occupancy();
         while let Some(ci) = self.transport.cargo.last_slot(carrier) {
             let entry = self.transport.cargo.remove(ci);
