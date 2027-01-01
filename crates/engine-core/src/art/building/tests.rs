@@ -2389,6 +2389,42 @@ fn factory_door_pose_ignores_loop_ranges_and_keeps_shadows_separate() {
 }
 
 #[test]
+fn factory_door_draws_the_shadow_paired_with_each_body() {
+    let px = [1u8; 16];
+    let mut frames = [[0u8; 16]; 4];
+    for (i, f) in frames.iter_mut().enumerate() {
+        f[i] = 1;
+    }
+    let door = raw_shp(4, 4, &[&frames[0], &frames[1], &frames[2], &frames[3]]);
+    let (_root, lib) = bib_fixture_lib(&[
+        ("mill.shp", &raw_shp(4, 4, &[&px, &px])),
+        ("door.shp", &door),
+    ]);
+    let rules = Ini::parse(b"[MILL]\nImage=MILL\n").unwrap();
+    let ini = Ini::parse(b"[MILL]\nFoundation=1x1\nUnderRoofDoorAnim=DOOR\nRoofDeployingAnim=DOOR\n[DOOR]\nLoopEnd=9\nRate=400\n").unwrap();
+    let mut art = test_art_with_palette(rules, ini);
+    for damaged in [false, true] {
+        let pose = DoorPose {
+            roof: true,
+            damaged,
+        };
+        for front in [false, true] {
+            for tick in 0..12 {
+                let (image, _, _) = art
+                    .factory_door(&lib, "MILL", 0, tick, pose, front)
+                    .unwrap();
+                let alpha = |i: usize| image.pixels[i * 4 + 3];
+                let body = usize::from(damaged);
+                assert_eq!(alpha(body), 255);
+                assert_eq!(alpha(1 - body), 0);
+                assert_eq!(alpha(2 + body), SHADOW_A);
+                assert_eq!(alpha(3 - body), 0);
+            }
+        }
+    }
+}
+
+#[test]
 fn factory_door_plan_requires_both_layers() {
     let px = [1u8; 16];
     let (_root, lib) = bib_fixture_lib(&[

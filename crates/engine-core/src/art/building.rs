@@ -953,7 +953,7 @@ impl Art {
     }
 
     /// The active exit selects a single rear/front layer pair for the entire delivery.
-    /// Door sheets advance with the delivery, Active overlays on the front layer
+    /// Door sheets follow building condition. Active overlays on the front layer
     /// keep the clock of the structure. `front == false` returns
     /// UnderDoorAnim alone; `front == true` returns DeployingAnim composited with
     /// ActiveAnim…Four. Body and Idle are not drawn here — caller sandwiches the
