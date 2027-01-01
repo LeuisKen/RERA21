@@ -28,26 +28,49 @@ impl Battle {
         self.units[i].kind != KIND_BASE && (a.mobility != MOBILITY_FLY || a.motion.jet != 0)
     }
 
+    /// The unit has finished its orders and has no guard duty yet. It can
+    /// still be on the last stride.
+    fn lacks_watch(&self, i: usize) -> bool {
+        let a = &self.agents[i];
+        a.order == Order::Idle
+            && a.maneuver == Maneuver::None
+            && a.ground_guard.is_none_or(|g| g.in_transit())
+            && !a.worker
+            && !a.sleeping
+            && !a.hunting
+            && !(a.scan.hover_stopped && !a.opportunity_fire)
+            && self.can_watch_area(i)
+            && !self.units[i].in_parasite_limbo()
+            && !self.guard_unavailable(i)
+            && !self.factory_delivering(i)
+    }
+
+    /// The script of these units has ended. A unit that has arrived keeps the
+    /// local guard of a team member. It gets its own default, which can be an
+    /// area guard, only after another order.
+    pub fn end_team_script(&mut self, members: &[u32]) {
+        for &id in members {
+            if let Some(i) = self.index_of(id)
+                && self.abilities.rows[i].guard_area
+                && self.lacks_watch(i)
+                && let Some(rate) = self.infantry_guard_ticks
+            {
+                self.agents[i]
+                    .ground_guard
+                    .get_or_insert_with(|| super::GroundGuard::new(rate))
+                    .arrive();
+            }
+        }
+    }
+
     /// An idle unit stands guard. `DefaultToGuardArea=yes` makes that an area
     /// guard. In a mission this also covers units that the map did not place
     /// on guard, such as reinforcements after their script has ended.
     pub(in crate::battle) fn resume_default_watch(&mut self, i: usize) {
-        let a = &self.agents[i];
-        if a.order != Order::Idle
-            || a.maneuver != Maneuver::None
-            || a.ground_guard.is_some_and(|g| !g.in_transit())
-            || a.worker
-            || a.sleeping
-            || a.hunting
-            || (a.scan.hover_stopped && !a.opportunity_fire)
-            || a.move_cooldown != 0
-            || !self.can_watch_area(i)
-            || self.units[i].in_parasite_limbo()
-            || self.guard_unavailable(i)
-            || self.factory_delivering(i)
-        {
+        if !self.lacks_watch(i) || self.agents[i].move_cooldown != 0 {
             return;
         }
+        let a = &self.agents[i];
         // A team can leave an unarmed engineer idle after a failed attack.
         // Resume its local search without ordering entry into a building.
         let idle_engineer = a.special.engineer

@@ -84,6 +84,11 @@ impl GroundGuard {
             watch: Watch::Local,
         }
     }
+
+    /// The drive ends in a local guard. The last stride keeps its own clock.
+    pub(super) fn arrive(&mut self) {
+        self.watch = Watch::Local;
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
