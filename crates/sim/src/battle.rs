@@ -4260,6 +4260,7 @@ impl Battle {
         // Sustained actions own one live channel. Re-firing creates duplicate
         // effects and a second projectile while the first is still tracking.
         if self.holding_magnet(self.units[ui].id, target)
+            || self.temporal_target(self.units[ui].id) == Some(target)
             || self
                 .drain_links()
                 .any(|link| link == (self.units[ui].id, target))
@@ -5131,6 +5132,7 @@ impl Battle {
         // Retaliation also queries weapon compatibility for a death blast.
         // A launched actor, however, has no map position for weapon selection.
         if self.units[target].in_parasite_limbo()
+            || !self.can_aim_during_erasure(attacker, target)
             || !self.contact_layer_allowed(attacker, target)
             || self.parachuting_at(attacker)
             || self.grip_blocks_tracking(attacker)

@@ -61,6 +61,7 @@ impl Battle {
 
     pub(super) fn object_order_allowed(&self, ui: usize, ti: usize, force: bool) -> bool {
         self.contact_layer_allowed(ui, ti)
+            && self.can_aim_during_erasure(ui, ti)
             && (self.attack_order_allowed(ui, ti) || (force && self.bridge_charge_allowed(ui, ti)))
     }
 

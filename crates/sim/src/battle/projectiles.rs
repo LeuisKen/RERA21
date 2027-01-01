@@ -629,6 +629,27 @@ impl Battle {
             .unwrap_or_else(|| self.warhead_effects(from, slot))
     }
 
+    /// An active erasure excludes ordinary warheads. Resolve the selected
+    /// slot, including weapons carried by passengers, before accepting fire.
+    pub(super) fn can_aim_during_erasure(&self, ui: usize, ti: usize) -> bool {
+        !self.is_warped(self.units[ti].id)
+            || self.select_base_weapon(ui, ti).is_some_and(|(slot, _, _)| {
+                let gun = &self.agents[ui].ballistics[usize::from(slot)];
+                self.projectile_effects(gun.payload_id, self.units[ui].id, slot)
+                    .temporal
+            })
+    }
+
+    pub(super) fn payload_can_target(
+        &self,
+        target: u32,
+        from: u32,
+        slot: u8,
+        gun: &Ballistics,
+    ) -> bool {
+        !self.is_warped(target) || self.projectile_effects(gun.payload_id, from, slot).temporal
+    }
+
     fn flight_effects(&self, shot: &Flight) -> super::WarheadEffects {
         self.projectile_effects(shot.payload_id, shot.from_id, shot.slot)
     }
@@ -1324,6 +1345,12 @@ impl Battle {
             rof,
             targets,
         } = payload;
+        let from_id = rider.map_or(self.units[ai].id, |_| self.shot_buf[index].from);
+        if let Some(ti) = ti
+            && !self.payload_can_target(self.units[ti].id, from_id, slot, &ballistics)
+        {
+            return false;
+        }
         let boarding = ballistics.limbo_launch
             && rider.is_none()
             && self.warhead_effects(self.units[ai].id, slot).parasite;
@@ -1341,7 +1368,6 @@ impl Battle {
         // Use the recorded origin for both the launch and the impact.
         let from_x = self.shot_buf[index].x;
         let from_y = self.shot_buf[index].y;
-        let from_id = rider.map_or(self.units[ai].id, |_| self.shot_buf[index].from);
         let to_id = ti.map_or(0, |i| self.units[i].id);
         if self.projectiles.fire_linked(from_id)
             || (ballistics.fire_profile != 0 && matches!(self.agents[ai].order, Order::Move { .. }))

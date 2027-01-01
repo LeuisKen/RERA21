@@ -2893,8 +2893,7 @@ fn temporal_riders_freeze_and_erase_at_equipped_strength_without_hp_hits() {
             // The ordered projectile visit may defer a second contact when it
             // removes the first one. Count each emitter only after its impact.
             let mut landed = [false; 2];
-            // The single beam reloads before erasure. Its next shot must
-            // neither reset the accumulated work nor count as a second beam.
+            // Even after reloading, an emitter sustains the existing link.
             let mut budget = 1000u32;
             while budget > 0 {
                 for id in 1..=riders.max(1) {
@@ -2908,12 +2907,41 @@ fn temporal_riders_freeze_and_erase_at_equipped_strength_without_hp_hits() {
                 assert!(!b.hits().iter().any(|hit| hit.to == 9));
                 budget = budget.saturating_sub(8 * emitters);
                 b.tick();
+                assert!(!b.shots().iter().any(|s| s.to == 9));
             }
             assert_eq!(landed, [true, riders == 2]);
             assert!(!b.is_warped(9));
             assert!(b.index_of(9).is_none_or(|i| b.units[i].hp == 0));
         }
     }
+}
+
+#[test]
+fn erased_contacts_reject_ordinary_guns_but_keep_other_temporal_emitters() {
+    let mut b = temporal_engagement(KIND_TANK, 2);
+    b.tick();
+    assert!(b.is_warped(9));
+    let host = b.index_of(3).unwrap();
+    let target = b.index_of(9).unwrap();
+    let gun = b.agents[host].spec.as_mut().unwrap();
+    gun.targets = 1;
+    gun.damage = 15;
+    assert!(!b.can_player_attack(&[3], 9));
+    assert!(!b.can_force_attack(&[3], 9));
+    assert_eq!(b.order_attack(&[3], 9, true), 0);
+    assert_eq!(b.order_force_attack(&[3], 9, false), 0);
+    assert_eq!(
+        b.group_pointer(&[3], 9),
+        Some(crate::battle::MemberAction::NoFire)
+    );
+    assert!(b.opentop_weapon(1, host, target).is_some());
+    b.transport.cargo[1].agent.ballistics[0] = Ballistics::default();
+    assert!(b.opentop_weapon(1, host, target).is_none());
+    for id in [1, 2] {
+        b.temporal_release_attacker(id);
+    }
+    assert!(b.can_player_attack(&[3], 9));
+    assert!(b.opentop_weapon(1, host, target).is_some());
 }
 
 #[test]

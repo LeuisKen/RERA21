@@ -2125,7 +2125,9 @@ impl Battle {
                 });
             // A running beam can outlast the weapon's acquisition range. Keep
             // the aim until the tether breaks or the rider takes another shot.
-            if aim.is_none() && self.temporal_target(id).is_some() {
+            if let Some(locked) = self.temporal_target(id)
+                && aim.is_none_or(|(vi, _)| self.units[vi].id == locked)
+            {
                 continue;
             }
             if aim.is_none() && !entry.agent.no_passive && self.tick >= entry.agent.scan.visit {
@@ -2272,7 +2274,9 @@ impl Battle {
                 }
                 _ => continue,
             };
-            if !self.supports_payload(&entry.agent, slot, ballistics) {
+            if !self.supports_payload(&entry.agent, slot, ballistics)
+                || !self.payload_can_target(target.id, entry.unit.id, slot, ballistics)
+            {
                 continue;
             }
             if slot == 0 && self.control_primary(&entry.agent) {
