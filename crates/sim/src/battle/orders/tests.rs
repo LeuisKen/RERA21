@@ -263,15 +263,17 @@ fn an_accepted_cheer_key_starts_its_waiting_time_without_a_soldier() {
 #[test]
 fn each_seat_observes_the_initial_and_repeat_cheer_delays() {
     let mut b = roster(1, KIND_INFANTRY);
+    assert!(b.set_skirmish_seats([(SIDE_PLAYER, 0, false), (SIDE_ENEMY, 0, false)]));
+    assert!(b.register_human_bank(SIDE_ENEMY, 0));
     b.set_cheer_cooldown(120);
     b.tick = 20;
-    for side in [SIDE_PLAYER, 4] {
-        b.select_human(side);
+    for side in [SIDE_PLAYER, SIDE_ENEMY] {
+        assert!(b.select_human(side));
         assert!(!b.order_cheer(&[]));
     }
     b.tick = 21;
-    for side in [4, SIDE_PLAYER] {
-        b.select_human(side);
+    for side in [SIDE_ENEMY, SIDE_PLAYER] {
+        assert!(b.select_human(side));
         assert!(b.order_cheer(&[]));
         assert!(!b.order_cheer(&[]));
     }
@@ -279,7 +281,7 @@ fn each_seat_observes_the_initial_and_repeat_cheer_delays() {
     assert!(!b.order_cheer(&[]));
     b.tick = 142;
     assert!(b.order_cheer(&[]));
-    b.select_human(4);
+    assert!(b.select_human(SIDE_ENEMY));
     assert!(b.order_cheer(&[]));
 }
 
