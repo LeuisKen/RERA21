@@ -2111,7 +2111,6 @@ impl Game {
     }
 
     fn hud_pointer(&mut self, x: i32, y: i32) {
-        let before_tab = self.hud.active_tab;
         let was_menu = self.hud.menu;
         let was_paused = self.hud.paused;
         let mut speed = self.clock.speed();
@@ -2144,7 +2143,7 @@ impl Game {
             self.audio.general("guibuildsound");
             self.audio.general("scoldsound");
         }
-        if self.hud.active_tab != before_tab {
+        if self.hud.take_tab_click() {
             self.audio.general("guitabsound");
         }
         // HUD Menu / Continue mutate pause directly — align with Esc restore rules.

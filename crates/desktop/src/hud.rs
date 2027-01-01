@@ -243,6 +243,7 @@ pub struct Hud {
     /// Support list keys cached only when the live list identity changes.
     support_keys: Vec<String>,
     target_prompt: Option<TargetPrompt>,
+    tab_clicked: bool,
     tactical_timers: clocks::Panel,
     support_order: Vec<usize>,
     /// Retained production strip order per sidebar tab (survivors keep seats).
@@ -1051,6 +1052,10 @@ impl Hud {
         self.target_prompt.take()
     }
 
+    pub(crate) fn take_tab_click(&mut self) -> bool {
+        std::mem::take(&mut self.tab_clicked)
+    }
+
     pub(crate) fn take_queue_rejection(
         &mut self,
         session: Option<&rera21_match::battle::BattleSession>,
@@ -1297,6 +1302,7 @@ impl Hud {
             }
             HitKind::Repair | HitKind::Sell | HitKind::Tab(_) => {
                 use crate::commands::Command;
+                self.tab_clicked = matches!(hit.kind, HitKind::Tab(_));
                 self.sidebar_command(
                     match hit.kind {
                         HitKind::Tab(n) => Command::Tab(n),
