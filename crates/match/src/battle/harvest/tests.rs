@@ -578,6 +578,12 @@ fn placed_ai_miner_guards_until_its_own_house_can_receive_ore() {
         h.visit_missions(&mut b, &rules, &meta);
         h.tick(&mut b, &rules, &meta);
         assert_eq!(h.miners[&1].target_ore, None);
+        let expected = if harvest {
+            rera21_sim::battle::RecruitMission::Harvest
+        } else {
+            rera21_sim::battle::RecruitMission::Guard
+        };
+        assert!(b.inventory_mission(1) == Some(expected));
         assert_eq!(
             h.miners[&1].clock,
             if harvest {

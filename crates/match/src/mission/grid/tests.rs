@@ -77,6 +77,7 @@ fn techno(id: &str, power: i32, factory: &str) -> Techno {
         wing: None,
         movement_scale: 0,
         locomotor: None,
+        fixed_route: false,
         speed_class: None,
         jumpjet: None,
         lift_motion: [0; 7],

@@ -767,8 +767,7 @@ impl SessionAbilities {
         let c4 = rules.warhead(&c.c4_warhead);
         battle.set_combat_damage(CombatDamage {
             player_scatter: c.player_scatter,
-            guard_scatter: c.guard_scatter,
-            guard_retaliate: c.guard_retaliate,
+            mission_responses: c.mission_responses,
             c4_infantry_death: c4.map_or(CombatDamage::default().c4_infantry_death, |wh| {
                 wh.infantry_death
             }),

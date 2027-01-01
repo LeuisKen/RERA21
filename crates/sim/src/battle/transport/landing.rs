@@ -43,6 +43,23 @@ impl Battle {
             && self.transport_carrier_idle(i)
     }
 
+    /// A handoff after the last rider preserves the remaining visits.
+    /// The new house may recruit this vehicle when Unload finishes.
+    pub(in crate::battle) fn transfer_finished_hold(&mut self, i: usize, side: u8) {
+        let unit = self.units[i];
+        if self.agents[i].lift[0] == 0 || self.cargo_count(unit.id) != 0 {
+            return;
+        }
+        if let Some(job) = self
+            .transport
+            .unloading
+            .iter_mut()
+            .find(|job| job.carrier == unit.id && job.side == unit.side)
+        {
+            job.side = side;
+        }
+    }
+
     /// The cabin can already be empty while the carrier still owns Unload.
     /// An order that moves the carrier interrupts that mission even before the
     /// next transport visit. Answering fire does not, as long as a ground
@@ -433,6 +450,46 @@ mod tests {
             let i = b.index_of(CAR).unwrap();
             assert_eq!((b.units[i].x, b.units[i].y) != (8, 8), n > 2, "case {n}");
         }
+    }
+
+    #[test]
+    fn changing_owner_after_the_last_rider_preserves_the_final_unload_visits() {
+        use crate::battle::{CombatDamage, MissionResponses, RecruitMission};
+        let mut b = loaded_car(1, 128);
+        b.set_combat_damage(CombatDamage {
+            mission_responses: MissionResponses::default().with(
+                RecruitMission::Unload,
+                false,
+                false,
+            ),
+            ..Default::default()
+        });
+        assert!(b.configure(
+            CAR,
+            crate::battle::UnitSpec {
+                max_hp: 100,
+                targets: 0,
+                range_256: 0,
+                damage: 0,
+                rof: 0,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            }
+        ));
+        assert!(!b.script_unload(SIDE_PLAYER, &[CAR]));
+        assert_eq!(exits(&mut b, 6).len(), 1);
+        assert!(b.script_unload(SIDE_PLAYER, &[CAR]));
+        b.scenario_transfer(&[CAR], SIDE_ENEMY);
+        assert!(b.recruit_mission(CAR, true) == Some(RecruitMission::Unload));
+        let i = b.index_of(CAR).unwrap();
+        b.scatter_on_wound(i, 0, SIDE_PLAYER);
+        assert_eq!(b.agents[i].order, Order::Idle);
+        exits(&mut b, 40);
+        assert!(b.recruit_mission(CAR, true) == Some(RecruitMission::Guard));
+        b.script_move(SIDE_ENEMY, &[CAR], 4, 4);
+        assert_eq!(b.agents[i].order, Order::Move { x: 4, y: 4 });
     }
 
     #[test]

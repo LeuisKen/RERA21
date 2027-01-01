@@ -781,8 +781,20 @@ impl Walls {
         lift: i32,
     ) {
         let bottom = foot(shadow, y, pivot).unwrap_or(y + shadow.h as i32);
+        self.clip_upright(shadow, (x, y), bottom, lift);
+    }
+
+    /// A single upright sheet. All pixels, including translucent ones,
+    /// are at the sheet's depth rather than casting their own shadow.
+    pub(crate) fn clip_upright(
+        &self,
+        sprite: &mut Cow<'_, Image>,
+        at: (i32, i32),
+        bottom: i32,
+        lift: i32,
+    ) {
         let upright = Upright::new(bottom, lift, self.scroll);
-        self.cut(shadow, (x, y), || lift, |row| Row::all(upright.at(row)));
+        self.cut(sprite, at, || lift, |row| Row::all(upright.at(row)));
     }
 
     /// `bottom` is the screen row of the point that stands at height `lift`.

@@ -124,7 +124,11 @@ fn guard_recognizes_an_exploding_enemy_without_chasing_its_dead_body() {
         b.set_campaign(true);
         b.scenario_ground_guard(2, 26);
         b.set_combat_damage(CombatDamage {
-            guard_retaliate: can_reply,
+            mission_responses: crate::battle::MissionResponses::default().with(
+                crate::battle::RecruitMission::Guard,
+                true,
+                can_reply,
+            ),
             ..Default::default()
         });
         bind(&mut b, 1, true);

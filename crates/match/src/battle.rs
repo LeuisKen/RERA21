@@ -60,6 +60,9 @@ mod score;
 mod settlement;
 pub use score::SkirmishResult;
 pub mod support;
+mod underlay;
+use underlay::FxRoute;
+pub use underlay::{MaskedLaunch, MaskedMobile};
 mod vision;
 pub use vision::{BridgeRepairCue, SensorCue};
 mod wings;
@@ -930,20 +933,38 @@ pub struct WeaponCue {
 }
 
 impl WeaponCue {
-    fn released(event: &Shot, visible: &ShotDto) -> Option<Self> {
-        if visible.from == SHROUD_CLEARED_ID || visible.rotary_pair.is_some() {
+    fn released(
+        event: &Shot,
+        visible: Option<&ShotDto>,
+        battle: &Battle,
+        vision: Option<&VisionState>,
+    ) -> Option<Self> {
+        let (type_key, variant) = event.effect.report?;
+        // A tracer requires two endpoints. A report only needs a visible
+        // muzzle. Reuse the tracer's source check whenever it survived.
+        if event.effect.rotary_pair.is_some()
+            || event.from == SHROUD_CLEARED_ID
+            || !visible.map_or_else(
+                || {
+                    vision.is_none_or(|view| {
+                        view.is_explored(event.x, event.y)
+                            && shroud_source_visible(event.from, battle, view)
+                    })
+                },
+                |shot| shot.from != SHROUD_CLEARED_ID,
+            )
+        {
             return None;
         }
-        let (type_key, variant) = event.effect.report?;
         Some(Self {
-            tick: visible.tick,
-            from: visible.from,
-            x: visible.x,
-            y: visible.y,
-            slot: visible.slot,
-            elite: event.effect.occupant_elite.unwrap_or(visible.elite),
+            tick: event.tick,
+            from: event.from,
+            x: event.x,
+            y: event.y,
+            slot: event.slot,
+            elite: event.effect.occupant_elite.unwrap_or(event.effect.elite),
             occupant: event.effect.occupant_elite.is_some(),
-            gunner_mode: visible.gunner_mode,
+            gunner_mode: event.effect.gunner_mode,
             variant,
             type_key,
         })
@@ -1088,6 +1109,7 @@ fn effect_explored(event: &CombatVisual, vision: Option<&VisionState>) -> bool {
 /// One live battle per match instance. Failed `start` keeps the previous fight.
 pub struct BattleSession {
     retired: Option<SnapshotBuffers>,
+    masked_rows: Vec<(usize, u32)>,
     battle: Option<Battle>,
     home_center: Option<[i32; 3]>,
     sidebar_balance: sidebar_balance::Balance,
@@ -1101,6 +1123,7 @@ pub struct BattleSession {
     facility_cues: Vec<FacilityCue>,
     infiltration_cues: Vec<InfiltrationCue>,
     missile_samples: Vec<MissileSample>,
+    underlay: underlay::Underlay,
     obscured_rounds: Vec<(u32, u32, u8)>,
     round_holds: Vec<RoundHold>,
     /// (step, visible source, unit type, occupied rank or None for a hull rider).
@@ -1182,6 +1205,7 @@ impl Default for BattleSession {
     fn default() -> Self {
         Self {
             retired: None,
+            masked_rows: Vec::new(),
             battle: None,
             home_center: None,
             sidebar_balance: Default::default(),
@@ -1195,6 +1219,7 @@ impl Default for BattleSession {
             facility_cues: Vec::new(),
             infiltration_cues: Vec::new(),
             missile_samples: Vec::new(),
+            underlay: underlay::Underlay::default(),
             obscured_rounds: Vec::new(),
             round_holds: Vec::new(),
             rider_shots: Vec::new(),
@@ -1651,7 +1676,11 @@ impl BattleSession {
         if !unit_visible(&battle.units()[i], self.vision.as_ref(), battle) {
             return None;
         }
-        Some(VehicleAttitude {
+        Some(Self::chassis_sample(battle, i, id))
+    }
+
+    fn chassis_sample(battle: &Battle, i: usize, id: u32) -> VehicleAttitude {
+        VehicleAttitude {
             mount: battle.vehicle_mount(id),
             contacts: battle.vehicle_surfaces_at(i),
             pitch_mrad: battle.vehicle_pitch_mrad_at(i),
@@ -1664,7 +1693,7 @@ impl BattleSession {
                 reentry_age: battle.reentry_age_at(i),
                 frame: battle.body_frame(id),
             },
-        })
+        }
     }
 
     /// The rotation and age are exposed only for a visible mount.
@@ -2139,8 +2168,13 @@ impl BattleSession {
     }
 
     pub fn visible_drains(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.visible_timed_drains().map(|(from, to, _)| (from, to))
+    }
+
+    /// A link retains its age while outside the viewer's sight.
+    pub fn visible_timed_drains(&self) -> impl Iterator<Item = (u32, u32, u32)> + '_ {
         self.battle.iter().flat_map(move |b| {
-            b.drain_links().filter(move |&(owner, target)| {
+            b.timed_drain_links().filter(move |&(owner, target, _)| {
                 self.visible_body(owner).is_some() && self.visible_body(target).is_some()
             })
         })
@@ -2191,29 +2225,6 @@ impl BattleSession {
         let units = battle.units();
         let i = Unit::index_in_sorted(units, id)?;
         unit_visible_at(&units[i], i, self.vision.as_ref(), battle).then_some(battle)
-    }
-
-    /// Structures that the snapshot leaves out because none of their cells is
-    /// explored. For drawing only, never for the pointer. `near` takes the type
-    /// and the cell, and keeps structures away from the view out of the copy.
-    /// Construction and the state of a weapon stay undisclosed, so a structure
-    /// that is still going up is missing.
-    pub fn shrouded_structures(&self, near: impl Fn(&str, i32, i32) -> bool) -> Vec<UnitDto> {
-        let (Some(battle), Some(vision)) = (self.battle.as_ref(), self.vision.as_ref()) else {
-            return Vec::new();
-        };
-        let units = battle.units().iter().enumerate();
-        units
-            .filter(|&(_, unit)| unit.kind == KIND_BASE && unit.hp > 0)
-            .filter_map(|(index, unit)| {
-                let meta = self.unit_meta.get(&unit.id)?;
-                (near(meta.type_id.as_deref()?, unit.x, unit.y)
-                    && !unit_visible_at(unit, index, Some(vision), battle)
-                    && battle.body_visible_at(SIDE_PLAYER, index)
-                    && battle.buildup(unit.id).is_none())
-                .then(|| unit_dto(unit, meta.clone(), false, 0, 0, 0, 0))
-            })
-            .collect()
     }
 
     pub fn locomotion_active(&self, id: u32) -> bool {
@@ -4102,6 +4113,8 @@ impl BattleSession {
         self.infiltration_cues.clear();
         self.support.cues.clear();
         self.missile_samples.clear();
+        self.underlay.expansion_blasts = !base_game;
+        self.underlay.clear();
         self.obscured_rounds.clear();
         self.round_holds.clear();
         self.rider_shots.clear();
@@ -4275,7 +4288,8 @@ impl BattleSession {
         if self.battle.is_none() {
             return BattleResponse::error("no_session");
         }
-        let mut state = self.project_snapshot(Vec::new(), Vec::new(), SnapshotBuffers::default());
+        let mut state =
+            self.project_snapshot(Vec::new(), Vec::new(), SnapshotBuffers::default(), None);
         if let BattleResponse::State {
             mission: Some(mission),
             ..
@@ -4306,6 +4320,7 @@ impl BattleSession {
         self.infiltration_cues.clear();
         self.support.cues.clear();
         self.missile_samples.clear();
+        self.underlay.clear();
         self.obscured_rounds.clear();
         self.round_holds.clear();
         self.rider_shots.clear();
@@ -5052,6 +5067,7 @@ impl BattleSession {
         self.missile_samples
             .sort_unstable_by_key(|s| (s.key(), s.tick));
         self.round_holds.sort_unstable_by_key(|s| (s.key(), s.tick));
+        self.underlay.order();
         self.obscured_rounds.sort_unstable();
         self.rider_shots.sort_unstable();
         RoundBatch {
@@ -5111,21 +5127,28 @@ impl BattleSession {
         for sample in battle.missile_samples() {
             let x = sample.position[0].saturating_add(128).div_euclid(256);
             let y = sample.position[1].saturating_add(128).div_euclid(256);
-            if vision.is_none_or(|v| {
+            let visible = vision.is_none_or(|v| {
                 v.is_explored(x, y) && shroud_source_visible(sample.from, battle, v)
-            }) {
-                self.missile_samples.push(sample);
-            } else {
+            });
+            underlay::record(
+                sample,
+                visible,
+                &mut self.missile_samples,
+                &mut self.underlay.samples,
+            );
+            if !visible {
                 self.obscured_rounds.push(sample.key());
             }
         }
-        self.round_holds.extend(
-            battle
-                .round_holds()
-                .iter()
-                .copied()
-                .filter(|h| vision.is_none_or(|v| shroud_id_visible(h.from, battle, v))),
-        );
+        for &hold in battle.round_holds() {
+            let visible = vision.is_none_or(|v| shroud_id_visible(hold.from, battle, v));
+            underlay::record(
+                hold,
+                visible,
+                &mut self.round_holds,
+                &mut self.underlay.holds,
+            );
+        }
         self.collect_combat_visuals(0);
         self.collect_shots(shots);
     }
@@ -5151,7 +5174,20 @@ impl BattleSession {
             let own_camera = matches!(event.kind, CombatVisualKind::Power(PowerPhase::SpyCamera))
                 && sight_contributor(battle, event.side);
             let global_reveal = event.kind == CombatVisualKind::CratePickup(PowerupKind::Reveal);
-            if !overhead && !own_camera && !global_reveal && !effect_explored(&event, vision) {
+            let masked =
+                !overhead && !own_camera && !global_reveal && !effect_explored(&event, vision);
+            if masked
+                && (!self.underlay.expansion_blasts
+                    || !matches!(
+                        event.kind,
+                        CombatVisualKind::VehicleDeath
+                            | CombatVisualKind::BuildingDeath
+                            | CombatVisualKind::AirLoss { .. }
+                            | CombatVisualKind::WreckImpact { .. }
+                            | CombatVisualKind::BridgeBlast
+                            | CombatVisualKind::CrashImpact
+                    ))
+            {
                 continue;
             }
             if matches!(
@@ -5228,7 +5264,11 @@ impl BattleSession {
             } else {
                 None
             };
-            self.visuals.push((event, name, loss));
+            if masked {
+                self.underlay.effects.push((event, name, loss));
+            } else {
+                self.visuals.push((event, name, loss));
+            }
         }
     }
 
@@ -5243,9 +5283,12 @@ impl BattleSession {
             battle,
             vision,
             rules,
-            shroud_shot,
-            |event, visible| {
-                if let Some(cue) = WeaponCue::released(event, visible) {
+            FxRoute::Launch,
+            |event, visible, masked| {
+                if let Some((shot, muzzle)) = masked {
+                    self.underlay.release(shot, muzzle, event, battle);
+                }
+                if let Some(cue) = WeaponCue::released(event, visible, battle, vision) {
                     if cue.occupant
                         && let Some(key) = cue.type_key.checked_sub(1)
                     {
@@ -5277,24 +5320,22 @@ impl BattleSession {
         // Ring segments carry precise event-time coordinates. Discard
         // hidden endpoints instead of attaching them to a scrubbed id.
         for (event, endpoints) in battle.disk_segments() {
-            let mut dto = shot_dto(event, rules);
-            if let Some(view) = vision {
-                let Some(filtered) = shroud_shot(dto, battle, view) else {
-                    continue;
-                };
-                if filtered.from != event.from || filtered.to != event.to {
-                    continue;
-                }
-                dto = filtered;
+            let raw = shot_dto(event, rules);
+            let visible = match vision {
+                Some(view) => shroud_shot(raw, battle, view),
+                None => Some(raw),
+            };
+            if let Some(cue) = WeaponCue::released(event, visible.as_ref(), battle, vision) {
+                self.weapon_cues.push(cue);
             }
+            let Some(mut dto) = visible.filter(|s| s.from == event.from && s.to == event.to) else {
+                continue;
+            };
             if let Some(laser) = &mut dto.laser {
                 laser.segment = Some(*endpoints);
             }
             if event.effect.laser.is_some_and(|laser| laser.starts_charge) {
                 self.disk_charge_cues.push((dto.from, endpoints[0]));
-            }
-            if let Some(cue) = WeaponCue::released(event, &dto) {
-                self.weapon_cues.push(cue);
             }
             shots.push(dto);
         }
@@ -5331,8 +5372,19 @@ impl BattleSession {
             battle,
             self.vision.as_ref(),
             self.rules.as_ref(),
-            shroud_impact,
-            |_, _| {},
+            FxRoute::Contact,
+            |_, _, masked| {
+                if let Some((mut dto, _)) = masked {
+                    dto.to = SHROUD_CLEARED_ID;
+                    // A covered interception still ends the flight, even
+                    // when this profile suppresses the blast at its origin.
+                    if !self.underlay.expansion_blasts {
+                        dto.anim.clear();
+                        dto.impact_light = None;
+                    }
+                    self.underlay.contacts.push(dto);
+                }
+            },
         );
     }
 
@@ -7837,7 +7889,11 @@ impl BattleSession {
 
     fn snapshot_visible(&mut self, shots: Vec<ShotDto>, impacts: Vec<ShotDto>) -> BattleResponse {
         let buffers = self.retired.take().unwrap_or_default();
-        self.project_snapshot(shots, impacts, buffers)
+        let mut masked = std::mem::take(&mut self.masked_rows);
+        masked.clear();
+        let snapshot = self.project_snapshot(shots, impacts, buffers, Some(&mut masked));
+        self.masked_rows = masked;
+        snapshot
     }
 
     /// Build a state response from FX that were already shroud-filtered (or empty).
@@ -7846,6 +7902,7 @@ impl BattleSession {
         shots: Vec<ShotDto>,
         impacts: Vec<ShotDto>,
         buffers: SnapshotBuffers,
+        mut masked: Option<&mut Vec<(usize, u32)>>,
     ) -> BattleResponse {
         let battle = self.battle.as_ref().expect("session present");
         let SnapshotBuffers {
@@ -7869,10 +7926,22 @@ impl BattleSession {
         let mut deployed = deployed.unwrap_or_default().into_vec();
         deployed.clear();
         let mut written = 0;
-        for (index, unit) in battle.units().iter().enumerate().filter(|&(index, unit)| {
-            // Released passengers already have an identity and a projected hit target.
-            !battle.rocket_aircraft_at(index) && unit_visible_at(unit, index, vision, battle)
-        }) {
+        for (index, unit) in battle.units().iter().enumerate() {
+            if battle.rocket_aircraft_at(index) {
+                continue;
+            }
+            if !unit_visible_at(unit, index, vision, battle) {
+                // Keep only row keys, never a second roster. Resolve artwork
+                // after the viewport and the shroud mask are both available.
+                if unit.hp > 0
+                    && !unit.in_parasite_limbo()
+                    && vision.is_some()
+                    && let Some(rows) = masked.as_mut()
+                {
+                    rows.push((index, unit.id));
+                }
+                continue;
+            }
             if unit.hp > 0 && battle.is_deployed_at(index) {
                 deployed.push(unit.id);
             }
@@ -8386,7 +8455,7 @@ fn shroud_id_visible(id: u32, battle: &Battle, vision: &VisionState) -> bool {
 /// For a launched unit, the caller checks the visible round or origin cell.
 /// Its absent ground position must neither hide the round nor expose the body.
 fn shroud_source_visible(id: u32, battle: &Battle, vision: &VisionState) -> bool {
-    let Ok(i) = battle.units().binary_search_by_key(&id, |u| u.id) else {
+    let Some(i) = Unit::index_in_sorted(battle.units(), id) else {
         return shroud_id_visible(id, battle, vision);
     };
     let unit = &battle.units()[i];
@@ -8398,10 +8467,14 @@ fn shroud_source_visible(id: u32, battle: &Battle, vision: &VisionState) -> bool
 }
 
 /// Fire trails: both endpoints must be explored; scrub fog unit ids.
-fn shroud_shot(mut shot: ShotDto, battle: &Battle, vision: &VisionState) -> Option<ShotDto> {
+fn shroud_shot(shot: ShotDto, battle: &Battle, vision: &VisionState) -> Option<ShotDto> {
     if !vision.is_explored(shot.x, shot.y) || !vision.is_explored(shot.tx, shot.ty) {
         return None;
     }
+    Some(scrub_origin(shot, battle, vision))
+}
+
+fn scrub_origin(mut shot: ShotDto, battle: &Battle, vision: &VisionState) -> ShotDto {
     if !shroud_source_visible(shot.from, battle, vision) {
         shot.from = SHROUD_CLEARED_ID;
         shot.elite = false;
@@ -8424,14 +8497,18 @@ fn shroud_shot(mut shot: ShotDto, battle: &Battle, vision: &VisionState) -> Opti
         shot.target_lift = 0;
         shot.target_air_height = 0;
     }
-    Some(shot)
+    shot
 }
 
 /// Impacts: explored landing may show; scrub invisible source / fog target ids.
-fn shroud_impact(mut shot: ShotDto, battle: &Battle, vision: &VisionState) -> Option<ShotDto> {
+fn shroud_impact(shot: ShotDto, battle: &Battle, vision: &VisionState) -> Option<ShotDto> {
     if !vision.is_explored(shot.tx, shot.ty) {
         return None;
     }
+    Some(scrub_impact(shot, battle, vision))
+}
+
+fn scrub_impact(mut shot: ShotDto, battle: &Battle, vision: &VisionState) -> ShotDto {
     let source_visible =
         vision.is_explored(shot.x, shot.y) && shroud_source_visible(shot.from, battle, vision);
     if !source_visible {
@@ -8458,7 +8535,7 @@ fn shroud_impact(mut shot: ShotDto, battle: &Battle, vision: &VisionState) -> Op
         shot.target_lift = 0;
         shot.target_air_height = 0;
     }
-    Some(shot)
+    shot
 }
 
 fn deck_lift(battle: &Battle, id: u32, x: i32, y: i32) -> u8 {
@@ -8485,8 +8562,8 @@ fn append_visible_fx(
     battle: &Battle,
     vision: Option<&VisionState>,
     rules: Option<&Rules>,
-    filter: impl Fn(ShotDto, &Battle, &VisionState) -> Option<ShotDto>,
-    mut accepted: impl FnMut(&Shot, &ShotDto),
+    route: FxRoute,
+    mut on_release: impl FnMut(&Shot, Option<&ShotDto>, Option<(ShotDto, bool)>),
 ) {
     out.extend(events.iter().filter_map(|event| {
         if event.effect.laser.is_some_and(|ray| ray.charging) {
@@ -8498,22 +8575,44 @@ fn append_visible_fx(
                 intended_y,
             } => {
                 if vision.is_some_and(|v| !v.is_explored(intended_x, intended_y)) {
+                    on_release(event, None, None);
                     return None;
                 }
                 true
             }
             _ => false,
         };
+        // Classify before resolving art. Hidden instantaneous weapons
+        // have no flight, but an exposed muzzle still has a local effect.
+        let covered = vision.and_then(|v| {
+            let launch = matches!(route, FxRoute::Launch);
+            let origin = !launch || v.is_explored(event.x, event.y);
+            if origin && v.is_explored(event.tx, event.ty) {
+                return None;
+            }
+            Some(launch && origin && shroud_source_visible(event.from, battle, v))
+        });
+        if let Some(muzzle) = covered
+            && (redirected || (matches!(route, FxRoute::Launch) && !muzzle && event.flight == 0))
+        {
+            on_release(event, None, None);
+            return None;
+        }
         let mut dto = shot_dto(event, rules);
         dto.source_lift = deck_lift(battle, dto.from, dto.x, dto.y);
         if !redirected {
             dto.target_lift = deck_lift(battle, dto.to, dto.tx, dto.ty);
         }
-        let visible = match vision {
-            Some(vision) => filter(dto, battle, vision)?,
-            None => dto,
+        if let Some(muzzle) = covered {
+            on_release(event, None, Some((dto, muzzle)));
+            return None;
+        }
+        let visible = match (vision, route) {
+            (Some(v), FxRoute::Launch) => scrub_origin(dto, battle, v),
+            (Some(v), FxRoute::Contact) => scrub_impact(dto, battle, v),
+            (None, _) => dto,
         };
-        accepted(event, &visible);
+        on_release(event, Some(&visible), None);
         Some(visible)
     }));
 }
@@ -9789,7 +9888,7 @@ fn configure_techno(battle: &mut Battle, id: u32, techno: &Techno) -> bool {
     // Bind once per spawn or morph. A shared scale alone cannot
     // distinguish a ground drive from a teleport or hover locomotor.
     if let Some(kind) = techno.locomotor {
-        if !battle.configure_locomotor(id, kind) {
+        if !battle.configure_travel(id, kind, techno.fixed_route) {
             return false;
         }
         if !battle.configure_drive_accel(

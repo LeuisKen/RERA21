@@ -509,6 +509,7 @@ fn refinery_recall_keeps_ground_drive_for_ordinary_movement() {
     ]));
     let hauler = rules.get("HAUL").unwrap();
     assert_eq!(hauler.locomotor, Some(LocomotorKind::Drive));
+    assert!(hauler.fixed_route);
     assert!(rules.miner_profile("HAUL").unwrap().teleporter);
     assert_eq!(
         hauler.naval.ship,
@@ -517,6 +518,7 @@ fn refinery_recall_keeps_ground_drive_for_ordinary_movement() {
     assert_eq!(hauler.naval.wake_period, 0);
     let warper = rules.get("WARP").unwrap();
     assert_eq!(warper.locomotor, Some(LocomotorKind::Chrono));
+    assert!(warper.fixed_route);
     assert!(warper.naval.ship.is_none());
 }
 

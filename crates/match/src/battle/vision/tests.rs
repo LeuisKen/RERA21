@@ -131,6 +131,101 @@ fn temporary_weapon_disclosure_expires_without_erasing_later_exploration() {
 }
 
 #[test]
+fn physical_round_from_shroud_has_artwork_without_an_identifiable_launcher() {
+    let mut body = shroud_start((2, 4), (8, 4), 2);
+    body["rules"] = json!({
+        "InfantryTypes":[["0","GUARD"],["1","GUNNER"]],
+        "GUARD":[["Strength","100"],["Sight","2"]],
+        "GUNNER":[["Strength","100"],["Primary","Cannon"],["Sight","9"]],
+        "Cannon":[["Damage","1"],["Range","9"],["ROF","150"],["Warhead","Payload"],
+                  ["Speed","18"],["Projectile","Shell"],["RevealOnFire","no"]],
+        "Shell":[["Arcing","yes"]],
+        "Payload":[["Verses","100%"]]
+    });
+    body["types"] = json!({"1":"GUARD","2":"GUNNER"});
+    let mut session = BattleSession::new();
+    assert!(matches!(
+        handle(&mut session, &body),
+        BattleResponse::State { .. }
+    ));
+    let battle = session.battle.as_mut().unwrap();
+    battle.set_campaign(true);
+    battle.script_attack(1, &[2], 1);
+    let mut launched = false;
+    for _ in 0..30 {
+        let BattleResponse::State {
+            units,
+            shots,
+            impacts,
+            ..
+        } = session.step(3, &[])
+        else {
+            panic!()
+        };
+        assert!(shots.is_empty());
+        assert!(units.iter().all(|u| u.id != 2));
+        let batch = session.round_batch();
+        assert!(batch.weapon_cues().next().is_none());
+        assert!(batch.visible.is_empty());
+        for launch in batch.masked_launches() {
+            let (shot, name) = (launch.shot, launch.type_id);
+            assert!(!launch.muzzle);
+            assert!(name.eq_ignore_ascii_case("GUNNER"));
+            assert!(shot.flight > 0);
+            assert_eq!(shot.to, 0);
+            assert!(!launched);
+            launched = true;
+        }
+        if let Some(hit) = impacts.as_ref().and_then(|hits| hits.first()) {
+            assert_eq!(hit.from, 0);
+            assert_eq!(hit.to, 1);
+            assert!(launched);
+            return;
+        }
+    }
+    panic!("the shot never landed");
+}
+
+#[test]
+fn visible_muzzle_facing_a_dark_cell_remains_local_to_its_shooter() {
+    let mut body = shroud_start((2, 4), (8, 4), 2);
+    body["rules"] = json!({
+        "InfantryTypes":[["0","GUARD"],["1","GUNNER"]],
+        "GUARD":[["Strength","100"],["Sight","2"]],
+        "GUNNER":[["Strength","100"],["Primary","Cannon"],["Sight","9"]],
+        "Cannon":[["Damage","1"],["Range","9"],["ROF","150"],["Warhead","Payload"],
+                  ["Speed","18"],["Projectile","Shell"],["RevealOnFire","no"]],
+        "Shell":[["Arcing","yes"]],
+        "Payload":[["Verses","100%"]]
+    });
+    body["types"] = json!({"1":"GUNNER","2":"GUARD"});
+    body["rules"]["GUNNER"][2] = json!(["Sight", "2"]);
+    let mut session = BattleSession::new();
+    assert!(matches!(
+        handle(&mut session, &body),
+        BattleResponse::State { .. }
+    ));
+    let battle = session.battle.as_mut().unwrap();
+    battle.set_campaign(true);
+    battle.script_attack(0, &[1], 2);
+    for _ in 0..30 {
+        let BattleResponse::State { units, shots, .. } = session.step(1, &[]) else {
+            panic!()
+        };
+        assert!(shots.is_empty());
+        assert!(units.iter().all(|u| u.id != 2));
+        let batch = session.round_batch();
+        if let Some(release) = batch.masked_launches().next() {
+            assert!(release.muzzle);
+            assert_eq!(release.shot.from, 1);
+            assert_eq!(release.shot.to, 0);
+            return;
+        }
+    }
+    panic!("the visible shooter did not animate");
+}
+
+#[test]
 fn weapon_disclosure_tracks_visible_target_without_disclosing_a_hidden_controller() {
     for reveal in [false, true] {
         let mut body = shroud_start((2, 4), (8, 4), 2);

@@ -280,6 +280,7 @@ pub struct Mission {
     effects: Vec<WorldEffect>,
     scripted_construction: bool,
     scripted_teleport: bool,
+    scripted_building_flash: bool,
     /// AI base plans and ledgers in map house order.
     pub(crate) plans: Vec<BasePlan>,
     /// Ordered campaign houses, including those without base nodes or a factory.
@@ -844,6 +845,9 @@ impl Mission {
             effects: Vec::new(),
             scripted_construction: rera21_profiles::classic::YURI.module.scripted_construction,
             scripted_teleport: rera21_profiles::classic::YURI.module.scripted_teleport,
+            scripted_building_flash: rera21_profiles::classic::YURI
+                .module
+                .scripted_building_flash,
             plans: construction::read_plans(&index, credit_delta),
             houses: Default::default(),
             recruit_jobs: Vec::new(),
@@ -2234,13 +2238,16 @@ impl Mission {
 
     /// Bind pending 104 / 131 flashes to living units after same-tick arrivals.
     ///
-    /// `units` yields `(id, kind, typeId)`; action 131 only binds `kind == 2`.
+    /// `units` yields `(id, kind, typeId)`; action 131 only binds `kind == 2`
+    /// registered to the trigger house.
     pub(crate) fn bind_flashes<'a>(
         &mut self,
         tick: u32,
         units: impl Iterator<Item = (u32, u8, &'a str)>,
     ) {
         let scripted = &self.scripted;
+        let owners = &self.owner_by_unit;
+        let units = units.map(|(id, kind, type_id)| (id, kind, type_id, owners.get(&id).copied()));
         self.flashes
             .bind(tick, units, |team_id| scripted.members_for_flash(team_id));
     }

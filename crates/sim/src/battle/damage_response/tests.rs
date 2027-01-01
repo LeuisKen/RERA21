@@ -52,10 +52,7 @@ fn engineer_pair() -> Battle {
         vec![false; 81],
     );
     b.set_campaign(true);
-    b.set_combat_damage(CombatDamage {
-        guard_scatter: true,
-        ..Default::default()
-    });
+    b.set_combat_damage(CombatDamage::default());
     for id in 1..=2 {
         assert!(b.configure(
             id,
@@ -112,7 +109,11 @@ fn engineer_hunt_admission_is_independent_of_scatter_and_damage_source() {
     for source in [0, 3] {
         let mut b = engineer_pair();
         b.set_combat_damage(CombatDamage {
-            guard_scatter: false,
+            mission_responses: crate::battle::MissionResponses::default().with(
+                crate::battle::RecruitMission::Guard,
+                false,
+                true,
+            ),
             ..Default::default()
         });
         b.tick = 7;
@@ -138,7 +139,11 @@ fn damage_scatter_retaliation_precedes_evasion_and_retains_guard() {
     b.scatter_on_wound(0, 2, SIDE_PLAYER);
     assert_eq!(b.agents[0].order, Order::Idle);
     b.set_combat_damage(CombatDamage {
-        guard_retaliate: false,
+        mission_responses: crate::battle::MissionResponses::default().with(
+            crate::battle::RecruitMission::Guard,
+            true,
+            false,
+        ),
         ..Default::default()
     });
     b.scatter_on_wound(0, 2, SIDE_PLAYER);
@@ -411,7 +416,11 @@ fn damage_scatter_observes_owner_rank_and_mission() {
         let mut b = sentry(side);
         b.set_combat_damage(CombatDamage {
             player_scatter,
-            guard_scatter,
+            mission_responses: crate::battle::MissionResponses::default().with(
+                crate::battle::RecruitMission::Guard,
+                guard_scatter,
+                true,
+            ),
             ..Default::default()
         });
         assert!(b.configure_abilities(
@@ -462,7 +471,6 @@ fn damaged_unarmed_campaign_vehicle_checks_live_house_control() {
         }
         b.assign_mission_house(2, if side == SIDE_ENEMY { 10 } else { 30 });
         b.set_combat_damage(CombatDamage {
-            guard_scatter: true,
             player_scatter: false,
             ..Default::default()
         });
@@ -565,4 +573,171 @@ fn allied_infantry_recheck_house_command_before_scatter_and_hunt() {
     assert!(b.agents[0].move_cooldown > 0);
     assert!(b.agents[0].hunting);
     assert_eq!(b.agents[0].scan.visit, 8);
+}
+
+fn unarmed_sentry(side: u8) -> Battle {
+    let mut b = sentry(side);
+    b.set_campaign(true);
+    b.configure_mission_houses(Some(10), [(10, 20), (20, 10)]);
+    b.assign_mission_house(
+        1,
+        if side == crate::battle::SIDE_ALLY {
+            20
+        } else {
+            30
+        },
+    );
+    assert!(b.configure(
+        1,
+        crate::battle::UnitSpec {
+            max_hp: 100,
+            targets: 0,
+            range_256: 0,
+            damage: 0,
+            rof: 0,
+            speed: 4,
+            armor: 0,
+            verses: [1000; 11],
+            secondary: None,
+        }
+    ));
+    b
+}
+
+#[test]
+fn vehicles_keep_sticky_posts_even_when_infantry_may_scatter() {
+    let mut b = unarmed_sentry(SIDE_ENEMY);
+    b.scenario_sticky(1);
+    b.scatter_on_wound(0, 0, 0);
+    assert_eq!(b.agents[0].order, Order::Idle);
+    let mut b = engineer_pair();
+    b.scenario_sticky(1);
+    b.scatter_on_wound(0, 0, 0);
+    assert!(b.agents[0].move_cooldown > 0);
+    assert!(!b.agents[0].hunting);
+}
+
+#[test]
+fn wounded_sentries_observe_their_current_mission_not_the_previous_watch() {
+    use crate::battle::SIDE_ALLY;
+    for side in [SIDE_ALLY, SIDE_ENEMY] {
+        let mut b = unarmed_sentry(side);
+        b.set_combat_damage(CombatDamage {
+            mission_responses: MissionResponses::default()
+                .with(RecruitMission::Sticky, false, false)
+                .with(RecruitMission::AreaGuard, false, true),
+            ..Default::default()
+        });
+        b.scenario_sticky(1);
+        assert_eq!(b.retaliation_source(0, 2, b.units[1].side), None);
+        b.scatter_on_wound(0, 0, 0);
+        assert_eq!(b.agents[0].order, Order::Idle);
+        b.scenario_area_guard(1);
+        b.scatter_on_wound(0, 0, 0);
+        assert_eq!(b.agents[0].order, Order::Idle);
+        b.script_assign(side, &[1], 6);
+        assert!(b.is_sticky_watch(0));
+        b.script_assign(side, &[1], 5);
+        assert!(!b.is_sticky_watch(0));
+        b.scatter_on_wound(0, 0, 0);
+        assert!(matches!(b.agents[0].order, Order::Move { .. }));
+    }
+}
+
+#[test]
+fn only_guarding_engineers_leave_their_post_to_hunt() {
+    let mut b = engineer_pair();
+    b.set_combat_damage(CombatDamage {
+        mission_responses: MissionResponses::default()
+            .with(RecruitMission::Sticky, false, true)
+            .with(RecruitMission::AreaGuard, false, true),
+        ..Default::default()
+    });
+    b.script_assign(SIDE_ENEMY, &[1], 6);
+    b.scenario_area_guard(2);
+    b.scatter_on_wound(0, 0, 0);
+    b.scatter_on_wound(1, 0, 0);
+    assert!(!b.agents[0].hunting && b.agents[1].hunting);
+    assert_eq!(b.agents[0].order, Order::Idle);
+    assert_eq!(b.agents[1].order, Order::Idle);
+}
+
+#[test]
+fn changing_the_locomotor_keeps_ordinary_drives_eligible() {
+    let mut b = sentry(SIDE_ENEMY);
+    b.set_worker(1, true);
+    assert!(b.configure_travel(1, LocomotorKind::Drive, true));
+    assert!(b.configure_motion(1, 65));
+    b.scatter_on_wound(0, 0, 0);
+    assert_eq!(b.agents[0].order, Order::Idle);
+    assert!(b.configure_locomotor(1, LocomotorKind::Drive));
+    b.scatter_on_wound(0, 0, 0);
+    assert!(matches!(b.agents[0].order, Order::Move { .. }));
+}
+
+#[test]
+fn waiting_harvest_uses_its_own_rule_until_a_replacement_order() {
+    for allow in [false, true] {
+        let mut b = unarmed_sentry(SIDE_ENEMY);
+        b.set_combat_damage(CombatDamage {
+            mission_responses: MissionResponses::default()
+                .with(RecruitMission::Harvest, allow, false)
+                .with(RecruitMission::Guard, !allow, true),
+            ..Default::default()
+        });
+        b.wait_for_harvest(1);
+        b.scatter_on_wound(0, 0, 0);
+        assert_eq!(matches!(b.agents[0].order, Order::Move { .. }), allow);
+        if !allow {
+            b.script_assign(SIDE_ENEMY, &[1], 5);
+            b.scatter_on_wound(0, 0, 0);
+            assert!(matches!(b.agents[0].order, Order::Move { .. }));
+        }
+    }
+}
+
+#[test]
+fn skirmish_uses_the_active_team_mission_instead_of_campaign_scripts() {
+    let mut b = unarmed_sentry(SIDE_ENEMY);
+    b.tick = 0;
+    b.set_campaign(false);
+    assert!(b.set_skirmish_seats([(SIDE_PLAYER, 0, false), (SIDE_ENEMY, 0, true)]));
+    b.script_assign(SIDE_ENEMY, &[1], 6);
+    assert!(!b.is_sticky_watch(0));
+    b.ai_team_assign(SIDE_ENEMY, &[1], 6, Some(SIDE_PLAYER));
+    assert!(b.is_sticky_watch(0));
+    b.scatter_on_wound(0, 0, 0);
+    assert_eq!(b.agents[0].order, Order::Idle);
+    b.ai_team_assign(SIDE_ENEMY, &[1], 5, Some(SIDE_PLAYER));
+    b.scatter_on_wound(0, 0, 0);
+    assert!(matches!(b.agents[0].order, Order::Move { .. }));
+}
+
+#[test]
+fn assigning_an_armed_post_does_not_fire_or_prevent_area_guard_takeover() {
+    let mut b = sentry(SIDE_ENEMY);
+    b.set_campaign(true);
+    b.configure_mission_houses(Some(10), []);
+    b.assign_mission_house(1, 20);
+    b.assign_mission_house(2, 10);
+    assert!(b.configure(
+        1,
+        crate::battle::UnitSpec {
+            max_hp: 100,
+            targets: 1,
+            range_256: 6 * 256,
+            damage: 10,
+            rof: 20,
+            speed: 4,
+            armor: 0,
+            verses: [1000; 11],
+            secondary: None,
+        }
+    ));
+    b.script_assign(SIDE_ENEMY, &[1], 6);
+    assert!(b.is_sticky_watch(0));
+    assert_eq!(b.agents[0].order, Order::Idle);
+    b.script_assign(SIDE_ENEMY, &[1], 11);
+    assert!(b.is_area_watch(0));
+    assert!(b.wound_mission(0) == RecruitMission::AreaGuard);
 }

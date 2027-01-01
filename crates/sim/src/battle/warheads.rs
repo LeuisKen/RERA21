@@ -117,8 +117,7 @@ impl Default for WarheadHitResult {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CombatDamage {
     pub player_scatter: bool,
-    pub guard_scatter: bool,
-    pub guard_retaliate: bool,
+    pub mission_responses: crate::battle::MissionResponses,
     /// Infantry sequence selected by the demolition warhead on elimination.
     pub c4_infantry_death: u8,
     pub ivan_timed_delay: u32,
@@ -137,8 +136,7 @@ impl Default for CombatDamage {
     fn default() -> Self {
         Self {
             player_scatter: false,
-            guard_scatter: true,
-            guard_retaliate: true,
+            mission_responses: Default::default(),
             c4_infantry_death: 1,
             ivan_timed_delay: 45,
             ivan_damage: 100,

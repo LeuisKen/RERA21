@@ -294,11 +294,34 @@ impl Battle {
                 Order::Attack { .. } | Order::AttackGround { .. } => RecruitMission::Attack,
                 Order::Move { .. } if self.walking_to_post(i) => RecruitMission::AreaGuard,
                 Order::Move { .. } | Order::Repair { .. } => RecruitMission::Move,
-                _ if self.is_sticky_watch(i) => RecruitMission::Sticky,
-                _ if self.is_area_watch(i) => RecruitMission::AreaGuard,
-                _ if a.worker && a.ground_guard.is_none() => RecruitMission::Harvest,
-                _ => RecruitMission::Guard,
+                _ => self.stationary_mission(i),
             }
+        }
+    }
+
+    /// Neither a standing order nor a guard's temporary evasive step tells
+    /// us which mission owns the unit. Keep this independent of navigation.
+    pub(super) fn stationary_mission(&self, i: usize) -> RecruitMission {
+        let a = &self.agents[i];
+        if a.waiting_harvest || (a.worker && a.ground_guard.is_none()) {
+            RecruitMission::Harvest
+        } else if self.is_sticky_watch(i) {
+            RecruitMission::Sticky
+        } else if self.is_area_watch(i) {
+            RecruitMission::AreaGuard
+        } else {
+            RecruitMission::Guard
+        }
+    }
+
+    /// A placed Harvest task may have no matching economy driver. Preserve
+    /// it until another order instead of silently putting the unit on Guard.
+    pub fn wait_for_harvest(&mut self, id: u32) {
+        if let Some(i) = self.index_of(id)
+            && self.units[i].kind == super::KIND_TANK
+            && self.agents[i].order == Order::Idle
+        {
+            self.agents[i].waiting_harvest = true;
         }
     }
 }
@@ -1192,6 +1215,21 @@ impl Battle {
         if engineer && self.entering_structure(ui) {
             return;
         }
+        if matches!(
+            mission,
+            MISSION_STICKY
+                | MISSION_AREA_GUARD
+                | MISSION_GUARD
+                | MISSION_SLEEP
+                | MISSION_WAIT
+                | MISSION_STOP
+                | MISSION_ATTACK
+                | MISSION_HUNT
+                | MISSION_AMBUSH
+                | MISSION_ATTACK_MOVE
+        ) {
+            self.agents[ui].waiting_harvest = false;
+        }
         match mission {
             // Campaign Hunt stays active across contact loss and changes
             // of ownership. Skirmish teams have an explicit opponent instead.
@@ -1222,7 +1260,15 @@ impl Battle {
                     .script_local_foe(ui, foe)
                     .map_or(Order::Idle, |target| Order::Guard { target });
             }
-            MISSION_GUARD | MISSION_STICKY => {
+            MISSION_STICKY => {
+                // A posted sentry can answer a wound, but assigning the post
+                // does not start a Guard search for nearby enemies.
+                self.scenario_sticky(self.units[ui].id);
+                self.agents[ui].maneuver = Maneuver::None;
+                self.agents[ui].retaliate = false;
+            }
+            MISSION_GUARD => {
+                self.leave_sentry_post(ui);
                 self.agents[ui].maneuver = Maneuver::None;
                 self.agents[ui].retaliate = false;
                 if let Some(target) = self.script_local_foe(ui, foe) {
@@ -1232,6 +1278,9 @@ impl Battle {
                 }
             }
             MISSION_AREA_GUARD => {
+                if !self.is_area_watch(ui) && (!self.has_weapon(ui) || self.is_sticky_watch(ui)) {
+                    self.scenario_area_guard(self.units[ui].id);
+                }
                 self.agents[ui].maneuver = Maneuver::None;
                 self.agents[ui].retaliate = false;
                 // In-range acquire as Attack so brief chase is allowed; outer layer reassigns.

@@ -397,10 +397,11 @@ impl Battle {
             }
         });
 
-        for (n, &id) in self.order_ids.iter().enumerate() {
-            let Some(i) = self.index_of(id) else {
+        for n in 0..self.order_ids.len() {
+            let Some(i) = self.index_of(self.order_ids[n]) else {
                 continue;
             };
+            self.interrupt_watch(i);
             let (dx, dy) = self.dests[n];
             self.agents[i].order = Order::Move { x: dx, y: dy };
             self.agents[i].retaliate = false;
@@ -480,6 +481,7 @@ impl Battle {
 
         // Direct single-unit Move: no formation assign, no path_outside.
         self.cancel_boarding(&[id]);
+        self.interrupt_watch(i);
         self.leave_stance(i);
         turret::cancel_body_turning(&mut self.agents[i].body);
         self.agents[i].order = Order::Move { x: dx, y: dy };

@@ -323,6 +323,21 @@ impl Input {
         self.last_select = None;
     }
 
+    /// A scripted lock in Yuri disarms sidebar tools without deselecting units
+    /// or cancelling the underlying production queue.
+    pub(crate) fn end_sidebar_targeting(&mut self) {
+        if matches!(
+            self.mode,
+            Mode::Repair
+                | Mode::Sell
+                | Mode::Place(_)
+                | Mode::Support(_)
+                | Mode::ChronoTarget { .. }
+        ) {
+            self.mode = Mode::Normal;
+        }
+    }
+
     /// Battlefield left release with live structure footprints.
     ///
     /// Living kind-2 hits prefer [`BattleSession::structure_size`]; unknown sizes

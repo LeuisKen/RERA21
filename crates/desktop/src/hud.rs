@@ -264,6 +264,23 @@ enum HitKind {
     Consume,
 }
 
+impl HitKind {
+    /// Escape / crest menu paths stay available while a mission locks play input.
+    fn menu_while_locked(self) -> bool {
+        matches!(self, Self::Briefing | Self::Options)
+    }
+}
+
+pub(crate) fn mission_input_locked(state: &BattleResponse) -> bool {
+    matches!(
+        state,
+        BattleResponse::State {
+            mission: Some(m),
+            ..
+        } if m.input_locked
+    )
+}
+
 #[derive(Clone, Debug)]
 struct HitRegion {
     x: i32,
@@ -820,6 +837,12 @@ impl Hud {
             c.text("PAUSED", 24, 24, 18, COLOR_GOLD);
         }
 
+        if mission.as_ref().is_some_and(|m| m.input_locked) {
+            self.draw_build_badges(c);
+            self.clear_hover_tip_state();
+            return radar_change;
+        }
+
         // Only cameos get a hover rim, above the clock and below the badges.
         let tip_geom = self
             .hit_at(input.hover.0, input.hover.1)
@@ -912,11 +935,13 @@ impl Hud {
         }
     }
 
-    pub(crate) fn begin_control(&mut self, x: i32, y: i32) -> Option<PressedControl> {
+    pub(crate) fn begin_control(&mut self, x: i32, y: i32, locked: bool) -> Option<PressedControl> {
         if !self.menu && self.hits.is_empty() {
             self.seed_contract_hits();
         }
-        let hit = self.hit_at(x, y).filter(|hit| !hit.catch_all)?;
+        let hit = self
+            .hit_at(x, y)
+            .filter(|hit| !hit.catch_all && (!locked || hit.kind.menu_while_locked()))?;
         Some(PressedControl {
             identity: tip_hover_id_from(hit),
             kind: std::mem::discriminant(&hit.kind),
@@ -978,6 +1003,9 @@ impl Hud {
         }
 
         let hit = self.clicked_hit(x, y)?;
+        if mission_input_locked(state) && !hit.kind.menu_while_locked() {
+            return None;
+        }
         self.handle_hit(&hit, state, input, speed, land, cam, x, y)
     }
 
@@ -1019,7 +1047,7 @@ impl Hud {
         input: &mut Input,
     ) -> Option<Request> {
         input.hover = (x, y);
-        if self.menu {
+        if self.menu || mission_input_locked(state) {
             return None;
         }
         if self.hits.is_empty() {
@@ -1076,6 +1104,9 @@ impl Hud {
         state: &BattleResponse,
         input: &mut Input,
     ) -> bool {
+        if mission_input_locked(state) {
+            return false;
+        }
         let BattleResponse::State {
             catalog,
             queues,

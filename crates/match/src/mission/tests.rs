@@ -2611,6 +2611,9 @@ fn guidance_cues_41_114_115_and_reject_invalid() {
 #[test]
 fn flash_actions_104_131_bind_once_without_raw_cues() {
     let mut mission = cue_mission("2,104,0,tm,0,0,0,0,20,131,0,GAPOWR,0,0,0,0,30");
+    for id in [1, 2, 3, 9] {
+        mission.register_owner(id, "Greece");
+    }
     let _ = mission.advance(0);
     assert!(
         mission.status().cues.is_empty(),
@@ -2633,9 +2636,53 @@ fn flash_actions_104_131_bind_once_without_raw_cues() {
 
     // Preserve the authored flash duration through mission binding.
     let mut long_flash = cue_mission(&cue_action(131, "FACT", "9999"));
+    long_flash.register_owner(5, "Greece");
     let _ = long_flash.advance(0);
     long_flash.bind_flashes(0, [(5u32, 2u8, "FACT")].into_iter());
     assert_eq!(long_flash.flash_until(5), 9999);
+}
+
+#[test]
+fn flash_action_131_lights_only_buildings_of_the_trigger_house() {
+    let mut base = cue_mission(&cue_action(131, "GAPOWR", "30"));
+    base.bind_campaign_profile(&rera21_profiles::classic::RA2.module);
+    base.register_owner(1, "Greece");
+    let _ = base.advance(0);
+    base.bind_flashes(0, [(1, 2, "GAPOWR")].into_iter());
+    assert_eq!(base.flash_until(1), 0);
+
+    // Soviets and Cuba share the hostile side; only the trigger house counts.
+    let flash = |owner: &str| {
+        let trigger = format!("{owner},<none>,n,0,1,1,1,0");
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Soviets", &[("Country", "Russians"), ("Allies", "Soviets")]),
+            ("Cuba", &[("Country", "Consortium"), ("Allies", "Soviets")]),
+            (
+                "Houses",
+                &[("0", "Greece"), ("1", "Soviets"), ("2", "Cuba")],
+            ),
+            ("Tags", &[("t", "0,n,trig")]),
+            ("Triggers", &[("trig", trigger.as_str())]),
+            ("Events", &[("trig", "1,8,0,0")]),
+            ("Actions", &[("trig", "1,131,0,NAPOWR,0,0,0,0,30")]),
+        ]);
+        let mut mission = Mission::new(&secs);
+        mission.register_owner(1, "Greece");
+        mission.register_owner(2, "Soviets");
+        mission.register_owner(3, "Cuba");
+        let _ = mission.advance(0);
+        // Building 4 has no registered owner.
+        let buildings = [1u32, 2, 3, 4].map(|id| (id, 2u8, "NAPOWR"));
+        mission.bind_flashes(0, buildings.into_iter());
+        [1, 2, 3, 4].map(|id| mission.flash_until(id))
+    };
+    assert_eq!(flash("Soviets"), [0, 30, 0, 0]);
+    // A trigger may name its house by country.
+    assert_eq!(flash("Russians"), [0, 30, 0, 0]);
+    assert_eq!(flash("Cuba"), [0, 0, 30, 0]);
+    assert_eq!(flash("<none>"), [0; 4]);
 }
 
 #[test]
@@ -3570,8 +3617,7 @@ fn tick_teams_change_house_center_view_and_flash_via_mission_entry() {
 }
 
 #[test]
-fn tick_teams_flash_param_zero_arms_click_pulse_not_map_duration() {
-    // Script 50 with param 0: one snapshot click pulse (exclusive end tick+1).
+fn tick_teams_flash_param_zero_leaves_members_dark() {
     // Must not follow map actions 104/131 (positive duration only / no-op on 0).
     // Instance-bound limiting is covered in scripts tests; this gates the Mission entry.
     let secs = sections(&[
@@ -3616,11 +3662,10 @@ fn tick_teams_flash_param_zero_arms_click_pulse_not_map_duration() {
     mission.register_owner(1, "Soviets");
     mission.register_owner(2, "Soviets");
 
-    let tick = battle.tick_count();
     mission.tick_teams(&mut battle);
 
-    assert_eq!(mission.flash_until(1), tick.saturating_add(1));
-    assert_eq!(mission.flash_until(2), tick.saturating_add(1));
+    assert_eq!(mission.flash_until(1), 0);
+    assert_eq!(mission.flash_until(2), 0);
     assert_eq!(mission.flash_until(99), 0, "unbound id stays dark");
     assert!(
         mission.status().cues.is_empty(),

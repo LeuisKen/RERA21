@@ -258,6 +258,7 @@ impl Battle {
     }
 
     pub(super) fn begin_hunt(&mut self, i: usize) {
+        self.agents[i].waiting_harvest = false;
         self.agents[i].garrison_target = None;
         self.agents[i].engineer_target = None;
         self.agents[i].sleeping = false;

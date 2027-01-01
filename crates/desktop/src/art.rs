@@ -5,7 +5,7 @@ pub(crate) use building::depth::{Profile as StructureDepth, load_relief};
 pub(crate) use building::{DoorPose, Playback, SavedAttachments, StructurePose};
 mod effects;
 pub(crate) use effects::hidden::Cover;
-pub(crate) use effects::{Attachment, Fuse, LossArt, death_name};
+pub(crate) use effects::{Anchor, Attachment, AttachmentLayer, Fuse, LossArt, death_name};
 mod flight;
 mod house_ramp;
 mod hull_shadow;

@@ -6,9 +6,13 @@ use crate::motion::PoseIndex;
 #[derive(Default)]
 pub(crate) struct DrawList {
     pub samples: crate::motion::PoseBatch,
+    pub alpha: f64,
+    pub(super) masked: Vec<(Pose, UnitDto)>,
+    pub(super) appearances: Vec<Option<super::MaskedMobile>>,
     pub profile: Option<Box<super::Profile>>,
     ground: Vec<PoseIndex>,
     above: Vec<PoseIndex>,
+    pub(super) attachments: crate::art::AttachmentLayer,
     pub(super) status: Vec<super::StatusMark>,
     pub(super) groups: Vec<Option<u8>>,
 }
@@ -47,7 +51,8 @@ impl DrawList {
         let above = &mut self.above;
         ground.clear();
         above.clear();
-        for &index in &self.samples.candidates {
+        let covered = (0..roster.shrouded.len()).map(PoseIndex::hidden);
+        for index in self.samples.candidates.iter().copied().chain(covered) {
             let (pose, unit) = roster.at(index);
             if !unit_in_view(unit, pose.x, pose.y, art, size) {
                 continue;
@@ -58,7 +63,6 @@ impl DrawList {
                 ground.push(index);
             }
         }
-        ground.extend((0..roster.shrouded.len()).map(PoseIndex::hidden));
 
         // The last two fields encode the original insertion order for a tie,
         // so the in-place sorts are stable even with coincident depth keys.
@@ -74,6 +78,7 @@ impl DrawList {
                 flying,
                 unit.air_height >= AIR_LAYER,
                 depth_key(pose, !flying && unit.sortie),
+                index.shrouded(),
                 index.pose,
             )
         });

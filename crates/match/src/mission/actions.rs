@@ -535,7 +535,7 @@ impl Mission {
                 // The stop action is cell-wide. Its second argument is unused,
                 // even when the map author left a different type number there.
                 let system = if action.kind == 88 {
-                    let Some(index) = flashes::parse_anim_index(&action.params[1]) else {
+                    let Some(index) = flashes::parse_count(&action.params[1]) else {
                         return;
                     };
                     Some(index)
@@ -554,7 +554,7 @@ impl Mission {
             }
             41 | 64 | 65 | 66 => {
                 // Anim / light flash at waypoint (P2 index, P7 cell).
-                if let Some(index) = flashes::parse_anim_index(&action.params[1])
+                if let Some(index) = flashes::parse_count(&action.params[1])
                     && let Some((x, y)) = self.waypoint_xy_from_action_param(&action.params[6])
                 {
                     self.push_cue(tick, action.kind, index.to_string(), Some(x), Some(y), None);
@@ -586,19 +586,23 @@ impl Mission {
             }
             115 => {
                 if let Some(value) = sanitize_cue_value(&action.params[1]) {
-                    let duration = flashes::parse_flash_duration(&action.params[6]);
+                    let duration = flashes::parse_count(&action.params[6]).filter(|&n| n != 0);
                     self.push_cue(tick, 115, value, None, None, duration);
                 }
             }
             104 => {
-                if let Some(duration) = flashes::parse_flash_duration(&action.params[6]) {
+                if let Some(duration) = flashes::parse_count(&action.params[6]) {
                     self.flashes.queue_team(&action.params[1], tick, duration);
                 }
             }
-            131 => {
-                if let Some(duration) = flashes::parse_flash_duration(&action.params[6]) {
+            131 if self.scripted_building_flash => {
+                // Only the buildings of the trigger house, also when houses share a side.
+                if let Some(duration) = flashes::parse_count(&action.params[6])
+                    && let Some(house) = self.trigger_house_key(idx)
+                    && let Some(&slot) = self.house_pop_index.get(&house)
+                {
                     self.flashes
-                        .queue_building(&action.params[1], tick, duration);
+                        .queue_building(&action.params[1], slot, tick, duration);
                 }
             }
             // These name no house. The player wins or loses, without the delay.

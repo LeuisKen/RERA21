@@ -1725,6 +1725,7 @@ fn verses_missing_default_full_and_explicit_zero_kept() {
         wing: None,
         movement_scale: 0,
         locomotor: None,
+        fixed_route: false,
         speed_class: None,
         jumpjet: None,
         lift_motion: [0; 7],
@@ -1826,6 +1827,7 @@ fn sample_techno(
         wing: None,
         movement_scale: 0,
         locomotor: None,
+        fixed_route: false,
         speed_class: None,
         jumpjet: None,
         lift_motion: [0; 7],
@@ -3803,8 +3805,8 @@ fn redirected_arc_checks_both_endpoints_and_keeps_the_legacy_sprite_without_rule
             &battle,
             Some(&vision),
             None,
-            shroud_shot,
-            |_, _| {},
+            FxRoute::Launch,
+            |_, _, _| {},
         );
         assert!(shots.is_empty());
     }
@@ -3815,8 +3817,8 @@ fn redirected_arc_checks_both_endpoints_and_keeps_the_legacy_sprite_without_rule
         &battle,
         Some(&vision),
         None,
-        shroud_shot,
-        |_, _| {},
+        FxRoute::Launch,
+        |_, _, _| {},
     );
     assert_eq!(shots.len(), 1);
     assert_eq!((shots[0].tx, shots[0].ty), (3, 3));
@@ -3862,8 +3864,8 @@ fn dense_mixed_volley_preserves_every_visible_event_in_order() {
         &battle,
         Some(&vision),
         None,
-        shroud_shot,
-        |_, _| {},
+        FxRoute::Launch,
+        |_, _, _| {},
     );
     assert_eq!(shots.len(), 371);
     assert!(shots[..200].iter().all(|s| s.beam.is_none()));
@@ -3877,8 +3879,8 @@ fn dense_mixed_volley_preserves_every_visible_event_in_order() {
         &battle,
         Some(&vision),
         None,
-        shroud_impact,
-        |_, _| {},
+        FxRoute::Contact,
+        |_, _, _| {},
     );
     assert_eq!(impacts.len(), 371);
     let covered = VisionState::new(8, 6);
@@ -3919,6 +3921,7 @@ fn visible_weapon_reports_survive_reshroud_but_hidden_fire_stays_silent() {
         fire,
         Shot { from: 2, ..fire },
         Shot {
+            tick: 6,
             tx: 7,
             ty: 5,
             ..fire
@@ -3944,8 +3947,22 @@ fn visible_weapon_reports_survive_reshroud_but_hidden_fire_stays_silent() {
         &battle,
         Some(&vision),
         None,
-        shroud_shot,
-        |event, visible| reports.extend(WeaponCue::released(event, visible)),
+        FxRoute::Launch,
+        |event, visible, _| {
+            reports.extend(WeaponCue::released(event, visible, &battle, Some(&vision)))
+        },
+    );
+    assert_eq!(
+        reports.len(),
+        2,
+        "a hidden destination cannot silence a visible muzzle"
+    );
+    assert_eq!(
+        reports.pop(),
+        Some(WeaponCue {
+            tick: 6,
+            ..reports[0]
+        })
     );
     let covered = VisionState::new(8, 6);
     let (shots, _) = shroud_projectiles(shots, vec![], &battle, Some(&covered));
@@ -6131,6 +6148,52 @@ fn stride_age_batched_steps_and_idle_compat() {
     assert_eq!(u1.stride_age, 0);
     assert_eq!((u2.x, u2.y), (7, 0));
     assert_eq!(u2.hp, 240);
+}
+
+#[test]
+fn building_flash_respects_profile_and_house_through_campaign_snapshots() {
+    for (profile, end) in [("ra2", 0), ("yuri", 30)] {
+        let mut session = BattleSession::new();
+        let mut body = start_body();
+        body["profileId"] = json!(profile);
+        body["campaign"] = json!(true);
+        body["rules"] = rules_sections();
+        body["units"] = json!([
+            {"id":1,"side":0,"kind":2,"x":0,"y":0,"hp":800},
+            {"id":2,"side":1,"kind":2,"x":6,"y":4,"hp":800}
+        ]);
+        body["types"] = json!({"1":"GAPILL","2":"GAPILL"});
+        body["owners"] = json!({"1":"Greece","2":"Cuba"});
+        body["scenario"] = json!({
+            "Basic": [["Player","Greece"]],
+            "Houses": [["0","Greece"],["1","Cuba"]],
+            "Greece": [["Country","Greeks"],["Allies","Greece"]],
+            "Cuba": [["Country","Confederation"],["Allies","Cuba"]],
+            "Tags": [["tag","0,n,trig"]],
+            "Triggers": [["trig","Greece,<none>,n,0,1,1,1,0"]],
+            "Events": [["trig","1,8,0,0"]],
+            "Actions": [["trig","1,131,9,GAPILL,0,0,0,0,30"]]
+        });
+        for (request, expected) in [
+            (body, end),
+            (json!({"op":"step","ticks":8}), end),
+            (json!({"op":"step","ticks":8}), end),
+            (json!({"op":"step","ticks":8}), end),
+            (json!({"op":"step","ticks":5}), end),
+            (json!({"op":"step","ticks":1}), 0),
+        ] {
+            let state = handle(&mut session, &request);
+            let BattleResponse::State { units, .. } = state else {
+                panic!("{state:?}");
+            };
+            assert_eq!(units.len(), 2);
+            assert_eq!(
+                [units[0].flash_until, units[1].flash_until],
+                [expected, 0],
+                "{profile}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -9133,18 +9196,32 @@ fn shrouded_structures_list_only_what_the_snapshot_leaves_out() {
         let meta = session.unit_meta.entry(id).or_default();
         meta.type_id = Some("TOWER".into());
     }
-    let ids = |session: &BattleSession, x: i32| {
-        let near = |kind: &str, cx: i32, _: i32| kind == "TOWER" && cx >= x;
-        let units = session.shrouded_structures(near);
-        units.iter().map(|u| u.id).collect::<Vec<_>>()
+    let ids = |session: &mut BattleSession, x: i32| {
+        let _ = session.snapshot_visible(Vec::new(), Vec::new());
+        let mut ids = Vec::new();
+        session.visit_shrouded_art(
+            |kind, cx, _, _| kind == Some("TOWER") && cx >= x,
+            |_, u, _| ids.push(u.id),
+        );
+        ids
     };
     // Without a shroud nothing is missing.
-    assert!(ids(&session, 0).is_empty());
+    assert!(ids(&mut session, 0).is_empty());
     session.vision = Some(vision_revealing(&[(7, 0)]));
-    assert_eq!(ids(&session, 0), [1, 2]);
-    assert_eq!(ids(&session, 2), [2]);
+    assert_eq!(ids(&mut session, 0), [1, 2]);
+    assert_eq!(ids(&mut session, 2), [2]);
     session.vision = Some(vision_revealing(&[(1, 4)]));
-    assert_eq!(ids(&session, 0), [2]);
+    assert_eq!(ids(&mut session, 0), [2]);
+
+    let mut drawn = Vec::new();
+    session.visit_shrouded_art(
+        |_, _, _, _| true,
+        |_, u, pose| drawn.push((u.id, pose.is_some(), u.max_hp)),
+    );
+    assert_eq!(drawn, [(2, false, None), (3, true, None)]);
+    assert_eq!(session.surface_position(3), None);
+    assert_eq!(session.vehicle_attitude(3), None);
+    assert_eq!(session.render_body_yaw32(3), None);
 }
 
 #[test]
@@ -9528,7 +9605,8 @@ fn buildup_and_structure_size_respect_visibility() {
         "sim retains fog enemy buildup"
     );
     // It is missing in the list of structures to draw while it goes up.
-    assert!(session.shrouded_structures(|_, _, _| true).is_empty());
+    let _ = session.snapshot_visible(Vec::new(), Vec::new());
+    session.visit_shrouded_art(|_, _, _, _| true, |_, u, _| assert_ne!(u.id, 2));
     assert_eq!(session.structure_size(2), None);
     assert_eq!(session.buildup(2), None);
     assert_eq!(session.building_operational(2, false), None);

@@ -140,7 +140,11 @@ fn an_armed_map_unit_opens_fire_and_only_its_victim_answers() {
     for retaliate in [false, true] {
         let mut b = wildlife(false);
         b.set_combat_damage(CombatDamage {
-            guard_retaliate: retaliate,
+            mission_responses: crate::battle::MissionResponses::default().with(
+                crate::battle::RecruitMission::Guard,
+                true,
+                retaliate,
+            ),
             ..Default::default()
         });
         for _ in 0..80 {
@@ -181,10 +185,7 @@ fn a_guard_order_answers_a_map_unit_and_never_chases_it() {
     use crate::battle::{CombatDamage, SearchTraits};
     for (campaign, insignificant) in [(false, false), (true, false), (true, true)] {
         let mut b = wildlife(campaign);
-        b.set_combat_damage(CombatDamage {
-            guard_retaliate: true,
-            ..Default::default()
-        });
+        b.set_combat_damage(CombatDamage::default());
         assert!(b.configure_search(
             2,
             SearchTraits {
@@ -221,10 +222,7 @@ fn a_guard_order_answers_a_map_unit_and_never_chases_it() {
 #[test]
 fn an_attacker_that_searches_ignore_is_answered() {
     let mut b = wildlife(false);
-    b.set_combat_damage(crate::battle::CombatDamage {
-        guard_retaliate: true,
-        ..Default::default()
-    });
+    b.set_combat_damage(crate::battle::CombatDamage::default());
     b.units[1].side = SIDE_ENEMY;
     let harmless = crate::battle::SearchTraits {
         harmless: true,
@@ -245,10 +243,7 @@ fn a_hit_that_cannot_be_answered_leaves_the_unit_at_its_post() {
     use crate::battle::{CombatDamage, MOBILITY_FLY};
     for guard in [false, true] {
         let mut b = wildlife(true);
-        b.set_combat_damage(CombatDamage {
-            guard_retaliate: true,
-            ..Default::default()
-        });
+        b.set_combat_damage(CombatDamage::default());
         assert!(b.configure_motion(1, 65));
         // The gun of the sentry cannot reach an aircraft. Its only other
         // enemy stands at the far end of the map.

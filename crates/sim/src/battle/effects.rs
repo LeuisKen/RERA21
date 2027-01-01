@@ -109,6 +109,7 @@ impl Battle {
                 if self.units[i].hp <= 0 {
                     continue;
                 }
+                self.transfer_finished_hold(i, side);
                 // Same-side transfer still clears orders; side assign is idempotent.
                 self.clear_scenario_orders(i);
                 if self.units[i].kind == KIND_BASE && self.units[i].side != side {

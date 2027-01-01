@@ -77,6 +77,7 @@ mod repair_fire;
 mod rings;
 mod routes;
 mod scenario;
+pub use damage_response::MissionResponses;
 pub use scenario::{Holder, RecruitMission, ScriptTarget};
 mod sailing;
 mod score;
@@ -879,6 +880,8 @@ struct Agent {
     burst: projectiles::BurstState,
     /// Transport lift: `[capacity, size_limit, size]`. Default `[0, 1, 1]`.
     pub(super) lift: [u8; 3],
+    /// An authored Harvest mission may lack an economy driver.
+    waiting_harvest: bool,
     /// Campaign sleep: skips autonomous fire / retaliation until woken or ordered.
     pub(super) sleeping: bool,
     /// Campaign hunt: map-wide seek driven by [`Battle::tick_hunters`].
@@ -998,6 +1001,7 @@ fn idle_agent() -> Agent {
         spin: None,
         burst: projectiles::BurstState::default(),
         lift: [0, 1, 1],
+        waiting_harvest: false,
         sleeping: false,
         hunting: false,
         landing_search: false,
@@ -2919,6 +2923,7 @@ impl Battle {
         for k in 0..n {
             let id = self.order_ids[k];
             if let Some(i) = self.index_of(id) {
+                self.agents[i].waiting_harvest = false;
                 // A scripted mission replacement explicitly releases Sleep.
                 self.agents[i].sleeping = false;
                 turret::cancel_body_turning(&mut self.agents[i].body);

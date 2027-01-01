@@ -110,10 +110,11 @@ impl Battle {
     }
 
     pub(in crate::battle) fn interrupt_watch(&mut self, i: usize) {
+        self.agents[i].waiting_harvest = false;
         if self.abilities.rows.get(i).is_some_and(|r| r.guard_area) {
             self.agents[i].ground_guard = None;
             self.set_sentry_post(i, None);
-        } else if self.is_area_watch(i) {
+        } else if self.is_area_watch(i) || self.is_sticky_watch(i) {
             self.leave_sentry_post(i);
         }
     }

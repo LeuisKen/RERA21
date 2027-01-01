@@ -2695,7 +2695,7 @@ fn clean_name(raw: Option<&str>) -> Option<String> {
     Some(s.to_string())
 }
 
-fn bounded_i32(raw: Option<&str>, fallback: i32) -> i32 {
+pub(super) fn bounded_i32(raw: Option<&str>, fallback: i32) -> i32 {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return fallback;
     };

@@ -3,11 +3,46 @@
 //! The unit's next mission visit may change its goal without snapping that stride.
 
 use super::{
-    Battle, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, Order, abilities::ability_bits,
+    Battle, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, Order, RecruitMission, abilities::ability_bits,
     engineers::Errand, infantry_scatter::Scatter, maneuvers::Maneuver, motion::loco::LocomotorKind,
 };
 
+/// Each mission permits both reactions unless explicitly disabled.
+/// Store the exceptions once per battle, not on the unit or weapon.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MissionResponses {
+    no_scatter: u16,
+    no_retaliation: u16,
+}
+
+impl MissionResponses {
+    pub fn with(mut self, mission: RecruitMission, scatter: bool, retaliate: bool) -> Self {
+        let bit = 1 << mission as u32;
+        self.no_scatter = (self.no_scatter & !bit) | if scatter { 0 } else { bit };
+        self.no_retaliation = (self.no_retaliation & !bit) | if retaliate { 0 } else { bit };
+        self
+    }
+
+    pub fn scatter(self, mission: RecruitMission) -> bool {
+        self.no_scatter & (1 << mission as u32) == 0
+    }
+
+    pub fn retaliate(self, mission: RecruitMission) -> bool {
+        self.no_retaliation & (1 << mission as u32) == 0
+    }
+}
+
 impl Battle {
+    fn wound_mission(&self, i: usize) -> RecruitMission {
+        if self.agents[i].lift[0] != 0 && self.landed_unload_active(i) {
+            RecruitMission::Unload
+        } else if self.agents[i].hunting {
+            RecruitMission::Hunt
+        } else {
+            self.stationary_mission(i)
+        }
+    }
+
     /// A reply order requires a living target, even when the hit itself
     /// was eligible for an armed response.
     pub(super) fn retaliation_source(&self, i: usize, source: u32, owner: u8) -> Option<usize> {
@@ -20,7 +55,11 @@ impl Battle {
         let guarding = a.order == Order::Idle || a.maneuver == Maneuver::GuardMove;
         if self.units[i].hp <= 0
             || a.sleeping
-            || (guarding && !self.combat_damage_rules().guard_retaliate)
+            || (guarding
+                && !self
+                    .combat_damage_rules()
+                    .mission_responses
+                    .retaliate(self.wound_mission(i)))
             || self
                 .abilities
                 .rows
@@ -72,6 +111,10 @@ impl Battle {
             && a.special.engineer
             && !a.sleeping
             && !a.hunting
+            && matches!(
+                self.wound_mission(i),
+                RecruitMission::Guard | RecruitMission::AreaGuard
+            )
             && (if a.engineer_target.is_some() {
                 a.scan.errand == Errand::Guard
             } else {
@@ -103,8 +146,16 @@ impl Battle {
             || a.ground_handoff
             || a.mobility == MOBILITY_FLY
             || a.motion.guard_station.is_some()
-            || !rules.guard_scatter
             || !self.unit_mobile(i)
+        {
+            return;
+        }
+        let mission = self.wound_mission(i);
+        // A vehicle cannot leave a fixed post or an unload, even when a
+        // mission explicitly permits scattering. Foot traffic can step aside.
+        if !rules.mission_responses.scatter(mission)
+            || (u.kind == KIND_TANK
+                && matches!(mission, RecruitMission::Sticky | RecruitMission::Unload))
         {
             return;
         }
@@ -157,7 +208,10 @@ impl Battle {
         let destination = if u.kind == KIND_INFANTRY {
             self.undirected_scatter(i, None)
         } else {
-            if a.motion.kind == LocomotorKind::Chrono as u8 || !self.body_turn_idle(u.id) {
+            if a.motion.kind == LocomotorKind::Chrono as u8
+                || a.motion.fixed_route
+                || !self.body_turn_idle(u.id)
+            {
                 return;
             }
             self.ensure_occupancy();

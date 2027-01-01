@@ -361,7 +361,7 @@ impl Game {
     pub(super) fn can_zoom(&self) -> bool {
         self.battle_surface()
             && !self.hud.paused
-            && !self.camera_locked()
+            && !self.mission_locked()
             && self.press_origin.is_none()
             && self
                 .hover
@@ -390,7 +390,7 @@ impl Game {
     pub(crate) fn reset_zoom(&mut self) {
         if self.battle_surface()
             && !self.hud.paused
-            && !self.camera_locked()
+            && !self.mission_locked()
             && self.press_origin.is_none()
         {
             self.reframe(1., self.hover.filter(|&p| self.viewport.field.contains(p)));
