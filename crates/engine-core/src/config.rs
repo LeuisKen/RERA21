@@ -15,8 +15,7 @@ const DEFAULT_PROFILE: &str = "yuri";
 const DEFAULT_MAP_YURI: &str = "XMP29U2.map";
 const DEFAULT_MAP_RA2: &str = "MP29U2.map";
 pub(crate) const DEFAULT_SPEED: u32 = 6;
-/// Two 16 ms clock intervals per simulation step for a new campaign.
-pub(crate) const DEFAULT_CAMPAIGN_SPEED: u32 = 4;
+pub(crate) const DEFAULT_CAMPAIGN_SPEED: u32 = 6;
 const DEFAULT_FACTION: u8 = 0;
 pub(crate) const MAX_SPEED: u32 = 9;
 pub(crate) const SPEED_SIX_HZ: u32 = 80;
