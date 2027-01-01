@@ -2,34 +2,12 @@ use super::super::{Body, Config, Game, Header, Journal, Motion, Setup, View};
 use super::*;
 use crate::config::default_map_for_profile;
 use crate::game::{Canvas, Request};
-use std::time::{SystemTime, UNIX_EPOCH};
+use tempfile::{TempDir, tempdir};
 
-struct Directory(PathBuf);
-
-impl Directory {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "r21-save-test-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-    fn store(&self, profile: &str) -> Store {
-        Store {
-            root: self.0.clone(),
-            profile: profile.into(),
-        }
-    }
-}
-
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+fn test_store(dir: &TempDir, profile: &str) -> Store {
+    Store {
+        root: dir.path().to_owned(),
+        profile: profile.into(),
     }
 }
 
@@ -79,13 +57,13 @@ fn fixture() -> (Header, Body) {
 
 #[test]
 fn local_save_directory_unicode_overwrite_order_profile_and_delete() {
-    let dir = Directory::new();
-    let store = dir.store("yuri");
+    let dir = tempdir().unwrap();
+    let store = test_store(&dir, "yuri");
     let (mut header, body) = fixture();
     assert!(store.list().unwrap().is_empty());
     let a = store.write(&header, &body, None).unwrap();
     assert_eq!(store.list().unwrap(), [header.info(&a)]);
-    assert!(dir.store("ra2").list().unwrap().is_empty());
+    assert!(test_store(&dir, "ra2").list().unwrap().is_empty());
     assert!(store.read("../outside").is_err());
     assert!(store.delete("outside").is_err());
     assert_eq!(
@@ -115,8 +93,8 @@ fn generated_save_preserves_all_rows_and_requires_matching_lobby_choices() {
     use crate::scenario::generated;
     use rera21_profiles::seats::{CLASSIC_MAX_SEATS, COLOR_COUNT, MAX_TEAMS, SOLO_MAX_SEATS};
     for profile in ["ra2", "yuri"] {
-        let dir = Directory::new();
-        let store = dir.store(profile);
+        let dir = tempdir().unwrap();
+        let store = test_store(&dir, profile);
         let (mut header, mut body) = fixture();
         header.profile = profile.into();
         header.map = generated::name(SOLO_MAX_SEATS, u32::MAX);
@@ -150,8 +128,8 @@ fn generated_save_preserves_all_rows_and_requires_matching_lobby_choices() {
 
 #[test]
 fn checksummed_files_still_require_valid_scenario_and_view_parameters() {
-    let dir = Directory::new();
-    let store = dir.store("yuri");
+    let dir = tempdir().unwrap();
+    let store = test_store(&dir, "yuri");
     let (mut header, mut body) = fixture();
     body.view.lobby_faction = Some(u8::MAX);
     let id = store.write(&header, &body, None).unwrap();
@@ -165,8 +143,8 @@ fn checksummed_files_still_require_valid_scenario_and_view_parameters() {
 
 #[test]
 fn prior_journals_remain_on_disk_but_are_not_offered_for_replay() {
-    let dir = Directory::new();
-    let store = dir.store("yuri");
+    let dir = tempdir().unwrap();
+    let store = test_store(&dir, "yuri");
     let (header, body) = fixture();
     let id = store.write(&header, &body, None).unwrap();
     let path = store.path(&id).unwrap();
@@ -184,8 +162,8 @@ fn prior_journals_remain_on_disk_but_are_not_offered_for_replay() {
 
 #[test]
 fn damaged_version_truncation_lengths_and_body_are_detected() {
-    let dir = Directory::new();
-    let store = dir.store("yuri");
+    let dir = tempdir().unwrap();
+    let store = test_store(&dir, "yuri");
     let (header, body) = fixture();
     let id = store.write(&header, &body, None).unwrap();
     let path = store.path(&id).unwrap();
@@ -212,8 +190,8 @@ fn mounted_saved_game_rebuilds_and_continues_then_rejects_asset_drift() {
     let installed = std::env::var("RERA21_TEST_MOD").ok();
     for profile in ["ra2", "yuri"] {
         let mod_id = (profile == "ra2").then(|| installed.clone()).flatten();
-        let dir = Directory::new();
-        let store = dir.store(profile);
+        let dir = tempdir().unwrap();
+        let store = test_store(&dir, profile);
         let cfg = Config {
             lobby_launch: Default::default(),
             manage_mods: false,
@@ -332,10 +310,10 @@ fn mounted_saved_game_rebuilds_and_continues_then_rejects_asset_drift() {
 #[test]
 fn chained_loads_return_to_the_original_unresolved_lobby() {
     use crate::library::{Library, ProfileId};
-    let root = Directory::new();
+    let root = tempdir().unwrap();
     let mut host = crate::config::parse_from(
         ["--vanilla", "--profile=yuri"].map(str::to_owned),
-        Some(root.0.clone().into_os_string()),
+        Some(root.path().into()),
     )
     .unwrap();
     host.setup.skirmish_map = Some(crate::settings::SkirmishMap {
@@ -366,9 +344,8 @@ fn chained_loads_return_to_the_original_unresolved_lobby() {
 
 #[test]
 fn loading_a_save_restores_only_its_own_speed() {
-    let root = Directory::new();
-    let host =
-        crate::config::parse_from(Vec::new(), Some(root.0.clone().into_os_string())).unwrap();
+    let root = tempdir().unwrap();
+    let host = crate::config::parse_from(Vec::new(), Some(root.path().into())).unwrap();
     let (mut header, _) = fixture();
     header.campaign = true;
     header.speed = 8;
@@ -384,8 +361,8 @@ fn loading_a_save_restores_only_its_own_speed() {
 
 #[test]
 fn old_openings_stay_listed_and_do_not_block_campaign_replays() {
-    let dir = Directory::new();
-    let store = dir.store("yuri");
+    let dir = tempdir().unwrap();
+    let store = test_store(&dir, "yuri");
     let (header, body) = fixture();
     assert!(header.check_opening().is_ok());
     let mut legacy = serde_json::to_value(header).unwrap();
