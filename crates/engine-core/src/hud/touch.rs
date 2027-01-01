@@ -34,12 +34,18 @@ impl Rect {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Panel {
     width: i32,
     pub(crate) safe: [i32; 4],
     hidden: bool,
     pub(crate) folded: bool,
+    columns: usize,
+}
+impl Default for Panel {
+    fn default() -> Self {
+        Self::new(0, false, false)
+    }
 }
 impl Panel {
     pub(crate) fn width(self) -> i32 {
@@ -55,7 +61,12 @@ impl Panel {
             safe,
             hidden,
             folded,
+            columns: CAMEO_COLUMNS,
         }
+    }
+    pub(crate) fn with_columns(mut self, columns: u8) -> Self {
+        self.columns = usize::from(columns.clamp(1, 3));
+        self
     }
     pub(crate) fn reserve(self) -> i32 {
         if self.hidden {
@@ -90,6 +101,7 @@ pub(super) struct Geometry {
     pub(super) tools: [Rect; 2],
     pub(super) tabs: [Rect; 4],
     pub(super) grid: Rect,
+    pub(super) columns: usize,
     pub(super) pages: [Rect; 2],
     pub(super) nav: [Rect; 2],
 }
@@ -103,7 +115,7 @@ impl Geometry {
         // Reserve enough height for one complete row even with the narrowest
         // power strip. The actual card width is determined from the artwork.
         let room = bottom - y;
-        let widest = (w - NAV_INSET - POWER_INSET) / CAMEO_COLUMNS as i32;
+        let widest = (w - NAV_INSET - POWER_INSET) / p.columns as i32;
         let minimum = card_height(widest);
         let full = 348 + WINDOW.1 * 2 + 44 + minimum;
         let scale = if room >= full { 2 } else { 1 };
@@ -146,6 +158,7 @@ impl Geometry {
             tools,
             tabs,
             grid,
+            columns: p.columns,
             pages,
             nav,
         }
@@ -166,13 +179,13 @@ impl Geometry {
     /// towards a page, so the final cropped item can always scroll into view.
     pub(super) fn cards(self, power: Rect) -> (usize, Rect) {
         let right = self.nav[0].x;
-        let w = (right - (power.x + 2 * power.w)) / CAMEO_COLUMNS as i32;
+        let w = (right - (power.x + 2 * power.w)) / self.columns as i32;
         let h = card_height(w);
         if w < CAMEO_FALLBACK_W || h > self.grid.h {
             return (0, Rect::default());
         }
-        let first = Rect::new(right - w * CAMEO_COLUMNS as i32, self.grid.y, w, h);
-        ((self.grid.h / h) as usize * CAMEO_COLUMNS, first)
+        let first = Rect::new(right - w * self.columns as i32, self.grid.y, w, h);
+        ((self.grid.h / h) as usize * self.columns, first)
     }
 }
 
@@ -224,6 +237,17 @@ impl Hud {
             .and_then(|s| s.layout)
             .and_then(|g| g.radar)
             .is_some_and(|r| r.contains(p))
+    }
+    /// Include empty and clipped cells, but exclude the power meter, navigation and footer.
+    pub(crate) fn touch_grid(&self, p: Point) -> bool {
+        let (Some(grid), Some(g)) = (
+            self.catalog_grid,
+            self.touch.as_ref().and_then(|s| s.layout),
+        ) else {
+            return false;
+        };
+        let (x, y) = grid.origin;
+        Rect::new(x, y, grid.size.0 * g.columns as i32, g.grid.h).contains(p)
     }
     pub(crate) fn transmitting(&self) -> bool {
         self.transmission.busy()
@@ -396,7 +420,7 @@ impl Hud {
         &mut self,
         c: &mut Canvas,
         cell: CameoSlot,
-        full_height: i32,
+        clip: std::ops::Range<i32>,
         kind: &HitKind,
         draw: impl FnOnce(&mut Self, &mut Canvas, CameoSlot),
     ) {
@@ -415,37 +439,29 @@ impl Hud {
         card.clear(self.touch_theme().0.base);
         draw(self, &mut card, native);
         self.draw_card_badge(&mut card, native, kind);
-        expand_card(
-            &card,
-            c,
-            Rect::new(cell.x, cell.y, cell.w, cell.h),
-            full_height,
-        );
+        expand_card(&card, c, Rect::new(cell.x, cell.y, cell.w, cell.h), clip);
         self.touch.as_mut().unwrap().card = Some(card);
     }
 }
 
-/// Sample only the visible prefix, using the same scale as a complete card.
-fn expand_card(src: &Canvas, c: &mut Canvas, r: Rect, full_height: i32) {
+/// Scale relative to the full card origin, even when either edge is clipped.
+fn expand_card(src: &Canvas, c: &mut Canvas, r: Rect, clip: std::ops::Range<i32>) {
     const W: usize = CAMEO_FALLBACK_W as usize;
     const H: usize = CAMEO_FALLBACK_H as usize;
-    if r.x < 0
-        || r.y < 0
-        || r.w < W as i32
-        || r.h <= 0
-        || full_height < H as i32
-        || r.x + r.w > c.w as i32
-        || r.y + r.h > c.h as i32
-    {
+    let mut top = r.y.max(clip.start).max(0);
+    let end = (r.y + r.h).min(clip.end).min(c.h as i32);
+    if top >= end || r.x < 0 || r.w < W as i32 || r.h < H as i32 || r.x + r.w > c.w as i32 {
         return;
     }
-    let (x, y, w, h) = (r.x as usize, r.y as usize, r.w as usize, r.h as usize);
+    let (x, w, h) = (r.x as usize, r.w as usize, r.h as usize);
     let pixels = as_pixels_mut(&mut c.pixels);
-    let mut top = 0;
     let (rows, _) = crate::canvas::as_pixels(&src.pixels).as_chunks::<W>();
     for (row, line) in rows.iter().enumerate() {
-        let bottom = (((row + 1) * full_height as usize + H / 2) / H).min(h);
-        let dst = (y + top) * c.w + x;
+        let bottom = (r.y + (((row + 1) * h + H / 2) / H) as i32).min(end);
+        if bottom <= top {
+            continue;
+        }
+        let dst = top as usize * c.w + x;
         let mut left = 0;
         for (col, &color) in line.iter().enumerate() {
             let right = ((col + 1) * w + W / 2) / W;
@@ -453,9 +469,9 @@ fn expand_card(src: &Canvas, c: &mut Canvas, r: Rect, full_height: i32) {
             left = right;
         }
         for copy in top + 1..bottom {
-            pixels.copy_within(dst..dst + w, (y + copy) * c.w + x);
+            pixels.copy_within(dst..dst + w, copy as usize * c.w + x);
         }
-        if bottom == h {
+        if bottom == end {
             break;
         }
         top = bottom;

@@ -159,10 +159,15 @@ impl Chrome {
         if let Some(center) = layout.handle() {
             art.grip(c, center, dragging);
         }
+        let stick_opacity = ((100 - u16::from(art.transparency)) * 255 / 100) as u8;
         for &Key { id, rect } in &layout.keys[..layout.count] {
             let (x, y) = rect.center();
             let down = touch.held(id) || active == Some(id) || id == FLOAT && layout.expanded;
-            art.key(c, id, (x, y), down);
+            let mut ink = caption_ink(theme, down);
+            if layout.follows_stick(id) {
+                ink[3] = stick_opacity;
+            }
+            art.key(c, id, (x, y), down, ink[3]);
             let size = if zh { 26 } else { 20 } * layout.key_size / 96;
             title(
                 c,
@@ -190,7 +195,7 @@ impl Chrome {
                     caption(id, zh)
                 },
                 size,
-                caption_ink(theme, down),
+                ink,
             );
         }
         let held = |id| touch.held(id) || active == Some(id);
@@ -313,7 +318,7 @@ fn draw_settings(
             let selected = prefs.shortcuts[..prefs.count.min(MAX_SHORTCUTS)].contains(&key);
             art.panel(c, rect, selected || touch.held(id));
             let (x, y) = rect.center();
-            art.key(c, key, (x, y), selected || touch.held(id));
+            art.key(c, key, (x, y), selected || touch.held(id), 255);
             title(
                 c,
                 Rect::centered((x, y + 19), 92, 24),
@@ -365,6 +370,63 @@ fn draw_settings(
                 caption(id, zh)
             };
             title(c, rect, text, 30, caption_ink(art.theme, lit));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transparency_covers_the_whole_moving_group_including_pressed_keys() {
+        let (theme, _) = crate::hud::Hud::default().touch_theme();
+        let mut chrome = Chrome::default();
+        let mut canvas = Canvas::new();
+        for (dock, open, transparency) in
+            [(2, false, 50), (2, true, 80), (2, true, 0), (0, false, 50)]
+        {
+            let prefs = Prefs {
+                dock,
+                transparency,
+                ..Prefs::default()
+            };
+            let layout = Layout::new(1280, 0, [0; 4], &prefs, false, false, open);
+            canvas.clear([0; 4]);
+            chrome.draw(
+                &mut canvas,
+                &layout,
+                &prefs,
+                &Touch::default(),
+                open,
+                Some(PLAN),
+                false,
+                theme,
+                false,
+            );
+            let alpha =
+                |x: i32, y: i32| canvas.pixels[(y as usize * canvas.w + x as usize) * 4 + 3];
+            let opacity = ((100 - u16::from(transparency)) * 255 / 100) as u8;
+            let (hx, hy) = layout.handle().unwrap();
+            assert_eq!(alpha(hx, hy), opacity);
+            for &Key { id, rect } in &layout.keys[..layout.count] {
+                let (x, y) = rect.center();
+                let moving = id <= CANCEL
+                    || dock == 2 && (id == FLOAT || (TEAM_FIRST..=COMBAT).contains(&id));
+                let expected = if moving { opacity } else { 255 };
+                assert_eq!(alpha(x + layout.key_size / 3, y), expected, "face {id}");
+                if expected < 255 {
+                    // Both glyphs and captions overlap the face. Neither may
+                    // restore fully opaque pixels on a transparent canvas.
+                    let r = layout.key_size / 3;
+                    for v in y - r..y + r {
+                        assert!(
+                            (x - r..x + r).all(|u| alpha(u, v) < 255),
+                            "icon or label {id}"
+                        );
+                    }
+                }
+            }
         }
     }
 }

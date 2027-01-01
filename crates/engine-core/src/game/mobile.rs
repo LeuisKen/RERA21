@@ -42,6 +42,10 @@ const LESS_TRANSPARENT: u8 = FOLD + 1;
 const MORE_TRANSPARENT: u8 = LESS_TRANSPARENT + 1;
 const MAX_TRANSPARENCY: u8 = 80;
 
+fn default_columns() -> u8 {
+    2
+}
+
 fn default_transparency() -> u8 {
     50
 }
@@ -58,6 +62,8 @@ struct Prefs {
     #[serde(default)]
     stick_position: Option<[u16; 2]>,
     dock: u8,
+    #[serde(default = "default_columns")]
+    columns: u8,
     shortcuts: [u8; 16],
     count: usize,
 }
@@ -81,6 +87,7 @@ impl Default for Prefs {
             transparency: default_transparency(),
             stick_position: None,
             dock: 0,
+            columns: default_columns(),
             shortcuts,
             count: keys.len(),
         }
@@ -94,6 +101,7 @@ impl Prefs {
     fn valid(&self) -> bool {
         self.count <= self.shortcuts.len()
             && self.dock < 3
+            && (1..=3).contains(&self.columns)
             && self.transparency <= MAX_TRANSPARENCY
             && self.shortcuts[..self.count]
                 .iter()
@@ -190,7 +198,8 @@ impl Controls {
     }
 
     fn new(prefs: Prefs) -> Self {
-        let panel = Panel::new(crate::present::CONTENT_WIDTH as i32, false, false);
+        let panel = Panel::new(crate::present::CONTENT_WIDTH as i32, false, false)
+            .with_columns(prefs.columns);
         let now = Instant::now();
         let layout = panel.layout(&prefs, &Overlay::default());
         Self {
@@ -290,7 +299,8 @@ impl Controls {
             width,
             self.overlay.collapsed && !self.transmission,
             self.overlay.map_folded,
-        );
+        )
+        .with_columns(self.prefs.columns);
         if self.panel != next {
             self.panel = next;
             self.refresh();
@@ -369,6 +379,9 @@ impl Game {
                 } else {
                     Zone::Radar
                 };
+            }
+            if self.hud.touch_grid(raw) && !self.hud.paused && !self.mission_locked() {
+                return Zone::Production;
             }
             return Zone::Scroll;
         }
@@ -537,10 +550,33 @@ impl Game {
                 self.pan_cam(x - x1, y - y1);
             }
             Action::Zoom(p, ratio) => self.touch_zoom(ratio, p),
+            Action::ResizeCards { enlarge } => {
+                if self.battle_surface()
+                    && !self.hud.paused
+                    && !self.mission_locked()
+                    && let Some(m) = self.mobile.as_mut()
+                {
+                    let columns = if enlarge {
+                        m.prefs.columns - 1
+                    } else {
+                        m.prefs.columns + 1
+                    }
+                    .clamp(1, 3);
+                    if columns != m.prefs.columns {
+                        m.prefs.columns = columns;
+                        m.prefs.save();
+                    }
+                }
+            }
+            Action::ScrollCards(delta) => {
+                if self.battle_surface() && !self.hud.paused && !self.mission_locked() {
+                    self.hud.scroll_cards(delta);
+                }
+            }
             Action::Scroll(lines) => {
                 if self.in_shell() || self.results.is_some() {
                     self.wheel(lines);
-                } else {
+                } else if !self.battle_surface() {
                     for _ in 0..lines.abs() as usize {
                         self.wheel(lines.signum());
                     }
@@ -733,6 +769,13 @@ mod tests {
         let p: Prefs = serde_json::from_slice(old).unwrap();
         assert!(p.valid());
         assert_eq!(p.transparency, 50);
+        assert_eq!(p.columns, 2);
+        for columns in 0..=4 {
+            let updated = Prefs { columns, ..p };
+            assert_eq!(updated.valid(), (1..=3).contains(&columns));
+            let saved = serde_json::to_vec(&updated).unwrap();
+            assert_eq!(serde_json::from_slice::<Prefs>(&saved).unwrap(), updated);
+        }
         assert_eq!(p.stick_position, None);
         assert_eq!(&p.shortcuts[..p.count], &[4, 3]);
         let mut c = Controls::new(p);

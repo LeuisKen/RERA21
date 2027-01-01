@@ -1462,6 +1462,62 @@ fn load_ready_cleared_allows_start_again_after_failed_hand_off() {
 }
 
 #[test]
+fn movie_skip_hint_on_gallery_and_briefing_accepts_clicks_away_from_hint() {
+    // One silent 8x8 white keyframe. A painted hint must stand out over it.
+    let mut data = b"BIKi".to_vec();
+    let words = [132u32, 1, 88, 1, 8, 8, 30, 1, 0, 0, 53, 140, 32];
+    data.extend(words.into_iter().flat_map(u32::to_le_bytes));
+    for value in [235u8, 128, 128] {
+        let mut plane = [0u8; 28];
+        plane[11..15].copy_from_slice(&[16, 64, 3, 16]);
+        plane[15] = 64 | (value >> 4) << 7;
+        plane[16] = (value >> 5) | (value & 15) << 3;
+        data.extend(plane);
+    }
+    let root = temp_root("skip-film");
+    let mut cfg = base_cfg(&root);
+    write_bytes(&root.join(gallery::INTRO), &data);
+    write_bytes(&root.join(&cfg.map), b"[Basic]\nIntro=a00_f00e\n");
+    let lib = open_yuri_lib(&root);
+    let mut menu = Menu::new(&lib, &cfg);
+    menu.set_capture_time(Instant::now());
+    menu.movie_zh = false;
+    let mut c = Canvas::new();
+    c.resize(640, 640);
+    let mut check_frame = |menu: &mut Menu, cfg: &Config| {
+        let start = Instant::now();
+        loop {
+            menu.draw(&mut c, cfg, (0, 0));
+            if c.pixels[0] == 255 {
+                break;
+            }
+            assert!(start.elapsed().as_secs() < 3, "missing decoded frame");
+            std::thread::yield_now();
+        }
+        let (top, rest) = c.pixels.split_at(64 * 640 * 4);
+        assert!(top.iter().any(|&v| v != 255));
+        assert!(rest.iter().all(|&v| v == 255));
+    };
+
+    assert!(!click_rail(&mut menu, &mut cfg, &lib, 3));
+    assert!(!click_rail(&mut menu, &mut cfg, &lib, 1));
+    assert!(menu.gallery.playing());
+    check_frame(&mut menu, &cfg);
+    assert!(!menu.pointer("down", 5, 400, &mut cfg, &lib));
+    assert!(!menu.gallery.playing());
+    assert_eq!(menu.page(), "gallery");
+
+    cfg.campaign = true;
+    menu.briefing_pending = true;
+    assert!(menu.begin_briefing(&lib, &cfg));
+    check_frame(&mut menu, &cfg);
+    assert!(!menu.pointer("move", 5, 400, &mut cfg, &lib));
+    assert!(menu.pointer("down", 5, 400, &mut cfg, &lib));
+    assert!(!menu.in_briefing());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn gallery_opens_disables_missing_and_returns() {
     let root = temp_root("gallery-nav");
     write_ra2_base(&root);
@@ -1740,4 +1796,23 @@ fn map_filters_follow_profile_catalog_and_loose_metadata() {
         assert_eq!(catalog.name(true), expected);
     }
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn centered_dialog_matches_shell_projection_at_every_pixel() {
+    let mut c = Canvas::new();
+    let mut src = Canvas::new();
+    src.resize(LOGIC_W as usize, LOGIC_H as usize);
+    let mut expected = Canvas::new();
+    let (left, top) = ((c.w - src.w) / 2, (c.h - src.h) / 2);
+    for (i, pixel) in as_pixels_mut(&mut src.pixels).iter_mut().enumerate() {
+        *pixel = (i as u32).to_ne_bytes();
+    }
+    for (y, row) in src.pixels.chunks_exact(src.w * 4).enumerate() {
+        let start = ((y + top) * c.w + left) * 4;
+        c.pixels[start..start + row.len()].copy_from_slice(row);
+    }
+    present_logic(&src, &mut expected);
+    expand_centered_logic(&mut c);
+    assert!(c.pixels == expected.pixels);
 }

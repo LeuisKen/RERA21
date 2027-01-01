@@ -371,10 +371,10 @@ impl Gallery {
 
     /// Draw the active presentation. `now_ms` drives credits scroll (menu UI clock).
     /// Returns `true` while still presenting; clears and returns `false` when done.
-    pub fn draw(&mut self, c: &mut Canvas, now_ms: u128) -> bool {
+    pub fn draw(&mut self, c: &mut Canvas, now_ms: u128, movie_zh: bool) -> bool {
         match self.present.as_mut() {
             Some(Present::Clip(clip)) => {
-                if clip.draw(c, now_ms) {
+                if clip.draw(c, now_ms, movie_zh) {
                     return true;
                 }
                 self.present = None;

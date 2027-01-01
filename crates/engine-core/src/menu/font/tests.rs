@@ -497,3 +497,17 @@ fn partial_overlay_uploads_preserve_row_pixels_and_dirty_coverage() {
         }
     }
 }
+
+#[test]
+fn dialog_rebase_moves_native_text_clipping_and_occlusion_together() {
+    let mut labels = Labels::default();
+    labels.begin();
+    labels.line("Test", 250, 202, 123, 15, true, [255; 4], Some(218), 1280);
+    labels.cover(246, 200, 65, 20, 1280);
+    labels.rebase(240, 180, 800);
+    let mut expected = Labels::default();
+    expected.begin();
+    expected.line("Test", 10, 22, 123, 15, true, [255; 4], Some(38), 800);
+    expected.cover(6, 20, 65, 20, 800);
+    assert_eq!(labels, expected);
+}

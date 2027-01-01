@@ -41,6 +41,7 @@ pub(super) struct Debrief {
     acts: VecDeque<Act>,
     page: Option<Page>,
     origin: Instant,
+    movie_zh: bool,
 }
 
 /// Acts of a won mission, up to the point where another one begins.
@@ -181,11 +182,11 @@ impl Game {
                 }
                 Page::Film(clip) => {
                     c.clear([0, 0, 0, 255]);
-                    clip.draw(c, ms)
+                    clip.draw(c, ms, debrief.movie_zh)
                 }
                 Page::Credits(roll) => {
                     c.clear([0, 0, 0, 255]);
-                    roll.draw(c, ms)
+                    roll.draw(c, ms, debrief.movie_zh)
                 }
             };
             if showing {
@@ -239,6 +240,7 @@ impl Game {
             acts,
             page: None,
             origin: now,
+            movie_zh: crate::menu::movie_chinese_ui(|key| self.hud.panel_text(key, "")),
         });
     }
 

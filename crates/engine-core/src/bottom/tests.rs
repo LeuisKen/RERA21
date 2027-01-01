@@ -162,7 +162,7 @@ fn message_strip_uses_closed_caps_and_does_not_tile_the_command_background() {
     bar.set_width(1539);
     let mut canvas = Canvas::new();
     canvas.clear([0, 0, 0, 255]);
-    bar.draw_message_strip(&mut canvas);
+    bar.draw_message_strip(&mut canvas, (0, 0));
     assert_eq!(sample(&canvas, 0, BAR_Y0), [252, 224, 80, 255]);
     assert_eq!(sample(&canvas, 2, BAR_Y0), [0, 0, 0, 255]);
     assert_eq!(sample(&canvas, BATTLE_W - 4, BAR_Y0), [0, 252, 252, 255]);
