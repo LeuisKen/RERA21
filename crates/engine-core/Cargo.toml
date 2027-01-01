@@ -1,5 +1,5 @@
 [package]
-name = "rera21-client-core"
+name = "rera21-engine-core"
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true
@@ -10,7 +10,7 @@ publish.workspace = true
 workspace = true
 
 [lib]
-name = "rera21_client_core"
+name = "rera21_engine_core"
 
 [dependencies]
 rera21-client = { path = "../client" }

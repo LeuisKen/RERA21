@@ -64,7 +64,7 @@ with TemporaryDirectory() as tmp:
         server.socket = context.wrap_socket(server.socket, server_side=True)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            subprocess.run(["cargo", "test", "--offline", "--locked", "-p", "rera21-client-core",
+            subprocess.run(["cargo", "test", "--offline", "--locked", "-p", "rera21-engine-core",
                             "loopback_https_import", "--", "--ignored"], check=True, cwd=ROOT,
                            env=dict(os.environ, RERA21_TEST_CA=str(folder/"ca.crt"), RERA21_TEST_HTTPS=url))
         finally:

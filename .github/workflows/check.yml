@@ -141,6 +141,6 @@ jobs:
           # aws-lc-sys records the short 8.3 name of its source folder. The name depends on the
           # other unpacked crates, so they must be in the cache, or Cargo compiles it again.
           cache-all-crates: true
-      - run: cargo test --locked --release --no-fail-fast -p rera21-match -p rera21-desktop -p rera21-client-core -p rera21-client
+      - run: cargo test --locked --release --no-fail-fast -p rera21-match -p rera21-desktop -p rera21-engine-core -p rera21-client
       # The integration tests of rera21-match need this program, so cargo test has built it.
       - run: ./target/release/rera21-match.exe --launch examples/platform.json

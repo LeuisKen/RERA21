@@ -1,7 +1,7 @@
 # Interactive client
 
 The native executable and the WebAssembly worker both build the
-`rera21_client_core` library in `crates/engine-core`. This keeps the existing
+`rera21_engine_core` library in `crates/engine-core`. This keeps the existing
 desktop package, launch commands and distribution scripts. The library owns
 the game, menu, battlefield, picking, cursor geometry, rendering and mixer.
 Platform adapters own the display surface, resource reads, system input and

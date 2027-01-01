@@ -1,6 +1,6 @@
 # Android host
 
-The SDK example runs `rera21-client-core` in a landscape NativeActivity. The
+The SDK example runs `rera21-engine-core` in a landscape NativeActivity. The
 host supplies Android services, storage paths and cutout insets. The client
 owns rendering, controls, menus and gameplay.
 

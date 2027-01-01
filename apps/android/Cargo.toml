@@ -16,6 +16,6 @@ todo = "deny"
 unimplemented = "deny"
 
 [target.'cfg(target_os = "android")'.dependencies]
-rera21-client-core = { path = "../../crates/engine-core" }
+rera21-engine-core = { path = "../../crates/engine-core" }
 jni = "0.21.1"
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "android-native-activity"] }

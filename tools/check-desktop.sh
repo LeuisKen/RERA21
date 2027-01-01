@@ -13,9 +13,9 @@ SNAP=artifacts/desktop-smoke.png
 
 usage() {
   printf '%s\n' "usage: sh tools/check-desktop.sh [--source-only] [--test] [--window [desktop-args...]]"
-  printf '%s\n' "  default       pattern check, then cargo check --locked --offline --all-targets -p rera21-desktop -p rera21-client-core -p rera21-client -p rera21-match"
+  printf '%s\n' "  default       pattern check, then cargo check --locked --offline --all-targets -p rera21-desktop -p rera21-engine-core -p rera21-client -p rera21-match"
   printf '%s\n' "  --source-only pattern check only (no compile); scans apps/desktop and crates/{engine-core,client,sim,match}/src *.rs"
-  printf '%s\n' "  --test        cargo test --locked --offline -p rera21-desktop -p rera21-client-core -p rera21-client -p rera21-match -p rera21-sim"
+  printf '%s\n' "  --test        cargo test --locked --offline -p rera21-desktop -p rera21-engine-core -p rera21-client -p rera21-match -p rera21-sim"
   printf '%s\n' "  --window      sh tools/desktop.sh --direct --frames 90 --snapshot $SNAP [desktop-args...]"
   printf '%s\n' "                remaining args after --window are passed through (e.g. --assets DIR)"
 }
@@ -131,14 +131,14 @@ if [ "$DO_SOURCE_ONLY" -eq 1 ]; then
   exit 0
 fi
 
-printf 'stage check: cargo check -p rera21-desktop -p rera21-client-core -p rera21-client -p rera21-match\n'
-cargo check --locked --offline --all-targets -j"$JOBS" -p rera21-desktop -p rera21-client-core -p rera21-client -p rera21-match
-printf 'ok check -p rera21-desktop -p rera21-client-core -p rera21-client -p rera21-match\n'
+printf 'stage check: cargo check -p rera21-desktop -p rera21-engine-core -p rera21-client -p rera21-match\n'
+cargo check --locked --offline --all-targets -j"$JOBS" -p rera21-desktop -p rera21-engine-core -p rera21-client -p rera21-match
+printf 'ok check -p rera21-desktop -p rera21-engine-core -p rera21-client -p rera21-match\n'
 
 if [ "$DO_TEST" -eq 1 ]; then
-  printf 'stage test: cargo test -p rera21-desktop -p rera21-client-core -p rera21-client -p rera21-match -p rera21-sim\n'
-  cargo test --locked --offline -j"$JOBS" -p rera21-desktop -p rera21-client-core -p rera21-client -p rera21-match -p rera21-sim
-  printf 'ok test -p rera21-desktop -p rera21-client-core -p rera21-client -p rera21-match -p rera21-sim\n'
+  printf 'stage test: cargo test -p rera21-desktop -p rera21-engine-core -p rera21-client -p rera21-match -p rera21-sim\n'
+  cargo test --locked --offline -j"$JOBS" -p rera21-desktop -p rera21-engine-core -p rera21-client -p rera21-match -p rera21-sim
+  printf 'ok test -p rera21-desktop -p rera21-engine-core -p rera21-client -p rera21-match -p rera21-sim\n'
 fi
 
 if [ "$DO_WINDOW" -eq 1 ]; then

@@ -193,7 +193,7 @@ cargo fetch --locked
 
 ~~~sh
 ./tools/check-desktop.sh --source-only
-cargo clippy --locked --offline --release --no-deps --all-targets -j1 -p rera21-sim -p rera21-match -p rera21-desktop -p rera21-client-core -p rera21-client -- -D warnings
+cargo clippy --locked --offline --release --no-deps --all-targets -j1 -p rera21-sim -p rera21-match -p rera21-desktop -p rera21-engine-core -p rera21-client -- -D warnings
 ~~~
 
 ### 第一阶段会交付什么？

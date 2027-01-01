@@ -61,7 +61,7 @@ Include cancellation and resize cases when proposing an input change.
 2. Open both game modes. Select and move units, drag across the HUD, change
    zoom with two contacts and cancel building placement. Check that no extra
    command fires after a pause, rotation or resize.
-3. Run `cargo test --locked -p rera21-client -p rera21-client-core` and
+3. Run `cargo test --locked -p rera21-client -p rera21-engine-core` and
    `node --test apps/web/*.test.mjs apps/harmonyos/*.test.mjs` (Node 24).
    For changes to battle integration, run `./tools/check.sh compare-parallel`
    with the [worker build prerequisites](web/README.md#build) and Chrome.

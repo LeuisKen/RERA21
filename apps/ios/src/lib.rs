@@ -7,7 +7,7 @@
 #[cfg(target_os = "ios")]
 mod ios_bridge {
     use core::ffi::{c_char, c_void};
-    use rera21_client_core::{FontMetrics, PlatformFont, RasterGlyph};
+    use rera21_engine_core::{FontMetrics, PlatformFont, RasterGlyph};
     use std::ffi::CStr;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -151,7 +151,7 @@ mod ios_bridge {
 
     #[unsafe(no_mangle)]
     pub extern "C" fn rera21_ios_update_touch_insets(left: i32, top: i32, right: i32, bottom: i32) {
-        rera21_client_core::set_touch_insets([left, top, right, bottom]);
+        rera21_engine_core::set_touch_insets([left, top, right, bottom]);
     }
 
     #[unsafe(no_mangle)]
@@ -163,16 +163,16 @@ mod ios_bridge {
         if let Ok(text) = cstr.to_str()
             && !text.is_empty()
         {
-            rera21_client_core::push_picked_path(PathBuf::from(text));
+            rera21_engine_core::push_picked_path(PathBuf::from(text));
         }
     }
 
     #[unsafe(no_mangle)]
     pub extern "C" fn rera21_ios_main() {
-        rera21_client_core::set_platform_font(Arc::new(CoreTextPlatformFont));
-        rera21_client_core::set_clipboard_reader(read_clipboard);
-        rera21_client_core::set_file_picker(trigger_file_picker);
-        if let Err(err) = rera21_client_core::run_native_with_window_hook(attach_winit_view) {
+        rera21_engine_core::set_platform_font(Arc::new(CoreTextPlatformFont));
+        rera21_engine_core::set_clipboard_reader(read_clipboard);
+        rera21_engine_core::set_file_picker(trigger_file_picker);
+        if let Err(err) = rera21_engine_core::run_native_with_window_hook(attach_winit_view) {
             eprintln!("rera21_ios_main failed: {err}");
         }
     }
