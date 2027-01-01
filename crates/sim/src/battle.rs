@@ -3824,8 +3824,10 @@ impl Battle {
                 });
                 let ordinary =
                     !entering && exit.is_none() && station.is_none() && boarding_deck.is_none();
+                // A soldier who enters the gate itself, to blow it up or to
+                // repair it, steps onto the closed gate.
                 let gate = to
-                    .filter(|&cell| !on_bridge || !self.high_deck_at(cell))
+                    .filter(|&cell| !entering && (!on_bridge || !self.high_deck_at(cell)))
                     .and_then(|cell| self.request_gate(ui, cell));
                 if gate == Some(false) {
                     continue;
