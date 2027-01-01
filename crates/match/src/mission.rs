@@ -1058,12 +1058,12 @@ impl Mission {
 
     /// The construction ledger exists even for a house without base nodes.
     pub(crate) fn house_balance_mut(&mut self, slot: u32) -> Option<&mut u32> {
+        if self.basic_player_idx == Some(slot as usize) {
+            return None;
+        }
         self.plans
             .iter_mut()
-            .find(|plan| {
-                plan.side != SIDE_PLAYER
-                    && self.house_pop_index.get(&plan.owner) == Some(&(slot as usize))
-            })
+            .find(|plan| self.house_pop_index.get(&plan.owner) == Some(&(slot as usize)))
             .map(|plan| &mut plan.credits)
     }
 

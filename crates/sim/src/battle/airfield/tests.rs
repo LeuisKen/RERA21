@@ -362,6 +362,30 @@ fn landing_at_a_repair_pad_bills_each_step_and_queues_a_flight_exit() {
 }
 
 #[test]
+fn repair_pad_debits_the_aircraft_house_and_stops_when_funds_run_out() {
+    let mut b = landed_fighter(true, 128, 100);
+    b.set_campaign(true);
+    b.configure_mission_houses(Some(10), []);
+    b.assign_mission_house(1, 20);
+    b.assign_mission_house(2, 20);
+    let mut available = 9;
+    for _ in 0..105 {
+        b.tick_with_accounts(&|_, _, _| true, |_| {
+            |account, cost| {
+                assert_eq!(account, crate::battle::RepairAccount::CampaignHouse(20));
+                if available < cost {
+                    return false;
+                }
+                available -= cost;
+                true
+            }
+        });
+    }
+    assert_eq!((b.units[1].hp, b.credits(), available), (136, 100, 0));
+    assert_eq!(b.air_height(2), 0);
+}
+
+#[test]
 fn landing_at_a_reload_only_pad_never_bills_or_launches() {
     let mut b = landed_fighter(false, 128, 100);
     for _ in 0..120 {

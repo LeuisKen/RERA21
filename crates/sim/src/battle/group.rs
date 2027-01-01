@@ -183,6 +183,9 @@ impl Battle {
         // A deployed vehicle may move on a separate command, but a
         // refused shot must not implicitly pack it and issue that move.
         let can_approach = || !self.is_braced(ui) && self.unit_mobile(ui);
+        if tgt.kind == KIND_BASE && self.approach_refused_depot(ui, ti) {
+            return can_approach().then_some(Approach);
+        }
         if neutral && self.declared_ally(ui, ti) {
             return can_approach().then_some(Approach);
         }
@@ -306,7 +309,11 @@ impl Battle {
         let u = self.units[ui];
         let zone = self.island_id(u.x, u.y, self.unit_on_bridge(id), id);
         let mover = self.ground_mover_at(id, mode, Some(ui));
+        let perimeter = self.approach_refused_depot(ui, ti);
         self.nearby_ground_for(center, &mover, None, 1, self.tick, |_, x, y| {
+            if perimeter && self.cell_on_shelter(ti, x, y) {
+                return None;
+            }
             let (_, deck) = self.move_surface_at(x, y, mode, Some((ui, mover)))?;
             zone.is_none_or(|z| self.slot_in_zone((x, y), deck, z))
                 .then_some(deck)

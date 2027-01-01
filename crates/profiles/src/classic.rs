@@ -104,6 +104,8 @@ pub struct ClassicRts {
     /// YR-style garrison admission (construction ready + center playable).
     /// Independent of [`Economy`]; RA2 keeps the looser CanBeOccupiedBy path.
     pub strict_garrison: bool,
+    /// Service depots require a vehicle of the same house, even among allies.
+    pub owner_only_depots: bool,
     /// A pad aircraft expends its ammunition on an individual release rather
     /// than on the entire configured weapon burst.
     pub aircraft_single_round: bool,
@@ -194,6 +196,7 @@ pub const RA2: Profile<ClassicRts> = Profile {
         prefer_local_archives: &[],
         economy: Economy::Classic,
         strict_garrison: false,
+        owner_only_depots: false,
         aircraft_single_round: true,
         require_both_defense_teams: true,
         extended_cell_entry: false,
@@ -230,6 +233,7 @@ pub const YURI: Profile<ClassicRts> = Profile {
         prefer_local_archives: &["expandmd01.mix", "localmd.mix", "loadmd.mix"],
         economy: Economy::StockResources,
         strict_garrison: true,
+        owner_only_depots: true,
         aircraft_single_round: false,
         require_both_defense_teams: false,
         extended_cell_entry: true,

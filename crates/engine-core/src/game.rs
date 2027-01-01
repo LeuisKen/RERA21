@@ -2069,6 +2069,12 @@ impl Game {
         self.body_hit
             .filter(|&(hx, hy, _)| hx == x && hy == y)
             .map(|(_, _, hit)| hit)
+            .or_else(|| {
+                let view = self.views.displayed.as_ref()?;
+                self.fog
+                    .obscures_pick(view.camera, (x, y))
+                    .then_some(PaintedPick(None))
+            })
     }
 
     fn press_icon(&self, x: i32, y: i32) -> crate::cursor::Icon {

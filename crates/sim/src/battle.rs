@@ -121,6 +121,15 @@ pub use control::{
 pub use detection::{RadarEventKind, RadarPulse};
 pub use drive::DriveSamples;
 pub use entry::{BerthPose, BuildingPulse, BuildingUse};
+
+/// Repair accounts held outside the simulation's human banks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepairAccount {
+    CampaignHouse(u32),
+    ComputerSeat(u8),
+}
+
+type DebitRepair<'a> = dyn FnMut(RepairAccount, u32) -> bool + 'a;
 pub use events::{EventInterest, EventLog, SimPulse};
 pub use field::{
     BridgeHead, BridgeKind, BridgePiece, BridgeSite, BridgeSpec, CrateBonuses, CrateGrant,
@@ -3073,6 +3082,19 @@ impl Battle {
         explored: &dyn Fn(u8, i32, i32) -> bool,
         apply: impl FnOnce(&mut Self),
     ) {
+        self.tick_with_accounts(explored, |world| {
+            apply(world);
+            |_, _| false
+        });
+    }
+
+    /// The environment borrows the live ledgers after processing arrivals.
+    /// Debit only at a due repair visit, in simulation order, before healing.
+    pub fn tick_with_accounts<F: FnMut(RepairAccount, u32) -> bool>(
+        &mut self,
+        explored: &dyn Fn(u8, i32, i32) -> bool,
+        apply: impl FnOnce(&mut Self) -> F,
+    ) {
         if self.winner.is_none() {
             let frame = self.tick;
             self.run_tick_tasks(explored, apply);
@@ -3415,12 +3437,17 @@ impl Battle {
         }
     }
 
+    #[cfg(test)]
     fn resolve_movement(&mut self) {
+        self.resolve_movement_with_accounts(&mut |_, _| false);
+    }
+
+    fn resolve_movement_with_accounts(&mut self, debit: &mut DebitRepair<'_>) {
         // Occupancy is maintained across moves; rebuild only when marked dirty.
         self.ensure_occupancy();
         self.release_serviced_vehicles();
         if self.vehicle_columns.is_empty() {
-            self.resolve_movers(0..self.units.len(), false);
+            self.resolve_movers_with_accounts(0..self.units.len(), false, debit);
             return;
         }
         // Snapshot the visit permutation before the first reservation
@@ -3433,11 +3460,11 @@ impl Battle {
         visits.sort_unstable();
         let mut next = 0;
         for &(slot, mark) in &visits {
-            self.resolve_movers(next..slot as usize - 1, false);
-            self.resolve_movers(mark as usize - 1..mark as usize, false);
+            self.resolve_movers_with_accounts(next..slot as usize - 1, false, debit);
+            self.resolve_movers_with_accounts(mark as usize - 1..mark as usize, false, debit);
             next = slot as usize;
         }
-        self.resolve_movers(next..self.units.len(), false);
+        self.resolve_movers_with_accounts(next..self.units.len(), false, debit);
         visits.clear();
         self.column_visits = visits;
     }
@@ -3446,6 +3473,15 @@ impl Battle {
     // before its next deadline is drawn. Both paths share collision checks,
     // bridge membership, occupation, route advancement and stride timing.
     fn resolve_movers(&mut self, movers: core::ops::Range<usize>, immediate: bool) {
+        self.resolve_movers_with_accounts(movers, immediate, &mut |_, _| false);
+    }
+
+    fn resolve_movers_with_accounts(
+        &mut self,
+        movers: core::ops::Range<usize>,
+        immediate: bool,
+        debit: &mut DebitRepair<'_>,
+    ) {
         for ui in movers {
             if core::mem::take(&mut self.agents[ui].walk_visited)
                 || self.units[ui].hp <= 0
@@ -3455,7 +3491,9 @@ impl Battle {
             {
                 continue;
             }
-            if self.agents[ui].mobility == MOBILITY_FLY && self.advance_fixed_wing(ui) {
+            if self.agents[ui].mobility == MOBILITY_FLY
+                && self.advance_fixed_wing_with_accounts(ui, debit)
+            {
                 continue;
             }
             if !self.unit_mobile(ui) {
