@@ -23,7 +23,7 @@ fn pool() -> Option<&'static ThreadPool> {
         let builder = ThreadPoolBuilder::new()
             .num_threads(threads - 1)
             .thread_name(|i| std::format!("battle-observer-{i}"));
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         let builder = builder.stack_size(8 * 1024 * 1024);
         builder.build().ok()
     })

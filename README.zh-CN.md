@@ -23,15 +23,15 @@
   </tr>
 </table>
 
-请使用你拥有或获准使用的游戏文件。WebAssembly（Wasm）接口支持开局参数校验，也可以[在 Web Worker 中运行串行或并行对战模拟](web/README.md)。
+请使用你拥有或获准使用的游戏文件。WebAssembly（Wasm）接口支持开局参数校验，也可以[在 Web Worker 中运行串行或并行对战模拟](sdk/web/README.md)。
 
-原生客户端和[网页播放器](web/README.md#bink-movies)通过 [bik-rs](https://github.com/ra2web/bik-rs) 内置播放 Bink 1 影片和音轨。请保留游戏目录中的影片资源包，无需另装解码器。
+原生客户端和[网页播放器](sdk/web/README.md#bink-movies)通过 [bik-rs](https://github.com/ra2web/bik-rs) 内置播放 Bink 1 影片和音轨。请保留游戏目录中的影片资源包，无需另装解码器。
 
 ## 洁净室开发示例（clean-room） · 逐帧对比坦克上坡
 
 **坦克已经开到坡上，为什么看起来还悬在空中？** 在这项黑盒练习中，测试者固定地图、镜头、车辆朝向和移动指令，只把操作步骤、连续截图和预期表现交给实现者。实现者用 Rust 调整车辆姿态，重放同一组指令，逐帧检查履带何时贴上斜坡、炮管何时回到水平。
 
-旧版只改变了车体中心的高度。现在[车身、炮塔和炮管共用坡面倾角](crates/desktop/src/art/incline.rs)。对照 34 组坡面样本，车身中心 50 × 50 像素区域内的 RGB 平均绝对误差从 **33.74 降至 23.28**。这个数值只反映局部画面，动作时机要看连续帧。
+旧版只改变了车体中心的高度。现在[车身、炮塔和炮管共用坡面倾角](crates/client-core/src/art/incline.rs)。对照 34 组坡面样本，车身中心 50 × 50 像素区域内的 RGB 平均绝对误差从 **33.74 降至 23.28**。这个数值只反映局部画面，动作时机要看连续帧。
 
 这里的洁净室练习只依赖输入和可见结果。
 
@@ -39,8 +39,8 @@
 <summary>另外三个测试场景 · 车辆碾压、修桥和围墙遮挡</summary>
 
 - **车辆碾压**　以首次移动为起点，观察战斗要塞前端在接触目标时是否抬起，再检查后续帧中车身何时落回地面。
-- **工程师修桥**　旧版的坦克能开过画面中的缺口。修复后，[桥面和护栏](crates/desktop/src/decor/bridges.rs)随可通行状态一起恢复。
-- **围墙遮挡**　在兵营前接出丁字墙。落墙前后，参照画面的柱帽处有 210 个像素发生变化。旧版只有 41 个，修复后为 204 个。统计区域为 22 × 12 像素，任一 RGB 通道变化超过 20 即计入。再把墙放到建筑后方，确认[深度判断](crates/desktop/src/canvas/depth.rs)在反方向也正确。
+- **工程师修桥**　旧版的坦克能开过画面中的缺口。修复后，[桥面和护栏](crates/client-core/src/decor/bridges.rs)随可通行状态一起恢复。
+- **围墙遮挡**　在兵营前接出丁字墙。落墙前后，参照画面的柱帽处有 210 个像素发生变化。旧版只有 41 个，修复后为 204 个。统计区域为 22 × 12 像素，任一 RGB 通道变化超过 20 即计入。再把墙放到建筑后方，确认[深度判断](crates/client-core/src/canvas/depth.rs)在反方向也正确。
 
 </details>
 
@@ -97,7 +97,7 @@ cargo fetch --locked
 
 校验通过后，客户端会记住本地资源位置，方便下次离线启动，不保存下载网址。在主菜单选择「遊戲資源」或用 `--manage-assets` 启动，即可切换、校验或移除资源。解除目录关联不会删除原始文件。导入副本存放在 `~/.config/rera21/game-data/packs` 或 `$RERA21_CONFIG_DIR/game-data/packs` 下。
 
-加上 `--direct` 可跳过大厅直接进入遭遇战。也可以设置 `RERA21_ASSETS` 环境变量来指定资源目录。请保留完整的游戏安装文件，以便读取地图、美术和音频。详见[游戏配置](crates/profiles/src/classic.rs)和[资源加载逻辑](crates/desktop/src/library.rs)。
+加上 `--direct` 可跳过大厅直接进入遭遇战。也可以设置 `RERA21_ASSETS` 环境变量来指定资源目录。请保留完整的游戏安装文件，以便读取地图、美术和音频。详见[游戏配置](crates/profiles/src/classic.rs)和[资源加载逻辑](crates/client-core/src/library.rs)。
 
 遭遇战大厅会自动保存已确认的地图、模式、玩家和电脑席位、速度、资金、部队数及规则选项。每个游戏版本和模组单独保存。取消选图会保留原来的地图，设为「随机」的项目每局重新分配。
 
@@ -177,6 +177,8 @@ cargo fetch --locked
 
 ## 开发工具与对战平台接入
 
+主仓库维护一套官方触控方案。桌面、iOS、Android、鸿蒙 NEXT 和 Web 的[官方适配也作为 SDK 接入示例](sdk/README.md)，其中 Android 和鸿蒙仍在实验阶段。其他触控方案请在独立仓库中维护。如需核心开放更多能力，欢迎向主仓库提交 Issue 或 PR，说明使用场景和最小接口需求。
+
 ### 如何确认正在运行的版本？
 
 日常构建在主菜单和 `rera21-desktop --version` 中显示 Git 提交号的前八位。直接执行 `cargo build --release` 或手动运行 Actions 也遵循这条规则。源码没有 Git 信息时，主菜单留空。
@@ -191,7 +193,7 @@ cargo fetch --locked
 
 ~~~sh
 ./tools/check-desktop.sh --source-only
-cargo clippy --locked --offline --release --no-deps --all-targets -j1 -p rera21-sim -p rera21-match -p rera21-desktop -- -D warnings
+cargo clippy --locked --offline --release --no-deps --all-targets -j1 -p rera21-sim -p rera21-match -p rera21-desktop -p rera21-client-core -p rera21-client -- -D warnings
 ~~~
 
 ### 第一阶段会交付什么？
@@ -216,7 +218,7 @@ cargo run --locked -p rera21-match -- --launch examples/platform-yuri.json --che
 
 ### 对战平台能跳过大厅直接启动吗？
 
-**可以。** 独立构建目标 `rera21-match` 支持从文件或标准输入接收 [JSON 启动参数](examples/platform.json)。网页平台可以调用 [Wasm 适配器](web/rera21-match.mjs)。两种入口都无需加载内置大厅。
+**可以。** 独立构建目标 `rera21-match` 支持从文件或标准输入接收 [JSON 启动参数](examples/platform.json)。网页平台可以调用 [Wasm 适配器](sdk/web/rera21-match.mjs)。两种入口都无需加载内置大厅。
 
 ```sh
 cargo run --locked -p rera21-match -- --launch examples/platform.json

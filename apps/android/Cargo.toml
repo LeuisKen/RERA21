@@ -1,0 +1,21 @@
+[package]
+name = "rera21-android"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "rera21_android"
+crate-type = ["cdylib"]
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[target.'cfg(target_os = "android")'.dependencies]
+rera21-client-core = { path = "../../crates/client-core" }
+jni = "0.21.1"
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "android-native-activity"] }

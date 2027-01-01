@@ -4,12 +4,12 @@ set -eu
 cd "$(dirname "$0")/.."
 target="${CARGO_TARGET_DIR:-target}"
 out="$target/play"
-cargo rustc --locked -p rera21-desktop --lib --crate-type cdylib --release \
+cargo rustc --locked -p rera21-client-core --lib --crate-type cdylib --release \
     --target wasm32-unknown-unknown -- -C link-arg=-zstack-size=8388608
 wasm-bindgen --target web --no-typescript --out-name client --out-dir "$out" \
     "$target/wasm32-unknown-unknown/release/rera21_client_core.wasm"
-cp web/play/index.html web/play/style.css "$out/"
-for file in web/play/*.mjs; do
+cp apps/web/index.html apps/web/style.css "$out/"
+for file in apps/web/*.mjs; do
     case "$file" in *.test.mjs) continue ;; esac
     cp "$file" "$out/"
 done

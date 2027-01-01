@@ -23,8 +23,8 @@ class ReleaseTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.addCleanup(os.chdir, Path.cwd())
         os.chdir(tmp.name)
-        self.desktop = Path("crates/desktop")
-        self.desktop.mkdir(parents=True)
+        self.core = Path("crates/client-core")
+        self.core.mkdir(parents=True)
         self.notes = Path("tools/release/NOTES.md")
         self.notes.parent.mkdir(parents=True)
         shutil.copyfile(package.ROOT / self.notes, self.notes)
@@ -45,15 +45,30 @@ class ReleaseTest(unittest.TestCase):
                              status="completed", conclusion="success")
         self.tag = "v12.34.56"
 
+    def test_windows_stack_is_set_by_the_binary_package(self):
+        exe = Path.cwd() / ("host-build" + package.EXT)
+        script = package.ROOT / "apps/desktop/build.rs"
+        subprocess.run(["rustc", "--edition=2024", script, "-o", exe], check=True)
+        for system, abi, expected in [
+            ("windows", "msvc", "/STACK:8388608"),
+            ("windows", "gnu", "-Wl,--stack,8388608"),
+            ("linux", "gnu", None),
+        ]:
+            with self.subTest(system=system, abi=abi):
+                env = dict(os.environ, CARGO_CFG_TARGET_OS=system, CARGO_CFG_TARGET_ENV=abi)
+                output = subprocess.check_output([exe], env=env, text=True)
+                flags = [line for line in output.splitlines() if line.startswith("cargo:rustc-link-arg")]
+                self.assertEqual(flags, ["cargo:rustc-link-arg-bins=" + expected] if expected else [])
+
     def test_desktop_and_package_share_labels(self):
         exe = Path.cwd() / ("build" + package.EXT)
-        subprocess.run(["rustc", "--edition=2024", package.ROOT / self.desktop / "build.rs",
+        subprocess.run(["rustc", "--edition=2024", package.ROOT / self.core / "build.rs",
                         "-o", exe], check=True)
         for tag in ("", "v0.0.0", self.tag, "0.2.1", "v1.2", "v1.2.3.4", "v1.00.3",
                     "v1.2.3-beta", "v1.2.3+meta", "v１.2.3", "v1.2.3\n", "v1/2/3"):
             with self.subTest(tag=tag):
                 os.environ["RERA21_RELEASE_VERSION"] = tag
-                out = subprocess.run([exe], cwd=self.desktop, capture_output=True, text=True)
+                out = subprocess.run([exe], cwd=self.core, capture_output=True, text=True)
                 if tag in ("", "v0.0.0", self.tag):
                     label = tag or self.run_info["head_sha"][:8]
                     self.assertEqual(out.returncode, 0, out.stderr)

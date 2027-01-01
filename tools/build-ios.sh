@@ -58,13 +58,13 @@ build_target() {
   platform_dir="$2"
   echo "== Building rera21-ios ($PROFILE) for $target"
   if [ -n "$CARGO_FLAG" ]; then
-    cargo build -p rera21-ios --target "$target" "$CARGO_FLAG"
+    cargo build --locked -p rera21-ios --target "$target" "$CARGO_FLAG"
   else
-    cargo build -p rera21-ios --target "$target"
+    cargo build --locked -p rera21-ios --target "$target"
   fi
-  dest="ios/Libs/$platform_dir"
+  dest="apps/ios/Libs/$platform_dir"
   mkdir -p "$dest"
-  cp "target/$target/$PROFILE/librera21_ios.a" "$dest/librera21_ios.a"
+  cp "${CARGO_TARGET_DIR:-target}/$target/$PROFILE/librera21_ios.a" "$dest/librera21_ios.a"
   echo "   -> $dest/librera21_ios.a"
 }
 
@@ -81,8 +81,8 @@ if [ "$RUN_XCODEGEN" -eq 1 ]; then
     echo "error: xcodegen not found (install via 'brew install xcodegen')" >&2
     exit 1
   fi
-  echo "== Generating ios/RERA21.xcodeproj"
-  xcodegen generate --spec ios/project.yml
+  echo "== Generating apps/ios/RERA21.xcodeproj"
+  xcodegen generate --spec apps/ios/project.yml
 fi
 
 echo "PASS: iOS build complete ($PROFILE)"

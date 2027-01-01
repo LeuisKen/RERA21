@@ -114,7 +114,7 @@ def mac_icon(work):
         for scale in (1, 2):
             name = f"icon_{size}x{size}" + ("@2x" if scale == 2 else "") + ".png"
             dim = str(size * scale)
-            command("sips", "-z", dim, dim, ROOT / "crates/desktop/branding/Icon.png",
+            command("sips", "-z", dim, dim, ROOT / "crates/client-core/branding/Icon.png",
                     "--out", icons / name, stdout=subprocess.DEVNULL)
     command("iconutil", "-c", "icns", icons)
     return work / "AppIcon.icns"
