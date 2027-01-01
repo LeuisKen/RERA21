@@ -399,7 +399,7 @@ impl Battle {
             result.detonate_normally = false;
             // An existing temporal link repels ordinary damage but accepts
             // additional emitters. The acquisition gate handles other shields.
-            let _ = self.status_temporal_acquire(ai, ti);
+            let _ = self.status_temporal_acquire(firer_id, None, ti, slot);
             return result;
         }
 

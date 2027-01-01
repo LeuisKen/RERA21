@@ -3,7 +3,8 @@
 //! callers; new consumers should prefer [`General`].
 
 use rera21_sim::battle::{
-    ChronoRules, ElevationModel, MissionResponses, RadiationRules, VeteranRate, VeteranRules,
+    Battle, ChronoRules, ElevationModel, MissionResponses, RadiationRules, VeteranRate,
+    VeteranRules,
 };
 
 use super::{
@@ -118,6 +119,7 @@ pub struct CombatGlobals {
     pub occupy_rof_1000: u16,
     pub open_topped_damage_1000: u16,
     pub open_topped_range_bonus_cells: i32,
+    pub open_topped_warp_distance_cells: i32,
     pub bunker_damage_1000: u16,
     pub bunker_rof_1000: u16,
     pub bunker_range_bonus_cells: i32,
@@ -157,6 +159,7 @@ impl Default for CombatGlobals {
             occupy_rof_1000: 1000,
             open_topped_damage_1000: 1000,
             open_topped_range_bonus_cells: 0,
+            open_topped_warp_distance_cells: Battle::DEFAULT_OPEN_TOPPED_WARP_DISTANCE,
             bunker_damage_1000: 1000,
             bunker_rof_1000: 1000,
             bunker_range_bonus_cells: 0,
@@ -1472,6 +1475,11 @@ fn parse_combat(lookup: &SectionIndex<'_>) -> CombatGlobals {
         )
         .unwrap_or(0)
         .max(0),
+        open_topped_warp_distance_cells: lookup
+            .value("CombatDamage", "OpenToppedWarpDistance")
+            .and_then(super::parse_ini_i32)
+            .unwrap_or(Battle::DEFAULT_OPEN_TOPPED_WARP_DISTANCE)
+            .max(0),
         bunker_damage_1000: parse_millipercent_u16(
             lookup
                 .value("CombatDamage", "BunkerDamageMultiplier")

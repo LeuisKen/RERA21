@@ -46,6 +46,7 @@ pub(super) struct Transport {
     open_damage_1000: u16,
     /// CombatDamage OpenToppedRangeBonus in cells (default 0).
     open_range_bonus: i32,
+    pub(super) open_warp_distance_256: u32,
     bunker_range_bonus: i32,
     bunker_damage_1000: u16,
     bunker_rof_1000: u16,
@@ -103,6 +104,7 @@ impl Default for Transport {
             gunner_types: BTreeMap::new(),
             open_damage_1000: 1000,
             open_range_bonus: 0,
+            open_warp_distance_256: Battle::DEFAULT_OPEN_TOPPED_WARP_DISTANCE as u32 * 256,
             bunker_range_bonus: 0,
             bunker_damage_1000: 1000,
             bunker_rof_1000: 1000,
@@ -300,6 +302,13 @@ impl Battle {
     pub fn set_open_topped_combat(&mut self, damage_1000: u16, range_bonus_cells: i32) {
         self.transport.open_damage_1000 = damage_1000.max(1);
         self.transport.open_range_bonus = range_bonus_cells.max(0);
+    }
+
+    pub const DEFAULT_OPEN_TOPPED_WARP_DISTANCE: i32 = 5;
+
+    /// Maximum separation for an existing passenger beam, independent of firing range.
+    pub fn set_open_topped_warp_distance(&mut self, cells: i32) {
+        self.transport.open_warp_distance_256 = (cells.max(0) as u32).saturating_mul(256);
     }
 
     pub fn set_bunker_combat(&mut self, damage: u16, rate: u16, cells: i32) {
@@ -1759,6 +1768,7 @@ impl Battle {
 
     fn admit_cargo(&mut self, ui: usize, size: u8, carrier_id: u32, admission: Admission) {
         let actor = self.units[ui].id;
+        self.temporal_release_attacker(actor);
         self.leave_stance(ui);
         self.ensure_occupancy();
         // Board: release sub-cell before vacating so a same-cell stayer is not covered.
@@ -1973,6 +1983,7 @@ impl Battle {
         y: i32,
         sub: Option<u8>,
     ) {
+        self.temporal_release_attacker(unit.id);
         unit.x = x;
         unit.y = y;
         if unit.hp <= 0 {
@@ -2112,6 +2123,13 @@ impl Battle {
                     let vi = self.index_of(target)?;
                     self.opentop_weapon(ci, ui, vi).map(|payload| (vi, payload))
                 });
+            // A running beam can outlast the weapon's acquisition range. Keep
+            // the aim until the tether breaks or the rider takes another shot.
+            if let Some(locked) = self.temporal_target(id)
+                && aim.is_none_or(|(vi, _)| self.units[vi].id == locked)
+            {
+                continue;
+            }
             if aim.is_none() && !entry.agent.no_passive && self.tick >= entry.agent.scan.visit {
                 let Some(spec) = entry.agent.spec.as_ref() else {
                     continue;
@@ -2256,7 +2274,9 @@ impl Battle {
                 }
                 _ => continue,
             };
-            if !self.supports_payload(&entry.agent, slot, ballistics) {
+            if !self.supports_payload(&entry.agent, slot, ballistics)
+                || !self.payload_can_target(target.id, entry.unit.id, slot, ballistics)
+            {
                 continue;
             }
             if slot == 0 && self.control_primary(&entry.agent) {

@@ -5220,3 +5220,250 @@ fn virtual_purifiers_follow_each_computer_difficulty_and_stack_with_real_ones() 
 }
 mod berth;
 mod exhaustion;
+
+mod guard_command {
+    use super::{Phase, ResourceKind, WorkClock};
+    use crate::battle::{BattleResponse, BattleSession, Request};
+    use rera21_sim::battle::RecruitMission;
+    use serde_json::json;
+
+    fn opening(profile: &str, weapon: &str, role: &str) -> serde_json::Value {
+        json!({
+            "op":"start","profileId":profile,"width":24,"height":24,"blocked":[],
+            "campaign":true,"guarding":[1],
+            "units":[
+                {"id":1,"side":0,"kind":1,"x":10,"y":10,"hp":100},
+                {"id":2,"side":0,"kind":2,"x":2,"y":2,"hp":500},
+                {"id":3,"side":0,"kind":1,"x":13,"y":10,"hp":100},
+                {"id":4,"side":1,"kind":2,"x":18,"y":18,"hp":500}
+            ],
+            "types":{"1":"TRUCK","2":"MILL","3":"TANK","4":"MILL"},
+            "rules":{
+                "VehicleTypes":[["0","TRUCK"],["1","TANK"]],
+                "BuildingTypes":[["0","MILL"]],
+                "TRUCK":[[role,"yes"],["Strength","100"],["Speed","4"],["Storage","20"],
+                         ["Dock","MILL"],["Primary",weapon]],
+                "TANK":[["Strength","100"],["Speed","5"],["Primary","Gun"]],
+                "Gun":[["Damage","10"],["Range","4"],["ROF","15"]],
+                "MILL":[["Strength","500"],["Refinery","yes"]]
+            }
+        })
+    }
+
+    fn open(profile: &str, weapon: &str, role: &str, ore_y: i32) -> BattleSession {
+        let start = opening(profile, weapon, role);
+        let mut s = BattleSession::new();
+        let response = s.handle(start.to_string().as_bytes());
+        assert!(
+            matches!(response, BattleResponse::State { .. }),
+            "{response:?}"
+        );
+        assert!(s.set_map_ore(&[[10, ore_y, 11, 17]]));
+        s
+    }
+
+    fn send(s: &mut BattleSession, order: Request) {
+        let result = s.dispatch(order);
+        assert!(matches!(result, BattleResponse::State { .. }), "{result:?}");
+    }
+
+    fn advance(s: &mut BattleSession, count: usize) {
+        for _ in 0..count {
+            send(
+                s,
+                Request::Step {
+                    ticks: 1,
+                    selected: vec![],
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn lan_guard_uses_the_issuing_house_on_both_peers() {
+        let command = crate::lan_order::encode(&Request::Guard { ids: vec![3, 1] }).unwrap();
+        for (profile, weapon) in [("ra2", "Gun"), ("yuri", "none")] {
+            let mut start = opening(profile, weapon, "Harvester");
+            start["campaign"] = json!(false);
+            start["online"] = json!(true);
+            start["skirmishSeats"] = json!([
+                {"side":0,"team":0,"cpu":0},
+                {"side":1,"team":0,"cpu":0}
+            ]);
+            for slot in [0usize, 2] {
+                start["units"][slot]["side"] = json!(1);
+            }
+            let [mut host, mut guest] = [0, 1].map(|local| {
+                let mut s = BattleSession::new();
+                let response = s.handle(start.to_string().as_bytes());
+                assert!(
+                    matches!(response, BattleResponse::State { .. }),
+                    "{response:?}"
+                );
+                assert!(s.set_local_human(local));
+                assert!(s.set_map_ore(&[[10, 11, 11, 17]]));
+                let response = s.dispatch_human(1, crate::lan_order::decode(&command).unwrap());
+                assert!(
+                    matches!(response, BattleResponse::State { .. }),
+                    "{response:?}"
+                );
+                s
+            });
+            for _ in 0..120 {
+                advance(&mut host, 1);
+                advance(&mut guest, 1);
+                assert_eq!(host.sync_stamp(), guest.sync_stamp());
+            }
+            assert!(host.harvest.miners[&1].cargo > 0);
+            assert_eq!(
+                host.harvest.miners[&1].cargo,
+                guest.harvest.miners[&1].cargo
+            );
+        }
+    }
+
+    #[test]
+    fn guard_resolves_each_member_and_searches_underfoot_or_nearby() {
+        for (profile, weapon) in [("ra2", "Gun"), ("yuri", "Gun"), ("yuri", "none")] {
+            for (y, ids) in [(10, vec![3, 1, 1]), (11, vec![1, 3])] {
+                let mut s = open(profile, weapon, "Harvester", y);
+                send(&mut s, Request::Guard { ids });
+                let world = s.battle.as_ref().unwrap();
+                assert!(matches!(
+                    world.inventory_mission(1),
+                    Some(RecruitMission::Harvest)
+                ));
+                assert!(matches!(
+                    world.inventory_mission(3),
+                    Some(RecruitMission::AreaGuard)
+                ));
+                assert!(world.order_effects().is_empty());
+                advance(&mut s, 120);
+                let miner = &s.harvest.miners[&1];
+                assert_eq!(miner.target_ore, Some((10, y)));
+                assert!(miner.cargo > 0);
+                assert!(s.harvest.field.stock((10, y)) < 12);
+            }
+        }
+    }
+
+    #[test]
+    fn base_game_unarmed_collector_keeps_its_existing_order_in_a_mixed_group() {
+        let mut s = open("ra2", "none", "Harvester", 11);
+        send(
+            &mut s,
+            Request::Move {
+                ids: vec![1],
+                x: 5,
+                y: 10,
+            },
+        );
+        let destination = s.player_order_target(1);
+        assert!(destination.is_some());
+        for ids in [vec![1], vec![1, 3]] {
+            send(&mut s, Request::Guard { ids });
+            assert_eq!(s.player_order_target(1), destination);
+        }
+        assert!(matches!(
+            s.battle.as_ref().unwrap().inventory_mission(3),
+            Some(RecruitMission::AreaGuard)
+        ));
+    }
+
+    #[test]
+    fn stop_replaces_guard_and_repeated_guard_preserves_cut_and_full_load() {
+        let mut s = open("yuri", "none", "Harvester", 10);
+        let guard = || Request::Guard { ids: vec![1] };
+        send(&mut s, guard());
+        send(&mut s, Request::Stop { ids: vec![1] });
+        advance(&mut s, 40);
+        assert_eq!(s.harvest.miners[&1].phase, Phase::Stationed);
+        assert_eq!(s.harvest.miners[&1].cargo, 0);
+        send(&mut s, guard());
+        advance(&mut s, 4);
+        let clock = s.harvest.miners[&1].clock;
+        assert!(matches!(clock, WorkClock::Cutting(_)));
+        send(&mut s, guard());
+        assert_eq!(s.harvest.miners[&1].clock, clock);
+        let miner = s.harvest.miners.get_mut(&1).unwrap();
+        for _ in 0..miner.profile.unwrap().storage {
+            miner.add_portion(ResourceKind::Ore, 17);
+        }
+        assert!(miner.is_full());
+        let cargo = miner.cargo;
+        send(&mut s, guard());
+        advance(&mut s, 1);
+        assert_eq!(s.harvest.miners[&1].cargo, cargo);
+        assert_eq!(s.harvest.miners[&1].target_ref, Some((2, 2)));
+    }
+
+    #[test]
+    fn guard_during_a_mixed_dump_keeps_the_berth_until_every_class_is_paid() {
+        for (profile, weapon) in [("ra2", "Gun"), ("yuri", "none")] {
+            let mut s = open(profile, weapon, "Harvester", 11);
+            let b = s.battle.as_mut().unwrap();
+            assert!(b.reserve_starting_factory(2, 4, 3));
+            assert!(b.set_refinery_access(2, true));
+            let before = b.credits();
+            let miner = s.harvest.miners.get_mut(&1).unwrap();
+            miner.add_portion(ResourceKind::Gem, 50);
+            for _ in 1..miner.profile.unwrap().storage {
+                miner.add_portion(ResourceKind::Ore, 17);
+            }
+            let total = miner.cargo;
+            let guard = || Request::Guard { ids: vec![1] };
+            send(&mut s, guard());
+            for _ in 0..500 {
+                advance(&mut s, 1);
+                if s.harvest.miners[&1].cargo == 50 {
+                    break;
+                }
+            }
+            assert_eq!(s.battle.as_ref().unwrap().credits(), before + total - 50);
+            for remaining in [50, 0] {
+                let clock = s.harvest.miners[&1].clock;
+                let WorkClock::Dumping(due) = clock else {
+                    panic!("expected a pending dump, got {clock:?}");
+                };
+                send(&mut s, guard());
+                let truck = &s.harvest.miners[&1];
+                assert_eq!(truck.cargo, remaining);
+                assert_eq!(truck.clock, clock);
+                assert_eq!(truck.phase, Phase::Unloading);
+                assert_eq!(s.harvest.docks.holders.get(&(2, 2)), Some(&1));
+                let ticks = due - s.battle.as_ref().unwrap().tick_count();
+                advance(&mut s, ticks as usize);
+            }
+            assert_eq!(s.battle.as_ref().unwrap().credits(), before + total);
+            advance(&mut s, 1);
+            assert!(!s.harvest.docks.holders.contains_key(&(2, 2)));
+            assert!(matches!(s.harvest.miners[&1].clock, WorkClock::Restart(_)));
+        }
+    }
+
+    #[test]
+    fn explicit_escort_and_guard_post_keep_their_destinations() {
+        for request in [
+            Request::Escort {
+                ids: vec![1],
+                target: 3,
+            },
+            Request::GuardArea {
+                ids: vec![1],
+                x: 14,
+                y: 10,
+            },
+        ] {
+            let mut s = open("yuri", "Gun", "Harvester", 10);
+            send(&mut s, request);
+            assert_eq!(s.harvest.miners[&1].phase, Phase::Interrupted);
+            assert!(matches!(
+                s.battle.as_ref().unwrap().inventory_mission(1),
+                Some(RecruitMission::AreaGuard)
+            ));
+        }
+        let mut s = open("yuri", "Gun", "ResourceGatherer", 10);
+        send(&mut s, Request::Guard { ids: vec![1] });
+        assert_eq!(s.harvest.miners[&1].phase, Phase::Interrupted);
+    }
+}

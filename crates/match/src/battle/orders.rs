@@ -74,6 +74,7 @@ pub fn dispatch_alliance(battle: &mut Battle, from: u8, to: u8, form: bool) -> O
 /// Hooks for [`apply_order_effects_full`]. Factory fields may be no-ops until wired.
 pub struct OrderEffectHooks<'a> {
     pub interrupt_harvest: &'a mut dyn FnMut(u32),
+    pub search_ore: &'a mut dyn FnMut(u32),
     pub gather_at: &'a mut dyn FnMut(u32, i32, i32, u32),
     pub rearm_dock: &'a mut dyn FnMut(u32, u32),
     /// Player board — must call [`Battle::board`] (rejects flying carriers).
@@ -99,6 +100,7 @@ pub fn apply_order_effects_full(battle: &mut Battle, tick: u32, hooks: &mut Orde
     for &effect in battle.order_effects() {
         match effect {
             OrderEffect::HarvestStop { unit } => (hooks.interrupt_harvest)(unit),
+            OrderEffect::HarvestSearch { unit } => (hooks.search_ore)(unit),
             OrderEffect::GatherAt { unit, x, y } => (hooks.gather_at)(unit, x, y, tick),
             OrderEffect::RearmDock { unit, dock } => (hooks.rearm_dock)(unit, dock),
             OrderEffect::Board { unit, carrier } => (hooks.board)(unit, carrier),

@@ -18,8 +18,8 @@
 use alloc::vec::Vec;
 
 use super::super::{
-    Battle, KIND_BASE, KIND_INFANTRY, MOBILITY_FLY, MOBILITY_LAND, Order, SIDE_ENEMY, SIDE_PLAYER,
-    StatusBind, Unit, chebyshev,
+    Agent, Battle, KIND_BASE, KIND_INFANTRY, MOBILITY_FLY, MOBILITY_LAND, Order, SIDE_ENEMY,
+    SIDE_PLAYER, StatusBind, Unit, chebyshev,
 };
 use super::warheads::{CombatDamage, clear_orders_at};
 
@@ -178,8 +178,9 @@ impl Parasite {
 #[derive(Clone, Copy)]
 struct TemporalLink {
     attacker: u32,
+    carrier: Option<u32>,
     victim: u32,
-    damage: i32,
+    slot: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -1007,61 +1008,76 @@ impl Battle {
         true
     }
 
-    pub(super) fn status_temporal_acquire(&mut self, ai: usize, ti: usize) -> bool {
-        if ai >= self.units.len() || ti >= self.units.len() {
-            return false;
+    pub(in crate::battle) fn temporal_target(&self, attacker: u32) -> Option<u32> {
+        let links = &self.control.status.temporal_links;
+        let i = links.binary_search_by_key(&attacker, |l| l.attacker).ok()?;
+        Some(links[i].victim)
+    }
+
+    /// A mounted emitter retains its own aim and weapon. Only its live
+    /// position comes from the carrier, even during movement or reload.
+    fn temporal_source(&self, link: TemporalLink, vi: usize) -> Option<&Agent> {
+        let ui = self.index_of(link.carrier.unwrap_or(link.attacker))?;
+        if self.units[ui].hp <= 0 || self.chrono_frozen(ui) {
+            return None;
         }
-        let attacker = self.units[ai].id;
-        let victim = self.units[ti].id;
-        if let Some(p) = profile_of(&self.control.status.profiles, victim)
-            && !p.warpable
+        let Some(carrier) = link.carrier else {
+            return Some(&self.agents[ui]);
+        };
+        let (i, host, _) = self.transport.open_rider(link.attacker)?;
+        if host != carrier || self.agents[ui].motion.bridge_fall != 0 {
+            return None;
+        }
+        let distance = super::super::motion::loco::warp_distance(
+            self.object_center_256(ui),
+            self.object_center_256(vi),
+        );
+        (distance <= self.transport.open_warp_distance_256)
+            .then(|| self.transport.rider_combat(i).1)
+    }
+
+    pub(in crate::battle) fn status_temporal_acquire(
+        &mut self,
+        attacker: u32,
+        carrier: Option<u32>,
+        ti: usize,
+        slot: u8,
+    ) -> bool {
+        let Some(target) = self.units.get(ti) else {
+            return false;
+        };
+        let victim = target.id;
+        let link = TemporalLink {
+            attacker,
+            carrier,
+            victim,
+            slot,
+        };
+        if target.hp <= 0
+            || self.temporal_source(link, ti).is_none()
+            || profile_of(&self.control.status.profiles, victim).is_some_and(|p| !p.warpable)
         {
             return false;
         }
-        if self.status_invulnerable(victim) && !self.is_warped(victim) {
-            return false;
-        }
-        let damage = self
-            .agents
-            .get(ai)
-            .and_then(|a| a.spec.as_ref())
-            .map(|s| s.damage)
-            .unwrap_or(1)
-            .max(1);
-        // Release previous victim of this attacker.
-        if let Some(old) = self
-            .control
-            .status
-            .temporal_links
-            .iter()
-            .find(|l| l.attacker == attacker)
-            .map(|l| l.victim)
-            && old != victim
-        {
-            self.temporal_release_attacker(attacker);
-        }
-        let max_hp = self.unit_max_hp(ti).max(1);
         let first = !self.is_warped(victim);
-        match self
-            .control
-            .status
-            .temporal_links
-            .binary_search_by_key(&attacker, |l| l.attacker)
-        {
-            Ok(i) => {
-                // Refreshing the same beam changes its strength, not its owner count.
-                self.control.status.temporal_links[i].damage = damage;
+        if first && self.status_invulnerable(victim) {
+            return false;
+        }
+        let links = &mut self.control.status.temporal_links;
+        let i = match links.binary_search_by_key(&attacker, |l| l.attacker) {
+            Ok(i) if links[i].victim == victim => {
+                // A reload refreshes the weapon but never resets the victim's progress.
+                links[i] = link;
                 return true;
             }
-            Err(i) => self.control.status.temporal_links.insert(
-                i,
-                TemporalLink {
-                    attacker,
-                    victim,
-                    damage,
-                },
-            ),
-        }
+            Ok(i) => {
+                self.temporal_release_attacker(attacker);
+                i
+            }
+            Err(i) => i,
+        };
+        self.control.status.temporal_links.insert(i, link);
+        let max_hp = self.unit_max_hp(ti).max(1);
         match self
             .control
             .status
@@ -2003,6 +2019,27 @@ impl Battle {
         }
     }
 
+    pub(in crate::battle) fn stamp_temporal(&self, stamp: &mut super::super::SyncStamp) {
+        let status = &self.control.status;
+        if status.temporal_links.is_empty() {
+            return;
+        }
+        stamp.word(self.transport.open_warp_distance_256);
+        stamp.word(status.temporal_links.len() as u32);
+        for link in &status.temporal_links {
+            stamp.word(link.attacker);
+            stamp.optional(link.carrier);
+            stamp.word(link.victim);
+            stamp.word(u32::from(link.slot));
+        }
+        stamp.word(status.temporal_victims.len() as u32);
+        for victim in &status.temporal_victims {
+            stamp.word(victim.id);
+            stamp.word(victim.erase_ticks as u32);
+            stamp.word(victim.attackers);
+        }
+    }
+
     fn tick_temporal(&mut self) {
         if self.control.status.temporal_victims.is_empty() {
             return;
@@ -2014,30 +2051,36 @@ impl Battle {
         let n = self.control.status.temporal_links.len();
         for i in 0..n {
             let l = self.control.status.temporal_links[i];
-            let Some(ai) = self.index_of(l.attacker) else {
-                continue;
-            };
-            if self.units[ai].hp <= 0 || self.chrono_frozen(ai) {
-                continue;
-            }
             let Some(vi) = self.index_of(l.victim) else {
                 continue;
             };
-            if self.units[vi].hp <= 0 {
+            let Some(source) = self.temporal_source(l, vi) else {
+                continue;
+            };
+            // A rider can track the carrier's next contact while its old
+            // beam is still active. Only a new hit transfers that tether.
+            if self.units[vi].hp <= 0
+                || (l.carrier.is_none()
+                    && !matches!(
+                        source.order,
+                        Order::Attack { target } | Order::Guard { target } if target == l.victim
+                    ))
+            {
                 continue;
             }
-            // Baseline TemporalTrait: release when attacker no longer aims this victim.
-            // Lost aim drops the link with no erase damage this tick (expire warp only).
-            let aiming = matches!(
-                self.agents[ai].order,
-                Order::Attack { target } if target == l.victim
-            ) || matches!(
-                self.agents[ai].order,
-                Order::Guard { target } if target == l.victim
-            );
-            if !aiming {
-                continue;
+            // Erasure uses the equipped weapon's strength, independent of
+            // armour, ordinary firepower bonuses and carrier HP multipliers.
+            let damage = match l.slot {
+                0 => source.spec.as_ref().map(|s| s.damage),
+                1 if l.carrier.is_some() => source.rider_secondary().map(|(w, _)| w.damage),
+                _ => source
+                    .spec
+                    .as_ref()
+                    .and_then(|s| s.secondary.as_ref())
+                    .map(|w| w.damage),
             }
+            .unwrap_or(1)
+            .max(1);
             self.control.status.temporal_links[w] = l;
             w = w.saturating_add(1);
             // Upsert scratch by victim id (sorted).
@@ -2051,7 +2094,7 @@ impl Battle {
                     self.control.status.temporal_scratch[j].1 =
                         self.control.status.temporal_scratch[j]
                             .1
-                            .saturating_add(l.damage.max(0));
+                            .saturating_add(damage);
                     self.control.status.temporal_scratch[j].2 =
                         self.control.status.temporal_scratch[j].2.saturating_add(1);
                 }
@@ -2059,7 +2102,7 @@ impl Battle {
                     .control
                     .status
                     .temporal_scratch
-                    .insert(j, (l.victim, l.damage.max(0), 1)),
+                    .insert(j, (l.victim, damage, 1)),
             }
         }
         self.control.status.temporal_links.truncate(w);
@@ -2144,11 +2187,11 @@ impl Battle {
         let mut i = 0;
         while i < self.control.status.temporal_links.len() {
             let link = self.control.status.temporal_links[i];
-            if link.attacker != id && link.victim != id {
+            if link.attacker != id && link.victim != id && link.carrier != Some(id) {
                 i += 1;
                 continue;
             }
-            let dec_victim = (link.attacker == id).then_some(link.victim);
+            let dec_victim = (link.victim != id).then_some(link.victim);
             self.control.status.temporal_links.remove(i);
             if let Some(v) = dec_victim
                 && let Ok(vi) = self
@@ -2177,24 +2220,17 @@ impl Battle {
         }
     }
 
-    fn temporal_release_attacker(&mut self, attacker: u32) {
-        let victim = self
+    pub(in crate::battle) fn temporal_release_attacker(&mut self, attacker: u32) {
+        let links = &mut self.control.status.temporal_links;
+        let Ok(i) = links.binary_search_by_key(&attacker, |l| l.attacker) else {
+            return;
+        };
+        let victim = links.remove(i).victim;
+        if let Ok(i) = self
             .control
             .status
-            .temporal_links
-            .iter()
-            .find(|l| l.attacker == attacker)
-            .map(|l| l.victim);
-        self.control
-            .status
-            .temporal_links
-            .retain(|l| l.attacker != attacker);
-        if let Some(v) = victim
-            && let Ok(i) = self
-                .control
-                .status
-                .temporal_victims
-                .binary_search_by_key(&v, |e| e.id)
+            .temporal_victims
+            .binary_search_by_key(&victim, |e| e.id)
         {
             let left = self.control.status.temporal_victims[i]
                 .attackers

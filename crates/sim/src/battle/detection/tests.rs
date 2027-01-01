@@ -502,10 +502,12 @@ fn radar_needs_powered_building_unless_free() {
 
 #[test]
 fn gap_covers_reports_powered_radius() {
-    let mut b = Battle::new(20, 4, vec![u(1, SIDE_ENEMY, KIND_BASE, 5, 1)], open(20, 4));
+    let mut b = Battle::new(20, 6, vec![u(1, SIDE_ENEMY, KIND_BASE, 5, 1)], open(20, 6));
     assert!(b.configure_gap(1, 4, false));
     b.detection_set_power(SIDE_ENEMY, true);
     assert!(b.gap_covers_hostile(SIDE_ENEMY, 7, 1).is_some());
+    assert!(b.gap_covers_hostile(SIDE_ENEMY, 9, 3).is_some());
+    assert!(b.gap_covers_hostile(SIDE_ENEMY, 9, 4).is_none());
     assert!(b.gap_covers_hostile(SIDE_ENEMY, 12, 1).is_none());
     b.detection_set_power(SIDE_ENEMY, false);
     assert!(b.gap_covers_hostile(SIDE_ENEMY, 7, 1).is_none());
@@ -640,7 +642,7 @@ fn gap_pulse_emits_on_refresh_and_list_disks() {
     assert_eq!(disks.len(), 1);
     assert_eq!(disks[0].3, 3);
     assert!(disks[0].4);
-    // Force refresh fire on next tick.
+    // The opening sweep and every later sweep share a phase.
     b.tick_detection();
     let pulses = b.drain_gap_pulses();
     assert!(
@@ -649,6 +651,39 @@ fn gap_pulse_emits_on_refresh_and_list_disks() {
             .any(|&(_, id, _, _, radius, powered, _)| id == 1 && powered && radius == 3),
         "first refresh must emit gap pulse"
     );
+}
+
+#[test]
+fn gap_refresh_phase_is_shared_across_builds_and_power_changes() {
+    let mut b = Battle::new(
+        24,
+        12,
+        vec![
+            u(1, SIDE_PLAYER, KIND_BASE, 4, 5),
+            u(2, SIDE_ENEMY, KIND_BASE, 18, 5),
+        ],
+        open(24, 12),
+    );
+    assert!(b.configure_gap(1, 3, false));
+    for tick in 1..=240 {
+        b.tick = tick;
+        if tick == 88 {
+            assert!(b.configure_gap(2, 5, false));
+        }
+        if tick == 119 || tick == 121 {
+            assert!(b.detection_set_power(SIDE_PLAYER, tick == 121));
+            b.detection_refresh_power(SIDE_PLAYER);
+        }
+        b.tick_detection();
+        if tick == 120 || tick == 240 {
+            assert_eq!(b.gap_pulses().len(), 2);
+            assert_eq!(b.gap_pulses()[0].powered, tick == 240);
+            assert!(b.gap_pulses()[1].powered);
+        } else {
+            assert!(b.gap_pulses().is_empty());
+        }
+        b.clear_gap_pulses();
+    }
 }
 
 fn storm_battle() -> Battle {

@@ -5155,6 +5155,7 @@ fn bridge_projectile_uses_field_half_collapse_not_fixed_wipe() {
     ));
     // Aim at empty bridge cell via inaccurate? Direct flight aim at bridge.
     let flight = Flight {
+        rider_host: 0,
         control: false,
         particle_carrier: false,
         after_unit: 0,

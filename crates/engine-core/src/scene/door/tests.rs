@@ -1,9 +1,9 @@
 #[test]
 fn roof_opens_after_the_initial_unload_visit() {
-    assert_eq!(super::door_age(false, 0), Some(0));
-    assert_eq!(super::door_age(true, 0), None);
-    assert_eq!(super::door_age(true, 1), None);
-    assert_eq!(super::door_age(true, 2), Some(0));
+    assert!(super::door_visible(false, 0));
+    assert!(!super::door_visible(true, 0));
+    assert!(!super::door_visible(true, 1));
+    assert!(super::door_visible(true, 2));
 }
 
 use super::super::SIDE_PLAYER;
@@ -156,28 +156,14 @@ fn door_skip_dedups_only_when_product_paintable_and_doors_ok() {
     // doors ok + paint_vehicle → skip; plan recorded.
     let mut skip = HashSet::new();
     let mut plans = HashMap::new();
-    record_door_plan(
-        factory.id,
-        vehicle_id,
-        elapsed,
-        paint_vehicle,
-        &mut plans,
-        &mut skip,
-    );
+    record_door_plan(factory.id, vehicle_id, paint_vehicle, &mut plans, &mut skip);
     assert!(plans.contains_key(&1));
     assert!(skip.contains(&9));
 
     // doors ok + invisible product → plan, no skip.
     let mut skip2 = HashSet::new();
     let mut plans2 = HashMap::new();
-    record_door_plan(
-        factory.id,
-        vehicle_id,
-        elapsed,
-        false,
-        &mut plans2,
-        &mut skip2,
-    );
+    record_door_plan(factory.id, vehicle_id, false, &mut plans2, &mut skip2);
     assert!(plans2.contains_key(&1));
     assert!(
         !skip2.contains(&9),

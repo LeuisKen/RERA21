@@ -26,7 +26,6 @@ pub(super) const FACTORY_EXIT_FACING: u8 = 2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct DoorPlan {
     pub vehicle_id: u32,
-    pub elapsed: u32,
     /// Product is living, in the visible snapshot + poses, and in view.
     pub paint_vehicle: bool,
 }
@@ -44,8 +43,8 @@ pub(super) fn unit_factory_delivery(
 
 /// Placement, first unload visit, then the first visible roof cel.
 /// Drawing and hit-testing must agree while the closed roof hides the craft.
-pub(super) fn door_age(roof: bool, elapsed: u32) -> Option<u32> {
-    elapsed.checked_sub(if roof { 2 } else { 0 })
+pub(super) fn door_visible(roof: bool, elapsed: u32) -> bool {
+    !roof || elapsed >= 2
 }
 
 /// Ready living visible building with a session delivery mark (before Art probe).
@@ -125,10 +124,10 @@ pub(super) fn plan_factory_door(
     };
 
     let roof = ctx.session.factory_roof_open(ctx.unit.id);
-    let Some(elapsed) = door_age(roof, elapsed) else {
+    if !door_visible(roof, elapsed) {
         skip_vehicles.insert(vehicle_id);
         return;
-    };
+    }
     let damaged = art
         .building_damage(
             Some(ctx.session),
@@ -138,11 +137,7 @@ pub(super) fn plan_factory_door(
         )
         .layers;
     let clock = Playback::of(ctx.tick, ctx.unit.id);
-    let door = DoorPose {
-        elapsed,
-        damaged,
-        roof,
-    };
+    let door = DoorPose { damaged, roof };
     let owner = art.unit_owner(Some(ctx.session), ctx.unit);
     // Short-lived probe — borrow ends before maps are updated.
     // Either layer missing → Art returns None for both; fall back to body sprite.
@@ -157,7 +152,6 @@ pub(super) fn plan_factory_door(
     record_door_plan(
         ctx.unit.id,
         vehicle_id,
-        elapsed,
         paint_vehicle,
         by_factory,
         skip_vehicles,
@@ -168,7 +162,6 @@ pub(super) fn plan_factory_door(
 pub(super) fn record_door_plan(
     factory_id: u32,
     vehicle_id: u32,
-    elapsed: u32,
     paint_vehicle: bool,
     by_factory: &mut HashMap<u32, DoorPlan>,
     skip_vehicles: &mut HashSet<u32>,
@@ -180,7 +173,6 @@ pub(super) fn record_door_plan(
         factory_id,
         DoorPlan {
             vehicle_id,
-            elapsed,
             paint_vehicle,
         },
     );
@@ -225,11 +217,7 @@ pub(super) fn blit_factory_door_sandwich(
     let clock = Playback::of(tick, ctx.factory.id);
     let owner = art.unit_owner(session, ctx.factory);
     let roof = session.is_some_and(|s| s.factory_roof_open(ctx.factory.id));
-    let door = DoorPose {
-        elapsed: ctx.plan.elapsed,
-        damaged,
-        roof,
-    };
+    let door = DoorPose { damaged, roof };
 
     let Some((under, uox, uoy)) = art.factory_door(lib, ctx.type_id, owner, clock, door, false)
     else {

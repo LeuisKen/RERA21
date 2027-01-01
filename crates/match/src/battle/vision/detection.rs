@@ -1,8 +1,8 @@
-//! Match-boundary combat visibility: gap fields, bridge repair cues and AllyReveal.
+//! Match-boundary combat visibility, bridge repair cues and AllyReveal.
 //! The simulation owns cloak, disguise and radar coverage.
 //!
 //! - Snapshots and orders ask [`visible_at`].
-//! - After each simulation step: [`collect_bridge_repairs`] and [`drain_and_apply_gaps`].
+//! - After each simulation step: [`collect_bridge_repairs`].
 //! - On power / diplomacy: forward to `battle.detection_set_power` /
 //!   `battle.detection_refresh_power` / `battle.detection_refresh_diplomacy`.
 //! - On alliance form / building birth / capture: [`ally_reveal_applies`] then
@@ -11,14 +11,11 @@
 use rera21_sim::battle::{Battle, RadarEventKind, RadarPulse};
 use rera21_sim::world::{VisionLink, VisionParty, reveals_allied_base};
 
-use super::{VisionBank, VisionState};
+use super::VisionState;
 
 /// Neutral / MultiplayPassive seat ids used by AllyReveal party flags.
 const SIDE_PASSIVE: u8 = 2;
 const SIDE_NEUTRAL: u8 = 3;
-
-/// Match-local gap refresh row: `(owner, id, x, y, radius, powered, spy_sat)`.
-type GapPulseRow = (u8, u32, i32, i32, u16, bool, bool);
 
 /// A sensor cue contains no actor identity. The display owns suppression
 /// and expiry, even when several detectors cover the same cell.
@@ -88,40 +85,6 @@ pub(in crate::battle) fn visible_at(
         return false;
     }
     battle.body_visible_at(viewer, index)
-}
-
-/// Apply drained gap *refresh* pulses onto a multi-faction bank.
-///
-/// Only a powered field obscures hostile layers. Restoring satellite view
-/// depends on the viewer's uplink and overlapping fields, never the emitter's.
-///
-/// Reuses [`VisionBank`]'s sides scratch — no per-call side-id allocation.
-fn apply_gap_pulses(bank: &mut VisionBank, battle: &Battle, pulses: &[GapPulseRow]) -> bool {
-    let mut sides = bank.take_sides_scratch();
-    bank.sides_into(&mut sides);
-    let mut changed = false;
-    for &(owner, _id, x, y, radius_u, powered, _) in pulses {
-        let radius = i32::from(radius_u);
-        for &side in sides.iter() {
-            if side == owner || battle.allied(side, owner) {
-                continue;
-            }
-            let Some(vision) = bank.get_mut(side) else {
-                continue;
-            };
-            if powered && vision.hide_disk(x, y, radius) {
-                changed = true;
-            }
-        }
-    }
-    bank.put_sides_scratch(sides);
-    changed
-}
-
-/// Drain sim gap pulses and apply them to `bank` in one step.
-pub fn drain_and_apply_gaps(bank: &mut VisionBank, battle: &mut Battle) -> bool {
-    let pulses = battle.drain_gap_pulses();
-    apply_gap_pulses(bank, battle, &pulses)
 }
 
 /// AllyReveal gate for one viewer looking at an owner's base.
@@ -248,7 +211,7 @@ mod tests {
 
     #[test]
     fn gap_pulses_unreveal_hostile_only() {
-        let mut bank = VisionBank::new(10, 10);
+        let mut bank = super::super::VisionBank::new(10, 10);
         bank.ensure(SIDE_PLAYER)
             .apply_effect(crate::mission::SightEffect::RevealAll);
         bank.ensure(SIDE_ENEMY)
@@ -262,10 +225,14 @@ mod tests {
         assert!(b.configure_gap(1, 2, false));
         b.detection_set_power(SIDE_ENEMY, true);
         b.tick_detection();
-        let pulses = b.drain_gap_pulses();
-        assert!(!pulses.is_empty());
-        assert!(apply_gap_pulses(&mut bank, &b, &pulses));
+        assert!(b.set_campaign_alliance(SIDE_PLAYER, SIDE_ENEMY, true));
+        bank.sync_gap_sites(&b, |_| false);
+        assert!(bank.get(SIDE_PLAYER).unwrap().is_explored(5, 5));
+        assert!(b.set_campaign_alliance(SIDE_PLAYER, SIDE_ENEMY, false));
+        bank.sync_gap_sites(&b, |_| false);
         assert!(!bank.get(SIDE_PLAYER).unwrap().is_explored(5, 5));
+        assert!(!bank.get(SIDE_PLAYER).unwrap().is_explored(7, 7));
+        assert!(bank.get(SIDE_PLAYER).unwrap().is_explored(8, 5));
         // Owner layer is not unrevealed by own gap refresh.
         assert!(bank.get(SIDE_ENEMY).unwrap().is_explored(5, 5));
     }

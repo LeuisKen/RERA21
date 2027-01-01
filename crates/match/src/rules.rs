@@ -1610,7 +1610,8 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
     if wing::strip_spawned_secondary(lookup, section) {
         secondary = None;
     }
-    let harvester = parse_bool(lookup.value(section, "Harvester").unwrap_or(""), false)
+    let ore_collector = parse_bool(lookup.value(section, "Harvester").unwrap_or(""), false);
+    let harvester = ore_collector
         || parse_bool(
             lookup.value(section, "ResourceGatherer").unwrap_or(""),
             false,
@@ -1806,6 +1807,17 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
     let wall = parse_bool(lookup.value(section, "Wall").unwrap_or(""), false);
     // A folded vehicle on a single cell counts as one, not as a building.
     let folded_vehicle = !undeploys_into.is_empty() && foundation == Some((1, 1));
+    // Guard redirects a harvest vehicle to its field mission. The base game
+    // requires a weapon to issue this command, the expansion also admits an
+    // unarmed collector. ResourceGatherer alone includes other economies.
+    let unarmed = primary.is_none() && secondary.is_none();
+    let guard_action = if !ore_collector || kind != 1 || from_aircraft {
+        rera21_sim::battle::GuardAction::Watch
+    } else if lookup.base_game && unarmed {
+        rera21_sim::battle::GuardAction::Ignore
+    } else {
+        rera21_sim::battle::GuardAction::Harvest
+    };
     let search = rera21_sim::battle::SearchTraits {
         vhp_scan: match lookup.value(section, "VHPScan").map(str::trim) {
             Some(v) if v.eq_ignore_ascii_case("strong") => rera21_sim::battle::VhpScan::Strong,
@@ -1816,7 +1828,8 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
             || (kind == 2
                 && (wall || marquee.is_none() || is_explicit_yes(lookup.value(section, "Immune")))),
         insignificant,
-        unarmed: primary.is_none() && secondary.is_none(),
+        unarmed,
+        guard_action,
         harmless: kind == 2
             && !folded_vehicle
             && (threat_posed.unwrap_or(0) == 0 || (primary.is_none() && secondary.is_none())),

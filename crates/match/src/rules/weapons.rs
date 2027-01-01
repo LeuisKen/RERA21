@@ -994,6 +994,9 @@ pub(crate) fn resolve_weapon(
     weapon.ballistics.wall = flag("Wall");
     weapon.ballistics.wood = flag("Wood");
     weapon.ballistics.wall_absolute = flag("WallAbsoluteDestroyer");
+    // Temporal strength consumes an erasure budget. It must not reserve
+    // ordinary hit points in automatic target selection.
+    weapon.ballistics.uncertain_hit |= flag("Temporal");
     // A scanner contributes its range to a patrol but cannot fire at any layer.
     if parse_bool(lookup.value(&name, "NeverUse").unwrap_or(""), false) {
         weapon.targets = 0;

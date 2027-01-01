@@ -1069,7 +1069,6 @@ fn door_pick_uses_product_depth_and_preserves_pose() {
     let order = fixture_order(&poses, &units);
     let plan = door::DoorPlan {
         vehicle_id: 3,
-        elapsed: 2,
         paint_vehicle: true,
     };
     let plans = HashMap::from([(1, plan)]);
@@ -2026,7 +2025,7 @@ fn factory_door_path_keeps_bib_and_gates_product_dedup() {
     assert!(door::delivery_product_present(&[tank], &poses, 9).is_some());
     let mut plans = HashMap::new();
     let mut skip = HashSet::new();
-    door::record_door_plan(factory.id, 9, 5, true, &mut plans, &mut skip);
+    door::record_door_plan(factory.id, 9, true, &mut plans, &mut skip);
     assert!(plans.contains_key(&factory.id));
     assert!(skip.contains(&9));
     // Missing doors never call record — product stays on the normal body path.

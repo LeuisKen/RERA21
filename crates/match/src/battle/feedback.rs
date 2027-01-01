@@ -194,6 +194,7 @@ pub fn feedback_for_effect(effect: &rera21_sim::battle::OrderEffect) -> OrderFee
         OrderEffect::Deploy { .. } => OrderFeedback::Capture,
         OrderEffect::Board { .. } => OrderFeedback::Enter,
         OrderEffect::GatherAt { .. }
+        | OrderEffect::HarvestSearch { .. }
         | OrderEffect::RearmDock { .. }
         | OrderEffect::RallyAt { .. }
         | OrderEffect::RallyReset { .. }

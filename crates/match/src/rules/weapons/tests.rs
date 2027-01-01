@@ -1112,6 +1112,7 @@ fn rad_beam_reads_weapon_slot_colors_not_unit_or_rad_level() {
     let chrono = rules.get("Chrono").unwrap();
     let temporal = chrono.primary.as_ref().unwrap();
     assert_eq!(temporal.ballistics.beam, Some([9, 8, 7]));
+    assert!(temporal.ballistics.uncertain_hit);
     let custom = chrono.secondary.as_ref().unwrap();
     // Non-temporal IsRadBeam still uses Radiation.RadColor (shared section).
     assert_eq!(custom.ballistics.beam, Some([17, 190, 224]));

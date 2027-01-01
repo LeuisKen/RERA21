@@ -6,14 +6,13 @@
 //! per-row bit spans (already-lit spans are mask checks only). Shared-vision
 //! merge runs only on alliance form — never a per-frame full copy.
 //!
-//! Detection / gap / radar helpers live in [`detection`].
+//! Powered shroud fields share a site list across all viewers.
 //!
 //! # Upstream registration
 //!
 //! - Keep `mod vision;` in `battle.rs` (already present).
 //! - Snapshot / attack gates use [`detection::visible_at`].
-//! - After tick: [`detection::collect_bridge_repairs`] and
-//!   [`detection::drain_and_apply_gaps`].
+//! - After tick: [`detection::collect_bridge_repairs`] and field refresh before live sight.
 //! - On alliance form: [`VisionBank::sync_shared`] or [`VisionState::merge_explored_from`].
 //! - On AllyReveal (diplomacy / birth / capture): [`VisionState::reveal_building`] /
 //!   [`VisionBank::reveal_building_for`] gated by [`ally_reveal_applies`].
@@ -23,9 +22,7 @@ pub(super) use broadcast::Broadcasts;
 mod detection;
 pub(super) use detection::visible_at;
 
-pub use detection::{
-    BridgeRepairCue, SensorCue, ally_reveal_applies, collect_bridge_repairs, drain_and_apply_gaps,
-};
+pub use detection::{BridgeRepairCue, SensorCue, ally_reveal_applies, collect_bridge_repairs};
 
 use base64::Engine;
 use serde::Serialize;
@@ -304,8 +301,8 @@ pub struct VisionBank {
     layers: Vec<(u8, VisionState)>,
     /// Reused byte buffer for shared-vision OR / copy.
     merge_scratch: Vec<u8>,
-    /// Reused side-id list for gap / detection sweeps.
-    sides_scratch: Vec<u8>,
+    /// Powered sites in unit id order, independent of the selected house.
+    gap_sites: Vec<satellite::Gap>,
 }
 
 impl VisionBank {
@@ -315,7 +312,7 @@ impl VisionBank {
             height,
             layers: Vec::new(),
             merge_scratch: Vec::new(),
-            sides_scratch: Vec::new(),
+            gap_sites: Vec::new(),
         }
     }
 
@@ -343,21 +340,6 @@ impl VisionBank {
             Ok(i) => Some(&mut self.layers[i].1),
             Err(_) => None,
         }
-    }
-
-    /// Collect side ids into `out` (cleared first); reuses caller buffer.
-    pub fn sides_into(&self, out: &mut Vec<u8>) {
-        out.clear();
-        out.extend(self.layers.iter().map(|e| e.0));
-    }
-
-    /// Take the reusable sides scratch (caller returns it via [`Self::put_sides_scratch`]).
-    pub fn take_sides_scratch(&mut self) -> Vec<u8> {
-        core::mem::take(&mut self.sides_scratch)
-    }
-
-    pub fn put_sides_scratch(&mut self, buf: Vec<u8>) {
-        self.sides_scratch = buf;
     }
 
     /// Refresh one side from live sight sources (in place).
@@ -538,14 +520,17 @@ impl VisionState {
             SightEffect::RevealAll => self.set_all(true),
             SightEffect::Reset => self.set_all(false),
             SightEffect::Reveal { x, y, radius } => self.paint_disk(x, y, radius, true),
-            SightEffect::Hide { x, y, radius } => self.paint_disk(x, y, radius, false),
+            SightEffect::Hide { x, y, radius } => {
+                self.hide_disk(x, y, radius);
+                return;
+            }
         };
         if changed {
             self.bump();
         }
     }
 
-    /// Hostile gap unreveal disk. Returns whether any explored cell cleared.
+    /// A script hide also clears transient reveals in the selected disk.
     pub fn hide_disk(&mut self, cx: i32, cy: i32, radius: i32) -> bool {
         let changed = self.paint_disk(cx, cy, radius, false);
         if changed {

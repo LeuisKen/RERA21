@@ -634,6 +634,31 @@ impl Harvest {
         }
     }
 
+    /// A player can hand a miner back to the field without choosing a cell.
+    /// Let the regular Harvest visit choose ore or a compatible refinery.
+    pub(super) fn search_ordered(&mut self, ordered: &[u32], tick: u32) {
+        for &id in ordered {
+            let Some(miner) = self.miners.get_mut(&id) else {
+                continue;
+            };
+            // Repeated orders while cutting must not postpone the next load.
+            if miner.phase == Phase::Harvesting && !miner.is_full() {
+                continue;
+            }
+            // Once dumping starts, the truck owns the berth through the
+            // final empty stage. Unload already hands it back to Harvest.
+            if matches!(miner.clock, WorkClock::Dumping(_)) {
+                continue;
+            }
+            self.docks.release_all_for(id);
+            miner.release_job(tick);
+            miner.phase = Phase::Idle;
+            miner.clock = WorkClock::Restart(tick.saturating_add(1));
+            miner.last_scan_tick = None;
+            miner.last_progress_tick = tick;
+        }
+    }
+
     /// Check the berth from the physical position before advancing the drive.
     /// The mission visit later in this tick owns the next timer roll.
     fn dispatch_return_route(

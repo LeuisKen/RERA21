@@ -246,6 +246,7 @@ fn fortress_identity_and_crush_rules_survive_binding() {
             &[
                 ("OpenToppedDamageMultiplier", "1.2"),
                 ("OpenToppedRangeBonus", "2"),
+                ("OpenToppedWarpDistance", "7"),
             ],
         ),
         (
@@ -287,6 +288,7 @@ fn fortress_identity_and_crush_rules_survive_binding() {
     );
     assert_eq!(rules.general.combat.open_topped_damage_1000, 1200);
     assert_eq!(rules.general.combat.open_topped_range_bonus_cells, 2);
+    assert_eq!(rules.general.combat.open_topped_warp_distance_cells, 7);
     assert!(rules.abilities(heavy.index).unwrap().crush_walls);
     let mut battle = Battle::new(
         8,
@@ -649,5 +651,71 @@ fn an_aircraft_type_names_the_end_of_its_flights() {
         let techno = rules.get(name).unwrap();
         let profile = rules.abilities(techno.index).unwrap();
         assert_eq!(landing(&rules, techno, profile), expected, "{name}");
+    }
+}
+
+#[test]
+fn temporal_passenger_obeys_bound_warp_distance_and_transport_permission() {
+    use crate::battle::{BattleResponse, BattleSession};
+    use serde_json::json;
+
+    // A target six cells from the host is inside the extended weapon
+    // range, but outside the default tether. An unarmed host isolates the beam.
+    for (distance, permission, frozen) in [
+        (None, "yes", false),
+        (Some("7"), "yes", true),
+        (Some("7"), "no", false),
+    ] {
+        let mut body = json!({
+            "op": "start", "profileId": "yuri", "width": 12, "height": 8, "blocked": [],
+            "rules": {
+                "InfantryTypes": [["0","RIDER"]],
+                "VehicleTypes": [["0","BUS"],["1","TRUCK"]],
+                "CombatDamage": [["OpenToppedRangeBonus","2"],["OpenToppedDamageMultiplier","1.2"]],
+                "RIDER": [["Strength","100"],["Speed","4"],["Size","1"],["Primary","Ray"]],
+                "BUS": [["Strength","200"],["Speed","5"],["Sight","8"],["OpenTopped","yes"],
+                    ["Passengers","2"],["SizeLimit","1"]],
+                "TRUCK": [["Strength","300"],["Speed","5"],["Armor","heavy"]],
+                "Ray": [["Damage","8"],["Range","5"],["ROF","120"],["Speed","100"],
+                    ["Projectile","Beam"],["IsRadBeam","yes"],["Warhead","Shift"],
+                    ["FireInTransport",permission]],
+                "Beam": [["Inviso","yes"]],
+                "Shift": [["Temporal","yes"],["Verses","100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,0%"]]
+            },
+            "types": {"1":"RIDER","2":"BUS","3":"TRUCK"},
+            "units": [
+                {"id":1,"side":0,"kind":0,"x":1,"y":3,"hp":100},
+                {"id":2,"side":0,"kind":1,"x":2,"y":3,"hp":240},
+                {"id":3,"side":1,"kind":1,"x":8,"y":3,"hp":240}
+            ]
+        });
+        if let Some(value) = distance {
+            body["rules"]["CombatDamage"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(["OpenToppedWarpDistance", value]));
+        }
+        let mut session = BattleSession::new();
+        let start = session.handle(&serde_json::to_vec(&body).unwrap());
+        assert!(matches!(start, BattleResponse::State { .. }), "{start:?}");
+        let board = session.contextual_order(&[1], 2).unwrap();
+        assert!(matches!(
+            session.dispatch(board),
+            BattleResponse::State { .. }
+        ));
+        let mut shot = false;
+        for _ in 0..80 {
+            session.step(1, &[]);
+            let world = session.battle.as_ref().unwrap();
+            shot |= world
+                .shots()
+                .iter()
+                .any(|s| s.from == 1 && s.to == 3 && s.beam.is_some());
+        }
+        let world = session.battle.as_ref().unwrap();
+        assert!(world.is_carried(1));
+        assert_eq!(shot, permission == "yes");
+        assert_eq!(world.is_warped(3), frozen);
+        assert_eq!(world.units().iter().find(|u| u.id == 3).unwrap().hp, 300);
     }
 }

@@ -2815,3 +2815,244 @@ fn open_topped_fire_sorts_by_host_then_shooter_and_preserves_seat_order() {
         assert_eq!(b.passenger(first).unwrap().id, first);
     }
 }
+
+fn temporal_engagement(kind: u8, riders: u32) -> Battle {
+    let mut roster = vec![
+        u(1, SIDE_PLAYER, KIND_INFANTRY, 3, 3),
+        u(3, SIDE_PLAYER, KIND_TANK, 3, 4),
+        u(9, SIDE_ENEMY, kind, 5, 4),
+    ];
+    if riders == 2 {
+        roster.push(u(2, SIDE_PLAYER, KIND_INFANTRY, 2, 4));
+    }
+    for unit in &mut roster {
+        unit.hp = 100;
+    }
+    let mut b = Battle::new(12, 8, roster, open_map(12, 8));
+    b.set_campaign(true);
+    b.set_projectile_payloads(&[crate::battle::WarheadEffects {
+        temporal: true,
+        ..Default::default()
+    }]);
+    b.set_open_topped_combat(1200, 2);
+    b.set_open_topped_warp_distance(7);
+    assert!(b.configure_open_topped(3, true));
+    // Disarm the host so its own cannon cannot mask a rider HP hit.
+    for id in [3, 9].into_iter().chain(1..=riders.max(1)) {
+        let armed = id < 3;
+        assert!(b.configure(
+            id,
+            UnitSpec {
+                max_hp: 100,
+                targets: u8::from(armed),
+                range_256: 5 * 256,
+                damage: if armed { 8 } else { 0 },
+                rof: 120,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            }
+        ));
+        if armed {
+            assert!(b.configure_ballistics(
+                id,
+                Ballistics {
+                    payload_id: 1,
+                    beam: Some([128, 200, 255]),
+                    ..Default::default()
+                },
+                Ballistics::default()
+            ));
+            assert!(b.configure_rider(id, 0, -1, true, false));
+        }
+    }
+    if riders == 0 {
+        b.order_attack_now(&[1], 9);
+    }
+    for id in 1..=riders {
+        assert!(b.board(&[(id, 1)], 3, 5, 1));
+        assert!(b.is_carried(id));
+    }
+    b
+}
+
+#[test]
+fn temporal_riders_freeze_and_erase_at_equipped_strength_without_hp_hits() {
+    for kind in [KIND_INFANTRY, KIND_TANK, KIND_BASE] {
+        for riders in 0..=2 {
+            let mut b = temporal_engagement(kind, riders);
+            b.tick();
+            for id in 1..=riders.max(1) {
+                assert!(
+                    b.shots()
+                        .iter()
+                        .any(|s| s.from == id && s.to == 9 && s.beam.is_some())
+                );
+            }
+            // The ordered projectile visit may defer a second contact when it
+            // removes the first one. Count each emitter only after its impact.
+            let mut landed = [false; 2];
+            // Even after reloading, an emitter sustains the existing link.
+            let mut budget = 1000u32;
+            while budget > 0 {
+                for id in 1..=riders.max(1) {
+                    let active = &mut landed[(id - 1) as usize];
+                    *active |= b.impacts().iter().any(|s| s.from == id && s.to == 9);
+                    assert_eq!(b.temporal_target(id), active.then_some(9));
+                }
+                let emitters = landed.iter().filter(|&&hit| hit).count() as u32;
+                assert!(emitters > 0 && b.is_warped(9));
+                assert_eq!(b.units[b.index_of(9).unwrap()].hp, 100);
+                assert!(!b.hits().iter().any(|hit| hit.to == 9));
+                budget = budget.saturating_sub(8 * emitters);
+                b.tick();
+                assert!(!b.shots().iter().any(|s| s.to == 9));
+            }
+            assert_eq!(landed, [true, riders == 2]);
+            assert!(!b.is_warped(9));
+            assert!(b.index_of(9).is_none_or(|i| b.units[i].hp == 0));
+        }
+    }
+}
+
+#[test]
+fn erased_contacts_reject_ordinary_guns_but_keep_other_temporal_emitters() {
+    let mut b = temporal_engagement(KIND_TANK, 2);
+    b.tick();
+    assert!(b.is_warped(9));
+    let host = b.index_of(3).unwrap();
+    let target = b.index_of(9).unwrap();
+    let gun = b.agents[host].spec.as_mut().unwrap();
+    gun.targets = 1;
+    gun.damage = 15;
+    assert!(!b.can_player_attack(&[3], 9));
+    assert!(!b.can_force_attack(&[3], 9));
+    assert_eq!(b.order_attack(&[3], 9, true), 0);
+    assert_eq!(b.order_force_attack(&[3], 9, false), 0);
+    assert_eq!(
+        b.group_pointer(&[3], 9),
+        Some(crate::battle::MemberAction::NoFire)
+    );
+    assert!(b.opentop_weapon(1, host, target).is_some());
+    b.transport.cargo[1].agent.ballistics[0] = Ballistics::default();
+    assert!(b.opentop_weapon(1, host, target).is_none());
+    for id in [1, 2] {
+        b.temporal_release_attacker(id);
+    }
+    assert!(b.can_player_attack(&[3], 9));
+    assert!(b.opentop_weapon(1, host, target).is_some());
+}
+
+#[test]
+fn temporal_rider_uses_the_live_carrier_and_an_independent_inclusive_tether() {
+    let mut b = temporal_engagement(KIND_TANK, 1);
+    b.set_open_topped_warp_distance(3);
+    b.tick();
+    assert!(b.is_warped(9));
+    let carrier = b.index_of(3).unwrap();
+    b.units[carrier].x = 2;
+    b.tick_status();
+    assert!(b.is_warped(9));
+    b.units[carrier].y -= 1;
+    b.tick_status();
+    assert!(!b.is_warped(9));
+    assert_eq!(b.units[b.index_of(9).unwrap()].hp, 100);
+}
+
+#[test]
+fn temporal_rider_switches_on_contact_not_when_the_carrier_retargets() {
+    let mut b = temporal_engagement(KIND_TANK, 1);
+    b.tick();
+    assert_eq!(b.temporal_target(1), Some(9));
+    assert!(b.reinforce(u(10, SIDE_ENEMY, KIND_TANK, 6, 4)));
+    configure_walker(&mut b, 10);
+    let carrier = b.index_of(3).unwrap();
+    b.agents[carrier].order = Order::Guard { target: 10 };
+    b.transport.cargo[0].agent.cooldown = 0;
+    b.advance_projectiles();
+    b.tick_open_topped();
+    assert!(b.shots().iter().any(|s| s.from == 1 && s.to == 10));
+    b.tick_status();
+    assert_eq!(b.temporal_target(1), Some(9));
+    assert!(b.is_warped(9) && !b.is_warped(10));
+    b.visit_projectiles(0);
+    assert!(b.impacts().iter().any(|s| s.from == 1 && s.to == 10));
+    assert_eq!(b.temporal_target(1), Some(10));
+    assert!(!b.is_warped(9) && b.is_warped(10));
+}
+
+#[test]
+fn temporal_riders_release_independently_on_unload_or_loss_of_host() {
+    let mut b = temporal_engagement(KIND_TANK, 2);
+    b.tick();
+    b.tick();
+    assert_eq!(b.temporal_target(1), Some(9));
+    assert_eq!(b.temporal_target(2), Some(9));
+    assert!(b.exit_passenger(3, 2, 4));
+    assert_eq!(b.cargo_count(3), 1);
+    assert!(b.is_warped(9));
+    assert!(b.unload_all(3));
+    assert!(!b.is_warped(9));
+    let mut b = temporal_engagement(KIND_TANK, 2);
+    b.tick();
+    let carrier = b.index_of(3).unwrap();
+    b.units[carrier].hp = 0;
+    b.tick_status();
+    assert!(!b.is_warped(9));
+}
+
+#[test]
+fn temporal_rider_cannot_damage_immune_targets_or_bypass_fire_permissions() {
+    for immune in [false, true] {
+        let mut b = temporal_engagement(KIND_TANK, 1);
+        if immune {
+            assert!(b.configure_status(
+                9,
+                crate::battle::StatusBind {
+                    warpable: false,
+                    ..Default::default()
+                }
+            ));
+        } else {
+            assert!(b.status_set_invulnerable(9, 200));
+        }
+        b.tick();
+        assert!(!b.is_warped(9));
+        assert_eq!(b.units[b.index_of(9).unwrap()].hp, 100);
+    }
+    let mut b = temporal_engagement(KIND_TANK, 1);
+    assert!(b.configure_open_topped(3, false));
+    b.tick();
+    assert!(!b.is_warped(9));
+    assert!(b.shots().is_empty());
+}
+
+#[test]
+fn temporal_rider_progress_is_part_of_the_sync_stamp() {
+    let mut a = temporal_engagement(KIND_TANK, 2);
+    let mut b = temporal_engagement(KIND_TANK, 2);
+    for _ in 0..30 {
+        a.tick();
+        b.tick();
+        assert_eq!(a.sync_stamp(), b.sync_stamp());
+    }
+    a.tick_status();
+    assert_ne!(a.sync_stamp(), b.sync_stamp());
+    b.tick_status();
+    assert_eq!(a.sync_stamp(), b.sync_stamp());
+}
+
+#[test]
+fn temporal_contact_does_not_reappear_after_dismounting_between_projectile_visits() {
+    let mut b = temporal_engagement(KIND_TANK, 2);
+    b.tick();
+    assert_eq!(b.temporal_target(1), Some(9));
+    assert_eq!(b.temporal_target(2), None);
+    assert!(b.unload_all(3));
+    assert!(!b.is_warped(9));
+    b.tick();
+    assert!(b.impacts().iter().any(|s| s.from == 2 && s.to == 9));
+    assert!(!b.is_warped(9));
+    assert_eq!(b.units[b.index_of(9).unwrap()].hp, 100);
+}
