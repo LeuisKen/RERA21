@@ -1743,3 +1743,21 @@ fn order_change_cancels_drive_turn_for_attack_reaim() {
     assert!(!b.body_turn_idle(1), "attack aim starts hull turn south");
     assert!(b.shots().is_empty());
 }
+
+#[test]
+fn a_spin_is_clockwise_and_no_faster_than_the_turn_rate() {
+    let degrees = |step32: u16| {
+        let mut yaw = 0;
+        let mut total = 0;
+        for _ in 0..8 {
+            let next = spun_yaw(yaw, step32);
+            total += (yaw + YAW_CIRCLE - next) % YAW_CIRCLE;
+            yaw = next;
+        }
+        f32::from(total) / 32.
+    };
+    // ROT 100, ROT 8 and an instant turret take the whole 1/32 of the circle.
+    assert_eq!([100 * 45, 8 * 45, 0].map(degrees), [90.; 3]);
+    // ROT 4 needs two steps for it.
+    assert_eq!(degrees(4 * 45), 45.);
+}

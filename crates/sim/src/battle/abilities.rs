@@ -20,7 +20,7 @@
 //!   - on remove: `self.abilities.take_row(pos);`
 //! - each tick after control / heal-related passes: `self.tick_abilities();`
 //! - on damage apply (after HP drop): `self.abilities_on_damage(ui);`
-//! - on destroy of crewed: `self.record_crew_site(ui, demolition)`
+//! - on destroy of crewed: `self.record_crew_site(ui)`
 //! - on sale of crewed: `self.queue_sale_crew(id, refund, house_side)`
 //!
 //! # Role-type registration matrix (what the main file must expose)
@@ -1524,7 +1524,7 @@ impl Battle {
     /// The destruction pass visits the actual foundation in order. A zero
     /// initial budget skips it; exhausting it on a successful exit does not
     /// suppress the remaining ground damage. Sales have their own exit path.
-    pub(super) fn record_crew_site(&mut self, index: usize, demolition: bool) {
+    pub(super) fn record_crew_site(&mut self, index: usize) {
         if self.units[index].kind != super::KIND_BASE {
             return;
         }
@@ -1556,7 +1556,12 @@ impl Battle {
         } else {
             credit.clamp(1, 5)
         };
-        let bound = if demolition { 1 } else { 2 } + if captured { 6 } else { 0 };
+        // A planted charge that has not gone off yet makes an escape more
+        // likely, as long as its planter lives.
+        let charged = self.agents[index]
+            .charge_attacker
+            .is_some_and(|planter| self.index_of(planter).is_some());
+        let bound = if charged { 1 } else { 2 } + if captured { 6 } else { 0 };
         let (w, h) = self.structure_size(unit.id).unwrap_or((1, 1));
         let berth = self.has_refinery_dock(unit.id);
         self.ensure_occupancy();

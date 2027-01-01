@@ -431,3 +431,110 @@ fn control_arc_has_fixed_world_rise_at_different_ranges() {
         assert_eq!(at(20 + span, 120), &[70, 80, 90, 255]);
     }
 }
+
+/// A walker and a tank shoot from a ramp, and a craft that hovers shoots from
+/// the air. All targets are to the west, so the east end of a ray is its start.
+#[test]
+fn a_ray_starts_at_the_muzzle_on_a_ramp_and_in_the_air() {
+    use rera21_match::battle::{BattleResponse, BattleSession, NativeOpening};
+    const SIZE: i32 = 20;
+    const RAMP: i32 = 10;
+    let level = |x: i32| u8::from(x > RAMP);
+    let ray = serde_json::json!([
+        ["Damage", "1"],
+        ["Range", "6"],
+        ["ROF", "30"],
+        ["Projectile", "Light"],
+        ["Warhead", "Heat"],
+        ["IsLaser", "yes"],
+        ["LaserInnerColor", "0,200,80"],
+        ["LaserDuration", "10"]
+    ]);
+    let request = serde_json::from_value(serde_json::json!({
+        "profileId": "yuri", "width": SIZE, "height": SIZE, "blocked": [],
+        "rules": {
+            "InfantryTypes": [["0", "WALKER"], ["1", "FLYER"]],
+            "VehicleTypes": [["0", "TANK"], ["1", "PLATE"]],
+            "WALKER": [["Strength", "100"], ["Speed", "4"], ["Primary", "Ray"]],
+            "FLYER": [["Strength", "100"], ["Speed", "9"], ["Primary", "Ray"],
+                      ["Locomotor", "Jumpjet"], ["MovementZone", "Fly"], ["BalloonHover", "yes"],
+                      ["HoverAttack", "yes"], ["JumpjetHeight", "500"], ["JumpjetClimb", "20"],
+                      ["JumpjetSpeed", "30"]],
+            "TANK": [["Strength", "300"], ["Speed", "6"], ["Primary", "Ray"]],
+            "PLATE": [["Strength", "9000"]],
+            "Ray": ray,
+            "Light": [["Inviso", "yes"]],
+            "Heat": [["Verses", "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%"]]
+        },
+        "types": {"1": "WALKER", "2": "TANK", "3": "FLYER", "4": "PLATE", "5": "PLATE", "6": "PLATE"},
+        "units": [
+            {"id": 1, "side": 0, "kind": 0, "x": RAMP, "y": 4, "hp": 100},
+            {"id": 2, "side": 0, "kind": 1, "x": RAMP, "y": 8, "hp": 300},
+            {"id": 3, "side": 0, "kind": 0, "x": 16, "y": 12, "hp": 100},
+            {"id": 4, "side": 1, "kind": 1, "x": 5, "y": 4, "hp": 9000},
+            {"id": 5, "side": 1, "kind": 1, "x": 5, "y": 8, "hp": 9000},
+            {"id": 6, "side": 1, "kind": 1, "x": 5, "y": 12, "hp": 9000}
+        ]
+    }))
+    .unwrap();
+    let cells = || (0..SIZE * SIZE).map(|i| (i % SIZE, i / SIZE));
+    let mut session = BattleSession::new();
+    let opened = session.start_native(
+        request,
+        NativeOpening {
+            playable: vec![true; cells().count()],
+            ground_levels: cells().map(|(x, _)| level(x)).collect(),
+            facings: &Default::default(),
+            terrain: vec![],
+            ramps: (0..SIZE).map(|y| (RAMP, y, 1)).collect(),
+            terrain_objects: vec![],
+            smudges: vec![],
+            bridges: vec![],
+            overlays: vec![],
+        },
+    );
+    assert!(matches!(opened, BattleResponse::State { .. }), "{opened:?}");
+    for id in 1..=3 {
+        let order = serde_json::json!({"op": "attack", "ids": [id], "target": id + 3});
+        session.handle(&serde_json::to_vec(&order).unwrap());
+    }
+
+    let map = cells().map(|(x, y)| (x, y, level(x), 0)).collect();
+    let mut land = crate::terrain::test_terrain_with_map(SIZE, SIZE, [0, 0, SIZE, SIZE], map);
+    for y in 0..SIZE {
+        land.set_test_ramp(RAMP, y, 1);
+    }
+    let cam = land.world(RAMP, 8);
+    let mut art = Art::bare_beams_host();
+    let mut c = Canvas::new();
+    let mut shooters = std::collections::BTreeMap::new();
+    for _ in 0..200 {
+        let state = session.handle(br#"{"op":"step","ticks":1}"#);
+        let snap = Snapshot::from(&state).unwrap();
+        retain(&mut art, &land, &snap);
+        for shot in snap.shots.iter().filter(|shot| shot.laser.is_some()) {
+            let [x, y, z] = shot.projectile_position.unwrap().map(f64::from);
+            let muzzle = world_to_screen(cam, crate::motion::project_leptons(x, y, z));
+            c.clear([0; 4]);
+            let drawn = |b: &&BeamEntry| (b.from, b.fire_tick) == (shot.from, shot.tick);
+            let beam = art.beams.entries.iter().find(drawn).unwrap();
+            draw_one(&mut c, &land, cam, beam, shot.tick);
+            // The middle of the column at the east end of the ray.
+            let lit = |x: i32, y: i32| c.pixels[(y as usize * c.w + x as usize) * 4 + 1] != 0;
+            let column = |x: &i32| (0..c.h as i32).filter(|&y| lit(*x, y)).collect::<Vec<_>>();
+            let east = (0..c.w as i32)
+                .rev()
+                .find(|x| !column(x).is_empty())
+                .unwrap();
+            let rows = column(&east);
+            let start = (east, (rows[0] + rows[rows.len() - 1]) / 2);
+            let miss = (start.0 - muzzle.0, start.1 - muzzle.1);
+            assert!(miss.0.abs() <= 2 && miss.1.abs() <= 2, "{shot:?} {miss:?}");
+            shooters.insert(shot.from, (shot.x == RAMP, shot.source_air_height));
+        }
+    }
+    assert_eq!(
+        shooters,
+        [(1, (true, 0)), (2, (true, 0)), (3, (false, 500))].into()
+    );
+}

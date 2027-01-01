@@ -241,20 +241,7 @@ impl BattleSession {
             return false;
         }
         self.select_actor(side);
-        let battle = self.battle.as_mut().unwrap();
-        let ids: Vec<_> = battle
-            .units()
-            .iter()
-            .enumerate()
-            .filter_map(|(index, u)| {
-                (u.kind == rera21_sim::battle::KIND_INFANTRY
-                    && battle.player_controls_at(index)
-                    && battle.sortie_home(u.id).is_none())
-                .then_some(u.id)
-            })
-            .collect();
-        let ok = battle.order_cheer(&ids) > 0;
-        self.apply_session_order_effects();
+        let ok = self.cheer_player();
         self.select_actor(self.local_side);
         ok
     }

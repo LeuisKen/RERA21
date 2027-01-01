@@ -1,5 +1,12 @@
+mod charge_crew;
+mod crushing;
+mod gate_entry;
+mod guard_after_script;
 mod recycle;
 mod site_blast;
+mod soldier_facing;
+mod tank_bunker;
+mod turret_spin;
 
 use super::*;
 use rera21_sim::battle::NavalProfile;
@@ -1752,6 +1759,7 @@ fn verses_missing_default_full_and_explicit_zero_kept() {
         can_be_occupied: false,
         construction_yard: false,
         turret: None,
+        turret_spins: false,
         turret_rotate_sound: false,
         pips_draw_for_all: false,
         body_turn: None,
@@ -1854,6 +1862,7 @@ fn sample_techno(
         can_be_occupied: false,
         construction_yard: false,
         turret: None,
+        turret_spins: false,
         turret_rotate_sound: false,
         pips_draw_for_all: false,
         body_turn: None,
@@ -9122,6 +9131,120 @@ fn body_turn_rules_seed_script_and_visibility_chain() {
 }
 
 #[test]
+fn a_house_colored_ray_names_the_mission_house_of_its_shooter() {
+    let mut session = BattleSession::new();
+    // Both computer houses are on one side. The two targets are 18 cells apart.
+    let body = json!({
+        "op": "start", "profileId": "ra2", "width": 30, "height": 8, "blocked": [],
+        "campaign": true,
+        "scenario": {
+            "Basic": [["Player", "Local"]],
+            "Houses": [["0", "Local"], ["1", "First"], ["2", "Second"]],
+            "Local": [["Country", "West"], ["PlayerControl", "yes"]],
+            "First": [["Country", "East"], ["Allies", "First,Second"]],
+            "Second": [["Country", "East"], ["Allies", "First,Second"]]
+        },
+        "rules": {
+            "Countries": [["0", "West"], ["1", "East"]],
+            "VehicleTypes": [["0", "GUN"], ["1", "PLATE"]],
+            "GUN": [["Strength", "300"], ["Sight", "8"], ["Primary", "Beam"]],
+            "PLATE": [["Strength", "9000"], ["Sight", "8"]],
+            "Beam": [["Damage", "10"], ["Range", "6"], ["ROF", "20"], ["Projectile", "Ray"],
+                     ["Warhead", "Heat"], ["IsLaser", "yes"], ["IsHouseColor", "yes"],
+                     ["LaserDuration", "15"]],
+            "Spark": [["Damage", "5"], ["Range", "3"], ["Projectile", "Splinter"],
+                      ["Warhead", "Heat"], ["IsLaser", "yes"], ["IsHouseColor", "yes"],
+                      ["LaserDuration", "15"]],
+            "Ray": [["Inviso", "yes"], ["ShrapnelWeapon", "Spark"], ["ShrapnelCount", "2"]],
+            "Splinter": [["Inviso", "yes"]],
+            "Heat": [["Verses", "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%"]]
+        },
+        "types": {"1": "PLATE", "2": "PLATE", "3": "GUN", "4": "GUN", "5": "GUN", "6": "PLATE"},
+        "owners": {"1": "Local", "2": "Local", "3": "First", "4": "Second", "5": "Local",
+                   "6": "First"},
+        "units": [
+            {"id": 1, "side": 0, "kind": 1, "x": 6, "y": 3, "hp": 9000},
+            {"id": 2, "side": 0, "kind": 1, "x": 24, "y": 3, "hp": 9000},
+            {"id": 3, "side": 1, "kind": 1, "x": 2, "y": 3, "hp": 300},
+            {"id": 4, "side": 1, "kind": 1, "x": 28, "y": 3, "hp": 300},
+            {"id": 5, "side": 0, "kind": 1, "x": 12, "y": 3, "hp": 300},
+            {"id": 6, "side": 1, "kind": 1, "x": 16, "y": 3, "hp": 9000}
+        ]
+    });
+    assert!(matches!(
+        handle(&mut session, &body),
+        BattleResponse::State { .. }
+    ));
+    handle(
+        &mut session,
+        &json!({"op": "attack", "ids": [5], "target": 6}),
+    );
+    let mut rays = std::collections::BTreeSet::new();
+    for _ in 0..120 {
+        let state = handle(&mut session, &json!({"op": "step", "ticks": 1}));
+        let BattleResponse::State { shots, .. } = state else {
+            panic!()
+        };
+        for shot in shots.iter() {
+            let ray = shot.laser.unwrap();
+            // The splinters are thinner than the ray that they come from.
+            assert_eq!(ray.width, if ray.reflected { 1 } else { 2 });
+            rays.insert((shot.from, ray.reflected, ray.owner));
+        }
+    }
+    let owners = [(3, 1, "First"), (4, 1, "Second"), (5, 0, "Local")];
+    let expected = owners.into_iter().flat_map(|(id, side, name)| {
+        let house = session.campaign_house_slot(name);
+        assert!(house.is_some());
+        [false, true].map(|reflected| (id, reflected, Some((side, house))))
+    });
+    assert_eq!(rays, expected.collect());
+}
+
+#[test]
+fn a_drain_ray_has_no_report_of_its_weapon() {
+    for drains in [true, false] {
+        let mut session = BattleSession::new();
+        let body = json!({
+            "op": "start", "profileId": "yuri", "width": 12, "height": 12, "blocked": [],
+            "campaign": true,
+            "rules": {
+                "VehicleTypes": [["0", "SAUCER"]],
+                "BuildingTypes": [["0", "PLANT"]],
+                "SAUCER": [["Strength", "300"], ["Sight", "8"], ["Primary", "Ray"]],
+                "PLANT": [["Strength", "9000"], ["Power", "200"], ["Drainable", "yes"]],
+                "Ray": [["Damage", "1"], ["Range", "4"], ["ROF", "20"], ["Projectile", "Light"],
+                        ["Warhead", "Heat"], ["Report", "Horn"],
+                        ["DrainWeapon", if drains { "yes" } else { "no" }]],
+                "Light": [["Inviso", "yes"]],
+                "Heat": [["Verses", "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%"]]
+            },
+            "types": {"1": "SAUCER", "2": "PLANT"},
+            "units": [
+                {"id": 1, "side": 0, "kind": 1, "x": 4, "y": 5, "hp": 300},
+                {"id": 2, "side": 1, "kind": 2, "x": 6, "y": 5, "hp": 9000}
+            ]
+        });
+        assert!(matches!(
+            handle(&mut session, &body),
+            BattleResponse::State { .. }
+        ));
+        handle(
+            &mut session,
+            &json!({"op": "attack", "ids": [1], "target": 2}),
+        );
+        let (mut linked, mut reports) = (false, 0);
+        for _ in 0..60 {
+            handle(&mut session, &json!({"op": "step", "ticks": 1}));
+            linked |= session.visible_drains().any(|link| link == (1, 2));
+            reports += session.round_batch().weapon_cues().count();
+        }
+        assert_eq!(linked, drains);
+        assert_eq!(reports == 0, drains, "{reports}");
+    }
+}
+
+#[test]
 fn prism_head_age_survives_hidden_visits_without_revealing_the_tower() {
     use rera21_sim::battle::{PrismSupport, UnitAbilityBind};
     let mut session = BattleSession::new();
@@ -11076,15 +11199,27 @@ fn unit_created_keeps_the_paid_producer_and_skips_the_copy_in_a_batch() {
         2,
         "the paid recruit and its copy were both produced"
     );
-    let events: Vec<_> = live
+    let (made, products): (Vec<_>, Vec<_>) = live
         .drain_combat_effects()
-        .filter(|(event, _, _)| event.kind == CombatVisualKind::UnitCreated)
+        .filter(|(event, _, _)| {
+            matches!(
+                event.kind,
+                CombatVisualKind::UnitCreated | CombatVisualKind::ProductFinished
+            )
+        })
+        .partition(|(event, _, _)| event.kind == CombatVisualKind::UnitCreated);
+    let events: Vec<_> = made
+        .into_iter()
         .map(|(event, name, loss)| {
             assert!(loss.is_none());
             (event.target, name.unwrap(), event.x, event.y, event.tick)
         })
         .collect();
     assert_eq!(events, [(11, "GAPILE".to_owned(), 6, 4, 15)]);
+    // Only the paid recruit completes the order.
+    assert_eq!(products.len(), 1);
+    assert_eq!(products[0].0.tick, 15);
+    assert_eq!(products[0].1.as_deref(), Some("TRAINEE"));
     assert!(live.drain_combat_visuals().next().is_none());
     assert!(restored.drain_combat_visuals().next().is_none());
     assert_eq!(live.sync_stamp(), restored.sync_stamp());

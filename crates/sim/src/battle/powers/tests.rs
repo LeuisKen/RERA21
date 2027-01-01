@@ -590,6 +590,57 @@ fn combat_crew_rolls_use_the_lost_foundation_once_without_presentation() {
 }
 
 #[test]
+fn a_planted_charge_raises_the_chance_while_its_planter_lives() {
+    // One cell, so each loss rolls once: 1 in 2 with the charge, else 1 in 3.
+    let escapes = |planted, planter_lives| {
+        let lost = |seed: &u32| {
+            let unit = |id, side, kind, x| Unit {
+                id,
+                side,
+                x,
+                y: 2,
+                hp: 100,
+                kind,
+            };
+            let mut b = open(vec![
+                unit(1, SIDE_PLAYER, KIND_BASE, 3),
+                unit(2, SIDE_ENEMY, KIND_INFANTRY, 2),
+                unit(3, SIDE_ENEMY, KIND_INFANTRY, 8),
+            ]);
+            b.seed_scenario(*seed);
+            let mut globals = crate::battle::AbilityGlobals::default();
+            globals.crew.allied_divisor = 100;
+            globals.crew.allied_crew = 7;
+            b.set_ability_globals(globals);
+            let bind = crate::battle::UnitAbilityBind {
+                crewed: true,
+                ..Default::default()
+            };
+            assert!(b.configure_abilities(1, bind));
+            b.set_crew_types([(7, 125, MOBILITY_LAND)]);
+            b.set_crew_quotes(SIDE_PLAYER, 0, [(0, 250, false)]);
+            assert!(b.configure_c4(2, Some(50), false));
+            assert!(b.configure_c4(1, None, true));
+            if planted {
+                b.attack(&[2], 1);
+                b.tick();
+                assert!(b.charged(1));
+            }
+            if !planter_lives {
+                assert!(b.power_damage(2, 9999, 2, SIDE_PLAYER, true) > 0);
+                b.tick();
+            }
+            assert!(b.power_destroy(1, 0));
+            b.has_crew_arrivals()
+        };
+        (1..=300).filter(lost).count()
+    };
+    assert!((130..170).contains(&escapes(true, true)));
+    assert!((80..120).contains(&escapes(true, false)));
+    assert!((80..120).contains(&escapes(false, true)));
+}
+
+#[test]
 fn sale_crew_follows_the_refund_and_the_construction_yard() {
     use crate::battle::{AbilityGlobals, UnitAbilityBind};
     let plan = |bind, refund| {

@@ -239,9 +239,7 @@ impl Journal {
                     session.commit_plan(plan.iter().cloned());
                 }
                 Event::Cheer => {
-                    if let BattleResponse::State { units, .. } = session.saved_state() {
-                        session.cheer_player(&units);
-                    }
+                    session.cheer_player();
                 }
             }
             session.finish_feedback_frame();

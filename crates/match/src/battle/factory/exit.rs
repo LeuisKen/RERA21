@@ -184,7 +184,7 @@ pub(in crate::battle) fn spawn_via_war_factory(
             let _ = configure_techno(live.battle, spawn_id, product);
             live.battle.face_factory_exit(spawn_id);
             *live.next_id = live.next_id.saturating_add(1);
-            live.battle.note_unit_created(id);
+            live.battle.note_unit_created(id, spawn_id);
             return WarExit::Spawned { vehicle: spawn_id };
         }
     }

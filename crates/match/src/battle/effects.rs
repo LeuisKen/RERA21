@@ -420,9 +420,8 @@ fn apply_with_sales(
                 let _ = field::spawn_crate_action(battle, ty, x, y, false);
             }
             WorldEffect::Cheer { owner } => {
-                // Action 113: idle infantry of the house cheer (sim order bank).
-                let ids = cheer_targets(battle, mission, &owner);
-                let _ = battle.order_cheer(&ids);
+                let ids = house_units(battle, mission, &owner, |kind| kind == KIND_INFANTRY);
+                battle.cheer(&ids);
             }
             WorldEffect::Alliance { owner, other, form } => {
                 if let (Some(a), Some(b)) = (mission.house_slot(&owner), mission.house_slot(&other))
@@ -508,36 +507,20 @@ fn strike_aliases(kind: u32) -> &'static [&'static str] {
     }
 }
 
-/// Idle living infantry registered to `owner` (action 113 / Cheer).
-fn cheer_targets(battle: &Battle, mission: &Mission, owner: &str) -> Vec<u32> {
-    let mut ids = Vec::new();
-    for unit in battle.units() {
-        if unit.hp <= 0 || unit.kind != KIND_INFANTRY {
-            continue;
-        }
-        if !mission.owns(unit.id, owner) {
-            continue;
-        }
-        // Baseline CheerExecutor: only unitOrderTrait.isIdle().
-        if !battle.order_is_idle(unit.id) {
-            continue;
-        }
-        ids.push(unit.id);
-    }
-    ids.sort_unstable();
-    ids.dedup();
-    ids
-}
-
 /// House orders follow current control. The census retains the permanent
 /// owner so a released unit can resume its former duties.
-fn hunt_targets(battle: &Battle, mission: &Mission, owner: &str) -> Vec<u32> {
+fn house_units(
+    battle: &Battle,
+    mission: &Mission,
+    owner: &str,
+    wanted: impl Fn(u8) -> bool,
+) -> Vec<u32> {
     let mut ids = Vec::new();
     let Some(house) = mission.house_slot(owner) else {
         return ids;
     };
     for (index, unit) in battle.units().iter().enumerate() {
-        if unit.hp <= 0 || unit.kind == KIND_BUILDING {
+        if unit.hp <= 0 || !wanted(unit.kind) {
             continue;
         }
         if battle
@@ -560,7 +543,7 @@ fn send_house_hunt(
     mission: &mut Mission,
     owner: &str,
 ) {
-    let ids = hunt_targets(battle, mission, owner);
+    let ids = house_units(battle, mission, owner, |kind| kind != KIND_BUILDING);
     mission.detach_orders(&ids);
     dispatch_hunt(battle, rules, meta, harvest, ids, mission.hunt_center);
 }
@@ -1027,3 +1010,6 @@ mod campaign_owner_sale_tests;
 
 #[cfg(test)]
 mod lightning_tests;
+
+#[cfg(test)]
+mod cheer_tests;

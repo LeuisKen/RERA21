@@ -84,6 +84,11 @@ impl GroundGuard {
             watch: Watch::Local,
         }
     }
+
+    /// The drive ends in a local guard. The last stride keeps its own clock.
+    pub(super) fn arrive(&mut self) {
+        self.watch = Watch::Local;
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -680,6 +685,7 @@ impl Battle {
     /// A direct reply changes the mission immediately without rescheduling
     /// its first visit. Hold and passive contacts stay on Guard instead.
     pub(in crate::battle) fn begin_counterattack(&mut self, ui: usize, target: u32) {
+        let target = self.attack_subject(ui, target);
         self.watch_new_contact(ui, target);
         let drive = self.is_ground_drive(ui);
         let a = &mut self.agents[ui];

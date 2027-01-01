@@ -113,6 +113,30 @@ fn wall_contact_uses_two_crossings_and_one_recoil() {
 }
 
 #[test]
+fn a_variable_speed_drive_destroys_the_wall_in_the_center_of_its_cell() {
+    use crate::battle::{NavalProfile, ShipRules};
+    let mut b = wall_run(true, 5);
+    assert!(b.configure_drive_accel(1, true, 30));
+    assert!(b.configure_naval(
+        1,
+        NavalProfile {
+            ship: Some(ShipRules::new(true, 30_000, 2_000, 500)),
+            ..NavalProfile::default()
+        }
+    ));
+    let (mut from, mut lifted) = (0, false);
+    while b.field_wall(3, 1).is_some() {
+        from = b.surface_position_at(0).0[0];
+        b.tick();
+        lifted |= b.vehicle_pitch_mrad_at(0) < 0;
+        assert!(b.tick_count() < 200);
+    }
+    let to = b.surface_position_at(0).0[0];
+    assert!(from <= 3 * 256 && 3 * 256 <= to, "{from} {to}");
+    assert!(lifted);
+}
+
+#[test]
 fn approaching_a_wall_is_not_permission_to_destroy_it() {
     for stop in [false, true] {
         let mut b = wall_run(true, if stop { 5 } else { 2 });
@@ -156,7 +180,12 @@ fn wall_contact_samples_the_remaining_material_once_without_a_random_draw() {
     replacement.overlay_id = 9;
     assert!(b.field_add_overlay(replacement));
     let before = b.scenario_rng.clone();
-    b.arrive_crush_stride(0);
+    for _ in 0..50 {
+        b.tick();
+        if b.agents[0].motion.crush_layer.is_none() {
+            break;
+        }
+    }
     assert!(b.field_wall(3, 1).is_none());
     b.on_cell_entered(0, (2, 1), (3, 1));
     assert_eq!(b.scenario_rng, before);
@@ -266,28 +295,80 @@ fn crush_leg(speed: u16) -> Battle {
 
 #[test]
 fn cancelled_crush_preserves_the_other_vehicle_and_its_mark() {
-    for interrupt in [true, false] {
-        let mut b = crush_leg(6);
-        if interrupt {
-            assert!(b.interrupt_move(1));
-        } else {
-            assert!(b.status_set_invulnerable(2, 100));
-        }
-        for _ in 0..24 {
-            b.tick();
-            assert_eq!(b.agents[0].motion.rock, Default::default());
-        }
-        assert_eq!(b.units[1].hp, default_hp(KIND_TANK));
-        assert_eq!(b.abilities.rows[0].veteran.xp, 0);
-        assert_eq!((b.deck_mark(0, false), b.deck_mark(1, false)), (1, 2));
-        assert!(b.occ_covered.is_empty());
+    let mut b = crush_leg(6);
+    assert!(b.interrupt_move(1));
+    for _ in 0..24 {
+        b.tick();
+        assert_eq!(b.agents[0].motion.rock, Default::default());
     }
+    assert_eq!(b.units[1].hp, default_hp(KIND_TANK));
+    assert_eq!(b.abilities.rows[0].veteran.xp, 0);
+    assert_eq!((b.deck_mark(0, false), b.deck_mark(1, false)), (1, 2));
+    assert!(b.occ_covered.is_empty());
+
     let mut b = crush_leg(6);
     b.units[0].hp = 0;
     b.tick();
     assert_eq!(b.units[0].id, 2);
     assert_eq!(b.deck_mark(1, false), 1);
     assert!(b.occ_covered.is_empty());
+}
+
+#[test]
+fn a_protected_vehicle_stays_below_the_hull_and_keeps_its_cell() {
+    let mut b = crush_leg(6);
+    assert!(b.status_set_invulnerable(2, 100));
+    for _ in 0..24 {
+        b.tick();
+        assert_eq!(b.agents[0].motion.rock, Default::default());
+    }
+    assert_eq!(b.units[1].hp, default_hp(KIND_TANK));
+    assert_eq!(b.abilities.rows[0].veteran.xp, 0);
+    assert_eq!(b.surface_position_at(0).0, [256, 0, 0]);
+    assert_eq!((b.deck_mark(0, false), b.deck_mark(1, false)), (0, 1));
+    assert_eq!(b.occ_covered.get(&1), Some(&2));
+
+    assert_eq!(b.order_move(&[1], 0, 0, false), 1);
+    for _ in 0..40 {
+        b.tick();
+    }
+    assert_eq!((b.deck_mark(0, false), b.deck_mark(1, false)), (1, 2));
+    assert!(b.occ_covered.is_empty());
+}
+
+#[test]
+fn a_turn_without_an_exit_crushes_on_its_corner() {
+    use crate::battle::LocomotorKind;
+    let lane = [(0, 0), (1, 1), (1, 2)];
+    let blocked = (0..16).map(|i| !lane.contains(&(i % 4, i / 4))).collect();
+    let soldier = u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 1);
+    let mut b = Battle::new(
+        4,
+        4,
+        vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0), soldier],
+        blocked,
+    );
+    let mut grid = crate::map::terrain::Grid::default();
+    grid.resize(4, 4);
+    assert!(b.bind_terrain(grid));
+    assert!(b.configure(1, mobile_spec(6)));
+    assert!(b.configure_locomotor(1, LocomotorKind::Drive));
+    assert!(b.configure_motion(1, 65));
+    assert!(b.configure_drive_accel(1, false, 30));
+    assert!(b.configure_body_turn(1, 225));
+    assert!(b.seed_body_yaw(1, 96));
+    assert!(b.configure_loco_flags(1, true, false, false, false, false));
+    assert_eq!(b.order_move(&[1], 1, 2, false), 1);
+    b.tick();
+    assert!(b.agents[0].motion.track.entering());
+    assert!(b.set_terrain_wall(1, 2, 100));
+    while b.agents[0].move_cooldown > 1 {
+        b.tick();
+        assert!(b.index_of(2).is_some());
+    }
+    b.tick();
+    assert!(b.index_of(2).is_none());
+    assert_eq!(b.surface_position_at(0).0, [256, 256, 0]);
 }
 
 #[test]

@@ -1300,6 +1300,7 @@ impl Teams {
         let doomed = std::mem::take(&mut self.scratch_ids);
         for &gid in &doomed {
             if let Some(g) = self.groups.remove(&gid) {
+                battle.end_team_script(&g.members);
                 battle.dismiss_aircraft(&g.members);
                 if g.weight_on_drop {
                     self.push_team_outcome(g.team, g.succeeded);

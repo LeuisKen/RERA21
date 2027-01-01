@@ -222,11 +222,15 @@ impl Game {
             NextObject | PreviousObject | TypeSelect | CombatantSelect | HealthNav
             | VeterancyNav => {
                 self.nav.follow = None;
+                let before = (cmd == TypeSelect).then(|| self.input.selected.clone());
                 self.select_command(cmd, shifted);
                 self.expand_waypoint_group();
                 if !self.input.selected.is_empty() {
                     self.plan.deselect();
-                    self.audio.selection(&self.input.selected);
+                    // This key adds to the selection. Without a new unit it is silent.
+                    if before.as_ref() != Some(&self.input.selected) {
+                        self.audio.selection(&self.input.selected);
+                    }
                 }
             }
             Tab(_) | ToggleRepair | ToggleSell | SidebarUp | SidebarDown => {
@@ -247,12 +251,13 @@ impl Game {
                     self.lan_submit(crate::lan::Input::Cheer);
                     return;
                 }
-                if let (Some(session), Some(BattleResponse::State { units, tick, .. })) =
+                if let (Some(session), Some(BattleResponse::State { tick, .. })) =
                     (&mut self.session, self.state.as_ref())
                 {
                     self.saves.record_cheer(*tick);
-                    session.cheer_player(units);
-                    self.audio.general("cheersound");
+                    if session.cheer_player() {
+                        self.audio.general("cheersound");
+                    }
                 }
             }
             Team(op, n) => {

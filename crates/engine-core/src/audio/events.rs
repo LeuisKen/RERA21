@@ -25,6 +25,9 @@ use web_time::{SystemTime, UNIX_EPOCH};
 // cannot change which variation belongs to the other shooters.
 type Reports = Arc<[Option<Id>]>;
 
+/// Locomotor of planes.
+const PLANE: &str = "{4A582746-9839-11d1-B709-00A024DDAFD1}";
+
 /// Positional sounds below this level are not started.
 const FAINTEST: f32 = 0.05;
 
@@ -592,6 +595,18 @@ impl Cues {
                     .or_else(|| self.general.get("deactivatesound").copied());
                 found = true;
             }
+            // Only planes hit the surface with a sound of their own. A craft
+            // that hovers is silent apart from the explosion.
+            let plane = value(props, "Locomotor").is_some_and(|v| v.eq_ignore_ascii_case(PLANE));
+            for (cue, key) in [
+                (&mut sounds.impact_land, "impactlandsound"),
+                (&mut sounds.impact_water, "impactwatersound"),
+            ] {
+                *cue = plane
+                    .then(|| cue.or_else(|| self.general.get(key).copied()))
+                    .flatten();
+                found |= cue.is_some();
+            }
             sounds.harvester = enabled("Harvester");
             sounds.insignificant = enabled("Insignificant");
             sounds.undeploys = value(props, "UndeploysInto")
@@ -884,6 +899,7 @@ impl Audio {
                 result.click = true;
             }
             PauseBuild { type_id } => {
+                result.click = true;
                 result.eva = Some(
                     if queues
                         .as_deref()
@@ -898,7 +914,8 @@ impl Audio {
                 );
             }
             Cancel {} | CancelAllBuild { .. } | CancelBuild { .. } => {
-                result.eva = Some("eva_canceled")
+                result.click = true;
+                result.eva = Some("eva_canceled");
             }
             Move { ids, .. }
                 if matches!(ids.as_slice(), [id]
@@ -908,7 +925,7 @@ impl Audio {
             }
             Place { .. } if !session.local_is_observer() => result.general = Some("buildingslam"),
             Stop { .. } => result.general = Some("stopsound"),
-            Guard { .. } | GuardArea { .. } | Escort { .. } => result.general = Some("guardsound"),
+            GuardArea { .. } | Escort { .. } => result.general = Some("guardsound"),
             Scatter { .. } => result.general = Some("scattersound"),
             Repair { id } => {
                 if session.can_repair_structure(*id) {
@@ -924,8 +941,12 @@ impl Audio {
                 result.general = Some("sellsound");
             }
             _ => {
+                if matches!(r, Guard { .. }) {
+                    result.general = Some("guardsound");
+                }
                 let actor = match r {
                     Move { ids, .. }
+                    | Guard { ids, .. }
                     | Gather { ids, .. }
                     | Attack { ids, .. }
                     | ForceAttack { ids, .. }
@@ -1346,16 +1367,15 @@ impl Audio {
     ) {
         match event.kind {
             CombatVisualKind::UnitCreated
+            | CombatVisualKind::ProductFinished
             | CombatVisualKind::WallCrushed { .. }
             | CombatVisualKind::VehicleCrushed => {
                 let cue = ty
                     .and_then(|name| get(&self.cues.units, name))
-                    .and_then(|sounds| {
-                        if event.kind == CombatVisualKind::UnitCreated {
-                            sounds.create_unit
-                        } else {
-                            sounds.crushed
-                        }
+                    .and_then(|sounds| match event.kind {
+                        CombatVisualKind::UnitCreated => sounds.create_unit,
+                        CombatVisualKind::ProductFinished => sounds.create,
+                        _ => sounds.crushed,
                     });
                 self.at(
                     cue,
@@ -1737,10 +1757,8 @@ impl Audio {
                     && land.surface(event.x, event.y) == crate::terrain::SURFACE_WATER
                 {
                     kind.and_then(|s| s.impact_water)
-                        .or_else(|| self.cues.general.get("impactwatersound").copied())
                 } else {
                     kind.and_then(|s| s.impact_land)
-                        .or_else(|| self.cues.general.get("impactlandsound").copied())
                 }
             }
             CombatVisualKind::AirborneInfantryDeath(flight) => {
@@ -1774,12 +1792,8 @@ impl Audio {
                     cell,
                     flight,
                     playing,
-                    land: kind
-                        .and_then(|s| s.impact_land)
-                        .or_else(|| self.cues.general.get("impactlandsound").copied()),
-                    water: kind
-                        .and_then(|s| s.impact_water)
-                        .or_else(|| self.cues.general.get("impactwatersound").copied()),
+                    land: kind.and_then(|s| s.impact_land),
+                    water: kind.and_then(|s| s.impact_water),
                 });
                 None
             }
@@ -2155,6 +2169,7 @@ impl Audio {
                         }
                     }
                     21 => self.eva(&cue.value.to_ascii_lowercase()),
+                    113 => self.general("cheersound"),
                     20 => {
                         if let Some(&i) = self.catalog.tracks.get(&cue.value.to_ascii_lowercase()) {
                             self.send(Command::Music(TrackMode::Screen(i)));
@@ -2242,20 +2257,17 @@ impl Audio {
                     self.remove_actor(u.id);
                 }
                 let actor = self.cues.actor(u);
-                let create = actor.create;
                 self.cues.actors.insert(u.id, actor);
-                if old.is_none() {
-                    self.at(create, Origin::Actor(u.id), u.x, u.y, land, cam);
-                    if u.side == 0
-                        && u.kind != 2
-                        && previous
-                            .as_deref()
-                            .unwrap_or_default()
-                            .iter()
-                            .any(|q| Some(&q.head.type_id) == u.type_id.as_ref())
-                    {
-                        self.eva("eva_unitready");
-                    }
+                if old.is_none()
+                    && u.side == 0
+                    && u.kind != 2
+                    && previous
+                        .as_deref()
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|q| Some(&q.head.type_id) == u.type_id.as_ref())
+                {
+                    self.eva("eva_unitready");
                 }
             }
             // Use the same layer as the sprite. A new sighting has no prior

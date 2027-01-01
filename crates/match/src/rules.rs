@@ -1151,6 +1151,8 @@ pub struct Techno {
     /// Turret=yes building or non-aircraft vehicle: `Some(step32)` with step32 = round(ROT×45) in 1/32°.
     /// `Some(0)` means instant turn; `None` means no turret bind.
     pub turret: Option<u16>,
+    /// The turret of this vehicle turns all the time and never aims (TurretSpins).
+    pub turret_spins: bool,
     /// Subscribe to mount motion only if an effect was authored.
     pub turret_rotate_sound: bool,
     pub pips_draw_for_all: bool,
@@ -1826,6 +1828,9 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         false,
     );
     let turret = parse_turret_step32(lookup, section, kind, from_aircraft);
+    let turret_spins = turret.is_some()
+        && kind == 1
+        && parse_bool(lookup.value(section, "TurretSpins").unwrap_or(""), false);
     let pips_draw_for_all =
         parse_bool(lookup.value(section, "PipsDrawForAll").unwrap_or(""), false);
     let turret_rotate_sound = turret.is_some()
@@ -1981,6 +1986,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         can_be_occupied,
         construction_yard,
         turret,
+        turret_spins,
         turret_rotate_sound,
         pips_draw_for_all,
         body_turn,

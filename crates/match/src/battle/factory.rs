@@ -1139,7 +1139,7 @@ impl Factory {
                     if rules.general.pad_aircraft.is_empty() || rules.is_pad_aircraft(type_id) {
                         self.air_slots = self.air_slots.saturating_sub(1);
                     }
-                    live.battle.note_unit_created(pad);
+                    live.battle.note_unit_created(pad, id);
                     promote_if_veteran(live.battle, rules, techno, id, self.veteran_types);
                     // Docked craft stay on the pad (baseline AircraftType does not auto-rally).
                     Ok(())
@@ -2350,7 +2350,7 @@ fn release_aircraft(
         available_pad(live.battle, live.rules, product, side, producer).ok_or("cannot_place")?;
     let id = spawn_named_exact_side(live, &product.id, cell, side)?;
     live.battle.dock_new_aircraft(id, pad);
-    live.battle.note_unit_created(pad);
+    live.battle.note_unit_created(pad, id);
     Ok(id)
 }
 
@@ -2364,7 +2364,7 @@ fn launch_vessel(
 ) -> Result<u32, &'static str> {
     let berth = (x, y);
     let id = spawn_named_at(live, &product.id, berth, side, Placement::Berth)?;
-    live.battle.note_unit_created(producer);
+    live.battle.note_unit_created(producer, id);
     live.battle.face_factory_exit(id);
     let destination = assigned
         .or_else(|| automatic.and_then(|point| live.battle.shipyard_departure(berth, point)));
@@ -2590,7 +2590,7 @@ fn barracks_release_with_copies(
     // Only the purchased recruit completes a paid queue.
     // Commit its door first so a refusal cannot mint a set of copies.
     let recruit = release_infantry(live, techno, producer, side, orders, doorway_births)?;
-    live.battle.note_unit_created(producer);
+    live.battle.note_unit_created(producer, recruit);
     let source = live
         .meta
         .get(&producer)
@@ -2719,7 +2719,7 @@ fn release_near(
     side: u8,
 ) -> Result<u32, &'static str> {
     let id = spawn_named_at(live, type_id, (x, y), side, Placement::Near)?;
-    live.battle.note_unit_created(producer);
+    live.battle.note_unit_created(producer, id);
     Ok(id)
 }
 

@@ -37,7 +37,7 @@ const PICK_RADIUS: i32 = 3;
 const TERRAIN_TUNNEL: u8 = 5;
 const TERRAIN_ROCK1: u8 = 7;
 const TERRAIN_ROCK2: u8 = 8;
-const TERRAIN_WATER: u8 = 9;
+pub(crate) const TERRAIN_WATER: u8 = 9;
 const TERRAIN_CLIFF: u8 = 15;
 
 /// No cell / unmapped.
@@ -1515,6 +1515,14 @@ pub(crate) fn test_terrain_with_map(
         sites: HashMap::new(),
         view,
         radar,
+    }
+}
+
+#[cfg(test)]
+impl Terrain {
+    pub(crate) fn set_test_ramp(&mut self, x: i32, y: i32, ramp: u8) {
+        let index = self.by_cell.get(&(x, y)).unwrap();
+        self.cells[index].ramp = ramp;
     }
 }
 

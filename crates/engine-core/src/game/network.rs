@@ -130,8 +130,7 @@ impl Game {
                         session.drop_player(side);
                     }
                     Input::Cheer => {
-                        session.cheer_human(side);
-                        if local {
+                        if session.cheer_human(side) && local {
                             self.audio.general("cheersound")
                         }
                     }

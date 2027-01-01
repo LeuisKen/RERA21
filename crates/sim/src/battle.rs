@@ -203,6 +203,9 @@ pub enum CombatVisualKind {
     CratePickup(PowerupKind),
     /// A producer successfully released a unit.
     UnitCreated,
+    /// The unit that completed a production order. Reinforcements, free copies
+    /// and units that come into view do not count.
+    ProductFinished,
     /// The workers of a lost depot are free. Each crew announces it once.
     WorkersFreed,
     /// Announced when a live unit first observes its earned rank.
@@ -2162,8 +2165,9 @@ impl Battle {
                 self.destroy_dock_contacts(ui);
                 self.admit_combat_loss(ui);
                 self.leave_rubble(ui);
-                if cause != LossCause::Forced {
-                    self.record_crew_site(ui, cause == LossCause::Demolition);
+                // Damage that ignores the defenses of a building spares nobody.
+                if !matches!(cause, LossCause::Forced | LossCause::Demolition) {
+                    self.record_crew_site(ui);
                 }
                 self.emit_visual(ui, CombatVisualKind::BuildingDeath);
             }
@@ -2626,6 +2630,7 @@ impl Battle {
     // Normal, forced and scripted attacks enter the same mission. An
     // autonomous response may instead retain a guard's pending deadline.
     fn assign_explicit_attack(&mut self, i: usize, target: u32) {
+        let target = self.attack_subject(i, target);
         self.assign_attack_order(i, Order::Attack { target });
     }
 
@@ -3446,9 +3451,6 @@ impl Battle {
             if !self.unit_mobile(ui) {
                 continue;
             }
-            if self.agents[ui].move_cooldown == 0 && self.agents[ui].motion.crush_layer.is_some() {
-                self.arrive_crush_stride(ui);
-            }
             // War-factory delivery drives its own lane steps; keep any player order.
             if self.factory_delivering(ui) {
                 continue;
@@ -3459,6 +3461,8 @@ impl Battle {
             if self.agents[ui].motion.sail.needs_update() && self.advance_ship(ui) {
                 continue;
             }
+            // Hovercraft and variable-speed drives have paid for this step.
+            self.arrive_crush_stride(ui);
             if self.agents[ui].stance.is_some()
                 && self.transitioning_on_foot(ui)
                 && !self.continuing_foot_approach(ui)
@@ -3837,8 +3841,10 @@ impl Battle {
                 });
                 let ordinary =
                     !entering && exit.is_none() && station.is_none() && boarding_deck.is_none();
+                // A soldier who enters the gate itself, to blow it up or to
+                // repair it, steps onto the closed gate.
                 let gate = to
-                    .filter(|&cell| !on_bridge || !self.high_deck_at(cell))
+                    .filter(|&cell| !entering && (!on_bridge || !self.high_deck_at(cell)))
                     .and_then(|cell| self.request_gate(ui, cell));
                 if gate == Some(false) {
                     continue;
@@ -3867,7 +3873,8 @@ impl Battle {
                     motion.flags &= !FLAG_STEP_PENDING;
                     continue;
                 }
-                let wall_leg = self.prepare_wall_leg(ui, (nx, ny), ordinary && !on_bridge);
+                let on_ground = ordinary && !on_bridge;
+                let wall_leg = self.prepare_wall_leg(ui, (nx, ny), on_ground);
                 if !entering && exit.is_none() && !wall_leg {
                     self.admit_drive_bend(ui, (nx, ny));
                 }
@@ -3893,10 +3900,9 @@ impl Battle {
                     let crush = !infantry
                         && mode != MOBILITY_FLY
                         && !entering
-                        && exit.is_none()
                         && self.deck_mark(t, upper) != 0
                         && self.can_crush_cell(ui, t, upper);
-                    let wall = wall_leg && self.can_crush_wall_at(ui, nx, ny);
+                    let wall = on_ground && self.can_crush_wall_at(ui, nx, ny);
                     self.agents[ui].motion.crush_layer = (crush || wall).then_some(upper);
                     self.occ_vacate_ground(f, mode, mark);
                     if boarding_deck.is_some() {
@@ -3969,11 +3975,7 @@ impl Battle {
                 if self.agents[ui].motion.wall_crossing {
                     self.check_wall_crossing(ui);
                 }
-                if self.agents[ui].motion.crush_layer.is_some()
-                    && self.agents[ui].move_cooldown == 0
-                {
-                    self.arrive_crush_stride(ui);
-                }
+                self.arrive_crush_stride(ui);
                 if !self.has_hover_travel(ui)
                     && !self.agents[ui].motion.sail.underway()
                     && !matches!(
@@ -5123,7 +5125,6 @@ impl Battle {
         if self.units[target].in_parasite_limbo()
             || !self.contact_layer_allowed(attacker, target)
             || self.parachuting_at(attacker)
-            || self.bunker_vehicle_link(target).is_some()
             || self.grip_blocks_tracking(attacker)
             || self.agents[attacker].motion.bridge_fall != 0
             || self.carried_by_magnet(self.units[attacker].id)
@@ -5196,6 +5197,10 @@ impl Battle {
         if self.abilities.rows[ai].psychedelic_slots & (1 << slot) != 0
             && self.status_immune_psionics(self.units[ti].id)
         {
+            return None;
+        }
+        let combat = (&self.abilities.rows[ai], agent);
+        if self.bunker_bars_weapon(ti, combat, slot, weapon.range_256) {
             return None;
         }
         weapon.range_256 = self.agents[ai].target_range(weapon.range_256, air);

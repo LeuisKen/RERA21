@@ -407,11 +407,14 @@ fn house_attack_cannot_steal_an_order_from_another_controller() {
     battle.set_campaign(true);
     mission.register_owner(1, "Greece");
     mission.seed_battle_houses(&mut battle);
-    assert_eq!(super::hunt_targets(&battle, &mission, "Greece"), [1]);
+    let soldiers = |battle: &Battle, owner| {
+        super::house_units(battle, &mission, owner, |kind| kind == KIND_INFANTRY)
+    };
+    assert_eq!(soldiers(&battle, "Greece"), [1]);
     battle.assign_mission_house(1, mission.house_slot("Soviets").unwrap());
-    assert!(super::hunt_targets(&battle, &mission, "Greece").is_empty());
-    assert_eq!(super::hunt_targets(&battle, &mission, "Soviets"), [1]);
+    assert!(soldiers(&battle, "Greece").is_empty());
+    assert_eq!(soldiers(&battle, "Soviets"), [1]);
     assert!(mission.owns(1, "Greece"));
     battle.assign_mission_house(1, mission.house_slot("Greece").unwrap());
-    assert_eq!(super::hunt_targets(&battle, &mission, "Greece"), [1]);
+    assert_eq!(soldiers(&battle, "Greece"), [1]);
 }

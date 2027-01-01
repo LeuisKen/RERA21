@@ -98,7 +98,7 @@ fn full_selection_uses_one_formation_after_filtering() {
         assert_eq!(b.order_move(&ids, 60, 60, false), count);
         let mut cells = destinations(&b, count);
         assert_eq!(cells[0], (60, 60));
-        assert!(b.order_is_idle(count + 1));
+        assert!(b.unit_order_idle(count + 1));
         assert_eq!(b.order_attack_move(&ids, 60, 60, false), count);
         assert_eq!(destinations(&b, count), cells);
         cells.sort_unstable();
@@ -112,7 +112,7 @@ fn full_selection_uses_one_formation_after_filtering() {
             );
         }
         assert_eq!(b.order_stop(&ids), count);
-        assert!((1..=count).all(|id| b.order_is_idle(id)));
+        assert!((1..=count).all(|id| b.unit_order_idle(id)));
     }
 }
 
@@ -248,28 +248,24 @@ fn lost_ownership_releases_pending_orders() {
 }
 
 #[test]
-fn cheer_checks_every_recipient_for_effects_and_cooldown() {
+fn an_accepted_cheer_key_starts_its_waiting_time_without_a_soldier() {
     let mut b = roster(182, KIND_INFANTRY);
-    let mut ids: Vec<_> = (1..=182).collect();
+    let ids: Vec<_> = (1..=182).collect();
     b.set_cheer_cooldown(42);
-    assert_eq!(b.order_cheer(&ids), 182);
-    assert_eq!(b.order_bank.cheer_ready_at, b.tick + 42);
-    assert_eq!(
-        b.order_effects().last(),
-        Some(&OrderEffect::Cheer { unit: 182 })
-    );
-    assert_eq!(b.order_cheer(&ids), 0);
-    ids.push(183);
-    assert_eq!(b.order_cheer(&ids), 183);
+    assert!(b.order_cheer(&ids));
+    assert_eq!(b.order_effects().len(), 182);
+    assert!(!b.order_cheer(&ids));
+    b.tick = 43;
+    assert!(b.order_cheer(&[]));
+    assert!(!b.order_cheer(&ids));
 }
 
 #[test]
 fn a_later_cheer_does_not_end_the_cheer_of_other_soldiers() {
     let mut b = roster(3, KIND_INFANTRY);
-    b.set_cheer_cooldown(0);
-    assert_eq!(b.order_cheer(&[1, 2]), 2);
+    b.cheer(&[1, 2]);
     b.tick();
-    assert_eq!(b.order_cheer(&[3]), 1);
+    b.cheer(&[3]);
     assert_eq!([1, 2, 3].map(|id| b.cheer_age(id)), [1, 1, 0].map(Some));
     assert_eq!(b.cheer_age(4), None);
 }
