@@ -126,18 +126,14 @@ fn read_name(path: &Path) -> Option<String> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn save_default(path: &Path, name: &str) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    // Publish a complete file only if no other client has claimed this profile.
-    let temp = path.with_extension(format!("{}.tmp", RandomState::new().hash_one(name)));
-    let mut file = File::create_new(&temp)?;
-    let result = writeln!(file, "[MultiPlayer]\nHandle={name}").and_then(|()| {
-        drop(file);
-        fs::hard_link(&temp, path)
-    });
-    let _ = fs::remove_file(temp);
-    result
+    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    fs::create_dir_all(dir)?;
+    // Publish without replacing another client's profile. Android app storage
+    // supports no-replace renames but can reject hard links.
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    writeln!(file, "[MultiPlayer]\nHandle={name}")?;
+    file.persist_noclobber(path).map_err(|e| e.error)?;
+    Ok(())
 }
 
 #[cfg(test)]
