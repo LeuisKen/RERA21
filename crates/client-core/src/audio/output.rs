@@ -5,10 +5,9 @@ use super::{
     clock::{EffectClock, SampleClock},
     mix::Mixer,
 };
-use cpal::{
-    FromSample, SizedSample,
-    traits::{DeviceTrait, HostTrait, StreamTrait},
-};
+#[cfg(not(target_os = "android"))]
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{FromSample, SizedSample};
 use std::{
     fs::File,
     io::{BufWriter, Write},
@@ -22,11 +21,55 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "android")]
+mod android;
+
+const MIX_FRAMES: usize = 256;
+
+#[derive(Clone, Copy)]
+struct BufferPlan {
+    target: usize,
+    limit: usize,
+    burst: usize,
+}
+
+impl BufferPlan {
+    #[cfg(not(target_os = "android"))]
+    fn fixed(size: usize) -> Self {
+        let target = (size * 2).max(2 * MIX_FRAMES);
+        Self {
+            target,
+            limit: target,
+            burst: size,
+        }
+    }
+
+    // A driver may drain its whole device buffer in back-to-back callbacks.
+    // Reserve one mix block for scheduling jitter and let deep routes grow.
+    #[cfg(any(target_os = "android", test))]
+    fn negotiated(burst: usize, size: usize, capacity: usize) -> Self {
+        let target = size.max(2 * burst).max(2 * MIX_FRAMES) + MIX_FRAMES;
+        Self {
+            target,
+            limit: target.max(capacity + MIX_FRAMES) + burst,
+            burst,
+        }
+    }
+
+    fn recover(&mut self, missing: usize) {
+        self.target = self
+            .target
+            .saturating_add(missing.max(self.burst))
+            .min(self.limit);
+    }
+}
+
 struct Ring {
     data: Box<[AtomicU32]>,
     produced: AtomicUsize,
     consumed: AtomicUsize,
     underruns: AtomicUsize,
+    missing: AtomicUsize,
 }
 impl Ring {
     fn new(size: usize) -> Self {
@@ -37,6 +80,7 @@ impl Ring {
             produced: AtomicUsize::new(0),
             consumed: AtomicUsize::new(0),
             underruns: AtomicUsize::new(0),
+            missing: AtomicUsize::new(0),
         }
     }
     fn queued(&self) -> usize {
@@ -59,10 +103,10 @@ impl Ring {
     fn read<T: SizedSample + FromSample<f32>>(&self, data: &mut [T], channels: usize) {
         let mut at = self.consumed.load(Ordering::Relaxed);
         let end = self.produced.load(Ordering::Acquire);
-        let mut short = false;
+        let available = end.wrapping_sub(at);
+        let frames = data.len() / channels;
         for out in data.chunks_exact_mut(channels) {
             if at == end {
-                short = true;
                 out.fill(T::EQUILIBRIUM);
                 continue;
             }
@@ -79,12 +123,15 @@ impl Ring {
             at = at.wrapping_add(1);
         }
         self.consumed.store(at, Ordering::Release);
-        if short {
+        if frames > available {
+            self.missing
+                .fetch_add(frames - available, Ordering::Relaxed);
             self.underruns.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn stream<T: SizedSample + FromSample<f32>>(
     dev: &cpal::Device,
     config: &cpal::StreamConfig,
@@ -100,12 +147,20 @@ fn stream<T: SizedSample + FromSample<f32>>(
     .map_err(|e| e.to_string())
 }
 pub(super) struct Device {
+    #[cfg(not(target_os = "android"))]
     stream: cpal::Stream,
+    #[cfg(target_os = "android")]
+    stream: ndk::audio::AudioStream,
     ring: Arc<Ring>,
     pub rate: u32,
-    target: usize,
+    plan: BufferPlan,
 }
+#[cfg(not(target_os = "android"))]
 impl Device {
+    fn play(&self) -> Result<(), cpal::PlayStreamError> {
+        self.stream.play()
+    }
+
     pub fn open() -> Result<Self, String> {
         let dev = cpal::default_host()
             .default_output_device()
@@ -115,14 +170,14 @@ impl Device {
         let mut config = info.config();
         let size = match *info.buffer_size() {
             cpal::SupportedBufferSize::Range { min, max } => {
-                let size = 256.clamp(min, max);
+                let size = (MIX_FRAMES as u32).clamp(min, max);
                 config.buffer_size = cpal::BufferSize::Fixed(size);
                 size as usize
             }
             _ => 1024,
         };
-        let target = (size * 2).max(512);
-        let ring = Arc::new(Ring::new(target + 256));
+        let plan = BufferPlan::fixed(size);
+        let ring = Arc::new(Ring::new(plan.limit + MIX_FRAMES));
         let stream = match info.sample_format() {
             cpal::SampleFormat::F32 => stream::<f32>(&dev, &config, ring.clone()),
             cpal::SampleFormat::F64 => stream::<f64>(&dev, &config, ring.clone()),
@@ -135,7 +190,7 @@ impl Device {
             stream,
             rate,
             ring,
-            target,
+            plan,
         })
     }
 }
@@ -202,7 +257,19 @@ impl Output {
                 worker: None,
             };
         }
-        let sink = device.as_ref().map(|d| (d.ring.clone(), d.target));
+        let sink = device.as_ref().map(|d| (d.ring.clone(), d.plan));
+        #[cfg(target_os = "android")]
+        let mut mixer = mixer;
+        #[cfg(target_os = "android")]
+        if let Some((ring, plan)) = &sink {
+            // Prime the stream before start. Initial callbacks may run before
+            // the mixer thread is scheduled, even on a low-latency route.
+            let mut block = [[0.; 2]; MIX_FRAMES];
+            while ring.queued() < plan.target {
+                mixer.mix(&mut block);
+                ring.push(&block);
+            }
+        }
         let builder = thread::Builder::new().name("audio-mix".into());
         #[cfg(any(target_os = "ios", target_os = "android"))]
         let builder = builder.stack_size(8 * 1024 * 1024);
@@ -211,7 +278,7 @@ impl Output {
             .map_err(|e| eprintln!("Audio worker: {e}"))
             .ok();
         if let Some(d) = &device
-            && let Err(e) = d.stream.play()
+            && let Err(e) = d.play()
         {
             eprintln!("Audio output: {e}");
         }
@@ -241,9 +308,10 @@ impl Drop for Output {
     }
 }
 
-fn pump(mut mixer: Mixer, rx: Receiver<Command>, sink: Option<(Arc<Ring>, usize)>) {
-    let mut buf = [[0.; 2]; 256];
+fn pump(mut mixer: Mixer, rx: Receiver<Command>, mut sink: Option<(Arc<Ring>, BufferPlan)>) {
+    let mut buf = [[0.; 2]; MIX_FRAMES];
     let mut deadline = Instant::now();
+    let mut last_missing = 0;
     let period = Duration::from_secs_f64(buf.len() as f64 / f64::from(mixer.rate));
     loop {
         for cmd in rx.try_iter() {
@@ -251,9 +319,23 @@ fn pump(mut mixer: Mixer, rx: Receiver<Command>, sink: Option<(Arc<Ring>, usize)
                 return;
             }
             mixer.handle(cmd);
+            // Refill between commands if a large event burst is still queued.
+            #[cfg(target_os = "android")]
+            if let Some((ring, plan)) = &sink
+                && ring.queued() < plan.target.saturating_sub(MIX_FRAMES)
+            {
+                break;
+            }
         }
-        let wait = if let Some((ring, target)) = &sink {
-            if ring.queued() < *target {
+        let wait = if let Some((ring, plan)) = &mut sink {
+            if plan.target < plan.limit {
+                let missing = ring.missing.load(Ordering::Relaxed);
+                if missing != last_missing {
+                    plan.recover(missing.wrapping_sub(last_missing));
+                    last_missing = missing;
+                }
+            }
+            if ring.queued() < plan.target {
                 mixer.mix(&mut buf);
                 ring.push(&buf);
                 continue;
@@ -293,6 +375,78 @@ mod tests {
         assert!(!clock.due(16.));
         assert!(!clock.due(16.));
         assert!(clock.due(16.));
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn fixed_output_keeps_the_requested_latency() {
+        let mut plan = BufferPlan::fixed(256);
+        plan.recover(4096);
+        assert_eq!(plan.target, 512);
+    }
+
+    #[test]
+    fn output_covers_native_bursts_and_batched_callbacks() {
+        // A mixer refill is only possible between batches. Within a batch the
+        // device may request a single buffer or split it into many callbacks.
+        for (burst, size, capacity, chunk) in [
+            (192, 384, 1536, 192),
+            (240, 480, 960, 240),
+            (1764, 7072, 7072, 256),
+            (1920, 7680, 7680, 1920),
+        ] {
+            let plan = BufferPlan::negotiated(burst, size, capacity);
+            let q = Ring::new(plan.limit + MIX_FRAMES);
+            let mut out = vec![0f32; size * 2];
+            let mut generated = 0;
+            let mut played = 0;
+            for batch in [size, burst, size / 2, size].into_iter().cycle().take(24) {
+                while q.queued() < plan.target {
+                    let block = std::array::from_fn::<_, MIX_FRAMES, _>(|i| {
+                        let sample = ((generated + i) % 127 + 1) as f32 / 128.;
+                        [sample, -sample]
+                    });
+                    q.push(&block);
+                    generated += MIX_FRAMES;
+                }
+                for data in out[..batch * 2].chunks_mut(chunk * 2) {
+                    q.read(data, 2);
+                    for pair in data.chunks_exact(2) {
+                        let expected = (played % 127 + 1) as f32 / 128.;
+                        assert!((pair[0] - expected).abs() < 0.0001);
+                        assert_eq!(pair[1], -pair[0]);
+                        played += 1;
+                    }
+                }
+            }
+            assert_eq!(q.underruns.load(Ordering::Relaxed), 0);
+            assert_eq!(generated - played, q.queued());
+        }
+    }
+
+    #[test]
+    fn larger_requests_grow_the_reserve_without_exceeding_capacity() {
+        let mut plan = BufferPlan::negotiated(192, 384, 1536);
+        let q = Ring::new(plan.limit + MIX_FRAMES);
+        assert!(plan.target < 1536);
+        let mut out = [0f32; 1536 * 2];
+        for attempt in 0..2 {
+            while q.queued() < plan.target {
+                q.push(&[[0.25, 0.5]; MIX_FRAMES]);
+            }
+            q.read(&mut out, 2);
+            let missing = q.missing.swap(0, Ordering::Relaxed);
+            if attempt == 0 {
+                assert_eq!(missing, 1536 - plan.target);
+                plan.recover(missing);
+            } else {
+                assert_eq!(missing, 0);
+                assert!(out.iter().all(|v| *v > 0.));
+            }
+        }
+        plan.recover(100_000);
+        assert_eq!(plan.target, plan.limit);
+        assert!(plan.target + MIX_FRAMES <= q.data.len());
     }
 
     #[test]

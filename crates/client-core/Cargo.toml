@@ -46,6 +46,7 @@ ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 sys-locale = "0.3"
 
 [target.'cfg(target_os = "android")'.dependencies]
+ndk = { version = "0.9", features = ["audio", "api-level-28"] }
 winit = { version = "=0.30.13", default-features = false, features = ["android-native-activity"] }
 wgpu = { version = "25.0.2", default-features = false, features = ["gles"] }
 
