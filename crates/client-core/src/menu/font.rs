@@ -561,6 +561,25 @@ impl Overlay {
     }
     #[cfg(not(target_arch = "wasm32"))]
     pub fn upload(&self, queue: &wgpu::Queue, texture: &wgpu::Texture) {
+        self.for_each_upload(|origin, size, data, pitch| {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    origin,
+                    ..texture.as_image_copy()
+                },
+                data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(pitch),
+                    rows_per_image: None,
+                },
+                size,
+            );
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn for_each_upload(&self, mut write: impl FnMut(wgpu::Origin3d, wgpu::Extent3d, &[u8], u32)) {
         let c = &self.pixels;
         for (row, bits) in self.dirty.chunks(c.w.div_ceil(TILE)).enumerate() {
             let mut i = 0;
@@ -574,27 +593,36 @@ impl Overlay {
                     i += 1;
                 }
                 let y = row * TILE;
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        origin: wgpu::Origin3d {
+                let width = (i * TILE).min(c.w) - x;
+                let height = TILE.min(c.h - y);
+                let mut emit = |top: usize, rows: usize, pitch: usize| {
+                    let start = (top * c.w + x) * 4;
+                    write(
+                        wgpu::Origin3d {
                             x: x as u32,
-                            y: y as u32,
+                            y: top as u32,
                             z: 0,
                         },
-                        ..texture.as_image_copy()
-                    },
-                    &c.pixels,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: ((y * c.w + x) * 4) as u64,
-                        bytes_per_row: Some((c.w * 4) as u32),
-                        rows_per_image: None,
-                    },
-                    wgpu::Extent3d {
-                        width: ((i * TILE).min(c.w) - x) as u32,
-                        height: TILE.min(c.h - y) as u32,
-                        depth_or_array_layers: 1,
-                    },
-                );
+                        wgpu::Extent3d {
+                            width: width as u32,
+                            height: rows as u32,
+                            depth_or_array_layers: 1,
+                        },
+                        &c.pixels[start..start + rows * pitch],
+                        pitch as u32,
+                    );
+                };
+                // A backend may copy padding up to the supplied row pitch.
+                // A run starting mid-row only has that much storage while
+                // another row follows. Give the last scanline its own pitch.
+                if x != 0 && y + height == c.h {
+                    if height > 1 {
+                        emit(y, height - 1, c.w * 4);
+                    }
+                    emit(c.h - 1, 1, width * 4);
+                } else {
+                    emit(y, height, c.w * 4);
+                }
             }
         }
     }

@@ -407,3 +407,92 @@ fn measure_wrap_shrinks_short_text_and_wraps_long() {
     assert_eq!(measure_wrap("", 40, 12), (0, 0));
     assert_eq!(measure_wrap("x", 0, 12), (0, 0));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn bottom_corner_upload_can_read_every_aligned_row() {
+    let mut overlay = Overlay::new(2670, 1200);
+    let first = overlay.dirty.len() - 3;
+    overlay.dirty[first..].fill(true);
+    let mut pixels = 0;
+    overlay.for_each_upload(|origin, size, data, pitch| {
+        assert_eq!(origin.x, 2304);
+        assert_eq!(origin.y, 1152 + pixels / 366);
+        assert_eq!(size.width, 366);
+        let row_bytes = size.width * 4;
+        for alignment in [4, 16, 64, 256, 512] {
+            let copy = row_bytes.next_multiple_of(alignment).min(pitch);
+            let end = ((size.height - 1) * pitch + copy) as usize;
+            assert!(
+                end <= data.len(),
+                "read ends at {end}, only {} bytes available",
+                data.len()
+            );
+        }
+        pixels += size.width * size.height;
+    });
+    assert_eq!(pixels, 366 * 48);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn partial_overlay_uploads_preserve_row_pixels_and_dirty_coverage() {
+    // Test single scanlines, exact tile edges, clipped runs and disjoint updates.
+    for (w, h) in [
+        (1, 1),
+        (129, 1),
+        (257, 128),
+        (385, 129),
+        (512, 256),
+        (513, 263),
+        (287, 681),
+    ] {
+        let mut overlay = Overlay::new(w, h);
+        let (w, h) = (w as usize, h as usize);
+        let stride = w.div_ceil(TILE);
+        for (index, pixel) in overlay.pixels.pixels.chunks_exact_mut(4).enumerate() {
+            pixel.copy_from_slice(&(index as u32 + 1).to_le_bytes());
+        }
+        for pattern in [0u8, 1, 2, 3] {
+            for (i, bit) in overlay.dirty.iter_mut().enumerate() {
+                *bit = match pattern {
+                    0 => false,
+                    1 => true,
+                    2 => (i % stride + i / stride) % 2 == 1,
+                    _ => i % stride != 0,
+                };
+            }
+            let mut covered = vec![false; w * h];
+            let mut uploads = 0;
+            overlay.for_each_upload(|origin, size, data, pitch| {
+                uploads += 1;
+                let (x, y) = (origin.x as usize, origin.y as usize);
+                let (width, height) = (size.width as usize, size.height as usize);
+                let pitch = pitch as usize;
+                assert!(width != 0 && height != 0 && x + width <= w && y + height <= h);
+                assert_eq!(data.len(), pitch * height);
+                for row in 0..height {
+                    let start = (y + row) * w + x;
+                    let bytes = &data[row * pitch..row * pitch + width * 4];
+                    assert_eq!(
+                        bytes,
+                        &overlay.pixels.pixels[start * 4..(start + width) * 4]
+                    );
+                    for pixel in &mut covered[start..start + width] {
+                        assert!(!*pixel);
+                        *pixel = true;
+                    }
+                }
+            });
+            for (i, &sent) in covered.iter().enumerate() {
+                let tile = (i / w / TILE) * stride + (i % w / TILE);
+                assert_eq!(sent, overlay.dirty[tile]);
+            }
+            if pattern == 0 {
+                assert_eq!(uploads, 0);
+            } else if pattern == 1 {
+                assert_eq!(uploads, h.div_ceil(TILE));
+            }
+        }
+    }
+}
