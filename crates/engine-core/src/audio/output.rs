@@ -498,10 +498,10 @@ mod tests {
                 }
                 for data in out[..batch * 2].chunks_mut(chunk * 2) {
                     q.read(data, 2);
-                    for pair in data.chunks_exact(2) {
+                    for &[left, right] in data.as_chunks::<2>().0 {
                         let expected = (played % 127 + 1) as f32 / 128.;
-                        assert!((pair[0] - expected).abs() < 0.0001);
-                        assert_eq!(pair[1], -pair[0]);
+                        assert!((left - expected).abs() < 0.0001);
+                        assert_eq!(right, -left);
                         played += 1;
                     }
                 }

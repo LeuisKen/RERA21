@@ -450,8 +450,9 @@ fn partial_overlay_uploads_preserve_row_pixels_and_dirty_coverage() {
         let mut overlay = Overlay::new(w, h);
         let (w, h) = (w as usize, h as usize);
         let stride = w.div_ceil(TILE);
-        for (index, pixel) in overlay.pixels.pixels.chunks_exact_mut(4).enumerate() {
-            pixel.copy_from_slice(&(index as u32 + 1).to_le_bytes());
+        let pixels = crate::canvas::as_pixels_mut(&mut overlay.pixels.pixels);
+        for (index, pixel) in pixels.iter_mut().enumerate() {
+            *pixel = (index as u32 + 1).to_le_bytes();
         }
         for pattern in [0u8, 1, 2, 3] {
             for (i, bit) in overlay.dirty.iter_mut().enumerate() {
