@@ -77,6 +77,8 @@ optional.
   within the ZIP32 budget. The client validates the selected package.
 - Verify the Paste action with a text URL. The clipboard is only queried
   on demand. Test startup, save/load and resume with Wi-Fi disabled.
-- Test landscape rotation in both directions, including cutout-side touch
-  targets, system bars and mandatory gesture areas. Switch between apps
-  while in a match and verify surface recovery.
+- Rotate through both landscape orientations. Controls should clear the
+  camera cutout on either side. With no top cutout, the credits bar should
+  sit at the top edge. Swipe down to reveal the system bars and let them
+  hide again. The sidebar and its touch targets should stay in place.
+- Switch between apps while in a match and verify surface recovery.
