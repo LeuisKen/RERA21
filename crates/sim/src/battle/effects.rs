@@ -9,6 +9,22 @@ use super::{
 };
 use crate::combat::debris::Blast;
 
+pub(super) struct ScriptedWarp {
+    id: u32,
+    destination: (i32, i32),
+    arrival: u32,
+    recovery: u32,
+}
+
+impl ScriptedWarp {
+    pub(super) fn stamp(&self, state: &mut super::SyncStamp) {
+        state.word(self.id);
+        state.point(self.destination);
+        state.word(self.arrival);
+        state.word(self.recovery);
+    }
+}
+
 impl Battle {
     /// Force a campaign loss without a specific infantry death sequence.
     pub fn scenario_destroy(&mut self, ids: &[u32]) {
@@ -39,6 +55,17 @@ impl Battle {
     /// Transfer living units to `side`. Returns live ids that flipped or were already on `side`.
     /// Rejects non-campaign, ended battles, and sides outside player / enemy / ally.
     pub fn scenario_transfer(&mut self, ids: &[u32], side: u8) -> Vec<u32> {
+        self.scenario_transfer_to_house(ids, side, None)
+    }
+
+    /// Publish an exact owner before observers reassess their contacts.
+    /// Multiple campaign houses can share a tactical side.
+    pub fn scenario_transfer_to_house(
+        &mut self,
+        ids: &[u32],
+        side: u8,
+        slot: Option<u32>,
+    ) -> Vec<u32> {
         if !self.campaign || self.winner.is_some() || !transfer_side_ok(side) || ids.is_empty() {
             return Vec::new();
         }
@@ -87,7 +114,8 @@ impl Battle {
                 if self.units[i].kind == KIND_BASE && self.units[i].side != side {
                     self.set_auto_repair(id, false);
                 }
-                self.assign_side(i, side);
+                let owner = slot.map(|s| (s, side)).or(self.agents[i].house);
+                self.transfer_owner(i, side, owner);
             }
         }
 
@@ -217,118 +245,107 @@ impl Battle {
         self.field_damage_bridge_cell(x, y)
     }
 
-    /// Chrono-teleport living ground units near `(x, y)`. Campaign only.
-    ///
-    /// Skips dead units, buildings, flyers, and limbo passengers (cargo stays with
-    /// the carrier). Illegal / out-of-bounds destinations are a full no-op. Placement
-    /// walks a map-bounded [`rings::Rings`] spiral per mobility, sharing
-    /// occupancy so units never overlap. Each mode exhausts independently.
-    /// Orders / boarding / capture / garrison clear only for units that actually move.
-    pub fn scenario_teleport(&mut self, ids: &[u32], x: i32, y: i32) -> Vec<u32> {
-        if !self.campaign || self.winner.is_some() || ids.is_empty() || !self.in_bounds(x, y) {
-            return Vec::new();
-        }
-        self.ensure_occupancy();
-        self.order_ids.clear();
-        for &id in ids {
-            let Some(i) = self.index_of(id) else {
-                continue;
-            };
-            let u = self.units[i];
-            if !u.has_combat_position() || u.kind == KIND_BASE {
-                continue;
-            }
-            if self.agents[i].mobility == MOBILITY_FLY {
-                continue;
-            }
-            if self.is_carried(id) {
-                continue;
-            }
-            self.order_ids.push(id);
-        }
-        self.order_ids.sort_unstable_by(|a, b| b.cmp(a));
-        self.order_ids.dedup();
-        let mut batch = core::mem::take(&mut self.order_ids);
-        if batch.is_empty() {
-            return Vec::new();
-        }
+    /// The locomotor holds its source for sixty steps and transfers on
+    /// the next visit. ChronoDelay controls recovery after a redirect.
+    pub const CHRONO_TRANSIT_TICKS: u32 = 60 + 1;
 
-        // Independent spiral cursors per mobility so land keeps searching after water
-        // exhausts a dry waypoint (same pattern as assign_move_destinations).
-        let mut spirals = [
-            rings::Rings::new(x, y, self.width, self.height),
-            rings::Rings::new(x, y, self.width, self.height),
-            rings::Rings::new(x, y, self.width, self.height),
-            rings::Rings::new(x, y, self.width, self.height),
-        ];
-        let mut mode_done = [false; 4];
-        let mut wrote = 0usize;
-        for idx in 0..batch.len() {
-            let id = batch[idx];
-            let Some(ui) = self.index_of(id) else {
+    /// A house transfer shares one placement cursor across the entire roster.
+    /// A site is consumed even when unsuitable for the current mover. No source
+    /// is vacated until arrival, so occupied sites stay blocked during planning.
+    pub fn scenario_teleport(
+        &mut self,
+        x: i32,
+        y: i32,
+        recovery: u32,
+        mut selected: impl FnMut(u32) -> bool,
+    ) -> Vec<u32> {
+        if !self.campaign || self.winner.is_some() || !self.in_bounds(x, y) {
+            return Vec::new();
+        }
+        let mut sites = rings::house_offsets();
+        let mut moving = Vec::new();
+        let arrival = self.tick.saturating_add(Self::CHRONO_TRANSIT_TICKS);
+        self.ensure_occupancy();
+        for ui in (0..self.units.len()).rev() {
+            let u = self.units[ui];
+            if !self.can_warp(ui)
+                || !selected(u.id)
+                || self.chrono_frozen(ui)
+                || self.factory_delivering(ui)
+                || self.status_invulnerable(u.id)
+            {
                 continue;
+            }
+            let Some(destination) = sites.find_map(|(dx, dy)| {
+                let candidate = (x + dx, y + dy);
+                self.warp_site(ui, candidate.0, candidate.1)
+                    .map(|_| candidate)
+            }) else {
+                break;
             };
-            if self.units[ui].hp <= 0 || self.units[ui].kind == KIND_BASE {
-                continue;
+            self.scripted_warps.push(ScriptedWarp {
+                id: u.id,
+                destination,
+                arrival,
+                recovery,
+            });
+            moving.push(u.id);
+        }
+        if !moving.is_empty() {
+            self.cancel_boarding(&moving);
+            self.cancel_capture(&moving);
+            self.cancel_garrison(&moving);
+            // Arm after selection: releasing a naval grip can expose a new unit.
+            for &id in moving.iter().rev() {
+                self.power_clear_orders(id);
+                self.hold_chrono(id, arrival);
+                self.power_arm_invulnerable(id, arrival);
             }
-            if self.agents[ui].mobility == MOBILITY_FLY {
-                continue;
+        }
+        moving
+    }
+
+    pub(super) fn advance_scripted_warps(&mut self) {
+        if self
+            .scripted_warps
+            .first()
+            .is_none_or(|p| self.tick < p.arrival)
+        {
+            return;
+        }
+        let mut pending = core::mem::take(&mut self.scripted_warps);
+        pending.retain_mut(|p| {
+            if self.tick < p.arrival {
+                return true;
             }
-            let mode = self.agents[ui].mobility;
-            let slot = if mode <= MOBILITY_AMPHIBIOUS {
-                mode as usize
-            } else {
-                MOBILITY_LAND as usize
+            let Some(ui) = self.index_of(p.id).filter(|&ui| self.can_warp(ui)) else {
+                return false;
             };
-            if mode_done[slot] {
-                continue;
-            }
-            let cell = loop {
-                let Some((cx, cy)) = spirals[slot].next() else {
-                    mode_done[slot] = true;
-                    break None;
-                };
-                if !self.terrain_passable(cx, cy, mode) {
-                    continue;
-                }
-                let Some(ci) = self.cell_index(cx, cy) else {
-                    continue;
-                };
-                // Ground teleport only claims the ground layer; air occupants stay.
-                let occ = self.layer_mark(ci, mode);
-                if occ != 0 {
-                    let oi = (occ as usize).saturating_sub(1);
-                    if oi != ui {
-                        continue;
+            let source = self.units[ui];
+            let retry = (self.tick > p.arrival).then_some(p.recovery);
+            let Some(next) = self.settle_warp(ui, p.destination, retry) else {
+                // A suspended jumpjet resumes flight after placement. Vehicle
+                // navigation retains its station, flight infantry hover at
+                // their newly assigned spot. Neither is a new team order.
+                let a = &mut self.agents[ui];
+                if a.motion.jet != 0 && self.units[ui].has_combat_position() {
+                    a.scan.hover_stopped = true;
+                    if source.kind == super::KIND_TANK && (source.x, source.y) != p.destination {
+                        a.order = Order::Move {
+                            x: source.x,
+                            y: source.y,
+                        };
                     }
                 }
-                break Some((cx, cy));
+                return false;
             };
-            let Some((nx, ny)) = cell else {
-                // This mobility's local spiral is exhausted; later units of other modes continue.
-                continue;
-            };
-
-            self.leave_stance(ui);
-            self.clear_scenario_orders(ui);
-            self.occ_clear_unit_cells(ui);
-            self.units[ui].x = nx;
-            self.units[ui].y = ny;
-            if let Some(ci) = self.cell_index(nx, ny) {
-                self.set_layer_mark(ci, mode, (ui as u32).saturating_add(1));
-            }
-            self.occ_dirty = false;
-            batch[wrote] = id;
-            wrote += 1;
-        }
-        batch.truncate(wrote);
-        if !batch.is_empty() {
-            self.cancel_boarding(&batch);
-            self.cancel_capture(&batch);
-            self.cancel_garrison(&batch);
-            self.invalidate_targeting_index();
-        }
-        batch
+            p.destination = next;
+            let until = self.tick.saturating_add(1);
+            self.hold_chrono(p.id, until);
+            self.power_arm_invulnerable(p.id, until);
+            true
+        });
+        self.scripted_warps = pending;
     }
 
     /// Restore a living building to [`Battle::unit_max_hp`]. Campaign only; no credit cost.
@@ -595,7 +612,9 @@ impl Battle {
         self.agents[ui].maneuver = Maneuver::None;
         self.agents[ui].garrison_target = None;
         self.agents[ui].engineer_target = None;
-        // Scenario order reset also drops sleep / hunt.
+        // Neither a pending approach nor an aerial search belongs to the next owner.
+        self.agents[ui].firing_goal = None;
+        self.agents[ui].landing_search = false;
         self.agents[ui].sleeping = false;
         self.agents[ui].hunting = false;
     }

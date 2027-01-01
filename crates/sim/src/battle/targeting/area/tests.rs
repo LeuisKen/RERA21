@@ -137,6 +137,30 @@ fn an_area_guard_gives_up_a_target_that_offers_no_firing_position() {
 }
 
 #[test]
+fn team_members_wait_locally_but_explicit_area_orders_keep_their_post() {
+    for side in [SIDE_PLAYER, SIDE_ENEMY] {
+        let mut b = patrol(7);
+        b.set_campaign(true);
+        b.set_infantry_guard_ticks(26, 40, 5, 36);
+        let i = usize::from(side == SIDE_ENEMY);
+        let id = b.units[i].id;
+        b.abilities.rows[i].guard_area = true;
+        b.interrupt_watch(i);
+        b.set_script_members(&[id]);
+        b.resume_default_watch(i);
+        assert!(b.is_local_watch(i));
+        assert!(!b.is_area_watch(i));
+        b.scenario_area_guard(id);
+        b.resume_default_watch(i);
+        assert!(b.is_area_watch(i));
+        b.interrupt_watch(i);
+        b.set_script_members(&[]);
+        b.resume_default_watch(i);
+        assert!(b.is_area_watch(i));
+    }
+}
+
+#[test]
 fn a_guard_line_arms_a_scripted_reinforcement_without_an_earlier_move() {
     let mut b = patrol(1);
     b.set_campaign(true);

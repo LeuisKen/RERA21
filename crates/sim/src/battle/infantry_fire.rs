@@ -130,6 +130,24 @@ impl Battle {
         if posture_changed {
             self.refresh_walk_pace(i);
         }
+        // Fleeing uses the decayed fear level, independently of the panic
+        // animation. Choose another spot only after the last stride finishes.
+        if p.fraidycat && p.fear > PRONE_THRESHOLD && !moving && !deployed {
+            let a = &self.agents[i];
+            let u = self.units[i];
+            if a.order == Order::Idle
+                && !a.sleeping
+                && a.motion.air_height == 0
+                && a.motion.jet == 0
+                && u.has_combat_position()
+                && self.unit_mobile(i)
+                && !self.guard_unavailable(i)
+                && !self.is_carried(u.id)
+                && !self.in_factory_exit(i)
+            {
+                self.scatter_from_rest(i);
+            }
+        }
     }
 
     /// Current ground posture and ticks since the last Down/Up action.

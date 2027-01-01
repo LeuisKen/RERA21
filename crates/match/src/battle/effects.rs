@@ -17,7 +17,6 @@ use rera21_sim::combat::debris::Blast;
 
 const KIND_INFANTRY: u8 = 0;
 const KIND_BUILDING: u8 = 2;
-const MOBILITY_FLY: u8 = 2;
 const SIDE_PLAYER: u8 = 0;
 
 fn c4_warhead(rules: Option<&Rules>) -> Option<&WarheadProfile> {
@@ -79,7 +78,7 @@ impl ActionPass<'_> {
             tick,
             self,
             |host, m, arrivals| host.commit(m, arrivals, changes),
-            Self::deliver_recruits,
+            Self::deliver_production,
         );
         while let Some(owner) = mission.houses.take_fire_sale(tick) {
             let ids = house_building_targets(self.battle, mission, &owner);
@@ -114,13 +113,13 @@ impl ActionPass<'_> {
         self.bind_new_units(first);
     }
 
-    fn deliver_recruits(&mut self, mission: &mut Mission) {
+    fn deliver_production(&mut self, mission: &mut Mission) {
         let Some(rules) = self.rules.as_deref() else {
             return;
         };
         let first = *self.next_id;
         let tick = self.battle.tick_count();
-        construction::complete_recruit_jobs(
+        construction::deliver_products(
             &mut LiveBattle::new(self.battle, rules, self.meta, self.next_id),
             &mut MissionHouses {
                 mission,
@@ -313,8 +312,17 @@ fn apply_with_sales(
                 }
             }
             WorldEffect::Teleport { owner, x, y } => {
-                let ids = teleport_targets(battle, rules.as_deref(), meta, mission, &owner);
-                let moved = battle.scenario_teleport(&ids, x, y);
+                // A flying vehicle is still a vehicle. Pad aircraft belong to
+                // a different roster even when parked at ground level.
+                let moved = battle.scenario_teleport(x, y, support.chrono_recovery(), |id| {
+                    mission.owns(id, &owner)
+                        && !rules.as_deref().is_some_and(|r| {
+                            meta.get(&id)
+                                .and_then(|m| m.type_id.as_deref())
+                                .and_then(|name| r.get(name))
+                                .is_some_and(|t| r.aircraft_type(t.index))
+                        })
+                });
                 mission.detach_orders(&moved);
             }
             WorldEffect::Restore { owner, side } => {
@@ -713,7 +721,7 @@ fn finish_transfer(
     owner: &str,
     side: u8,
 ) {
-    let transferred = battle.scenario_transfer(ids, side);
+    let transferred = battle.scenario_transfer_to_house(ids, side, mission.house_slot(owner));
     if !owner.is_empty() {
         for &id in &transferred {
             // Permanent house flip only; unknown / same house / empty skip the event.
@@ -804,40 +812,6 @@ fn is_naval(id: u32, rules: Option<&Rules>, meta: &HashMap<u32, UnitMeta>) -> bo
     rules
         .and_then(|rules| rules.get(tid))
         .is_some_and(|techno| techno.naval.naval)
-}
-
-fn is_flyer(id: u32, rules: Option<&Rules>, meta: &HashMap<u32, UnitMeta>) -> bool {
-    let Some(tid) = meta.get(&id).and_then(|m| m.type_id.as_deref()) else {
-        return false;
-    };
-    rules
-        .and_then(|rules| rules.get(tid))
-        .is_some_and(|techno| techno.mobility == MOBILITY_FLY)
-}
-
-/// Registered-owner infantry / vehicles on the map; buildings and flyers stay put.
-fn teleport_targets(
-    battle: &Battle,
-    rules: Option<&Rules>,
-    meta: &HashMap<u32, UnitMeta>,
-    mission: &Mission,
-    owner: &str,
-) -> Vec<u32> {
-    let mut ids = Vec::new();
-    for unit in battle.units() {
-        if unit.hp <= 0 || unit.kind == KIND_BUILDING {
-            continue;
-        }
-        if !mission.owns(unit.id, owner) {
-            continue;
-        }
-        if is_flyer(unit.id, rules, meta) {
-            continue;
-        }
-        ids.push(unit.id);
-    }
-    ids.sort_unstable_by(|a, b| b.cmp(a));
-    ids
 }
 
 /// Heal same-side same-type bases in place; rebuild only when the anchor is clear.
@@ -1029,6 +1003,9 @@ impl super::BattleSession {
         Some(stance)
     }
 }
+
+#[cfg(test)]
+mod teleport_tests;
 
 #[cfg(test)]
 mod scripted_loss_tests;

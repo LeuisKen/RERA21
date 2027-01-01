@@ -984,7 +984,7 @@ fn an_attached_actor_cannot_be_warped_independently() {
     b.set_campaign(true);
     assert!(!b.chrono_eligible(1));
     assert!(!b.power_relocate(1, 1, 1));
-    assert!(b.scenario_teleport(&[1], 1, 1).is_empty());
+    assert!(b.scenario_teleport(1, 1, 60, |id| id == 1).is_empty());
     assert!(b.is_infested(2));
     assert!(b.units[0].in_parasite_limbo());
 }

@@ -54,6 +54,38 @@ impl Battle {
         }
     }
 
+    /// Only the first reservation is in contact. Waiting vehicles and
+    /// unrelated traffic on the driveway are outside the repair mission.
+    pub(in crate::battle) fn service_contact_in_range(
+        &self,
+        ti: usize,
+        helipad: bool,
+    ) -> Option<u32> {
+        if !self.abilities.rows.get(ti)?.dock.enabled {
+            return None;
+        }
+        let id = self.units[ti].id;
+        // A sale may start and be interrupted by a hit before the next
+        // facility visit has had a chance to prune its pending entries.
+        if self
+            .structure_completed_at(id)
+            .is_some_and(|at| self.tick < at)
+        {
+            return None;
+        }
+        let job = self
+            .entries
+            .pending
+            .iter()
+            .find(|p| p.kind == BuildingUse::Service && p.building == id)?;
+        let ui = self.index_of(job.unit)?;
+        let [x, y, z] = self.object_center_256(ui);
+        let [px, py, pz] = self.object_center_256(ti);
+        let distance_sq =
+            i64::from(x - px).pow(2) + i64::from(y - py).pow(2) + i64::from(z - pz).pow(2);
+        (helipad || distance_sq < 256 * 256).then_some(job.unit)
+    }
+
     pub fn configure_driveway(
         &mut self,
         id: u32,

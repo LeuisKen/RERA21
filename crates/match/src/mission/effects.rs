@@ -332,7 +332,7 @@ impl Mission {
                     y,
                 });
             }
-            128 => {
+            128 if self.scripted_teleport => {
                 // TeleportAll: trigger owner_name + P7 waypoint only (ignore P2).
                 let Some(wp) = parse_alpha_waypoint(&action.params[6])
                     .or_else(|| parse_waypoint_number(&action.params[6]))

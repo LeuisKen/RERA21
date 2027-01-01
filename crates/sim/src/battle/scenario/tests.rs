@@ -529,3 +529,54 @@ fn guarding_maintains_local_posts_without_resetting_weapon_clocks_or_other_order
     b.maintain_script_guard(SIDE_ALLY, &[1], 2 * 256);
     assert_eq!(b.agents[0].order, step);
 }
+
+#[test]
+fn scripted_hunt_rechecks_the_final_owner_without_losing_a_hostile_contact() {
+    for (lost, change_hunter) in [(true, false), (false, false), (false, true)] {
+        let mut b = Battle::new(
+            8,
+            4,
+            vec![
+                u(1, SIDE_ENEMY, KIND_TANK, 1, 1),
+                u(2, SIDE_PLAYER, KIND_TANK, 6, 1),
+            ],
+            open_map(8, 4),
+        );
+        b.set_campaign(true);
+        assert!(b.configure(1, gun(3, 20)));
+        b.configure_mission_houses(Some(1), [(2, 4), (4, 2)]);
+        b.assign_mission_house(1, 2);
+        b.assign_mission_house(2, 1);
+        // A previous loss may have built the contact index before this Hunt.
+        if lost {
+            b.expire_tracked_target(2);
+        }
+        b.script_assign(SIDE_ENEMY, &[1], MISSION_HUNT);
+        assert!(b.agents[0].hunting);
+        assert_eq!(b.agents[0].order, Order::Attack { target: 2 });
+        b.agents[0].firing_goal = Some((3, 1));
+        assert_eq!(b.scenario_transfer_to_house(&[2], SIDE_ALLY, Some(3)), [2]);
+        assert!(b.hostile_contact(0, 1));
+        assert_eq!(b.agents[0].order, Order::Attack { target: 2 });
+        assert_eq!(b.agents[0].firing_goal, Some((3, 1)));
+        if change_hunter {
+            assert_eq!(
+                b.scenario_transfer_to_house(&[1], SIDE_PLAYER, Some(1)),
+                [1]
+            );
+            assert_eq!(b.agents[0].order, Order::Idle);
+            assert_eq!(b.agents[0].firing_goal, None);
+            assert!(!b.agents[0].hunting);
+            continue;
+        }
+        if lost {
+            b.expire_tracked_target(2);
+        } else {
+            assert_eq!(b.scenario_transfer_to_house(&[2], SIDE_ALLY, Some(4)), [2]);
+            assert!(!b.hostile_contact(0, 1));
+        }
+        assert!(!matches!(b.agents[0].order, Order::Attack { .. }));
+        assert_eq!(b.agents[0].firing_goal, None);
+        assert!(b.agents[0].hunting);
+    }
+}

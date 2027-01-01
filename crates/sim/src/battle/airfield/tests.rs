@@ -268,7 +268,7 @@ fn creation_free_pose_and_reserved_pad_use_their_own_heading_units() {
     assert_eq!(f.mount.raw(), 5 << 13);
     b.seed_airport_heading(1, 64);
     f.leg = Leg::Returning;
-    f.home = Some(b.airfield.airports[&1].slots[0]);
+    f.home = Some(b.airfield.airports[&1].slots[0].berth);
     b.turn_airframe(&mut f, position, None, &still);
     assert_eq!(f.mount.raw(), 64 << 8);
 }
@@ -764,4 +764,175 @@ fn only_a_registered_aircraft_without_a_route_takes_a_cell() {
     assert_eq!(bomb(&mut b, (15, 10)), 0);
     b.airfield.aircraft.remove(&2);
     assert_eq!(b.ground_attack_reach(&[2], 15, 10), None);
+}
+
+#[test]
+fn airfield_loss_distinguishes_factory_delivery_from_scenario_placement() {
+    use crate::battle::CampaignEvent;
+    for produced in [false, true] {
+        let mut b = battle(6);
+        b.set_campaign(true);
+        let profile = b.airfield.aircraft.remove(&2).unwrap().rule;
+        if produced {
+            b.dock_new_aircraft(2, 1);
+        }
+        assert!(b.configure_fixed_wing(2, profile, Some(&[7])));
+        b.tick();
+        // A fresh binding of the same pad must leave an active link intact.
+        b.configure_airfield(
+            1,
+            7,
+            true,
+            &[Some(AirfieldSlot {
+                x: 0,
+                y: -128,
+                z: 0,
+            })],
+        );
+        assert_eq!(b.airfield_slot_reserved(1, 0), produced);
+        let tick = b.tick_count();
+        b.scenario_destroy(&[1]);
+        assert_eq!(b.tick_count(), tick);
+        assert_eq!(b.index_of(2).is_none(), produced);
+        assert_eq!(
+            b.campaign_events()
+                .iter()
+                .filter(|e| matches!(e, CampaignEvent::Destroyed { id: 2, attacker: 0 }))
+                .count(),
+            usize::from(produced)
+        );
+    }
+}
+
+#[test]
+fn destruction_hits_inbound_and_serviced_aircraft_but_not_an_active_sortie() {
+    for wanted in [Leg::Outbound, Leg::Returning, Leg::Parked] {
+        let mut b = battle(6);
+        b.dock_new_aircraft(2, 1);
+        assert_eq!(b.order_move(&[2], 19, 12, false), 1);
+        for _ in 0..320 {
+            b.tick();
+            if b.airfield.aircraft[&2].state.leg == wanted {
+                break;
+            }
+        }
+        assert_eq!(b.airfield.aircraft[&2].state.leg, wanted);
+        if wanted == Leg::Returning {
+            assert_ne!((b.units[1].x, b.units[1].y), (9, 10));
+        }
+        assert_eq!(b.airfield_slot_reserved(1, 0), wanted != Leg::Outbound);
+        assert!(b.power_destroy(1, 0));
+        assert_eq!(b.units[1].hp == 0, wanted != Leg::Outbound);
+    }
+}
+
+#[test]
+fn sale_clears_the_pad_once_then_the_fighter_diverts_or_falls() {
+    for spare in [false, true] {
+        let mut b = landed_fighter(false, 128, 100);
+        b.set_campaign(true);
+        b.agents[1].naval.crashable = true;
+        if spare {
+            assert!(b.reinforce_exact(
+                Unit {
+                    id: 4,
+                    x: 17,
+                    y: 16,
+                    ..b.units[0]
+                },
+                crate::battle::MOBILITY_LAND
+            ));
+            b.configure_airfield(4, 7, true, &[None]);
+        }
+        assert!(b.begin_buildup(1, 50));
+        let rng = b.scenario_rng.clone();
+        b.evacuate_airfield(1);
+        assert!(!b.airfield_slot_reserved(1, 0));
+        assert_eq!(b.scenario_rng, rng);
+        b.tick();
+        assert!(b.air_height(2) > 0);
+        assert_eq!(b.scenario_sell(&[1]), [1]);
+        assert_eq!(b.scenario_rng, rng);
+        for _ in 0..450 {
+            b.tick();
+            if b.index_of(2).is_none() || !b.aircraft_airborne(2) {
+                break;
+            }
+        }
+        assert_eq!(b.index_of(2).is_some(), spare);
+        if spare {
+            assert_eq!(b.air_height(2), 0);
+            assert!(b.airfield_slot_reserved(4, 0));
+        }
+    }
+}
+
+#[test]
+fn a_sale_leaves_an_uncontacted_guard_alone() {
+    let mut b = battle(6);
+    b.set_campaign(true);
+    b.tick();
+    let rng = b.scenario_rng.clone();
+    assert_eq!(b.scenario_sell(&[1]), [1]);
+    assert_eq!(b.scenario_rng, rng);
+    b.tick();
+    assert_eq!(b.air_height(2), 0);
+    assert!(b.order_idle(2));
+}
+
+#[test]
+fn airfield_link_is_synchronized_and_ends_on_a_new_move() {
+    let mut b = battle(6);
+    b.tick();
+    let unlinked = b.sync_stamp();
+    b.dock_new_aircraft(2, 1);
+    assert_ne!(unlinked, b.sync_stamp());
+    assert_eq!(b.order_move(&[2], 19, 12, false), 1);
+    for _ in 0..250 {
+        b.tick();
+        if b.airfield_slot_reserved(1, 0) {
+            break;
+        }
+    }
+    assert!(b.airfield_slot_reserved(1, 0));
+    assert!(b.aircraft_airborne(2));
+    assert_eq!(b.order_move(&[2], 5, 16, false), 1);
+    b.tick();
+    assert!(!b.airfield_slot_reserved(1, 0));
+    assert!(b.power_destroy(1, 0));
+    assert_eq!(b.units[1].hp, 150);
+}
+
+#[test]
+fn a_parked_fighter_changes_owners_without_losing_its_link() {
+    let mut b = battle(6);
+    b.set_campaign(true);
+    b.dock_new_aircraft(2, 1);
+    b.tick();
+    assert_eq!(b.scenario_transfer(&[1], SIDE_ENEMY), [1, 2]);
+    assert_eq!(b.units[1].side, SIDE_ENEMY);
+    assert!(b.airfield_slot_reserved(1, 0));
+    assert!(b.power_destroy(1, 0));
+    assert_eq!(b.units[1].hp, 0);
+}
+
+#[test]
+fn only_completed_airports_of_the_fighters_house_can_accept_returns() {
+    let mut b = battle(6);
+    b.set_campaign(true);
+    b.configure_mission_houses(Some(3), [(3, 4), (4, 3)]);
+    b.assign_mission_house(1, 4);
+    b.assign_mission_house(2, 3);
+    let home = b.airfield.airports[&1].slots[0].berth;
+    assert!(!b.valid_berth(1, home));
+    assert_eq!(b.available_berth(1, home.x, home.y, None), None);
+    b.assign_mission_house(1, 3);
+    assert!(b.begin_buildup_for(1, 2));
+    b.tick();
+    assert!(!b.valid_berth(1, home));
+    assert_eq!(b.available_berth(1, home.x, home.y, None), None);
+    b.tick();
+    assert!(b.valid_berth(1, home));
+    assert_eq!(b.available_berth(1, home.x, home.y, None), Some(home));
+    assert!(!b.airfield_slot_reserved(1, 0));
 }

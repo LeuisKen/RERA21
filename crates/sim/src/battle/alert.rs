@@ -280,6 +280,7 @@ impl Battle {
             return;
         }
         if let Some(target) = self.hunt_nearest_foe(i) {
+            self.watch_new_contact(i, target);
             // A repeated Hunt may arrive mid-stride. Retain the last
             // approach until the walker can recalculate it at footfall.
             if prior == (Order::Attack { target }) && self.moving_hunter(i) {
@@ -408,6 +409,7 @@ impl Battle {
                 continue;
             }
             if let Some(target) = self.hunt_nearest_foe(ui) {
+                self.watch_new_contact(ui, target);
                 self.agents[ui].order = Order::Attack { target };
                 self.agents[ui].retaliate = false;
                 self.agents[ui].maneuver = Maneuver::None;
@@ -450,6 +452,9 @@ impl Battle {
         let contact = held.or_else(|| self.hunt_nearest_foe(ui).and_then(|id| self.index_of(id)));
         if let Some(ti) = contact {
             let target = self.units[ti].id;
+            if held.is_none() {
+                self.watch_new_contact(ui, target);
+            }
             let previous = held.and(self.agents[ui].firing_goal);
             self.agents[ui].order = Order::Attack { target };
             self.agents[ui].retaliate = false;

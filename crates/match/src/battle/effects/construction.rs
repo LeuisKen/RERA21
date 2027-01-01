@@ -52,12 +52,14 @@ pub(super) fn update(
         registered,
     };
     crate::battle::houses::advance(live.battle, houses.mission, Some(rules), live.meta);
-    update_base_plans(live, houses, tick);
+    start_base_jobs(live, houses, tick);
     deliver_free_units(live, houses);
     enqueue_recruit_needs(live.battle, rules, live.meta, houses.mission, tick);
 }
 
-fn update_base_plans(live: &mut LiveBattle<'_>, houses: &mut MissionHouses<'_>, tick: u32) {
+// Deliveries must be visible to the current house event pass. Decisions
+// about new construction still follow triggers and the economy update.
+fn complete_base_jobs(live: &mut LiveBattle<'_>, houses: &mut MissionHouses<'_>, tick: u32) {
     let rules = live.rules;
     let mut plans = mem::take(&mut houses.mission.plans);
     for plan in &mut plans {
@@ -65,6 +67,8 @@ fn update_base_plans(live: &mut LiveBattle<'_>, houses: &mut MissionHouses<'_>, 
             continue;
         }
         if let Some((idx, producer, mut charge)) = plan.job.take() {
+            // The yard has taken its turn, even if the order is cancelled.
+            plan.retry = tick.saturating_add(1);
             if !producer_available(
                 live.battle,
                 live.meta,
@@ -123,6 +127,21 @@ fn update_base_plans(live: &mut LiveBattle<'_>, houses: &mut MissionHouses<'_>, 
                 plan.job = Some((idx, producer, charge));
                 plan.retry = tick.saturating_add(RETRY_TICKS);
             }
+        }
+    }
+    houses.mission.plans = plans;
+}
+
+fn start_base_jobs(live: &mut LiveBattle<'_>, houses: &mut MissionHouses<'_>, tick: u32) {
+    let rules = live.rules;
+    let mut plans = mem::take(&mut houses.mission.plans);
+    for plan in &mut plans {
+        if plan.job.is_some()
+            || !plan.enabled
+            || plan.side == 0
+            || plan.nodes.is_empty()
+            || plan.retry > tick
+        {
             continue;
         }
         // IQ enables production at map load, but starts no job until the first
@@ -216,7 +235,7 @@ pub(super) fn grant_unit(
     }
 }
 
-pub(super) fn complete_recruit_jobs(
+pub(super) fn deliver_products(
     live: &mut LiveBattle<'_>,
     houses: &mut MissionHouses<'_>,
     factory: &mut factory::Factory,
@@ -320,6 +339,7 @@ pub(super) fn complete_recruit_jobs(
         false
     });
     houses.mission.recruit_jobs = jobs;
+    complete_base_jobs(live, houses, tick);
 }
 
 fn enqueue_recruit_needs(

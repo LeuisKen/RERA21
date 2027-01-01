@@ -7,6 +7,7 @@ use alloc::{
 };
 
 mod airlift;
+mod contacts;
 mod edges;
 pub use edges::{AirEdge, Airspace};
 mod deck;
@@ -100,12 +101,18 @@ struct Berth {
     z: u32,
 }
 
+struct AirDock {
+    berth: Berth,
+    /// Includes an inbound reservation from the moment a return begins.
+    contact: Option<u32>,
+}
+
 struct Airport {
     /// Primary facing, in the same clockwise circle used for flight.
     heading: u16,
     kind: u16,
     reload: bool,
-    slots: Vec<Berth>,
+    slots: Vec<AirDock>,
 }
 
 /// A return establishes a service contact. Merely occupying a map slot
@@ -270,6 +277,8 @@ pub(super) struct AirTraffic {
     pose_dir: u8,
     aircraft: BTreeMap<u32, Aircraft>,
     airports: BTreeMap<u32, Airport>,
+    /// Production places the object before its first flight profile is bound.
+    deliveries: BTreeMap<u32, Berth>,
     /// Derived from active departure orders. The owner distinguishes
     /// simultaneous orders to the same map-edge cell.
     deck_claims: BTreeSet<((i32, i32), u32)>,
@@ -278,7 +287,14 @@ pub(super) struct AirTraffic {
 impl AirTraffic {
     pub(super) fn forget(&mut self, id: u32) {
         self.release_deck_claim(id);
-        self.aircraft.remove(&id);
+        let home = self
+            .aircraft
+            .remove(&id)
+            .and_then(|craft| craft.state.home)
+            .or_else(|| self.deliveries.remove(&id));
+        if let Some(berth) = home {
+            self.disconnect(id, berth);
+        }
         self.airports.remove(&id);
     }
 
@@ -379,14 +395,22 @@ impl Battle {
             else {
                 continue;
             };
-            slots.push(Berth {
+            let berth = Berth {
                 pad: id,
                 slot,
                 cell,
                 x,
                 y,
                 z: offset.map_or(0, |v| v.z.max(0) as u32),
-            });
+            };
+            let contact = self
+                .airfield
+                .airports
+                .get(&id)
+                .and_then(|pad| pad.slots.get(slots.len()))
+                .filter(|dock| dock.berth == berth)
+                .and_then(|dock| dock.contact);
+            slots.push(AirDock { berth, contact });
         }
         let previous = self.airfield.airports.get(&id);
         self.airfield.airports.insert(
@@ -408,14 +432,15 @@ impl Battle {
             .get(&self.units[depot].id)
             .into_iter()
             .flat_map(|pad| &pad.slots)
-            .filter_map(move |berth| {
+            .filter_map(move |dock| {
+                let berth = dock.berth;
                 let i = self.air_occ.get(&berth.cell)?.checked_sub(1)? as usize;
                 let unit = self.units.get(i)?;
                 let craft = self.airfield.aircraft.get(&unit.id)?;
                 (unit.hp > 0
                     && self.same_owner(i, depot)
                     && craft.state.leg == Leg::Parked
-                    && craft.state.home == Some(*berth))
+                    && craft.state.home == Some(berth))
                 .then_some(unit.id)
             })
     }
@@ -431,7 +456,7 @@ impl Battle {
         if !pad.reload {
             return;
         }
-        for berth in &pad.slots {
+        for AirDock { berth, .. } in &pad.slots {
             let Some(i) = self
                 .air_occ
                 .get(&berth.cell)
@@ -588,8 +613,10 @@ impl Battle {
         let initial = Heading::from_yaw(turret::DriveTurn::yaw_from_raw(
             u16::from(self.airfield.pose_dir) << 8,
         ));
+        let delivery = self.airfield.deliveries.remove(&id);
         let state = self.airfield.aircraft.get(&id).map_or_else(
             || Flight {
+                home: delivery,
                 course: initial,
                 mount: initial,
                 previous_yaw: initial.yaw(),
@@ -736,17 +763,13 @@ impl Battle {
         f.service = PadService::Idle;
     }
 
-    fn berth_open(&self, spot: Berth, occupant: Option<usize>) -> bool {
-        let mark = self.layer_mark(spot.cell, MOBILITY_FLY);
+    fn berth_open(&self, dock: &AirDock, occupant: Option<usize>) -> bool {
+        let mark = self.layer_mark(dock.berth.cell, MOBILITY_FLY);
         if mark != 0 && Some(mark as usize - 1) != occupant {
             return false;
         }
         let own = occupant.map(|i| self.units[i].id);
-        !self.airfield.aircraft.iter().any(|(&other, a)| {
-            Some(other) != own
-                && matches!(a.state.leg, Leg::Returning | Leg::Landing { .. })
-                && a.state.home == Some(spot)
-        })
+        dock.contact.is_none() || dock.contact == own
     }
 
     /// Operational, unoccupied departures in producer id and authored slot order.
@@ -766,8 +789,8 @@ impl Battle {
             .flat_map(move |(&id, pad)| {
                 pad.slots
                     .iter()
-                    .filter(move |&&spot| self.berth_open(spot, None))
-                    .map(move |spot| (id, pad.kind, spot.slot, self.cell_xy(spot.cell)))
+                    .filter(move |dock| self.berth_open(dock, None))
+                    .map(move |dock| (id, pad.kind, dock.berth.slot, self.cell_xy(dock.berth.cell)))
             })
     }
 
@@ -785,13 +808,14 @@ impl Battle {
                 continue;
             }
             let Some(p) = self.index_of(id) else { continue };
-            if self.units[p].side != unit.side || self.units[p].hp <= 0 || self.building_up(p) {
+            if !self.same_owner(i, p) || self.units[p].hp <= 0 || self.building_up(p) {
                 continue;
             }
-            for &spot in &pad.slots {
-                if !self.berth_open(spot, Some(i)) {
+            for dock in &pad.slots {
+                if !self.berth_open(dock, Some(i)) {
                     continue;
                 }
+                let spot = dock.berth;
                 if old == Some(spot) {
                     return old;
                 }
@@ -809,13 +833,14 @@ impl Battle {
         let Some(p) = self.index_of(home.pad) else {
             return false;
         };
-        self.units[p].side == self.units[i].side
+        self.same_owner(i, p)
             && self.units[p].hp > 0
+            && !self.building_up(p)
             && self
                 .airfield
                 .airports
                 .get(&home.pad)
-                .is_some_and(|pad| pad.slots.contains(&home))
+                .is_some_and(|pad| pad.slots.iter().any(|dock| dock.berth == home))
     }
 
     /// Sample the firing ring once per approach. An airport-bound fighter
@@ -993,6 +1018,7 @@ impl Battle {
             return true;
         }
         let (rule, mut f) = (craft.rule, craft.state);
+        let prior_contact = f.contact_berth();
         let prior = f.move_goal();
         f.sample_mount(rule);
         let px = unit.x * CELL + i32::from(f.offset.0);
@@ -1309,6 +1335,7 @@ impl Battle {
         self.airfield
             .update_deck_claim(unit.id, prior, f.move_goal());
         self.agents[i].motion.air_height = f.height;
+        self.airfield.update_contact(unit.id, prior_contact, &f);
         self.airfield.aircraft.get_mut(&unit.id).unwrap().state = f;
         true
     }

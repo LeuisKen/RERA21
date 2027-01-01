@@ -1191,7 +1191,7 @@ fn normalized_lookup_matches_normalize_key() {
         );
         assert_eq!(
             index.get(id).map(|e| e.len()),
-            index.map.get(&key).map(|e| e.len()),
+            index.map.get(&key).map(|e| e.entries.len()),
             "SectionIndex::get({id:?})"
         );
     }
@@ -1211,7 +1211,7 @@ fn normalized_lookup_matches_normalize_key() {
     );
     assert_eq!(
         index.get(&overlong).map(|e| e.len()),
-        index.map.get(&over_key).map(|e| e.len())
+        index.map.get(&over_key).map(|e| e.entries.len())
     );
 
     // Exact stack-bound ASCII length still matches normalize_key.
@@ -1223,7 +1223,7 @@ fn normalized_lookup_matches_normalize_key() {
     );
     assert_eq!(
         index.get(&bound).map(|e| e.len()),
-        index.map.get(&bound_key).map(|e| e.len())
+        index.map.get(&bound_key).map(|e| e.entries.len())
     );
 }
 
@@ -3095,6 +3095,84 @@ fn quarters_shelter_capacity_fire_and_condition_red() {
     assert_eq!(nofire.quarters.capacity, 5);
     assert!(!nofire.quarters.can_fire);
     assert_eq!(nofire.quarters.red_percent, 40);
+}
+
+#[test]
+fn clear_all_weapons_resolves_named_and_numbered_slots_before_binding() {
+    for base_game in [false, true] {
+        for (flag, cleared) in [("yes", true), ("T", true), ("no", false), ("?", false)] {
+            let ini = sections(&[
+                ("BuildingTypes", &[("0", "Post")]),
+                ("InfantryTypes", &[("0", "Rifleman")]),
+                (
+                    "Post",
+                    &[
+                        ("Strength", "300"),
+                        ("CanBeOccupied", "yes"),
+                        ("MaxNumberOccupants", "2"),
+                        ("Primary", "Cannon"),
+                        ("Secondary", "Cannon"),
+                        ("cLeArAlLwEaPoNs", flag),
+                        ("ElitePrimary", "Cannon"),
+                        ("EliteSecondary", "Cannon"),
+                    ],
+                ),
+                (
+                    "Rifleman",
+                    &[
+                        ("Strength", "85"),
+                        ("Occupier", "yes"),
+                        ("WeaponCount", "1"),
+                        ("Weapon1", "Cannon"),
+                        ("EliteWeapon1", "Cannon"),
+                        ("Weapon2", "Cannon"),
+                        ("EliteWeapon2", "Cannon"),
+                        ("Weapon3", "Cannon"),
+                        ("EliteWeapon3", "Cannon"),
+                        ("OccupyWeapon", "Cannon"),
+                        ("DeathWeapon", "Cannon"),
+                        ("ClearAllWeapons", flag),
+                    ],
+                ),
+                (
+                    "Cannon",
+                    &[
+                        ("Damage", "25"),
+                        ("Range", "5"),
+                        ("ROF", "30"),
+                        ("Warhead", "War"),
+                    ],
+                ),
+                ("War", &[("Verses", "100%")]),
+            ]);
+            let rules = Rules::for_session(&ini, true, base_game);
+            let post = rules.get("Post").unwrap();
+            assert_eq!(post.quarters.capacity, 2);
+            assert_eq!(post.quarters.weapon.is_some(), base_game && !cleared);
+            assert_eq!(post.primary.is_none(), cleared);
+            assert_eq!(post.secondary.is_none(), cleared);
+            let profile = rules.abilities(post.index).unwrap();
+            assert_eq!(profile.primary_weapon.is_empty(), cleared);
+            assert_eq!(profile.secondary_weapon.is_empty(), cleared);
+            assert_eq!(profile.elite_primary_weapon.is_none(), cleared);
+            assert_eq!(profile.elite_secondary_weapon.is_none(), cleared);
+            let soldier = rules.get("Rifleman").unwrap();
+            assert_eq!(soldier.primary.is_none(), cleared);
+            let profile = rules.abilities(soldier.index).unwrap();
+            assert_eq!(profile.elite_primary_weapon.is_none(), cleared);
+            assert_eq!(profile.death_weapon, "Cannon");
+            if !base_game {
+                assert_eq!(soldier.quarters.weapon.unwrap().damage, 25);
+            }
+            let lookup = SectionIndex::for_profile(&ini, base_game);
+            for key in ["Weapon2", "EliteWeapon2"] {
+                assert_eq!(lookup.value("Rifleman", key).is_none(), cleared);
+            }
+            for key in ["Weapon3", "EliteWeapon3"] {
+                assert_eq!(lookup.value("Rifleman", key), Some("Cannon"));
+            }
+        }
+    }
 }
 
 #[test]

@@ -189,6 +189,10 @@ fn effect_queue_preserves_every_mutation_and_drain_clears() {
 #[test]
 fn teleport_uses_owner_and_p7_waypoint_ignores_p2() {
     let mut mission = mission_with_tags();
+    mission.bind_campaign_profile(&rera21_profiles::classic::RA2.module);
+    mission.queue_effect(0, &action(128, "0", "A"));
+    assert!(mission.drain_effects().is_empty());
+    mission.bind_campaign_profile(&rera21_profiles::classic::YURI.module);
 
     // Letter P7 "A" -> waypoint 0 -> (1,1); P2 is ignored even if nonsense.
     mission.queue_effect(0, &action(128, "99", "A"));

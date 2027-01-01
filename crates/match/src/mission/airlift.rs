@@ -59,9 +59,16 @@ impl Mission {
         }
     }
 
-    pub(crate) fn tag_air_member(&mut self, lift: &AirInsertion, group: u32, id: u32) {
+    pub(crate) fn bind_air_member(
+        &mut self,
+        lift: &AirInsertion,
+        group: u32,
+        released: &[u32],
+        battle: &mut rera21_sim::battle::Battle,
+    ) {
         if self.assignment_live(lift) {
-            self.scripted.tag_air_member(group, &lift.team, id);
+            self.scripted
+                .bind_air_member(group, &lift.team, released, battle);
         }
     }
 

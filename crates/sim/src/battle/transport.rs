@@ -1906,7 +1906,7 @@ impl Battle {
         let house = self.agents[building].quarters.as_deref()?;
         // A building-owned pair follows the first soldier's house. The
         // rotating seat still supplies the muzzle, regardless of rank.
-        let paired = house.building_reports && house.weapon.is_some();
+        let paired = house.building_reports;
         let slot = self
             .transport
             .firing_occupant(carrier, if paired { 0 } else { port })?;

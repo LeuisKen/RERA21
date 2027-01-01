@@ -1232,10 +1232,52 @@ pub struct Weapon {
     pub omni: bool,
 }
 
+struct IndexedSection<'a> {
+    entries: &'a [(String, String)],
+    weapons_cleared: bool,
+}
+
+fn clear_weapons(entries: &[(String, String)]) -> bool {
+    entries
+        .iter()
+        .rev()
+        .find_map(|(key, value)| {
+            eq_key(key, "ClearAllWeapons")
+                .then(|| ini_flag(value))
+                .flatten()
+        })
+        .unwrap_or(false)
+}
+
+// The named slots and the first two numbered slots address the same
+// weapons. Occupant, death and later numbered weapons have separate slots.
+fn standard_weapon_slot(key: &str) -> bool {
+    [
+        "Primary",
+        "Secondary",
+        "ElitePrimary",
+        "EliteSecondary",
+        "Weapon1",
+        "Weapon2",
+        "EliteWeapon1",
+        "EliteWeapon2",
+    ]
+    .iter()
+    .any(|name| eq_key(key, name))
+}
+
+/// A later rules layer inherits the resolved slots. Turning off the flag
+/// permits new weapons but cannot resurrect a weapon cleared earlier.
+pub fn discard_cleared_weapons(entries: &mut Vec<(String, String)>) {
+    if clear_weapons(entries) {
+        entries.retain(|(key, _)| !standard_weapon_slot(key));
+    }
+}
+
 pub(super) struct SectionIndex<'a> {
     base_game: bool,
     /// lowercased section name → entries
-    map: BTreeMap<String, &'a [(String, String)]>,
+    map: BTreeMap<String, IndexedSection<'a>>,
     /// One-based local ids in the same order as the presentation rows.
     impact_ids: BTreeMap<String, u32>,
     /// Combat payloads also include warheads with no impact artwork.
@@ -1258,11 +1300,18 @@ impl<'a> SectionIndex<'a> {
             if name.len() > MAX_NAME {
                 continue;
             }
-            map.insert(normalize_key(name), entries.as_slice());
+            map.insert(
+                normalize_key(name),
+                IndexedSection {
+                    entries,
+                    weapons_cleared: clear_weapons(entries),
+                },
+            );
         }
         let impact_ids = map
             .iter()
-            .filter(|(_, entries)| {
+            .filter(|(_, section)| {
+                let entries = section.entries;
                 entries.iter().any(|(key, _)| {
                     eq_key(key, "AnimList")
                         || eq_key(key, "Bright")
@@ -1275,7 +1324,8 @@ impl<'a> SectionIndex<'a> {
             .collect();
         let fire_ids = map
             .iter()
-            .filter(|(_, entries)| {
+            .filter(|(_, section)| {
+                let entries = section.entries;
                 entries
                     .iter()
                     .rev()
@@ -1287,7 +1337,8 @@ impl<'a> SectionIndex<'a> {
             .collect();
         let laser_ids = map
             .iter()
-            .filter(|(_, entries)| {
+            .filter(|(_, section)| {
+                let entries = section.entries;
                 ["IsLaser", "DiskLaser"].iter().any(|key| {
                     entries
                         .iter()
@@ -1301,7 +1352,8 @@ impl<'a> SectionIndex<'a> {
             .collect();
         let muzzle_ids: BTreeMap<_, _> = map
             .iter()
-            .filter(|(_, entries)| {
+            .filter(|(_, section)| {
+                let entries = section.entries;
                 entries
                     .iter()
                     .rev()
@@ -1313,7 +1365,8 @@ impl<'a> SectionIndex<'a> {
             .collect();
         let occupant_ids = map
             .iter()
-            .filter(|(_, entries)| {
+            .filter(|(_, section)| {
+                let entries = section.entries;
                 entries
                     .iter()
                     .rev()
@@ -1324,8 +1377,8 @@ impl<'a> SectionIndex<'a> {
             .map(|(i, (name, _))| (name.clone(), (muzzle_ids.len() + i + 1) as u32))
             .collect();
         let mut payload_ids = BTreeMap::new();
-        for entries in map.values() {
-            for (key, value) in *entries {
+        for section in map.values() {
+            for (key, value) in section.entries {
                 if eq_key(key, "Warhead")
                     && !value.trim().is_empty()
                     && !eq_key(value.trim(), "none")
@@ -1350,11 +1403,15 @@ impl<'a> SectionIndex<'a> {
     }
 
     pub(super) fn get(&self, name: &str) -> Option<&'a [(String, String)]> {
-        map_get_normalized(&self.map, name).copied()
+        map_get_normalized(&self.map, name).map(|row| row.entries)
     }
 
     pub(super) fn value(&self, section: &str, key: &str) -> Option<&'a str> {
-        let entries = self.get(section)?;
+        let row = map_get_normalized(&self.map, section)?;
+        if row.weapons_cleared && standard_weapon_slot(key) {
+            return None;
+        }
+        let entries = row.entries;
         // Last matching key wins.
         entries
             .iter()

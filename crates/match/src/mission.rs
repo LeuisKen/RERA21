@@ -279,6 +279,7 @@ pub struct Mission {
     /// Queued world mutations from trigger actions (drained by the battle loop).
     effects: Vec<WorldEffect>,
     scripted_construction: bool,
+    scripted_teleport: bool,
     /// AI base plans and ledgers in map house order.
     pub(crate) plans: Vec<BasePlan>,
     /// Ordered campaign houses, including those without base nodes or a factory.
@@ -842,6 +843,7 @@ impl Mission {
             world,
             effects: Vec::new(),
             scripted_construction: rera21_profiles::classic::YURI.module.scripted_construction,
+            scripted_teleport: rera21_profiles::classic::YURI.module.scripted_teleport,
             plans: construction::read_plans(&index, credit_delta),
             houses: Default::default(),
             recruit_jobs: Vec::new(),

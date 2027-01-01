@@ -604,7 +604,7 @@ fn transport_and_foot_share_only_their_own_team_entry_until_approach() {
         assert!(!b.is_carried(foot));
         assert!(b.campaign_events().is_empty());
         let moving = if tank_first { foot } else { tank };
-        assert_eq!(b.scenario_teleport(&[moving], 4, 3), vec![moving]);
+        assert!(b.power_relocate(moving, 4, 3));
         assert!(!b.spawn_cell_open(3, 3, MOBILITY_LAND));
         assert!(b.script_load(SIDE_PLAYER, &[1, 2], false));
         assert!(b.is_carried(foot));

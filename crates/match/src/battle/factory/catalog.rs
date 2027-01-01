@@ -192,14 +192,10 @@ impl PadBook {
         self.slots.sort_unstable_by_key(|&(p, d, _)| (p, d));
     }
 
-    /// First free dock index on `pad` given `capacity`, or `None`.
-    pub(super) fn first_free(&self, pad: u32, capacity: u8) -> Option<u8> {
-        (0..capacity).find(|&dock| !self.is_taken(pad, dock))
-    }
-
     /// Only compatible producers can start a waiting order or release its aircraft.
     pub(super) fn production_dock(
         &self,
+        battle: &Battle,
         rules: &Rules,
         pad: u32,
         factory: &Techno,
@@ -212,7 +208,8 @@ impl PadBook {
         {
             return None;
         }
-        self.first_free(pad, ability.number_of_docks.max(1))
+        (0..ability.number_of_docks.max(1))
+            .find(|&dock| !self.is_taken(pad, dock) && !battle.airfield_slot_reserved(pad, dock))
     }
 
     /// Release docks whose craft left the pad cell (takeoff) or died.
@@ -733,7 +730,7 @@ pub(super) fn find_air_pad(
             let Some(ab) = rules.abilities(techno.index) else {
                 continue;
             };
-            let Some(dock) = pads.production_dock(rules, u.id, techno, ab, product) else {
+            let Some(dock) = pads.production_dock(b, rules, u.id, techno, ab, product) else {
                 continue;
             };
             let (w, h) = match b.structure_size(u.id) {

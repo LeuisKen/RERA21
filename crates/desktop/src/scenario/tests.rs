@@ -616,6 +616,28 @@ fn engineer_capture_does_not_override_the_maps_airport_sight() {
 }
 
 #[test]
+fn clear_all_weapons_applies_after_overrides_without_reviving_a_prior_slot() {
+    let sections = |b: &[u8]| ini_to_sections(&Ini::parse(b).unwrap());
+    let base=sections(b"[BuildingTypes]\n0=Post\n[Post]\nStrength=200\nPrimary=Gun\nElitePrimary=Gun\nSecondary=Gun\nEliteSecondary=Gun\n[Gun]\nDamage=10\n");
+    let map = sections(b"[POST]\nClearAllWeapons=yes\nSecondary=Gun\n");
+    let clear = apply_map_rules_overlay(base, &map);
+    for key in ["Primary", "Secondary", "ElitePrimary", "EliteSecondary"] {
+        assert!(section_field(Some(&clear), "Post", key).is_none());
+    }
+    let invalid = sections(b"[Post]\nClearAllWeapons=?\nPrimary=Gun\n");
+    assert!(selection_front_types(&clear, &invalid).is_empty());
+    let still_clear = apply_map_rules_overlay(clear, &invalid);
+    assert!(section_field(Some(&still_clear), "Post", "Primary").is_none());
+    let enable = sections(b"[Post]\nClearAllWeapons=no\nSecondary=Gun\n");
+    let restored = apply_map_rules_overlay(still_clear, &enable);
+    assert!(section_field(Some(&restored), "Post", "Primary").is_none());
+    assert_eq!(
+        section_field(Some(&restored), "Post", "Secondary"),
+        Some("Gun")
+    );
+}
+
+#[test]
 fn selection_order_uses_the_current_slot_but_preceding_weapon_pass() {
     let sections = |b: &[u8]| ini_to_sections(&Ini::parse(b).unwrap());
     let base = sections(

@@ -1,4 +1,6 @@
+use super::super::sale::{Sale, SaleOrder};
 use super::super::{BattleResponse, BattleSession};
+use rera21_sim::battle::KIND_INFANTRY;
 use serde_json::{Value, json};
 
 const SIZE: usize = 60;
@@ -201,7 +203,7 @@ fn reinforcement_delivery_respects_the_task_force_and_the_trigger_kind() {
                 "BuildingTypes":[["0","YARD"]],
                 "YARD":[["Strength","100"],["Foundation","2x2"],[flag,value]],
                 "InfantryTypes":[["0","FOOT"]],
-                "FOOT":[["Strength","100"],["Speed","4"]],
+                "FOOT":[["Strength","100"],["Speed","4"],["Locomotor","Infantry"]],
                 "VehicleTypes":[["0","CAR"]],
                 "CAR":[["Strength","200"],["Speed","6"]]
             },
@@ -246,4 +248,153 @@ fn reinforcement_delivery_respects_the_task_force_and_the_trigger_kind() {
             3
         );
     }
+}
+
+const CAMP: (i32, i32) = (15, 17);
+const BESIDE_CAMP: (i32, i32) = (14, 17);
+
+/// Six soldiers of the computer house go to the cell beside its barracks.
+/// Without `standing`, the house builds the barracks from its base plan, and
+/// the trigger waits for that building. Otherwise it runs after a second.
+fn camp_session(standing: bool) -> BattleSession {
+    let mut start = json!({
+        "op":"start", "profileId":"yuri", "campaign":true,
+        "width":32, "height":32, "blocked":[],
+        "units":[
+            {"id":1,"side":0,"kind":2,"x":1,"y":1,"hp":500},
+            {"id":2,"side":1,"kind":2,"x":8,"y":8,"hp":500}
+        ],
+        "types":{"1":"HALL","2":"HALL"},
+        "owners":{"1":"Local","2":"Remote"},
+        "rules":{
+            "General":[["BuildSpeed",".7"],["BuildupTime",".06"]],
+            "IQ":[["MaxIQLevels","5"],["Production","5"]],
+            "BuildingTypes":[["0","HALL"],["1","CAMP"]],
+            "HALL":[["Strength","500"],["Factory","BuildingType"],["Power","500"]],
+            "CAMP":[["Strength","500"],["Cost","500"],["Factory","InfantryType"],
+                    ["Foundation","3x2"],["GDIBarracks","yes"],["BuildupFrames","25"]],
+            "InfantryTypes":[["0","FOOT"]],
+            "FOOT":[["Strength","100"],["Speed","4"],["Locomotor","Infantry"]]
+        },
+        "scenario":{
+            "Basic":[["Player","Local"]],
+            "Houses":[["0","Local"],["1","Remote"]],
+            "Remote":[["Credits","100"],["IQ","5"]],
+            "Waypoints":[["0",(BESIDE_CAMP.1 * 1000 + BESIDE_CAMP.0).to_string()]],
+            "TaskForces":[["0","force"]],
+            "force":[["0","6,FOOT"]],
+            "TeamTypes":[["0","squad"]],
+            "squad":[["House","Remote"],["TaskForce","force"],["Waypoint","A"]],
+            "Tags":[["tag","0,go,go"]],
+            "Triggers":[["go","Remote,<none>,go,0,1,1,1,0"]],
+            "Events":[["go",if standing { "1,47,0,1" } else { "1,19,0,1" }]],
+            "Actions":[["go","1,80,1,squad,0,0,0,0,A"]]
+        }
+    });
+    if standing {
+        let camp = json!({"id":3,"side":1,"kind":2,"x":CAMP.0,"y":CAMP.1,"hp":500});
+        start["units"].as_array_mut().unwrap().push(camp);
+        start["types"]["3"] = json!("CAMP");
+        start["owners"]["3"] = json!("Remote");
+    } else {
+        let plan = [
+            json!(["NodeCount", "1"]),
+            json!(["000", format!("CAMP,{},{}", CAMP.0, CAMP.1)]),
+        ];
+        let house = start["scenario"]["Remote"].as_array_mut().unwrap();
+        house.extend(plan);
+    }
+    let mut s = BattleSession::new();
+    let response = s.handle(&serde_json::to_vec(&start).unwrap());
+    assert!(
+        matches!(response, BattleResponse::State { .. }),
+        "{response:?}"
+    );
+    s
+}
+
+fn soldiers(s: &BattleSession) -> Vec<(i32, i32)> {
+    let units = s.battle.as_ref().unwrap().units();
+    units
+        .iter()
+        .filter(|u| u.kind == KIND_INFANTRY && u.hp > 0)
+        .map(|u| (u.x, u.y))
+        .collect()
+}
+
+#[test]
+fn a_squad_arrives_with_the_barracks_that_its_trigger_waits_for() {
+    let mut s = camp_session(false);
+    let camp = (0..1000)
+        .find_map(|_| {
+            assert!(s.advance_saved(1, &[]));
+            let units = s.battle.as_ref().unwrap().units();
+            units.iter().find(|u| (u.x, u.y) == CAMP).map(|u| u.id)
+        })
+        .expect("the computer builds its barracks");
+    // Delivery on a house visit is visible in that same visit.
+    let placed = s.battle.as_ref().unwrap().tick_count();
+    let until_visit = placed.next_multiple_of(8) - placed;
+    if until_visit != 0 {
+        assert!(soldiers(&s).is_empty());
+        assert!(s.advance_saved(until_visit, &[]));
+    }
+    assert!(s.battle.as_ref().unwrap().buildup(camp).is_some());
+    let inside = soldiers(&s);
+    assert_eq!(inside.len(), 6);
+    let battle = s.battle.as_ref().unwrap();
+    assert!(inside.iter().all(|&(x, y)| battle.structure_on_cell(x, y)));
+
+    while s.battle.as_ref().unwrap().buildup(camp).is_some() {
+        assert!(s.advance_saved(1, &[]));
+    }
+    assert!(s.advance_saved(100, &[]));
+    let squad = soldiers(&s);
+    assert_eq!(squad.len(), 6, "nobody is lost or sent twice");
+    let b = s.battle.as_ref().unwrap();
+    assert!(
+        squad.iter().all(|&(x, y)| !b.structure_on_cell(x, y)),
+        "{squad:?}"
+    );
+}
+
+/// A trigger can also run later, while the construction still goes on. The
+/// squad then needs a free exit, like the squad of a finished barracks.
+#[test]
+fn a_barracks_under_construction_accepts_a_squad_only_with_a_free_exit() {
+    for (open, count) in [(true, 6), (false, 0)] {
+        let mut s = camp_session(true);
+        let b = s.battle.as_mut().unwrap();
+        assert!(b.begin_buildup_for(3, 300));
+        assert!(b.set_playable(vec![open; 32 * 32]));
+        assert!(s.advance_saved(20, &[]));
+        assert!(s.battle.as_ref().unwrap().buildup(3).is_some());
+        assert_eq!(soldiers(&s).len(), count, "open: {open}");
+    }
+}
+
+/// A sale uses the same animation in reverse, but the building is no longer
+/// a new one. It still takes the squad without delivering it.
+#[test]
+fn a_barracks_on_sale_does_not_deliver_a_squad() {
+    let mut s = camp_session(true);
+    let camp = s.rules.as_ref().unwrap().get("CAMP").unwrap();
+    let sale = Sale::begin(s.battle.as_mut().unwrap(), 3, camp, SaleOrder::Tagged).unwrap();
+    s.sales.push(sale);
+    assert!(s.advance_saved(20, &[]));
+    assert!(s.battle.as_ref().unwrap().buildup(3).is_some());
+    assert!(soldiers(&s).is_empty());
+}
+
+#[test]
+fn a_finished_barracks_still_sends_the_squad_through_its_door() {
+    let mut s = camp_session(true);
+    let door = (0..20)
+        .find_map(|_| {
+            assert!(s.advance_saved(1, &[]));
+            soldiers(&s).first().copied()
+        })
+        .expect("the squad arrives");
+    assert_eq!(soldiers(&s).len(), 6);
+    assert_ne!(door, BESIDE_CAMP);
 }

@@ -1131,6 +1131,7 @@ impl Factory {
             match spawn_named_exact_side(live, type_id, (x, y), SIDE_PLAYER) {
                 Ok(id) => {
                     self.pads.occupy(pad, dock, id);
+                    live.battle.dock_new_aircraft(id, pad);
                     // A completed order leaves the FIFO on this step. Do not
                     // expose its slot to new orders before the next world scan.
                     if rules.general.pad_aircraft.is_empty() || rules.is_pad_aircraft(type_id) {
@@ -1741,7 +1742,7 @@ impl Factory {
                 if let Some(product) = needs_pad
                     && self
                         .pads
-                        .production_dock(rules, unit.id, techno, ability, product)
+                        .production_dock(b, rules, unit.id, techno, ability, product)
                         .is_some()
                 {
                     needs_pad = None;
@@ -2339,6 +2340,7 @@ fn release_aircraft(
     let (pad, cell) =
         available_pad(live.battle, live.rules, product, side, producer).ok_or("cannot_place")?;
     let id = spawn_named_exact_side(live, &product.id, cell, side)?;
+    live.battle.dock_new_aircraft(id, pad);
     live.battle.note_unit_created(pad);
     Ok(id)
 }

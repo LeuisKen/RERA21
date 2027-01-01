@@ -296,7 +296,7 @@ impl Battle {
                 .as_ref()
                 .is_none_or(|kinds| kinds.contains(&pad.kind))
                 && self.index_of(id).is_some_and(|p| {
-                    self.units[p].side == unit.side && self.units[p].hp > 0 && !self.building_up(p)
+                    self.same_owner(i, p) && self.units[p].hp > 0 && !self.building_up(p)
                 })
         });
         if !stranded || !self.detach_sortie_wreck(i) {

@@ -6565,6 +6565,71 @@ fn public_control_counts_require_a_visible_structure_and_keep_mobile_slots_priva
 }
 
 #[test]
+fn airfield_contact_replays_through_return_and_sale() {
+    for profile in ["ra2", "yuri"] {
+        let start = json!({
+            "op": "start", "profileId": profile, "width": 28, "height": 24, "blocked": [],
+            "rules": {
+                "General": [["FlightLevel", "1500"]],
+                "AircraftTypes": [["0", "JET"]],
+                "VehicleTypes": [["0", "TRUCK"]],
+                "BuildingTypes": [["0", "PORT"]],
+                "PORT": [["Strength", "600"], ["Helipad", "yes"], ["NumberOfDocks", "1"],
+                         ["Cost", "500"], ["Factory", "AircraftType"], ["Sight", "8"]],
+                "JET": [["Strength", "150"], ["Speed", "14"], ["Sight", "6"], ["ROT", "3"],
+                        ["AirportBound", "yes"], ["Dock", "PORT"]],
+                "TRUCK": [["Strength", "250"], ["Speed", "5"], ["Sight", "5"]]
+            },
+            "types": { "1": "PORT", "2": "JET", "3": "TRUCK", "4": "TRUCK" },
+            "units": [
+                {"id": 1, "side": 0, "kind": 2, "x": 8, "y": 8, "hp": 600},
+                {"id": 2, "side": 0, "kind": 1, "x": 8, "y": 8, "hp": 150},
+                {"id": 3, "side": 1, "kind": 1, "x": 26, "y": 23, "hp": 250},
+                {"id": 4, "side": 0, "kind": 1, "x": 1, "y": 1, "hp": 250}
+            ]
+        });
+        let (mut live, mut restored) = (BattleSession::new(), BattleSession::new());
+        for session in [&mut live, &mut restored] {
+            assert!(matches!(
+                handle(session, &start),
+                BattleResponse::State { .. }
+            ));
+            session.dispatch(Request::Move {
+                ids: vec![2],
+                x: 16,
+                y: 8,
+            });
+        }
+        let replay = |live: &mut BattleSession, restored: &mut BattleSession, steps| {
+            for _ in 0..steps {
+                live.step(1, &[2]);
+                live.finish_feedback_frame();
+            }
+            assert!(restored.advance_saved(steps, &[]));
+            assert_eq!(restored.save_stamp(), live.save_stamp());
+            assert_eq!(restored.sync_stamp(), live.sync_stamp());
+        };
+        replay(&mut live, &mut restored, 25);
+        assert!(live.battle.as_ref().unwrap().aircraft_airborne(2));
+        replay(&mut live, &mut restored, 425);
+        for session in [&mut live, &mut restored] {
+            let battle = session.battle.as_ref().unwrap();
+            assert!(!battle.aircraft_airborne(2));
+            assert!(battle.airfield_slot_reserved(1, 0));
+            assert!(matches!(
+                handle(session, &json!({"op": "sell", "id": 1})),
+                BattleResponse::State { .. }
+            ));
+        }
+        replay(&mut live, &mut restored, 1);
+        assert!(live.battle.as_ref().unwrap().aircraft_airborne(2));
+        replay(&mut live, &mut restored, 250);
+        let survivors = live.battle.as_ref().unwrap().units();
+        assert!(!survivors.iter().any(|u| u.id == 2));
+    }
+}
+
+#[test]
 fn aircraft_capacity_uses_initial_load_and_hides_enemy_ammo() {
     let body = json!({
         "op": "start", "profileId": "ra2", "width": 8, "height": 6, "blocked": [],

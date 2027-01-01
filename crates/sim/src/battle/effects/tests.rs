@@ -683,21 +683,61 @@ fn teleport_places_descending_without_overlap_and_gates() {
         open_map(8, 8),
     );
     assert!(b.set_mobility(4, MOBILITY_FLY));
-    assert!(b.scenario_teleport(&[1, 2], 4, 4).is_empty());
+    assert!(
+        b.scenario_teleport(4, 4, 60, |id| [1, 2].contains(&id))
+            .is_empty()
+    );
 
     b.set_campaign(true);
-    assert!(b.scenario_teleport(&[1, 2], -1, 0).is_empty());
-    assert!(b.scenario_teleport(&[1, 2], 99, 99).is_empty());
+    assert!(
+        b.scenario_teleport(-1, 0, 60, |id| [1, 2].contains(&id))
+            .is_empty()
+    );
+    assert!(
+        b.scenario_teleport(99, 99, 60, |id| [1, 2].contains(&id))
+            .is_empty()
+    );
 
     let i1 = b.index_of(1).unwrap();
     b.agents[i1].order = Order::Move { x: 7, y: 7 };
     b.agents[i1].retaliate = true;
 
-    let moved = b.scenario_teleport(&[1, 2, 3, 4, 99], 4, 4);
+    let moved = b.scenario_teleport(4, 4, 60, |id| [1, 2, 3, 4, 99].contains(&id));
     assert_eq!(moved, vec![2, 1], "id descending; skip base/flyer/missing");
+    assert!(b.scenario_teleport(1, 1, 60, |_| true).is_empty());
+    for _ in 0..60 {
+        b.tick();
+        assert!(b.in_chrono_transition(1));
+        assert!(b.status_invulnerable(1));
+        let p1 = b.units[b.index_of(1).unwrap()];
+        assert_eq!((p1.x, p1.y), (0, 0));
+    }
+    b.tick();
+    assert!(!b.status_invulnerable(1));
     let p1 = b.units[b.index_of(1).unwrap()];
     let p2 = b.units[b.index_of(2).unwrap()];
     assert_eq!((p2.x, p2.y), (4, 4), "highest id takes the waypoint");
+    assert_eq!((p1.x, p1.y), (5, 3));
+    assert_eq!(
+        b.combat_visuals()
+            .iter()
+            .filter(|v| matches!(v.kind, CombatVisualKind::WarpOut(_)))
+            .count(),
+        2
+    );
+    assert_eq!(
+        b.combat_visuals()
+            .iter()
+            .filter(|v| matches!(
+                v.kind,
+                CombatVisualKind::WarpArrival {
+                    defer_ring: true,
+                    ..
+                }
+            ))
+            .count(),
+        2
+    );
     assert_ne!((p1.x, p1.y), (p2.x, p2.y));
     assert!((p1.x - 4).abs().max((p1.y - 4).abs()) <= 10);
     assert_eq!(b.units[b.index_of(3).unwrap()].x, 6, "building stays");
@@ -707,13 +747,106 @@ fn teleport_places_descending_without_overlap_and_gates() {
 
     b.end_campaign(SIDE_PLAYER);
     let after = b.units[b.index_of(1).unwrap()];
-    assert!(b.scenario_teleport(&[1], 0, 0).is_empty());
+    assert!(b.scenario_teleport(0, 0, 60, |id| id == 1).is_empty());
     assert_eq!(
         (
             b.units[b.index_of(1).unwrap()].x,
             b.units[b.index_of(1).unwrap()].y
         ),
         (after.x, after.y)
+    );
+}
+
+fn settle_warp(b: &mut Battle) {
+    for _ in 0..Battle::CHRONO_TRANSIT_TICKS {
+        b.tick();
+    }
+}
+
+#[test]
+fn teleport_keeps_planned_cells_across_orders_and_roster_compaction() {
+    let mut b = Battle::new(
+        20,
+        15,
+        (1..=14)
+            .map(|id| u(id, SIDE_PLAYER, KIND_TANK, id as i32, 1))
+            .collect(),
+        open_map(20, 15),
+    );
+    b.set_campaign(true);
+    let order = b.scenario_teleport(10, 9, 5, |_| true);
+    assert_eq!(order, (1..=14).rev().collect::<Vec<_>>());
+    b.order_stop(&[1, 2]);
+    b.move_to(&[3, 4], 7, 7);
+    let hp = b.units[2].hp;
+    assert_eq!(b.power_damage(3, hp, 0, SIDE_ENEMY, false), 0);
+    b.scenario_destroy(&[7]);
+    settle_warp(&mut b);
+    // Removing a member must not renumber the destinations of its neighbours.
+    let offsets = [
+        (0, 0),
+        (1, -1),
+        (0, -1),
+        (-1, -1),
+        (-1, 0),
+        (1, 0),
+        (-1, 1),
+        (0, 1),
+        (1, 1),
+        (-1, -2),
+        (0, -2),
+        (1, -2),
+        (-2, -1),
+        (2, -1),
+    ];
+    for (id, (dx, dy)) in order.into_iter().zip(offsets) {
+        if id == 7 {
+            assert!(b.index_of(id).is_none());
+            continue;
+        }
+        let u = b.units[b.index_of(id).unwrap()];
+        assert_eq!((u.x, u.y), (10 + dx, 9 + dy), "{id}");
+    }
+}
+
+#[test]
+fn teleport_retries_a_newly_occupied_site_and_only_then_uses_recovery() {
+    let planned = |x| {
+        let mut b = Battle::new(
+            12,
+            12,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 3, 8),
+                u(2, SIDE_PLAYER, KIND_BASE, 3, 4),
+            ],
+            open_map(12, 12),
+        );
+        b.set_campaign(true);
+        assert_eq!(b.scenario_teleport(x, 4, 5, |id| id == 1), [1]);
+        b
+    };
+    let mut b = planned(7);
+    assert_ne!(b.sync_stamp(), planned(8).sync_stamp());
+    assert!(b.reserve_structure(2, 5, 3));
+    assert!(b.set_factory_apron(2));
+    settle_warp(&mut b);
+    assert_eq!((b.units[0].x, b.units[0].y), (3, 8));
+    assert!(b.status_invulnerable(1));
+    b.tick();
+    assert_eq!((b.units[0].x, b.units[0].y), (6, 3));
+    assert!(!b.status_invulnerable(1));
+    for _ in 0..5 {
+        assert!(b.in_chrono_transition(1));
+        b.tick();
+    }
+    assert!(!b.in_chrono_transition(1));
+    assert_eq!(b.scenario_teleport(8, 8, 5, |id| id == 1), [1]);
+    settle_warp(&mut b);
+    assert_eq!((b.units[0].x, b.units[0].y), (8, 8));
+    b.tick();
+    assert!(
+        !b.in_chrono_transition(1),
+        "a prior redirect has no effect here"
     );
 }
 
@@ -738,8 +871,9 @@ fn teleport_skips_blocked_cells_and_keeps_cargo_with_carrier() {
     assert!(b.is_carried(1));
     assert!(b.is_carried(2));
 
-    let moved = b.scenario_teleport(&[3, 1, 2], 2, 2);
+    let moved = b.scenario_teleport(2, 2, 60, |id| [3, 1, 2].contains(&id));
     assert_eq!(moved, vec![3], "cargo ids do not teleport alone");
+    settle_warp(&mut b);
     let tank = b.units[b.index_of(3).unwrap()];
     assert_ne!((tank.x, tank.y), (2, 2), "blocked waypoint skipped");
     assert!((tank.x - 2).abs().max((tank.y - 2).abs()) <= 10);
@@ -749,9 +883,9 @@ fn teleport_skips_blocked_cells_and_keeps_cargo_with_carrier() {
 }
 
 #[test]
-fn teleport_uses_nearest_legal_map_cell_beyond_ten_rings() {
+fn teleport_does_not_scan_beyond_transfer_radius() {
     let mut blocked = vec![true; 15];
-    blocked[11] = false;
+    blocked[13] = false;
     blocked[14] = false;
     let mut b = Battle::new(
         15,
@@ -760,8 +894,8 @@ fn teleport_uses_nearest_legal_map_cell_beyond_ten_rings() {
         blocked,
     );
     b.set_campaign(true);
-    assert_eq!(b.scenario_teleport(&[1], 0, 0), vec![1]);
-    assert_eq!(b.units[b.index_of(1).unwrap()].x, 11);
+    assert!(b.scenario_teleport(0, 0, 60, |id| id == 1).is_empty());
+    assert_eq!(b.units[b.index_of(1).unwrap()].x, 14);
 }
 
 #[test]
@@ -781,12 +915,13 @@ fn teleport_stops_when_local_spiral_is_full() {
         blocked,
     );
     b.set_campaign(true);
-    let moved = b.scenario_teleport(&[1, 2, 3], 2, 2);
+    let moved = b.scenario_teleport(2, 2, 60, |id| [1, 2, 3].contains(&id));
     assert_eq!(
         moved,
         vec![3, 2],
         "land spiral stops when local pocket is full"
     );
+    settle_warp(&mut b);
     assert_eq!(
         (
             b.units[b.index_of(1).unwrap()].x,
@@ -801,9 +936,7 @@ fn teleport_stops_when_local_spiral_is_full() {
 }
 
 #[test]
-fn teleport_mixed_land_sea_skips_exhausted_water_only() {
-    // Surfaces map with no water near the dry waypoint: highest-id ship fails,
-    // but land units still place via their own Rings cursor.
+fn teleport_mixed_land_sea_consumes_one_shared_cursor() {
     let w = 8;
     let h = 8;
     let mut b = Battle::new(
@@ -829,23 +962,23 @@ fn teleport_mixed_land_sea_skips_exhausted_water_only() {
     b.agents[ship].order = Order::Move { x: 6, y: 6 };
     b.agents[ship].retaliate = true;
 
-    let moved = b.scenario_teleport(&[1, 2, 5], 4, 4);
-    assert_eq!(
-        moved,
-        vec![2, 1],
-        "water mode exhausts; land continues by id desc"
-    );
-    let p1 = b.units[b.index_of(1).unwrap()];
-    let p2 = b.units[b.index_of(2).unwrap()];
-    let p5 = b.units[b.index_of(5).unwrap()];
-    assert_eq!((p2.x, p2.y), (4, 4));
-    assert_ne!((p1.x, p1.y), (p2.x, p2.y));
-    assert!((p1.x - 4).abs().max((p1.y - 4).abs()) <= 10);
-    assert_eq!((p5.x, p5.y), (0, 1), "ship stays when no water cell");
-    assert!(b.order_idle(1));
-    assert!(!b.agents[b.index_of(1).unwrap()].retaliate);
-    assert!(!b.order_idle(5), "unmoved ship keeps its order");
-    assert!(b.agents[b.index_of(5).unwrap()].retaliate);
+    let moved = b.scenario_teleport(4, 4, 60, |id| [1, 2, 5].contains(&id));
+    assert!(moved.is_empty());
+    assert!(!b.order_idle(1));
+    assert!(b.agents[land].retaliate);
+    assert!(!b.order_idle(5));
+    assert!(b.agents[ship].retaliate);
+
+    let mut water = open_map(w, h);
+    water[3 * 8 + 5] = true;
+    b.set_surfaces(water, open_map(w, h));
+    let moved = b.scenario_teleport(4, 4, 60, |_| true);
+    assert_eq!(moved, vec![5, 2, 1]);
+    settle_warp(&mut b);
+    for (id, pos) in [(5, (5, 3)), (2, (4, 3)), (1, (3, 3))] {
+        let u = b.units[b.index_of(id).unwrap()];
+        assert_eq!((u.x, u.y), pos);
+    }
 }
 
 #[test]
@@ -1004,8 +1137,9 @@ fn teleport_claims_ground_under_flyer_without_moving_air() {
     assert!(b.set_mobility(4, MOBILITY_FLY));
     b.set_campaign(true);
     let flyer_before = b.units[b.index_of(4).unwrap()];
-    let moved = b.scenario_teleport(&[1], 3, 3);
+    let moved = b.scenario_teleport(3, 3, 60, |id| id == 1);
     assert_eq!(moved, vec![1]);
+    settle_warp(&mut b);
     let land = b.units[b.index_of(1).unwrap()];
     let flyer = b.units[b.index_of(4).unwrap()];
     assert_eq!((land.x, land.y), (3, 3), "ground may share flyer cell");
@@ -1170,7 +1304,7 @@ fn recall_worker_blocks_arbitrary_teleport_and_ineligible_modes() {
 
     // Non-worker cannot exact-jump; scenario_teleport stays campaign-gated.
     assert!(!b.recall_worker(9, 3, 1));
-    assert!(b.scenario_teleport(&[9], 3, 1).is_empty());
+    assert!(b.scenario_teleport(3, 1, 60, |id| id == 9).is_empty());
     assert_eq!(
         (
             b.units[b.index_of(9).unwrap()].x,
