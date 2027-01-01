@@ -125,6 +125,8 @@ pub struct Catalog {
     modes: Vec<MapMode>,
     pub(super) list: MapList,
     random: Option<random::Panel>,
+    /// Exact recipe to resume when switching from the list back to the editor.
+    random_draft: Option<String>,
     budget: generated::Budget,
     pub(super) manager: manager::Manager,
     pub selected: usize,
@@ -207,6 +209,7 @@ impl Catalog {
             modes: map_modes(lib, &csf),
             list: MapList::new(lib),
             random: None,
+            random_draft: None,
             budget: generated::Budget::read(lib, profile),
             manager: manager::Manager::new(lib.profile()),
             selected: 0,
@@ -320,10 +323,11 @@ impl Catalog {
         self.clear_candidate();
     }
 
-    /// Enter browse mode. Re-open restores the already-committed skirmish pick / mode.
+    /// Open the authored list even when the room uses a generated map.
     /// Preview-only: does not rewrite `committed_*` (cancel keeps skirmish pick).
     pub fn open(&mut self, cfg: &Config, campaign: bool) {
         self.manager.close();
+        self.random_draft = None;
         self.campaign = campaign;
         self.opened = true;
         if campaign {
@@ -347,7 +351,12 @@ impl Catalog {
             } else {
                 String::new()
             };
-            self.apply_name(&want, false);
+            if generated::parse(&want).is_some() {
+                self.random_draft = Some(want);
+                self.select_index(self.selected);
+            } else {
+                self.apply_name(&want, false);
+            }
         }
     }
 
@@ -450,7 +459,10 @@ impl Catalog {
                     },
                     None,
                 ),
-                Some(random::Action::Browse) => self.select_index(self.selected),
+                Some(random::Action::Browse) => {
+                    self.park_random();
+                    self.select_index(self.selected);
+                }
                 None => {}
             }
             return;
@@ -476,12 +488,22 @@ impl Catalog {
         }
     }
 
-    /// The first roll opens the capacity picker. Re-rolls preserve the chosen
-    /// size. Only "Use map" can change the active map or the lobby roster.
-    pub(super) fn roll_candidate(&mut self, seed: u32) {
+    fn park_random(&mut self) {
+        if self.random.take().is_some() {
+            self.random_draft = Some(std::mem::take(&mut self.candidate_name));
+        }
+    }
+
+    /// Only request a seed for a new map or an explicit reroll.
+    pub(super) fn random_action(&mut self, next_seed: impl FnOnce() -> u32) {
         if !self.opened || self.campaign {
             return;
         }
+        if let Some(name) = self.random_draft.take() {
+            self.apply_name(&name, false);
+            return;
+        }
+        let seed = next_seed();
         let map = self.random.as_ref().map_or_else(
             || RandomMap::new(SOLO_MAX_SEATS, seed),
             |panel| RandomMap {
@@ -496,6 +518,7 @@ impl Catalog {
     fn choose_random(&mut self, map: RandomMap, legacy: Option<&str>) {
         self.list.cancel();
         self.manager.notice.clear();
+        self.random_draft = None;
         self.random = Some(random::Panel::new(self.list.layout, map, legacy.is_some()));
         self.candidate_name = legacy.map_or_else(|| map.name(), str::to_owned);
         self.candidate_label = random::nameplate(&self.candidate_name, map.players);
@@ -596,6 +619,7 @@ impl Catalog {
                 }
                 self.register(*installed);
                 self.rebuild_filter();
+                self.park_random();
                 self.apply_name(&name, false);
                 self.manager.close();
                 self.manager.notice = "已選取，按「使用地圖」返回房間".into();

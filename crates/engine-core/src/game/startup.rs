@@ -143,6 +143,14 @@ impl Startup {
         self.percent = bump_percent(self.percent, next);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn opening(&self) -> Result<([u8; 32], u64), String> {
+        let parts = self.parts.as_ref().ok_or("Missing LAN battle")?;
+        let hash = parts.lan_digest.ok_or("Missing LAN scenario digest")?;
+        let stamp = parts.session.sync_stamp().ok_or("Invalid opening")?;
+        Ok((hash, stamp))
+    }
+
     /// Finish async assembly into owned battle parts.
     pub(super) fn into_parts(mut self) -> Result<Box<Parts>, String> {
         self.parts

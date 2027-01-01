@@ -21,7 +21,7 @@ mod recovery;
 use recovery::{Change, Contact, Migration};
 
 type Result<T> = std::result::Result<T, String>;
-const PROTOCOL: u32 = 2;
+const PROTOCOL: u32 = 3;
 const CONTROL: u8 = 0;
 const SUBMIT: u8 = 1;
 
@@ -32,6 +32,8 @@ enum Msg {
     Ready(u64, bool),
     Edit(u64, Seat),
     Begin(u64, u32),
+    LoadProgress(u8),
+    LoadReport([u8; ONLINE_MAX_SEATS]),
     Loaded([u8; 32], u64, Contact),
     Go(BTreeMap<usize, Contact>),
     Change(Change),
@@ -202,6 +204,9 @@ pub(crate) struct Link {
     phase: Phase,
     begin: Option<u32>,
     loaded: BTreeMap<usize, ([u8; 32], u64)>,
+    // Display only, indexed by the original human seats even after local projection.
+    progress: [u8; ONLINE_MAX_SEATS],
+    report_pending: bool,
     pending: Pending,
     upload: turn::Stream,
     download: turn::Stream,
@@ -460,7 +465,49 @@ impl Link {
             _ => Ok(()),
         }
     }
+    pub(crate) fn local_loaded(&self) -> bool {
+        self.loaded.contains_key(&self.local())
+    }
+    pub(crate) fn load_progress(&self) -> &[u8] {
+        &self.progress
+    }
+    // The connection identifies the row. Only a verified Loaded message can
+    // finish it. Reports do not extend the deadline or advance the simulation.
+    fn stage(&mut self, row: usize, percent: u8) -> Result<bool> {
+        if self.phase != Phase::Loading || percent >= 100 {
+            return Err("Invalid loading stage".into());
+        }
+        if self.progress[row] >= percent {
+            return Ok(false);
+        }
+        self.progress[row] = percent;
+        self.report_pending |= self.host;
+        Ok(true)
+    }
+    pub(crate) fn report_progress(&mut self, percent: u8) -> Result<()> {
+        if self.stage(self.local(), percent)? && !self.host {
+            self.send(HOST, &packet(Msg::LoadProgress(percent)))?;
+        }
+        Ok(())
+    }
+    fn receive_progress(&mut self, report: [u8; ONLINE_MAX_SEATS]) -> Result<()> {
+        let humans = self.room()?.setup.lan_humans;
+        let local = self.local();
+        for (row, value) in report.into_iter().enumerate() {
+            if value > 100 || (value != 0 && humans & (1 << row) == 0) {
+                return Err("Invalid loading report".into());
+            }
+            // Our last upload may still be in flight.
+            if row != local {
+                self.progress[row] = self.progress[row].max(value);
+            }
+        }
+        Ok(())
+    }
     fn begin(&mut self, seed: u32) {
+        self.progress.fill(0);
+        self.report_pending = false;
+        self.loaded.clear();
         self.phase = Phase::Loading;
         self.view.busy = true;
         self.begin = Some(seed);
@@ -495,6 +542,7 @@ impl Link {
         }
         let row = *self.peers.get(&id).ok_or("Not a member")?;
         match m {
+            Msg::LoadProgress(percent) => self.stage(row, percent).map(|_| ()),
             Msg::Loaded(hash, stamp, contact)
                 if self.phase == Phase::Loading && !self.loaded.contains_key(&row) =>
             {
@@ -557,9 +605,10 @@ impl Link {
                 self.begin(seed);
                 Ok(())
             }
-            Msg::Go(roster)
-                if self.phase == Phase::Loading && self.loaded.contains_key(&self.local()) =>
-            {
+            Msg::LoadReport(report) if self.phase == Phase::Loading => {
+                self.receive_progress(report)
+            }
+            Msg::Go(roster) if self.phase == Phase::Loading && self.local_loaded() => {
                 self.migration.accept_roster(
                     roster,
                     self.room()?.setup.lan_humans,
@@ -584,6 +633,8 @@ impl Link {
             return Err("Map, rules or opening state mismatch".into());
         }
         self.loaded.insert(row, (hash, stamp));
+        self.progress[row] = 100;
+        self.report_pending |= self.host;
         if self.host && self.loaded.len() == self.peers.len() + 1 {
             self.broadcast(&packet(Msg::Go(self.migration.roster())))?;
             self.play()?;
@@ -593,6 +644,11 @@ impl Link {
     fn play(&mut self) -> Result<()> {
         self.io()?.set_playing(true);
         self.phase = Phase::Playing;
+        // Go is the final report, including the last player to finish.
+        self.report_pending = false;
+        for player in &self.view.room.as_ref().ok_or("Room closed")?.players {
+            self.progress[player.row] = 100;
+        }
         self.waiting = None;
         self.migration.members = self.room()?.setup.lan_humans;
         self.reset_meters();
@@ -787,6 +843,10 @@ impl Link {
             if self.migration.active() {
                 break;
             }
+        }
+        // Coalesce all stage changes received in one poll, including our own.
+        if std::mem::take(&mut self.report_pending) {
+            self.broadcast(&packet(Msg::LoadReport(self.progress)))?;
         }
         if self.playing() && !self.migration.active() {
             self.check_offer()?;

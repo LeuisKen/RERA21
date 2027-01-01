@@ -182,9 +182,8 @@ fn briefing_wrap_boxes_fit_cjk_latin_newline_and_long_word() {
     }
 }
 
-#[test]
-fn empty_skirmish_draw_presents_without_art() {
-    let screen = LoadingScreen {
+fn test_screen() -> LoadingScreen {
+    LoadingScreen {
         campaign: false,
         logic: RefCell::new(Canvas {
             labels: Default::default(),
@@ -199,8 +198,10 @@ fn empty_skirmish_draw_presents_without_art() {
         special_unit: String::new(),
         briefing: String::new(),
         loading_text: "加载中...".into(),
+        waiting_text: "等待玩家",
         accent: ALLIED_ACCENT,
         seats: vec![SeatLine {
+            row: 0,
             number: "1".into(),
             name: "Test Pilot".into(),
             color: crate::art::SeatPalette::default().0[0],
@@ -216,7 +217,12 @@ fn empty_skirmish_draw_presents_without_art() {
         campaign_title: String::new(),
         campaign_briefing: String::new(),
         brief_origin: (0, 0),
-    };
+    }
+}
+
+#[test]
+fn empty_skirmish_draw_presents_without_art() {
+    let screen = test_screen();
     let mut phys = Canvas::new();
     screen.draw(&mut phys, 37);
     // Local percent must paint into the logical buffer path (non-empty canvas).
@@ -245,6 +251,7 @@ fn campaign_draw_crops_progress_by_frame_width() {
         special_unit: String::new(),
         briefing: String::new(),
         loading_text: String::new(),
+        waiting_text: "",
         accent: WHITE,
         seats: Vec::new(),
         title_art: None,
@@ -259,4 +266,73 @@ fn campaign_draw_crops_progress_by_frame_width() {
     screen.draw(&mut phys, 25);
     assert_eq!(campaign_progress_width(25), 114);
     assert!(phys.pixels.iter().any(|b| *b != 0));
+}
+
+#[test]
+fn lan_tracks_room_rows_across_vacancies_and_waits_only_for_other_people() {
+    let mut cfg = skirmish_config();
+    cfg.setup.lan_humans = 0b10101;
+    cfg.setup.lan_local = 2;
+    let mut screen = test_screen();
+    screen.seats = collect_seats(&cfg, &HashMap::new(), 5, &Default::default(), "Guest");
+    let progress = [100, 0, 30, 0, 45];
+    assert_eq!(screen.seats.len(), 4);
+    assert_eq!(screen.seats[0].percent(60, &progress), 100);
+    assert_eq!(screen.seats[2].percent(60, &progress), 60);
+    assert_eq!(screen.seats[3].percent(60, &progress), 45);
+    assert_eq!(screen.seats[3].percent(60, &progress[..4]), 0);
+    assert_eq!(screen.loading_status(60, &progress), "加载中...");
+    assert_eq!(screen.loading_status(100, &progress), "等待玩家");
+    assert_eq!(
+        screen.loading_status(100, &[100, 0, 100, 0, 100]),
+        "加载中..."
+    );
+    assert_eq!(screen.loading_status(100, &[]), "加载中...");
+    let mut canvas = Canvas::new();
+    screen.draw_lan(&mut canvas, 60, &progress);
+    let color = screen.seats[3].color;
+    let logic = screen.logic.borrow();
+    let at = |x: i32| {
+        let y = STATUS_Y + 3 + 3 * STATUS_ROW_H + 5;
+        let off = ((y * LOGIC_W + STATUS_X + 3 + 140 + x) * 4) as usize;
+        &logic.pixels[off..off + 4]
+    };
+    assert_eq!(at(20), color);
+    assert_ne!(at(40), color);
+}
+
+#[test]
+fn cooperative_loading_paints_a_separate_bar_for_every_connected_player() {
+    use rera21_profiles::seats::{ONLINE_INITIAL_SEATS, SOLO_MAX_SEATS};
+    let mut cfg = skirmish_config();
+    cfg.setup.populate_generated(SOLO_MAX_SEATS);
+    cfg.setup.lan_humans = (1 << ONLINE_INITIAL_SEATS) - 1;
+    cfg.setup.lan_local = ONLINE_INITIAL_SEATS - 1;
+    cfg.setup.lan_names = vec!["A very long player name 中文".into(); ONLINE_INITIAL_SEATS];
+    for seat in &mut cfg.setup.rows[..ONLINE_INITIAL_SEATS] {
+        seat.cpu = 0;
+    }
+    let mut screen = test_screen();
+    screen.seats = collect_seats(
+        &cfg,
+        &HashMap::new(),
+        SOLO_MAX_SEATS,
+        &Default::default(),
+        "Guest",
+    );
+    assert_eq!(screen.seats.len(), SOLO_MAX_SEATS);
+    let mut canvas = Canvas::new();
+    let progress = [45; ONLINE_INITIAL_SEATS];
+    screen.draw_lan(&mut canvas, 100, &progress);
+    let logical = screen.logic.borrow();
+    for (i, seat) in screen.seats.iter().take(ONLINE_INITIAL_SEATS).enumerate() {
+        let x = STATUS_X + 7 + (i as i32 % 2) * 218 + 108;
+        let y = STATUS_Y + 5 + (i as i32 / 2) * STATUS_ROW_H + 5;
+        let filled = |dx: i32| {
+            let off = ((y * LOGIC_W + x + dx) * 4) as usize;
+            logical.pixels[off..off + 4] == seat.color
+        };
+        assert!(filled(12));
+        assert_eq!(filled(48), seat.local);
+    }
 }

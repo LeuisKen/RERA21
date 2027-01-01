@@ -84,6 +84,50 @@ fn room_revision_binds_ready_state_to_one_seat_and_setup() {
 }
 
 #[test]
+fn progress_uses_authenticated_rows_and_cannot_release_a_turn() {
+    let mut r = coop();
+    let guest_row = r.join("guest".into()).unwrap();
+    let mut host = Link {
+        host: true,
+        ..Default::default()
+    };
+    host.view.room = Some(r.clone());
+    host.peers.insert(7, guest_row);
+    assert!(host.host_control(7, Msg::LoadProgress(30)).is_err());
+    host.begin(123);
+    assert!(host.host_control(9, Msg::LoadProgress(30)).is_err());
+    assert!(host.host_control(7, Msg::LoadProgress(100)).is_err());
+    host.report_progress(60).unwrap();
+    host.host_control(7, Msg::LoadProgress(45)).unwrap();
+    assert!(std::mem::take(&mut host.report_pending));
+    host.host_control(7, Msg::LoadProgress(45)).unwrap();
+    host.host_control(7, Msg::LoadProgress(30)).unwrap();
+    assert!(!host.report_pending);
+    assert_eq!(&host.load_progress()[..2], &[60, 45]);
+    assert!(host.loaded.is_empty() && !host.playing());
+
+    r.local = guest_row;
+    let mut guest = Link::default();
+    guest.view.room = Some(r);
+    guest.begin(123);
+    guest.stage(guest_row, 95).unwrap();
+    guest.guest_control(Msg::LoadReport(host.progress)).unwrap();
+    assert_eq!(&guest.load_progress()[..2], &[60, 95]);
+    let mut spoof = host.progress;
+    spoof[2] = 99;
+    assert!(guest.guest_control(Msg::LoadReport(spoof)).is_err());
+    spoof[2] = 0;
+    spoof[0] = 101;
+    assert!(guest.guest_control(Msg::LoadReport(spoof)).is_err());
+    guest.record_load(guest_row, [1; 32], 7).unwrap();
+    guest.guest_control(Msg::LoadReport(host.progress)).unwrap();
+    assert_eq!(&guest.load_progress()[..2], &[60, 100]);
+    assert!(!guest.playing());
+    assert!(guest.drop_peer(HOST, "gone".into()).is_err());
+    assert!(host.drop_peer(7, "gone".into()).is_err());
+}
+
+#[test]
 fn checkpoints_block_until_receipt_and_refuse_divergence() {
     let mut h = Link {
         host: true,

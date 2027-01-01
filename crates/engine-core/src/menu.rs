@@ -1073,7 +1073,7 @@ impl Menu {
                 }
                 1 => {
                     self.maps
-                        .roll_candidate(rera21_match::battle::fresh_skirmish_seed());
+                        .random_action(rera21_match::battle::fresh_skirmish_seed);
                     false
                 }
                 8 => {
@@ -1213,7 +1213,9 @@ impl Menu {
             }
             "setup" => self.try_start(cfg, false),
             "maps" => {
-                self.confirm_map(cfg);
+                if self.row_enabled(0, cfg) {
+                    self.confirm_map(cfg);
+                }
                 false
             }
             "campaign" => {
@@ -1636,9 +1638,14 @@ impl Menu {
             ],
             "maps" => {
                 let idle = !maps.manager.busy() && maps.field_area().is_none();
+                let random = if maps.is_random() {
+                    "更換種子"
+                } else {
+                    "隨機地圖"
+                };
                 let mut actions = vec![
-                    (0, "使用地圖", idle),
-                    (1, "隨機地圖", idle),
+                    (0, "使用地圖", idle && !maps.name(true).is_empty()),
+                    (1, random, idle),
                     (2, "地圖管理", idle),
                 ];
                 if maps.is_random() {
@@ -1770,7 +1777,8 @@ fn hover_hint(
         ("setup", 2) => "選擇或更換地圖".into(),
         ("setup", 8) => "返回單人遊戲".into(),
         ("maps", 0) => "套用目前選取的地圖".into(),
-        ("maps", 1) => "調整環境與席位，重新生成地圖".into(),
+        ("maps", 1) if maps.is_random() => "保留地圖設定並更換種子".into(),
+        ("maps", 1) => "編輯隨機地圖的環境、席位和種子".into(),
         ("maps", 2) => "管理本機地圖、搜尋資料夾或瀏覽地圖伺服器".into(),
         ("maps", 3) => "將目前地圖存入本機地圖庫".into(),
         ("maps", 4) => "選擇檔案位置並匯出地圖".into(),

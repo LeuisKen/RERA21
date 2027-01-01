@@ -133,17 +133,89 @@ fn advance(games: &mut [Box<Game>], profile: &str, steps: u32) {
         }
     }
 }
-fn scenario(profile: &str, large: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Roster {
+    Pair,
+    OpeningHostLoss,
+    Staggered,
+    Cooperative,
+}
+
+// Advance just one loader while every transport keeps pumping. The first
+// guest can occupy a later lobby row than the second guest.
+fn stagger_loading(h: &mut Harness, games: &mut [Box<Game>]) {
+    use crate::game::startup::{PCT_DECOR, PCT_MOUNT, PCT_SCENARIO};
+
+    wait(games, |gs| gs.iter().all(|g| g.lan.active()));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    for (index, target) in [
+        (0, PCT_DECOR),
+        (1, PCT_SCENARIO),
+        (2, PCT_MOUNT),
+        (1, 100),
+        (0, 100),
+    ] {
+        let row = games[index].lan.local();
+        loop {
+            h.frame(&mut games[index]);
+            for game in games.iter_mut() {
+                game.lan_frame();
+                assert!(!game.lan.playing());
+                assert_eq!(game.report_page(), "loading", "{:?}", game.message);
+                assert_eq!(game.tick(), 0);
+            }
+            if games[index].lan.load_progress()[row] >= target {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "row {row} stalled before {target}%"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let value = games[index].lan.load_progress()[row];
+        if target < 100 {
+            assert!(value < 100);
+        }
+        wait(games, |gs| {
+            gs.iter().all(|g| g.lan.load_progress()[row] == value)
+        });
+        if index == 2 || target == 100 {
+            let stage = if target == 100 { "waiting" } else { "loading" };
+            for (i, g) in games.iter_mut().enumerate() {
+                if target == 100 && i != index {
+                    continue;
+                }
+                let local = g.lan.local();
+                let progress = &g.lan.load_progress()[..3];
+                if target < 100 {
+                    assert!(progress.iter().all(|p| (1..100).contains(p)));
+                }
+                eprintln!("{} row={local} {stage} {progress:?}", g.cfg.profile);
+                h.capture(g, &format!("{stage}-row-{local}"));
+                assert_eq!(g.report_page(), "loading");
+                assert!(!g.running());
+            }
+        }
+    }
+}
+
+fn scenario(profile: &str, roster: Roster) {
     let mut h = Harness {
         canvas: Canvas::new(),
         time: Instant::now(),
         output: std::env::var_os("RERA21_LAN_CAPTURE").map(PathBuf::from),
     };
-    let count = if large { ONLINE_INITIAL_SEATS } else { 2 };
-    let name = if large {
-        RandomMap::new(SOLO_MAX_SEATS, 23).name()
-    } else {
-        crate::config::default_map_for_profile(profile).into()
+    let large = roster == Roster::Cooperative;
+    let (count, name) = match roster {
+        Roster::Pair | Roster::OpeningHostLoss => {
+            (2, crate::config::default_map_for_profile(profile).into())
+        }
+        Roster::Staggered => (3, RandomMap::new(3, 23).name()),
+        Roster::Cooperative => (
+            ONLINE_INITIAL_SEATS,
+            RandomMap::new(SOLO_MAX_SEATS, 23).name(),
+        ),
     };
     let mut host = h.open(profile, &name, true);
     h.rail(&mut host, 0);
@@ -154,6 +226,15 @@ fn scenario(profile: &str, large: bool) {
     );
     if large {
         h.rail(&mut host, 3)
+    } else if roster == Roster::Staggered {
+        h.rail(&mut host, 2);
+        assert_eq!(host.report_page(), "maps");
+        h.capture(&mut host, "map-list");
+        h.rail(&mut host, 1);
+        h.capture(&mut host, "recipe");
+        h.rail(&mut host, 8);
+        assert_eq!(host.cfg.map, name);
+        assert_eq!(host.lan.view.room.as_ref().unwrap().map, name);
     }
     let mut games = vec![host];
     for i in 1..count {
@@ -222,6 +303,39 @@ fn scenario(profile: &str, large: bool) {
     h.capture(&mut games[0], "room");
     h.capture(&mut games[count - 1], "guest");
     h.rail(&mut games[0], 1);
+    if roster == Roster::OpeningHostLoss {
+        // Finish the guest first, then process Go and host loss without
+        // presenting another frame on the guest in between.
+        wait(&mut games, |gs| gs.iter().all(|g| g.lan.active()));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        for i in [1, 0] {
+            while !games[i].lan.local_loaded() {
+                assert!(Instant::now() < deadline);
+                h.frame(&mut games[i]);
+                games[1 - i].lan_frame();
+                assert!(games.iter().all(|g| g.lan.active()));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        wait(&mut games, |gs| gs.iter().all(|g| g.lan.playing()));
+        let mut guest = games.pop().unwrap();
+        drop(games);
+        let stamp = guest.startup.as_ref().unwrap().opening().unwrap().1;
+        wait(std::slice::from_mut(&mut guest), |gs| {
+            gs[0]
+                .lan
+                .monitor()
+                .is_some_and(|m| m.host == row && !m.migrating)
+        });
+        assert!(guest.session.is_none());
+        h.frame(&mut guest);
+        assert_eq!(guest.session.as_ref().unwrap().sync_stamp(), Some(stamp));
+        return;
+    }
+    if roster == Roster::Staggered {
+        stagger_loading(&mut h, &mut games);
+    }
+    let mut capture_grid = large && h.output.is_some();
     for _ in 0..400 {
         for g in &mut games {
             if g.session.is_none() {
@@ -230,7 +344,17 @@ fn scenario(profile: &str, large: bool) {
                 g.lan_frame()
             }
         }
-        if games.iter().all(|g| g.lan.playing()) {
+        if capture_grid
+            && games[0].is_loading()
+            && games[0].lan.load_progress()[1..count]
+                .iter()
+                .all(|&p| p > 0)
+        {
+            h.capture(&mut games[0], "loading-grid-host");
+            h.capture(&mut games[count - 1], "loading-grid-guest");
+            capture_grid = false;
+        }
+        if games.iter().all(|g| g.lan.playing() && g.session.is_some()) {
             break;
         }
         if games.iter().any(|g| !g.lan.active()) {
@@ -245,6 +369,10 @@ fn scenario(profile: &str, large: bool) {
             g.lan.view.status,
             g.message
         );
+        assert_eq!(g.report_page(), "battle");
+        for player in &g.lan.view.room.as_ref().unwrap().players {
+            assert_eq!(g.lan.load_progress()[player.row], 100);
+        }
     }
     h.capture(&mut games[0], "before");
     h.capture(&mut games[count - 1], "remote");
@@ -300,7 +428,7 @@ fn scenario(profile: &str, large: bool) {
         games.pop();
         advance(&mut games, profile, 8);
         assert!(games[0].session.as_ref().unwrap().skirmish_census()[count - 1].defeated);
-    } else {
+    } else if roster == Roster::Pair {
         for g in &mut games {
             let session = g.session.as_ref().unwrap();
             let Some(BattleResponse::State { units, .. }) = g.state.as_ref() else {
@@ -517,7 +645,23 @@ fn mounted_migration(
 fn lan_mounted_desktop_battle() {
     let _port = ROOM_PORT.lock().unwrap();
     for profile in ["ra2", "yuri"] {
-        scenario(profile, false)
+        scenario(profile, Roster::Pair)
+    }
+}
+#[test]
+#[ignore = "requires RERA21_ASSETS, localhost port 32121 and both IP families"]
+fn lan_mounted_opening_host_loss() {
+    let _port = ROOM_PORT.lock().unwrap();
+    for profile in ["ra2", "yuri"] {
+        scenario(profile, Roster::OpeningHostLoss)
+    }
+}
+#[test]
+#[ignore = "requires RERA21_ASSETS, localhost port 32121 and both IP families"]
+fn lan_mounted_staggered_loading() {
+    let _port = ROOM_PORT.lock().unwrap();
+    for profile in ["ra2", "yuri"] {
+        scenario(profile, Roster::Staggered)
     }
 }
 #[test]
@@ -525,7 +669,7 @@ fn lan_mounted_desktop_battle() {
 fn lan_mounted_cooperative_battle() {
     let _port = ROOM_PORT.lock().unwrap();
     for profile in ["ra2", "yuri"] {
-        scenario(profile, true)
+        scenario(profile, Roster::Cooperative)
     }
 }
 

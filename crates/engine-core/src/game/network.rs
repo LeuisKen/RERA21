@@ -36,11 +36,15 @@ impl Game {
     fn lan_poll(&mut self) -> Result<(), String> {
         self.lan.poll()?;
         if self.lan.needs_stamp() {
-            let stamp = self
-                .session
-                .as_deref()
-                .and_then(super::BattleSession::sync_stamp)
-                .ok_or("Missing battle during transfer")?;
+            // Go and host loss can arrive in the same poll, before delivery.
+            let stamp = if let Some(startup) = &self.startup {
+                startup.opening()?.1
+            } else {
+                self.session
+                    .as_deref()
+                    .and_then(super::BattleSession::sync_stamp)
+                    .ok_or("Missing battle during transfer")?
+            };
             self.lan.recovered(stamp)?;
         }
         Ok(())
@@ -77,10 +81,17 @@ impl Game {
             self.queue_menu_load();
         }
     }
-    pub(super) fn lan_loaded(&mut self, parts: &super::Parts) -> Result<(), String> {
-        let hash = parts.lan_digest.ok_or("Missing LAN scenario digest")?;
-        let stamp = parts.session.sync_stamp().ok_or("Invalid opening")?;
-        self.lan.loaded(hash, stamp)
+    /// Keep ownership of the staged battle until every player has checked in.
+    pub(super) fn lan_ready(&mut self) -> Result<bool, String> {
+        if !self.lan.local_loaded() {
+            let (hash, stamp) = self
+                .startup
+                .as_ref()
+                .ok_or("Missing LAN startup")?
+                .opening()?;
+            self.lan.loaded(hash, stamp)?;
+        }
+        Ok(self.lan.playing())
     }
     pub(super) fn lan_submit(&mut self, command: Input) {
         if let Err(reason) = self.lan.submit(&command) {

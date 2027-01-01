@@ -117,6 +117,63 @@ fn lan_address_presses_do_not_edit_seats_or_survive_replacing_the_target() {
 }
 
 #[test]
+fn lan_host_browses_authored_maps_before_editing_the_room_recipe() {
+    use crate::lan::Action;
+    use rera21_profiles::seats::RandomMap;
+    for profile in ["ra2", "yuri"] {
+        let assets = tempfile::tempdir().unwrap();
+        let root = assets.path();
+        let authored = crate::config::default_map_for_profile(profile);
+        write_bytes(
+            &root.join(authored.to_ascii_lowercase()),
+            format!("{}[Waypoints]\n0=10\n1=20\n", map_skirmish("Arena")).as_bytes(),
+        );
+        let lib = if profile == "ra2" {
+            write_ra2_base(root);
+            Library::open(&[root.to_path_buf()], profile).unwrap()
+        } else {
+            open_yuri_lib(root)
+        };
+        let mut cfg = base_cfg(root);
+        cfg.profile = profile.into();
+        cfg.map = authored.into();
+        let mut menu = Menu::new(&lib, &cfg);
+        let mut view = lan_room(&cfg, 0, true);
+        let room = view.room.as_mut().unwrap();
+        let recipe = RandomMap {
+            snow: true,
+            woods: 2,
+            ..RandomMap::new(3, 23)
+        }
+        .name();
+        room.map.clone_from(&recipe);
+        room.capacity = 3;
+        menu.update_lan(view, &mut cfg);
+        let saved = cfg.clone();
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 2));
+        assert_eq!(menu.page(), "maps");
+        assert!(!menu.maps.is_random());
+        assert!(menu.maps.name(true).eq_ignore_ascii_case(authored));
+        assert_eq!(menu.maps.name(false), recipe);
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 1));
+        assert!(menu.maps.is_random());
+        assert_eq!(menu.maps.name(true), recipe);
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 8));
+        assert_eq!(cfg, saved);
+        assert!(menu.take_action().is_none());
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 2));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 0));
+        assert_eq!(menu.page(), "setup");
+        assert!(cfg.map.eq_ignore_ascii_case(authored));
+        assert_eq!(cfg.setup.lan_humans, saved.setup.lan_humans);
+        assert!(matches!(
+            menu.take_action(),
+            Some(MenuAction::Lan(Action::Configure))
+        ));
+    }
+}
+
+#[test]
 fn lan_room_preserves_human_slots_and_solo_preferences() {
     use crate::lan::Action;
     let assets = tempfile::tempdir().unwrap();

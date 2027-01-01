@@ -395,14 +395,16 @@ fn maps_use_and_cancel_round_trip_keeps_setup_page() {
     assert!(!click_rail(&mut menu, &mut cfg, &lib, 2)); // → maps
     assert_eq!(menu.page(), "maps");
 
-    // Disabled 隨機地圖.
+    // The random editor is a separate action in the map browser.
     assert!(!click_rail(&mut menu, &mut cfg, &lib, 1));
     assert_eq!(menu.page(), "maps");
+    assert!(menu.maps.is_random());
 
     assert!(!click_rail(&mut menu, &mut cfg, &lib, 8)); // cancel
     assert_eq!(menu.page(), "setup");
 
     assert!(!click_rail(&mut menu, &mut cfg, &lib, 2)); // maps again
+    assert!(!menu.maps.is_random());
     assert!(!click_rail(&mut menu, &mut cfg, &lib, 0)); // use map
     assert_eq!(menu.page(), "setup");
 

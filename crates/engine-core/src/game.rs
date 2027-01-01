@@ -1697,16 +1697,17 @@ impl Game {
             .as_ref()
             .is_some_and(|s| s.step == startup::Step::Deliver)
         {
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.lan.active() {
+                match self.lan_ready() {
+                    Ok(false) => return self.draw_loading(c),
+                    Ok(true) => {}
+                    Err(e) => return self.abandon_load(e, c),
+                }
+            }
             match self.startup.take() {
                 Some(startup) => match startup.into_parts() {
                     Ok(parts) => {
-                        #[cfg(not(target_arch = "wasm32"))]
-                        if self.lan.active()
-                            && let Err(e) = self.lan_loaded(&parts)
-                        {
-                            self.lan_failed(e);
-                            return;
-                        }
                         self.deliver_parts(parts);
                         self.sync_field(c);
                         self.draw_battle(c);
@@ -1729,21 +1730,33 @@ impl Game {
             }
         }
 
+        self.draw_loading(c);
+
+        let Some(startup) = self.startup.as_mut() else {
+            return;
+        };
+        match startup::advance(startup, &mut self.lib, &mut self.cfg, Instant::now()) {
+            Err(err) => self.abandon_load(err, c),
+            #[cfg(not(target_arch = "wasm32"))]
+            Ok(_) if self.lan.active() && startup.percent < startup::PCT_DONE => {
+                if let Err(err) = self.lan.report_progress(startup.percent) {
+                    self.abandon_load(err, c);
+                }
+            }
+            Ok(_) => {}
+        }
+    }
+
+    fn draw_loading(&self, c: &mut Canvas) {
         if let Some(startup) = self.startup.as_ref() {
             c.clear([12, 14, 22, 255]);
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.lan.active() {
+                return startup
+                    .screen
+                    .draw_lan(c, startup.percent, self.lan.load_progress());
+            }
             startup.draw(c);
-        }
-
-        let now = Instant::now();
-        let result = {
-            let Some(startup) = self.startup.as_mut() else {
-                return;
-            };
-            startup::advance(startup, &mut self.lib, &mut self.cfg, now)
-        };
-        match result {
-            Ok(_) => {}
-            Err(err) => self.abandon_load(err, c),
         }
     }
 
