@@ -3,6 +3,7 @@ mod crushing;
 mod disc_drain;
 mod gate_entry;
 mod guard_after_script;
+mod hover_attack_start;
 mod recycle;
 mod site_blast;
 mod soldier_facing;
