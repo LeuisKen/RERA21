@@ -2,6 +2,7 @@ mod charge_crew;
 mod crushing;
 mod recycle;
 mod site_blast;
+mod soldier_facing;
 mod tank_bunker;
 mod turret_spin;
 

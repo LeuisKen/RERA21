@@ -1131,6 +1131,11 @@ impl Battle {
                 self.aim_fixed_building(ui);
                 continue;
             }
+            // A soldier looks where he walks. He turns to a target that he found
+            // on the way once he has stopped.
+            if self.agents[ui].move_cooldown != 0 && self.is_walking_infantry(ui) {
+                continue;
+            }
             // A fixed naval mount follows a moving contact during an in-place
             // turn. An active crossing or script still owns the hull.
             let vessel =
