@@ -1,9 +1,10 @@
 //! Local waypoints use the same per-actor order queue and target checks as
 //! live orders. No actions reach the simulation while the route is edited.
 use super::{
-    BattleSession, KIND_BASE, MemberAction, Mission, OrderKind, Request, SIDE_PLAYER, UnitDto,
-    orders, unit_by_sorted_id, unit_visible,
+    BattleSession, KIND_BASE, MemberAction, Mission, OrderKind, Request, orders, unit_by_sorted_id,
+    unit_visible,
 };
+use rera21_sim::battle::KIND_INFANTRY;
 use rera21_sim::orders::{OrderFocus, OrderSpec};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -528,19 +529,21 @@ impl BattleSession {
         self.battle.as_ref()?.cheer_age(id)
     }
 
-    pub fn cheer_player(&mut self, units: &[UnitDto]) {
+    /// The cheer key, for all soldiers of the player. False when it has to wait.
+    pub fn cheer_player(&mut self) -> bool {
         if self.planning_locked() {
-            return;
+            return false;
         }
-        let ids: Vec<_> = units
-            .iter()
-            .filter(|u| u.side == SIDE_PLAYER && u.kind == 0 && u.hp > 0 && !u.sortie)
-            .map(|u| u.id)
+        let Some(battle) = self.battle.as_mut() else {
+            return false;
+        };
+        let ids: Vec<_> = (battle.units().iter().enumerate())
+            .filter(|&(i, u)| u.kind == KIND_INFANTRY && battle.player_controls_at(i))
+            .map(|(_, u)| u.id)
             .collect();
-        if let Some(battle) = self.battle.as_mut() {
-            battle.order_cheer(&ids);
-        }
+        let accepted = battle.order_cheer(&ids);
         self.apply_session_order_effects();
+        accepted
     }
 }
 

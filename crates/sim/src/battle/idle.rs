@@ -131,9 +131,13 @@ impl Battle {
     }
 
     fn can_fidget(&self, i: usize) -> bool {
+        self.agents[i].order == Order::Idle && self.at_rest(i)
+    }
+
+    /// The soldier stands on the ground and performs no other action.
+    pub(super) fn at_rest(&self, i: usize) -> bool {
         let a = &self.agents[i];
-        a.order == Order::Idle
-            && a.motion.air_height == 0
+        a.motion.air_height == 0
             && a.move_cooldown == 0
             && !a.sleeping
             && !a.hunting

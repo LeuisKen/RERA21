@@ -2169,6 +2169,7 @@ impl Audio {
                         }
                     }
                     21 => self.eva(&cue.value.to_ascii_lowercase()),
+                    113 => self.general("cheersound"),
                     20 => {
                         if let Some(&i) = self.catalog.tracks.get(&cue.value.to_ascii_lowercase()) {
                             self.send(Command::Music(TrackMode::Screen(i)));

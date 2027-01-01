@@ -246,12 +246,13 @@ impl Game {
                 }
             }
             AllToCheer => {
-                if let (Some(session), Some(BattleResponse::State { units, tick, .. })) =
+                if let (Some(session), Some(BattleResponse::State { tick, .. })) =
                     (&mut self.session, self.state.as_ref())
                 {
                     self.saves.record_cheer(*tick);
-                    session.cheer_player(units);
-                    self.audio.general("cheersound");
+                    if session.cheer_player() {
+                        self.audio.general("cheersound");
+                    }
                 }
             }
             Team(op, n) => {

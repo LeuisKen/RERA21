@@ -1,6 +1,6 @@
 //! Queued campaign world mutations from trigger actions
 //! 3 / 6 / 9 / 14 / 32 / 33 / 34 / 36 / 37 / 38 / 42 / 44 / 45 / 60..=63 /
-//! 81 / 88 / 89 / 90 / 95 / 102 / 106 / 108 / 109 / 111 / 113 / 118 / 119..=122 /
+//! 81 / 88 / 89 / 90 / 95 / 102 / 106 / 108 / 109 / 111 / 118 / 119..=122 /
 //! 125 / 128..=130 / 132 / 133.
 //! Decode only; battle apply is elsewhere. Action 3 / 30 enable an existing
 //! base plan in place (no `WorldEffect` for the plan toggle itself).
@@ -127,7 +127,7 @@ pub(crate) enum WorldEffect {
         x: i32,
         y: i32,
     },
-    /// Idle infantry cheer for the named house (action 113).
+    /// The soldiers on guard of the named house cheer (action 113).
     Cheer {
         owner: String,
     },
@@ -488,12 +488,6 @@ impl Mission {
                 self.effects
                     .push(WorldEffect::CreateCrate { crate_type, x, y });
             }
-            113 => {
-                let Some(owner) = self.resolve_cheer_owner(idx, &action.params[1]) else {
-                    return;
-                };
-                self.effects.push(WorldEffect::Cheer { owner });
-            }
             37 | 38 => {
                 // Real entry is `apply_alliance` (actions 37/38). Decode-only path
                 // still emits Alliance for battle diplomacy consumers.
@@ -552,21 +546,6 @@ impl Mission {
         }
     }
 
-    fn resolve_cheer_owner(&self, idx: usize, raw: &str) -> Option<String> {
-        let id = parse_i64(raw)?;
-        if id == -1 {
-            return self.triggers.get(idx).and_then(|t| {
-                let name = t.owner_name.trim();
-                if name.is_empty() || is_none(name) {
-                    None
-                } else {
-                    Some(name.to_string())
-                }
-            });
-        }
-        self.house_by_id.get(&id).cloned()
-    }
-
     /// Take and clear effects queued during the last advance / force chain.
     pub(crate) fn drain_effects(&mut self) -> Vec<WorldEffect> {
         mem::take(&mut self.effects)
@@ -601,7 +580,7 @@ impl Mission {
         Some((owner, side))
     }
 
-    fn resolve_purge_owner(&self, idx: usize, raw: &str) -> Option<String> {
+    pub(super) fn resolve_purge_owner(&self, idx: usize, raw: &str) -> Option<String> {
         let id = parse_i64(raw)?;
         if id == -1 {
             return None;

@@ -579,6 +579,16 @@ impl Mission {
                     }
                 }
             }
+            113 => {
+                // The sound belongs to the house. It plays once, also when
+                // no soldier is able to cheer.
+                if let Some(owner) = self.resolve_purge_owner(idx, &action.params[1])
+                    && self.house_slot(&owner).is_some()
+                {
+                    self.effects.push(WorldEffect::Cheer { owner });
+                    self.push_cue(tick, 113, String::new(), None, None, None);
+                }
+            }
             114 => {
                 if let Some(slot) = flashes::parse_sidebar_slot(&action.params[1]) {
                     self.push_cue(tick, 114, slot.to_string(), None, None, None);
