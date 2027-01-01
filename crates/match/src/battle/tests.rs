@@ -1,5 +1,6 @@
 mod charge_crew;
 mod crushing;
+mod disc_drain;
 mod gate_entry;
 mod guard_after_script;
 mod recycle;
