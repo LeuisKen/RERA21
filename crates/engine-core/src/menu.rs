@@ -34,8 +34,8 @@ use setup::Panel;
 use skin::{BTN_ROWS, RailNav, Skin};
 use web_time::Instant;
 
-const LOGIC_W: i32 = 800;
-const LOGIC_H: i32 = 600;
+pub(crate) const LOGIC_W: i32 = 800;
+pub(crate) const LOGIC_H: i32 = 600;
 const PHYS_W: i32 = 1280;
 const PHYS_H: i32 = 960;
 
@@ -1876,7 +1876,7 @@ fn sync_faction_from_setup(cfg: &mut Config) {
     };
 }
 
-fn to_logic(x: i32, y: i32) -> (i32, i32) {
+pub(crate) fn to_logic(x: i32, y: i32) -> (i32, i32) {
     ((x * 5) / 8, (y * 5) / 8)
 }
 
@@ -1896,6 +1896,27 @@ fn rail_row_at(x: i32, y: i32) -> Option<usize> {
 fn clear_logic(c: &mut Canvas) {
     for px in as_pixels_mut(&mut c.pixels) {
         px.copy_from_slice(&[0, 0, 0, 255]);
+    }
+}
+
+/// Expand a centred shell-sized dialog in place. Read from both outside
+/// edges towards the centre so an output row never destroys a future input.
+/// Only one logical scanline is needed, even when source and destination overlap.
+pub(crate) fn expand_centered_logic(c: &mut Canvas) {
+    let (w, h) = (PHYS_W as usize, PHYS_H as usize);
+    if (c.w, c.h) != (w, h) {
+        return;
+    }
+    let left = (w - LOGIC_W as usize) / 2;
+    let top = (h - LOGIC_H as usize) / 2;
+    let pixels = as_pixels_mut(&mut c.pixels);
+    let mut row = [[0; 4]; LOGIC_W as usize];
+    for y in (0..h / 2).chain((h / 2..h).rev()) {
+        let start = (top + y * LOGIC_H as usize / h) * w + left;
+        row.copy_from_slice(&pixels[start..start + LOGIC_W as usize]);
+        for (x, pixel) in pixels[y * w..(y + 1) * w].iter_mut().enumerate() {
+            *pixel = row[x * LOGIC_W as usize / w];
+        }
     }
 }
 

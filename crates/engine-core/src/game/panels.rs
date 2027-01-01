@@ -108,9 +108,7 @@ impl Game {
         } else if self.in_shell() {
             self.menu.as_ref()?.player_name_area()
         } else {
-            self.hud
-                .editing_save()
-                .then_some(crate::menu::dialogs::EDIT)
+            self.hud.save_edit_area()
         }
     }
 

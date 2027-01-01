@@ -242,7 +242,8 @@ impl Keys {
         button(c, "gui:assign", "Assign", 576, 580, self.preview.is_some());
         button(c, "gui:resetall", "Reset All", 576, 633, true);
         if let Some(err) = self.error.as_deref() {
-            font::label(c, err, 12, 938, 1050, 15, false, INK);
+            let (left, top, width, _) = h.panel.layout.body();
+            font::label(c, err, left + 12, 938 - top, width - 62, 15, false, INK);
         }
         if self.expanded {
             let hgt = 20 * GROUPS.len() as i32;

@@ -1638,3 +1638,22 @@ fn map_filters_follow_profile_catalog_and_loose_metadata() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn centered_dialog_matches_shell_projection_at_every_pixel() {
+    let mut c = Canvas::new();
+    let mut src = Canvas::new();
+    src.resize(LOGIC_W as usize, LOGIC_H as usize);
+    let mut expected = Canvas::new();
+    let (left, top) = ((c.w - src.w) / 2, (c.h - src.h) / 2);
+    for (i, pixel) in as_pixels_mut(&mut src.pixels).iter_mut().enumerate() {
+        *pixel = (i as u32).to_ne_bytes();
+    }
+    for (y, row) in src.pixels.chunks_exact(src.w * 4).enumerate() {
+        let start = ((y + top) * c.w + left) * 4;
+        c.pixels[start..start + row.len()].copy_from_slice(row);
+    }
+    present_logic(&src, &mut expected);
+    expand_centered_logic(&mut c);
+    assert!(c.pixels == expected.pixels);
+}

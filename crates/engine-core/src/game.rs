@@ -3070,7 +3070,7 @@ impl Game {
         if self.hud.menu {
             c.clear([0, 0, 0, 255]);
             if let Some(bar) = self.bar.as_ref() {
-                bar.draw_message_strip(c);
+                bar.draw_message_strip(c, self.hud.panel_inset());
             }
             self.hud.draw_panel(
                 c,
