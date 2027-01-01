@@ -24,6 +24,28 @@ fn coop() -> Room {
 }
 
 #[test]
+fn telemetry_requires_whole_records_before_updating_the_monitor() {
+    let mut guest = Link::default();
+    guest.view.room = Some(coop());
+    guest.migration.members = 1;
+    guest.reset_meters();
+    let report = [2, 0, 42, 0, 1, 10, 0, 0, 0, 20, 0, 0, 0];
+    for end in 2..report.len() {
+        assert!(guest.read_report(&report[..end]).is_err());
+    }
+    let mut extra = report.to_vec();
+    extra.push(0);
+    assert!(guest.read_report(&extra).is_err());
+    assert_eq!(guest.meters.display.rows[0].rtt_ms, 0);
+    guest.read_report(&report).unwrap();
+    let row = &guest.meters.display.rows[0];
+    assert_eq!(
+        (row.rtt_ms, row.lag, row.tx_bps, row.rx_bps),
+        (42, 1, 10, 20)
+    );
+}
+
+#[test]
 fn human_limit_does_not_limit_the_total_roster() {
     let mut r = coop();
     for i in 1..ONLINE_INITIAL_SEATS {

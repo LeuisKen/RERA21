@@ -162,16 +162,17 @@ impl Link {
         let Some((&window, rows)) = body.split_first() else {
             return Err("Empty telemetry".into());
         };
+        let (rows, trailing) = rows.as_chunks::<12>();
         if !(2..=turn::WINDOW as u8).contains(&window)
-            || !rows.len().is_multiple_of(12)
-            || rows.len() > ONLINE_MAX_SEATS * 12
+            || !trailing.is_empty()
+            || rows.len() > ONLINE_MAX_SEATS
         {
             return Err("Bad telemetry".into());
         }
         let m = &mut self.meters.display;
         m.window = window.into();
         let mut seen = 0u32;
-        for r in rows.chunks_exact(12) {
+        for r in rows {
             let p = m
                 .rows
                 .iter_mut()
