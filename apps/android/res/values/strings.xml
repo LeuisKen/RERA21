@@ -4,6 +4,7 @@
     <string name="copy_failed">Could not copy the selection. Check the file type, available storage and read permission.</string>
     <string name="documents_unavailable">Some documents are unavailable. Wait for loading to finish and select them again.</string>
     <string name="zip_required">Select a ZIP archive.</string>
-    <string name="wrong_type">Select a MIX or ZIP file.</string>
+    <string name="wrong_type">Choose a game data file, map or ZIP archive.</string>
     <string name="too_large">Use game ZIPs and resources up to 1 GiB each. Mod ZIPs and folders must be smaller than 4 GiB.</string>
+    <string name="preparing">Preparing game files…</string>
 </resources>

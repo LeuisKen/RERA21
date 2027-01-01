@@ -293,16 +293,18 @@ impl Page {
                     self.t("校验文件", "Verify files"),
                     false,
                 );
-                add(
-                    Remove,
-                    (384, 644, 264, 60),
-                    if managed {
-                        self.t("移除副本", "Remove copy")
-                    } else {
-                        self.t("解除关联", "Unlink folder")
-                    },
-                    false,
-                );
+                if !item.is_some_and(|e| e.bundled()) {
+                    add(
+                        Remove,
+                        (384, 644, 264, 60),
+                        if managed {
+                            self.t("移除副本", "Remove copy")
+                        } else {
+                            self.t("解除关联", "Unlink folder")
+                        },
+                        false,
+                    );
+                }
                 let name = self.profile_name(self.profile);
                 let label = if self.zh {
                     format!("启动{name}")
@@ -536,7 +538,9 @@ impl Page {
                 .map(|e| e.bytes)
                 .sum::<u64>();
             if let Some(e) = self.entries.get(self.index) {
-                let kind = if e.managed() {
+                let kind = if e.bundled() {
+                    self.t("内置资源", "Built in")
+                } else if e.managed() {
                     self.t("已导入", "Imported")
                 } else {
                     self.t("已关联", "Linked")
@@ -557,7 +561,18 @@ impl Page {
                     24,
                     GOLD,
                 );
-                if let Some(base) = &self.base
+                if e.bundled() {
+                    label_wrap(
+                        c,
+                        self.t("随应用安装，只读。", "Included with the app. Read only."),
+                        148,
+                        500,
+                        984,
+                        62,
+                        21,
+                        TEXT,
+                    );
+                } else if let Some(base) = &self.base
                     && let Ok(path) = e.path(base)
                 {
                     label_wrap(c, &path.to_string_lossy(), 148, 500, 984, 62, 21, TEXT);

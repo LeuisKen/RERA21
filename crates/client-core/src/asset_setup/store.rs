@@ -19,6 +19,12 @@ pub(super) type Result<T> = std::result::Result<T, Box<dyn std::error::Error + S
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 enum Source {
+    // The installation path can change between launches. Persist only the
+    // preference, never an absolute path into the application bundle.
+    Bundled {
+        #[serde(skip)]
+        root: PathBuf,
+    },
     Folder(PathBuf),
     Import {
         slot: String,
@@ -36,13 +42,19 @@ pub(super) struct Entry {
 }
 
 impl Entry {
+    pub fn bundled(&self) -> bool {
+        matches!(self.source, Source::Bundled { .. })
+    }
+
     pub fn managed(&self) -> bool {
         matches!(self.source, Source::Import { .. })
     }
 
     pub fn path(&self, base: &Path) -> Result<PathBuf> {
         match &self.source {
-            Source::Folder(path) if path.is_absolute() => Ok(path.clone()),
+            Source::Folder(path) | Source::Bundled { root: path } if path.is_absolute() => {
+                Ok(path.clone())
+            }
             Source::Import { slot, .. }
                 if slot.strip_prefix("pack-").is_some_and(|id| {
                     id.len() == 12 && id.bytes().all(|b| b.is_ascii_alphanumeric())
@@ -143,10 +155,49 @@ pub(super) fn location() -> Option<PathBuf> {
 // Most recently selected source first within each profile.
 pub(super) fn entries(base: &Path) -> Result<Vec<Entry>> {
     let path = base.join("sources.json");
-    if !path.try_exists()? {
-        return Ok(Vec::new());
+    let list = if path.try_exists()? {
+        read_json(&path)?
+    } else {
+        Vec::new()
+    };
+    let bundle = std::env::var_os("RERA21_BUNDLED_ASSETS").map(PathBuf::from);
+    Ok(with_bundle(list, bundle.as_deref()))
+}
+
+fn with_bundle(mut list: Vec<Entry>, root: Option<&Path>) -> Vec<Entry> {
+    let Some(root) = root.filter(|p| p.is_absolute() && p.is_dir()) else {
+        list.retain(|e| !e.bundled());
+        return list;
+    };
+    for profile in [ProfileId::Yuri, ProfileId::Ra2] {
+        let previous = list
+            .iter()
+            .position(|e| e.bundled() && e.profile == profile);
+        if !profile.complete_in(root)
+            || (!profile.base().is_empty() && !ProfileId::Ra2.complete_in(root))
+        {
+            list.retain(|e| !e.bundled() || e.profile != profile);
+            continue;
+        }
+        let bytes = profile
+            .required()
+            .iter()
+            .chain(profile.optional_import_files(true).iter())
+            .filter_map(|name| fs::metadata(root.join(name)).ok())
+            .map(|m| m.len())
+            .sum();
+        let entry = Entry {
+            profile,
+            source: Source::Bundled { root: root.into() },
+            bytes,
+        };
+        if let Some(i) = previous {
+            list[i] = entry;
+        } else {
+            list.push(entry);
+        }
     }
-    read_json(&path)
+    list
 }
 
 // A combined install can serve both modes with one receipt. An explicitly
@@ -237,7 +288,14 @@ pub(super) fn saved_in(base: &Path, profile: Option<&str>) -> Option<(ProfileId,
         None => list.first()?.profile,
     };
     let item = list.get(selected(base, &list, id)?)?;
-    Some((id, registered_roots(base, &list, id, item).ok()?))
+    let roots = registered_roots(base, &list, id, item).ok().or_else(|| {
+        // A disconnected external folder must not strand an offline install.
+        let fallback = list
+            .iter()
+            .find(|e| e.bundled() && e.profile == id && !item.bundled())?;
+        registered_roots(base, &list, id, fallback).ok()
+    })?;
+    Some((id, roots))
 }
 
 fn write_list(base: &Path, list: &[Entry]) -> Result<()> {
@@ -250,6 +308,9 @@ fn write_list(base: &Path, list: &[Entry]) -> Result<()> {
 }
 
 pub(super) fn remove(base: &Path, entry: &Entry) -> Result<()> {
+    if entry.bundled() {
+        return Err("Bundled game data is read-only".into());
+    }
     let mut list = entries(base)?;
     if !list.contains(entry) {
         return Err("Source is no longer registered".into());
@@ -528,7 +589,7 @@ fn stage(
     if let Source::Import { additional, .. } = &entry.source {
         files.extend(additional.keys().map(|name| path.join(name)));
     }
-    if entry.profile == profile && (!entry.managed() || staging.is_some()) {
+    if entry.profile == profile && !entry.bundled() && (!entry.managed() || staging.is_some()) {
         entry.bytes = files
             .iter()
             .try_fold(0, |n, p| fs::metadata(p).map(|meta| n + meta.len()))?;

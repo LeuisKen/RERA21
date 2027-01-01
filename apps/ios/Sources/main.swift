@@ -120,6 +120,12 @@ private func relocateSandboxContainerPaths(in dataURL: URL, liveDocumentsPath: S
 
 setenv("RERA21_CONFIG_DIR", dataURL.path, 1)
 setenv("RERA21_SAVE_DIR", savesURL.path, 1)
+// Resolve the read-only bundle on every launch. Its installation path can
+// change after an update, independently of the writable Documents container.
+if let bundled = Bundle.main.resourceURL?.appendingPathComponent("GameData", isDirectory: true),
+   (try? bundled.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+    setenv("RERA21_BUNDLED_ASSETS", bundled.path, 1)
+}
 NSLog("RERA21 sandbox data dir: \(dataURL.path), saves dir: \(savesURL.path)")
 
 migrateLegacySavesIfNeeded(in: dataURL, to: savesURL)

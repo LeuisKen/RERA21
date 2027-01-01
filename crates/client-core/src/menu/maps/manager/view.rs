@@ -1,5 +1,7 @@
 use super::super::{Canvas, HOVER, SELECT, YELLOW, list::Layout, random::button};
-use super::{Focus, Manager, Rect, Tab, store};
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+use super::store;
+use super::{Focus, Manager, Rect, Tab};
 use crate::menu::{dialogs::contains, font::label};
 
 const GOLD: [u8; 4] = [247, 212, 144, 255];
@@ -58,6 +60,23 @@ impl Manager {
         if contains(xy, GO) {
             self.search();
         } else if contains(xy, PICK) {
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            match self.tab {
+                Tab::Library | Tab::Disk => {
+                    self.selection = crate::host_hooks::pick_map(self.tab == Tab::Disk);
+                    if self.selection.is_none() {
+                        self.notice = "無法開啟檔案選擇器".into();
+                    }
+                }
+                Tab::Web => {
+                    if let Some(text) = crate::host_hooks::read_clipboard() {
+                        self.sources.server.clear();
+                        self.focus = Some(Focus::Source);
+                        self.input(text.trim());
+                    }
+                }
+            }
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
             match self.tab {
                 Tab::Library => {
                     if let Err(e) =
@@ -134,6 +153,8 @@ impl Manager {
         control(
             PICK,
             match self.tab {
+                Tab::Library if cfg!(any(target_os = "ios", target_os = "android")) => "匯入檔案",
+                Tab::Disk if cfg!(any(target_os = "ios", target_os = "android")) => "選擇目錄",
                 Tab::Library => "開啟目錄",
                 Tab::Disk => "選擇",
                 Tab::Web => "貼上",
@@ -165,7 +186,11 @@ impl Manager {
         if local {
             label(
                 c,
-                "可直接放入地圖檔，選取時保留原件。",
+                if cfg!(any(target_os = "ios", target_os = "android")) {
+                    "匯入單張地圖，或到「搜尋目錄」選資料夾。"
+                } else {
+                    "可直接放入地圖檔，選取時保留原件。"
+                },
                 62,
                 131,
                 342,

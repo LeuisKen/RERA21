@@ -24,15 +24,29 @@ if [[ -z "$version" ]]; then
         shared && /^version[ ]*=/ {print $2; exit}' "$root/Cargo.toml")
 fi
 code=${RERA21_VERSION_CODE:-1}
-mkdir -p build
-tmp=$(mktemp -d "$PWD/build/tmp.XXXXXX")
+manifest=AndroidManifest.xml
+output=build/RERA21-android-arm64-unsigned.apk
+bundle=${RERA21_BUNDLE_DIR:-}
+if [[ -n "$bundle" ]]; then
+    output=${RERA21_ANDROID_OUT:?Set RERA21_ANDROID_OUT outside the repository}
+    [[ "$bundle" == /* && "$output" == /* ]] || { echo "Use absolute paths" >&2; exit 1; }
+    private_manifest=$(python3 bundle.py prepare "$bundle" "$output")
+    tmp=$(mktemp -d "$(dirname "$output")/tmp.XXXXXX")
+else
+    mkdir -p build
+    tmp=$(mktemp -d "$PWD/build/tmp.XXXXXX")
+fi
 trap 'rm -rf -- "$tmp"' EXIT
+if [[ -n "$bundle" ]]; then
+    manifest="$tmp/AndroidManifest.xml"
+    printf '%s\n' "$private_manifest" > "$manifest"
+fi
 mkdir "$tmp/gen" "$tmp/classes" "$tmp/dex"
 cp -R res "$tmp/res"
 mkdir -p "$tmp/res/drawable-nodpi"
 cp "$root/crates/client-core/branding/Icon.png" "$tmp/res/drawable-nodpi/app_icon.png"
 "$tools/aapt2" compile --dir "$tmp/res" -o "$tmp/res.zip"
-"$tools/aapt2" link -I "$platform" --manifest AndroidManifest.xml --version-code "$code" \
+"$tools/aapt2" link -I "$platform" --manifest "$manifest" --version-code "$code" \
     --version-name "${version:?Set RERA21_VERSION}" --java "$tmp/gen" -o "$tmp/base.apk" "$tmp/res.zip"
 javac -encoding UTF-8 --release 11 -classpath "$platform" -d "$tmp/classes" \
     "$tmp/gen/com/rera21/android/R.java" java/com/rera21/android/*.java
@@ -63,6 +77,9 @@ if [[ "${1:-}" != --check-java ]]; then
     mkdir -p "$tmp/lib/arm64-v8a"
     cp "$lib" "$tmp/lib/arm64-v8a/librera21_android.so"
     (cd "$tmp" && zip -q -0 base.apk lib/arm64-v8a/librera21_android.so)
+    if [[ -n "$bundle" ]]; then
+        python3 bundle.py append "$bundle" "$tmp/base.apk"
+    fi
 fi
 "$tools/zipalign" -P 16 -f 4 "$tmp/base.apk" "$tmp/aligned.apk"
 "$tools/zipalign" -P 16 -c 4 "$tmp/aligned.apk"
@@ -70,7 +87,6 @@ fi
 if [[ "${1:-}" == --check-java ]]; then
     echo 'Checked Java, resources, manifest, DEX and APK alignment. No installable package produced.'
 else
-    output=build/RERA21-android-arm64-unsigned.apk
     mv "$tmp/aligned.apk" "$output"
-    echo "$PWD/$output"
+    echo "$(cd "$(dirname "$output")" && pwd)/$(basename "$output")"
 fi

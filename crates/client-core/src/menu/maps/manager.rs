@@ -108,6 +108,8 @@ pub(in crate::menu) struct Manager {
     selected: usize,
     pub preview: Option<Image>,
     pending: Option<Receiver<Result<Outcome, String>>>,
+    #[cfg(any(test, target_os = "ios", target_os = "android"))]
+    selection: Option<Receiver<std::path::PathBuf>>,
     confirming: bool,
     pub notice: String,
 }
@@ -126,6 +128,8 @@ impl Manager {
             selected: 0,
             preview: None,
             pending: None,
+            #[cfg(any(test, target_os = "ios", target_os = "android"))]
+            selection: None,
             confirming: false,
             notice: String::new(),
         }
@@ -154,6 +158,10 @@ impl Manager {
     }
 
     fn clear_results(&mut self) {
+        #[cfg(any(test, target_os = "ios", target_os = "android"))]
+        {
+            self.selection = None;
+        }
         self.confirming = false;
         self.focus = None;
         self.items.clear();
@@ -343,6 +351,18 @@ impl Manager {
     }
 
     pub(super) fn poll(&mut self) -> Option<Change> {
+        #[cfg(any(test, target_os = "ios", target_os = "android"))]
+        if let Some(rx) = &self.selection {
+            match rx.try_recv() {
+                Ok(path) => {
+                    self.tab = Tab::Disk;
+                    self.sources.folder = path.to_string_lossy().into_owned();
+                    self.search();
+                }
+                Err(TryRecvError::Disconnected) => self.selection = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
         let result = match self.pending.as_ref()?.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return None,
@@ -494,6 +514,24 @@ mod tests {
         assert!(m.poll().is_none());
         assert!(m.notice.is_empty());
     }
+    #[test]
+    fn picker_results_are_scoped_to_the_requesting_map_dialog() {
+        let mut manager = Manager::new(ProfileId::Yuri);
+        manager.open = true;
+        let (tx, rx) = channel();
+        manager.selection = Some(rx);
+        manager.close();
+        assert!(tx.send("old.map".into()).is_err());
+        assert!(manager.poll().is_none());
+        assert!(!manager.open);
+        let (tx, rx) = channel();
+        manager.open = true;
+        manager.selection = Some(rx);
+        manager.switch(Tab::Web);
+        assert!(tx.send("stale.map".into()).is_err());
+        assert_eq!(manager.tab, Tab::Web);
+    }
+
     #[test]
     fn editing_a_different_server_clears_the_previous_results() {
         let mut m = Manager::new(ProfileId::Yuri);

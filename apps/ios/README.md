@@ -20,3 +20,16 @@ and static libraries stay local.
 
 Import your own game files from Files. Test landscape in both directions,
 file picker cancellation, safe areas and foreground recovery during a match.
+
+## Local testing with bundled data
+
+For an offline build, stage a flat folder named `GameData` in the app's
+resource directory before signing. Keep the source data and staged app
+outside the repository. Only include files you have permission to package.
+An ordinary build contains no game archives.
+
+The app resolves its read-only data directory on every launch. Settings,
+saves, imported maps and installed mods remain in the writable sandbox.
+Use the in-game resource manager to switch between the installed games.
+In the skirmish map manager, select an individual file from the library tab
+or choose a folder from the directory tab.

@@ -36,16 +36,37 @@ tools="$ANDROID_HOME/build-tools/35.0.1"
 "$ANDROID_HOME/platform-tools/adb" install -r build/test.apk
 ```
 
+## Optional private data package
+
+The default build includes no game data. For a local test with archives you are
+authorized to package, set both variables below. Use absolute paths outside
+the checkout. The input directory must contain only regular MIX files, including
+the base game, and the output directory must already exist.
+
+```sh
+RERA21_BUNDLE_DIR="$HOME/GameData/selected-mix" \
+RERA21_ANDROID_OUT="$HOME/Builds/local-unsigned.apk" ./build.sh
+```
+
+This option requires Python 3.9+ and produces a large APK. Allow room on the
+device for the installed APK and a separate copy of the unpacked archives.
+The private launcher prepares the files in the background before starting
+the native client. It verifies each archive during extraction and publishes
+the new directory atomically. A failed update preserves the earlier installation.
+Subsequent launches reuse that directory until the packaged inventory changes.
+
 ## Device checks
 
 Use an arm64 device running Android 9+ with OpenGL ES 3 or newer. Vulkan is
-optional. The APK contains no game data.
+optional.
 
-- Select a local ZIP, MIX or folder in the system document picker. The host
-  requests read access for that selection and copies it to private storage.
-  ZIPs stay in app files through Activity recreation. The next cold start
-  clears ZIPs and interrupted copies. Folders and loose files persist so
-  linked sources survive restarts. Identical selections reuse their slot
+- Select a local ZIP, MIX, mod file, map (.map, .mpr, .yrm or .mmx) or folder
+  in the system document picker. The host requests read access for that
+  selection and copies it to private storage.
+  ZIPs and loose map or mod files stay in app files through Activity recreation.
+  The next cold start clears staged copies and interrupted imports. Folders
+  and MIX files persist so linked sources survive restarts. Identical
+  selections reuse their slot
   even if a provider changes its listing order. Import external changes
   again. A provider still loading its results prompts a retry.
 - Cancel the picker and a folder copy. Verify that a cancelled import does

@@ -3,6 +3,7 @@
 mod catalog;
 mod discovery;
 mod manager;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) use manager::open_folder;
 mod scan;
 mod skin;

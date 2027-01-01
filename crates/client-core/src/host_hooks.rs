@@ -10,6 +10,18 @@ type FilePicker = fn(bool, bool);
 
 static CLIPBOARD_READER: Mutex<Option<ClipboardReader>> = Mutex::new(None);
 static FILE_PICKER: Mutex<Option<FilePicker>> = Mutex::new(None);
+#[cfg(any(target_os = "ios", target_os = "android"))]
+static MAP_CHOICE: Mutex<Option<std::sync::mpsc::Sender<PathBuf>>> = Mutex::new(None);
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn pick_map(folder: bool) -> Option<std::sync::mpsc::Receiver<PathBuf>> {
+    let picker = FILE_PICKER.lock().ok().and_then(|slot| *slot)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    *MAP_CHOICE.lock().ok()? = Some(tx);
+    picker(folder, false);
+    Some(rx)
+}
+
 static PICKED_PATHS: Mutex<VecDeque<PathBuf>> = Mutex::new(VecDeque::new());
 
 /// Register a host clipboard text reader (used when `arboard` is unavailable).
@@ -41,6 +53,10 @@ pub(crate) fn open_file_picker(folder: bool, zip_only: bool) -> bool {
     let Some(picker) = FILE_PICKER.lock().ok().and_then(|slot| *slot) else {
         return false;
     };
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    if let Ok(mut destination) = MAP_CHOICE.lock() {
+        destination.take();
+    }
     picker(folder, zip_only);
     true
 }
@@ -48,6 +64,15 @@ pub(crate) fn open_file_picker(folder: bool, zip_only: bool) -> bool {
 /// Enqueue a path delivered asynchronously by the host file/folder picker.
 #[allow(dead_code)] // Consumed by platform shells (e.g. iOS UIDocumentPicker) via library entry.
 pub fn push_picked_path(path: PathBuf) {
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    if let Ok(mut destination) = MAP_CHOICE.lock()
+        && let Some(tx) = destination.take()
+    {
+        // A closed map dialog drops the receiver. Do not forward late results
+        // to a different import flow.
+        let _ = tx.send(path);
+        return;
+    }
     if let Ok(mut queue) = PICKED_PATHS.lock() {
         queue.push_back(path);
     }

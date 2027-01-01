@@ -292,3 +292,48 @@ fn unreadable_bundled_base_uses_the_whole_separate_set_until_repaired() {
     let restored = Library::open(&roots, "yuri").unwrap();
     assert!(restored.has("bundled.ini") && !restored.has("separate.ini"));
 }
+
+#[test]
+fn bundled_profiles_follow_reinstall_without_persisting_app_paths() {
+    let data = tempdir().unwrap();
+    let first = data.path().join("OriginalBundle");
+    let second = data.path().join("ReinstalledBundle");
+    source(&first, ProfileId::Yuri);
+    assert!(with_bundle(Vec::new(), Some(&first)).is_empty());
+    source(&first, ProfileId::Ra2);
+    let list = with_bundle(Vec::new(), Some(&first));
+    assert_eq!(list.len(), 2);
+    assert!(list.iter().all(Entry::bundled));
+    let saved = serde_json::to_string(&list).unwrap();
+    assert!(!saved.contains("OriginalBundle"));
+    fs::rename(first, &second).unwrap();
+    let restored = with_bundle(serde_json::from_str(&saved).unwrap(), Some(&second));
+    assert_eq!(restored.len(), 2);
+    for e in &restored {
+        assert_eq!(
+            registered_roots(data.path(), &restored, e.profile, e).unwrap(),
+            std::slice::from_ref(&second)
+        );
+        assert!(remove(data.path(), e).is_err());
+    }
+    assert!(with_bundle(restored, None).is_empty());
+}
+
+#[test]
+fn a_registered_source_keeps_priority_over_the_builtin_profile() {
+    let data = tempdir().unwrap();
+    let custom = data.path().join("Imported");
+    let default = data.path().join("Bundled");
+    source(&custom, ProfileId::Ra2);
+    source(&default, ProfileId::Ra2);
+    source(&default, ProfileId::Yuri);
+    let entry = Entry {
+        profile: ProfileId::Ra2,
+        source: Source::Folder(custom),
+        bytes: 0,
+    };
+    let list = with_bundle(vec![entry], Some(&default));
+    assert_eq!(selected(data.path(), &list, ProfileId::Ra2), Some(0));
+    let i = selected(data.path(), &list, ProfileId::Yuri).unwrap();
+    assert!(list[i].bundled());
+}

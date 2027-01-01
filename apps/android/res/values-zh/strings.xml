@@ -4,6 +4,7 @@
     <string name="copy_failed">复制失败，请检查文件类型、存储空间和读取权限。</string>
     <string name="documents_unavailable">文件尚未就绪，请等文件列表加载完成后重新选择。</string>
     <string name="zip_required">请选择 ZIP 压缩包。</string>
-    <string name="wrong_type">请选择 MIX 或 ZIP 文件。</string>
+    <string name="wrong_type">请选择游戏资源、地图或 ZIP 文件。</string>
     <string name="too_large">游戏 ZIP 和单件资源不超过 1 GiB，MOD ZIP 与文件夹总大小需小于 4 GiB。</string>
+    <string name="preparing">正在准备游戏资源…</string>
 </resources>

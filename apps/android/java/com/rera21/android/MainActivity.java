@@ -44,6 +44,11 @@ public final class MainActivity extends NativeActivity {
         try {
             Path root = getFilesDir().toPath().resolve("RERA21");
             Path saves = Files.createDirectories(root.resolve("saves"));
+            String bundle = getIntent().getStringExtra(BundleActivity.EXTRA);
+            if (bundle != null && bundle.matches("[0-9a-f]{64}")) {
+                Path path = root.resolve("bundled").resolve(bundle);
+                if (Files.isDirectory(path)) Os.setenv("RERA21_BUNDLED_ASSETS", path.toString(), true);
+            }
             Os.setenv("HOME", getFilesDir().getAbsolutePath(), true);
             Os.setenv("TMPDIR", getCacheDir().getAbsolutePath(), true);
             Os.setenv("RERA21_CONFIG_DIR", root.toString(), true);

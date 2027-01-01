@@ -83,7 +83,7 @@ final class LocalImport {
         }
     }
 
-    private static Path privateFolder(Path parent, String name) throws IOException {
+    static Path privateFolder(Path parent, String name) throws IOException {
         Path path = parent.resolve(name);
         if (!Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) Files.createDirectory(path);
         return path;
@@ -101,6 +101,24 @@ final class LocalImport {
         return path;
     }
 
+    // Accept data documents in the general picker. The client validates contents
+    // and applies the selected game's profile and format limits on import.
+    private static boolean gameData(String name) {
+        int dot = name.lastIndexOf('.');
+        if (dot < 1) return false;
+        switch (name.substring(dot + 1)) {
+            case "map": case "mpr": case "yrm": case "mmx":
+            case "mix": case "ini": case "pal": case "shp": case "sha":
+            case "vxl": case "hva": case "tem": case "sno": case "urb":
+            case "ubn": case "lun": case "des": case "tmp": case "pcx":
+            case "csf": case "fnt": case "idx": case "bag": case "wav":
+            case "pkt": case "bik":
+                return true;
+            default:
+                return name.equals("subtitle.txt") || name.equals("subtitlemd.txt");
+        }
+    }
+
     Path stage(Uri uri, boolean tree, boolean zipOnly) throws IOException {
         if (!ContentResolver.SCHEME_CONTENT.equals(uri.getScheme()) || uri.getAuthority() == null) {
             throw new IOException("Expected a document URI");
@@ -109,11 +127,12 @@ final class LocalImport {
         String name = displayName(tree ? DocumentsContract.buildDocumentUriUsingTree(uri, id) : uri);
         String lower = name.toLowerCase(Locale.ROOT);
         boolean archive = !tree && lower.endsWith(".zip");
-        if (!tree && !archive && (zipOnly || !lower.endsWith(".mix"))) {
+        if (!tree && !archive && (zipOnly || !gameData(lower))) {
             throw new Failure(zipOnly ? R.string.zip_required : R.string.wrong_type);
         }
         Path work = session(files);
-        Path target = archive ? work : privateFolder(privateFolder(files, "RERA21"), "imports");
+        Path target = tree || lower.endsWith(".mix")
+                ? privateFolder(privateFolder(files, "RERA21"), "imports") : work;
         Path root = Files.createTempDirectory(work, "source-");
         try {
             Path selected = root.resolve(name);
@@ -183,7 +202,7 @@ final class LocalImport {
         }
     }
 
-    private static MessageDigest sha256() {
+    static MessageDigest sha256() {
         try {
             return MessageDigest.getInstance("SHA-256");
         } catch (NoSuchAlgorithmException impossible) {
@@ -219,7 +238,7 @@ final class LocalImport {
         return slot.resolve(name);
     }
 
-    private static void discard(Path root) {
+    static void discard(Path root) {
         try {
             Files.walkFileTree(root, new SimpleFileVisitor<Path>() {
                 @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attrs)
