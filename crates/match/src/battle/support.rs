@@ -172,6 +172,9 @@ pub(super) struct Scan {
 /// Per-session support powers. `sync` owns grants; `tick` charges + effects.
 #[derive(Default)]
 pub(crate) struct Support {
+    human_side: u8,
+    /// Notification recipient, independent of the current command issuer.
+    pub(super) viewer: u8,
     /// `SuperWeaponTypes` order among accepted weapons.
     catalog: Vec<WeaponDef>,
     /// Lowercased weapon id → catalog index.
@@ -210,7 +213,7 @@ pub(crate) struct Support {
     pub(super) cues: Vec<PowerCue>,
     housings: BTreeMap<u32, Housing>,
     /// ChronoSphere source pending a ChronoWarp / second click: (catalog_idx, x, y, side).
-    pending_chrono: Option<(usize, i32, i32, PowerOwner)>,
+    pub(super) pending_chrono: Option<(usize, i32, i32, PowerOwner)>,
     /// Catalog index of ChronoWarp (post-click), if any.
     chrono_warp_idx: Option<usize>,
     /// Sorted distinct grants, reused across ticks in side and catalog order.
@@ -249,7 +252,7 @@ impl super::BattleSession {
                     return None;
                 }
                 Some(TacticalClock {
-                    side: owner.side,
+                    side: self.view_side(owner.side),
                     house: charge.house,
                     order: charge.order,
                     weapon: Some(&def.key),
@@ -257,6 +260,11 @@ impl super::BattleSession {
                 })
             });
         let outages = std::iter::once((SIDE_PLAYER, self.factory.blackout_frames()))
+            .chain(
+                self.humans
+                    .iter()
+                    .map(|(&side, human)| (side, human.factory.blackout_frames())),
+            )
             .chain(
                 self.opponents
                     .iter()
@@ -330,6 +338,10 @@ pub(super) fn weapon_ids(list: &[(String, String)]) -> impl Iterator<Item = (u32
 }
 
 impl Support {
+    pub(super) fn select_human(&mut self, side: u8) {
+        self.human_side = side;
+    }
+
     pub(super) fn sortie_edge(&self, b: &mut Battle, side: u8) -> (i32, i32) {
         self.flights.edge(b, side)
     }
@@ -647,9 +659,9 @@ impl Support {
                 if self.initialized
                     && !self.completed_hosts.contains(&unit.id)
                     && battle.skirmish_configured()
-                    && !battle.skirmish_eliminated(SIDE_PLAYER)
-                    && unit.side != SIDE_PLAYER
-                    && !battle.orders_allied(unit.side, SIDE_PLAYER)
+                    && !battle.skirmish_eliminated(self.viewer)
+                    && unit.side != self.viewer
+                    && !battle.orders_allied(unit.side, self.viewer)
                     && !battle.is_controlled(unit.id)
                 {
                     let def = &self.catalog[idx];
@@ -798,7 +810,7 @@ impl Support {
             }
             if !charge.paused && !charge.ready && charge.remaining == 0 {
                 charge.ready = true;
-                if owner.side == SIDE_PLAYER {
+                if owner.side == self.viewer {
                     self.cues.push(PowerCue::Ready(self.catalog[idx].kind));
                 }
             }
@@ -917,7 +929,7 @@ impl Support {
         let remaining = remaining_from_percent(total, percent as u32);
         charge.remaining = remaining;
         if remaining == 0 {
-            if !charge.ready && owner.side == SIDE_PLAYER && !charge.paused {
+            if !charge.ready && owner.side == self.viewer && !charge.paused {
                 self.cues.push(PowerCue::Ready(self.catalog[idx].kind));
             }
             charge.ready = true;
@@ -964,7 +976,7 @@ impl Support {
         self.gifts.insert((owner, idx), one_time);
         let total = self.full_total(owner, idx);
         let key = (owner, idx);
-        if one_time && owner.side == SIDE_PLAYER && self.owned.get(&key).is_none_or(|c| !c.ready) {
+        if one_time && owner.side == self.viewer && self.owned.get(&key).is_none_or(|c| !c.ready) {
             self.cues.push(PowerCue::Ready(self.catalog[idx].kind));
         }
         match self.owned.get_mut(&key) {
@@ -1020,7 +1032,7 @@ impl Support {
 
     pub(super) fn ready_sphere(&self, key: &str) -> Option<usize> {
         let &idx = self.by_id.get(&key.to_ascii_lowercase())?;
-        let charge = self.owned.get(&(SIDE_PLAYER.into(), idx))?;
+        let charge = self.owned.get(&(self.human_side.into(), idx))?;
         (self.catalog[idx].kind == PowerKind::ChronoSphere
             && charge.ready
             && !charge.paused
@@ -1032,7 +1044,7 @@ impl Support {
         let [x, y] = source;
         let [dx, dy] = target;
         self.pending_chrono = None;
-        self.commit_chrono(SIDE_PLAYER.into(), idx, x, y, dx, dy);
+        self.commit_chrono(self.human_side.into(), idx, x, y, dx, dy);
     }
 
     /// Fire a ready owned support at `(x, y)` for the player side.
@@ -1044,7 +1056,7 @@ impl Support {
         y: i32,
         live: &mut LiveBattle<'_>,
     ) -> bool {
-        self.activate_for(SIDE_PLAYER, key, x, y, live)
+        self.activate_for(self.human_side, key, x, y, live)
     }
 
     /// AI / campaign reuse: activate for an arbitrary combatant `side`.
@@ -1347,7 +1359,7 @@ impl Support {
     pub(super) fn view(&self) -> Option<Box<[SupportView]>> {
         let mut out = Vec::new();
         for (&(owner, idx), charge) in &self.owned {
-            if owner.side != SIDE_PLAYER {
+            if owner.side != self.human_side {
                 continue;
             }
             let def = &self.catalog[idx];

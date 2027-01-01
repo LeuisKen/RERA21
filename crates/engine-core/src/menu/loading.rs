@@ -6,7 +6,7 @@
 
 use super::{load_csf, setup::SeatDisplay};
 use crate::canvas::{Canvas, Image, as_pixels_mut};
-use crate::config::{Config, Seat, Setup, country_count_for_profile};
+use crate::config::{Config, Setup, country_count_for_profile};
 use crate::library::Library;
 use rera21_assets::ini::Ini;
 use rera21_assets::pal::Palette;
@@ -99,12 +99,14 @@ const CPU_LABELS: [&str; 4] = ["開放", "簡單的敵人", "中等", "困難"];
 
 #[derive(Clone, Debug)]
 struct SeatLine {
+    row: usize,
     number: String,
     name: String,
     color: [u8; 4],
     team: String,
     start: String,
     local: bool,
+    human: bool,
 }
 
 /// Full-screen loading chrome shown while a match boots.
@@ -118,6 +120,7 @@ pub(crate) struct LoadingScreen {
     special_unit: String,
     briefing: String,
     loading_text: String,
+    waiting_text: &'static str,
     accent: [u8; 4],
     seats: Vec<SeatLine>,
     title_art: Option<Image>,
@@ -155,7 +158,7 @@ impl LoadingScreen {
             .players(false)
             .clamp(2, rera21_profiles::seats::SOLO_MAX_SEATS)
             .min(cfg.setup.rows.len());
-        Self::build_skirmish(
+        let mut screen = Self::build_skirmish(
             lib,
             cfg,
             &csf,
@@ -163,7 +166,11 @@ impl LoadingScreen {
             preview,
             players,
             &menu.panel.seats,
-        )
+        );
+        screen.waiting_text = menu
+            .lan
+            .t("正在等待其他玩家加载…", "Waiting for other players...");
+        screen
     }
 
     /// A save can be opened from a different map or directly from the battle.
@@ -198,6 +205,12 @@ impl LoadingScreen {
 
     /// Paint the loading screen into the physical canvas for `percent` (0..=100).
     pub(crate) fn draw(&self, c: &mut Canvas, percent: u8) {
+        self.draw_lan(c, percent, &[]);
+    }
+
+    /// Room progress uses the original seat indices, including gaps. The
+    /// local loader updates independently of messages relayed by the host.
+    pub(crate) fn draw_lan(&self, c: &mut Canvas, percent: u8, progress: &[u8]) {
         let pct = percent.min(100);
         let mut logic = self.logic.borrow_mut();
         std::mem::swap(&mut logic.labels, &mut c.labels);
@@ -206,7 +219,7 @@ impl LoadingScreen {
         if self.campaign {
             self.paint_campaign(&mut logic, pct);
         } else {
-            self.paint_skirmish(&mut logic, pct);
+            self.paint_skirmish(&mut logic, pct, progress);
         }
         super::present_logic(&logic, c);
         std::mem::swap(&mut logic.labels, &mut c.labels);
@@ -222,7 +235,9 @@ impl LoadingScreen {
         display: &SeatDisplay,
     ) -> Self {
         let countries = skirmish_countries(cfg);
-        let local_country = countries[0];
+        // The loading screen uses the original room order. The battle swaps
+        // the local commander into the first display slot only after loading.
+        let local_country = countries[cfg.setup.lan_local];
         let accent = accent_for_country(local_country);
         let (shp, pal) = country_assets(local_country, cfg.profile.as_str());
         let background = load_shp_frame(lib, shp, pal, 0);
@@ -244,6 +259,7 @@ impl LoadingScreen {
             special_unit,
             briefing,
             loading_text,
+            waiting_text: "",
             accent,
             seats,
             title_art: None,
@@ -291,6 +307,7 @@ impl LoadingScreen {
             special_unit: String::new(),
             briefing: String::new(),
             loading_text: String::new(),
+            waiting_text: "",
             accent,
             seats: Vec::new(),
             title_art,
@@ -303,7 +320,21 @@ impl LoadingScreen {
         }
     }
 
-    fn paint_skirmish(&self, c: &mut Canvas, percent: u8) {
+    fn loading_status(&self, percent: u8, progress: &[u8]) -> &str {
+        if percent == 100
+            && !progress.is_empty()
+            && self
+                .seats
+                .iter()
+                .any(|s| s.human && !s.local && s.percent(percent, progress) < 100)
+        {
+            self.waiting_text
+        } else {
+            &self.loading_text
+        }
+    }
+
+    fn paint_skirmish(&self, c: &mut Canvas, percent: u8, progress: &[u8]) {
         if let Some(bg) = self.background.as_ref() {
             blit_cover(c, bg);
         }
@@ -316,29 +347,62 @@ impl LoadingScreen {
             // Skirmish briefing box: width 394, ~46px tall (3 lines); stop above loading row.
             super::font::label_wrap(c, &self.briefing, 23, 223, 394, 46, 14, self.accent);
         }
-        fill_rect(c, 20, 280, 200, 18, PANEL_BG);
-        super::font::label(c, &self.loading_text, 23, 282, 194, 14, false, self.accent);
+        let status = self.loading_status(percent, progress);
+        let width = if progress.is_empty() { 200 } else { 360 };
+        fill_rect(c, 20, 280, width, 18, PANEL_BG);
+        super::font::label(c, status, 23, 282, width - 6, 14, false, self.accent);
 
         if self.seats.len() > rera21_profiles::seats::COMPACT_ROWS {
             let x = STATUS_X;
             let y = STATUS_Y;
             fill_rect(c, x, y, 446, 246, PANEL_BG);
             c.outline(x, y, 446, 246, self.accent);
-            paint_seat_row(c, &self.seats[0], x + 6, y + 5, percent);
+            // Reserve two columns for connected players. AI seats share
+            // their simulation and need no separate loading indicators.
+            let (top, pitch) = if progress.is_empty() {
+                if let Some(local) = self.seats.iter().find(|s| s.local) {
+                    paint_seat_row(c, local, x + 6, y + 5, Some(percent));
+                }
+                (33, 21)
+            } else {
+                let mut rows = 0;
+                for (index, seat) in self.seats.iter().filter(|s| s.human).enumerate() {
+                    let nx = x + 7 + (index as i32 % 2) * 218;
+                    rows = index as i32 / 2 + 1;
+                    let ny = y + 5 + (rows - 1) * STATUS_ROW_H;
+                    let ink = if seat.local { self.accent } else { WHITE };
+                    super::font::label(c, &seat.number, nx, ny, 22, 12, false, ink);
+                    super::font::label_wrap(c, &seat.name, nx + 24, ny, 80, 13, 12, WHITE);
+                    paint_bar(c, nx + 108, ny, seat.color, seat.percent(percent, progress));
+                }
+                let top = 8 + rows * STATUS_ROW_H;
+                let grid_rows = self.seats.len().div_ceil(16) as i32;
+                (top, ((246 - top) / grid_rows).min(21))
+            };
+            let height = (pitch - 2).min(17);
             let cols = 16;
             for (i, seat) in self.seats.iter().enumerate() {
                 let sx = x + 8 + (i as i32 % cols) * 27;
-                let sy = y + 33 + (i as i32 / cols) * 21;
-                c.rect(sx, sy, 24, 17, seat.color);
+                let sy = y + top + (i as i32 / cols) * pitch;
+                c.rect(sx, sy, 24, height, seat.color);
                 let [r, g, b, _] = seat.color;
                 let ink = if 299 * r as u32 + 587 * g as u32 + 114 * b as u32 > 134000 {
                     [0, 0, 0, 255]
                 } else {
                     WHITE
                 };
-                super::font::label(c, &seat.number, sx + 1, sy + 2, 22, 11, true, ink);
+                super::font::label(
+                    c,
+                    &seat.number,
+                    sx + 1,
+                    sy + (height - 11).min(2),
+                    22,
+                    11,
+                    true,
+                    ink,
+                );
                 if seat.local {
-                    c.outline(sx - 1, sy - 1, 26, 19, WHITE);
+                    c.outline(sx - 1, sy - 1, 26, height + 2, WHITE);
                 }
             }
         } else {
@@ -348,7 +412,8 @@ impl LoadingScreen {
             }
             for (i, seat) in self.seats.iter().enumerate() {
                 let y = STATUS_Y + 3 + i as i32 * STATUS_ROW_H;
-                let load = if seat.local { percent } else { 100 };
+                let load =
+                    (seat.human || progress.is_empty()).then(|| seat.percent(percent, progress));
                 paint_seat_row(c, seat, STATUS_X + 3, y, load);
             }
         }
@@ -448,22 +513,37 @@ impl LoadingScreen {
     }
 }
 
-fn paint_seat_row(c: &mut Canvas, seat: &SeatLine, x: i32, y: i32, load: u8) {
-    let mut cx = x;
-    super::font::label(c, &seat.team, cx, y, 72, 12, false, WHITE);
-    cx += 78;
-    super::font::label(c, &seat.start, cx, y, 56, 12, false, WHITE);
-    cx += 62;
-    c.outline(cx, y + 2, PROGRESS_BAR_W, PROGRESS_BAR_H, seat.color);
-    let inner = i32::from(load).saturating_mul(PROGRESS_BAR_W - 4) / 100;
-    if inner > 0 {
-        fill_rect(c, cx + 2, y + 4, inner, PROGRESS_BAR_H - 4, seat.color);
+impl SeatLine {
+    fn percent(&self, local: u8, progress: &[u8]) -> u8 {
+        if self.local {
+            local
+        } else if self.human {
+            progress.get(self.row).copied().unwrap_or_default().min(100)
+        } else {
+            100
+        }
     }
-    cx += PROGRESS_BAR_W + 6;
+}
+
+fn paint_seat_row(c: &mut Canvas, seat: &SeatLine, x: i32, y: i32, load: Option<u8>) {
+    super::font::label(c, &seat.team, x, y, 72, 12, false, WHITE);
+    super::font::label(c, &seat.start, x + 78, y, 56, 12, false, WHITE);
+    if let Some(load) = load {
+        paint_bar(c, x + 140, y, seat.color, load);
+    } else {
+        super::font::label(c, "AI", x + 140, y, 92, 12, false, WHITE);
+    }
+    super::font::label_wrap(c, &seat.name, x + 246, y, 200, 13, 12, seat.color);
+}
+
+fn paint_bar(c: &mut Canvas, x: i32, y: i32, color: [u8; 4], load: u8) {
+    c.outline(x, y + 2, PROGRESS_BAR_W, PROGRESS_BAR_H, color);
+    let inner = i32::from(load) * (PROGRESS_BAR_W - 4) / 100;
+    if inner > 0 {
+        fill_rect(c, x + 2, y + 4, inner, PROGRESS_BAR_H - 4, color);
+    }
     let pct = format!("{load}%");
-    super::font::label(c, &pct, cx, y, 36, 12, false, seat.color);
-    cx += 40;
-    super::font::label(c, &seat.name, cx, y, 200, 12, false, seat.color);
+    super::font::label(c, &pct, x + PROGRESS_BAR_W + 6, y, 40, 12, false, WHITE);
 }
 
 fn collect_seats(
@@ -479,13 +559,26 @@ fn collect_seats(
     let colors = cfg.setup.resolved_colors();
     let mut out = Vec::new();
     for (row, &seat) in cfg.setup.rows[..n].iter().enumerate() {
-        if !seat_active(row, seat) {
+        if !cfg.setup.occupied(row) {
             continue;
         }
         let side = Setup::side_for_row(row) as usize;
         let color_idx = colors.get(side).copied().flatten().unwrap_or(seat.color);
-        let name = if row == 0 {
-            local_name.to_owned()
+        let local = row == cfg.setup.lan_local;
+        let human = local || super::setup::human(cfg.setup.lan_humans, row);
+        let name = if human {
+            cfg.setup
+                .lan_names
+                .get(row)
+                .filter(|name| !name.is_empty())
+                .cloned()
+                .unwrap_or_else(|| {
+                    if local {
+                        local_name.to_owned()
+                    } else {
+                        format!("Player {}", row + 1)
+                    }
+                })
         } else {
             CPU_LABELS[seat.cpu.min(3) as usize].to_string()
         };
@@ -512,19 +605,17 @@ fn collect_seats(
                 .unwrap_or_else(|| format!("位置: {}", seat.start))
         };
         out.push(SeatLine {
+            row,
             number: (row + 1).to_string(),
             name,
             color: palette.color(color_idx),
             team,
             start,
-            local: row == 0,
+            local,
+            human,
         });
     }
     out
-}
-
-fn seat_active(row: usize, seat: Seat) -> bool {
-    row == 0 || seat.cpu > 0
 }
 
 /// Same one-shot match-seed draw as scenario / battle (idempotent if already concrete).

@@ -1,10 +1,7 @@
 //! Non-interactive artwork below the screen-space shroud. These samples
 //! never enter a state response, selection, command, or radar query.
 
-use super::{
-    BattleSession, DriveSamples, KIND_BASE, SIDE_PLAYER, UnitDto, UnitMeta, VehicleAttitude,
-    unit_dto,
-};
+use super::{BattleSession, DriveSamples, KIND_BASE, UnitDto, UnitMeta, VehicleAttitude, unit_dto};
 use rera21_sim::battle::{KIND_INFANTRY, KIND_TANK};
 
 #[derive(Clone, Copy, Default)]
@@ -39,7 +36,7 @@ impl BattleSession {
             if !structure && !near(None, unit.x, unit.y, air) {
                 continue;
             }
-            if !battle.body_visible_at(SIDE_PLAYER, index) || battle.parachuting_at(index) {
+            if !battle.body_visible_at(battle.human_side(), index) || battle.parachuting_at(index) {
                 continue;
             }
             let Some(meta) = self.unit_meta.get(&id) else {
@@ -54,14 +51,16 @@ impl BattleSession {
                         max_hp: meta.max_hp,
                         ..Default::default()
                     };
-                    emit(name, unit_dto(unit, shape, false, 0, 0, 0, 0), None);
+                    let mut dto = unit_dto(unit, shape, false, 0, 0, 0, 0);
+                    dto.side = self.view_side(dto.side);
+                    emit(name, dto, None);
                 }
                 continue;
             }
             let infantry = unit.kind == KIND_INFANTRY;
             let apparent = if infantry {
                 battle
-                    .disclosed_infantry_type(SIDE_PLAYER, index)
+                    .disclosed_infantry_type(battle.human_side(), index)
                     .and_then(|key| self.rules.as_ref()?.key_by_index(key.checked_sub(1)?))
             } else {
                 None
@@ -73,6 +72,7 @@ impl BattleSession {
                 continue;
             };
             let mut dto = unit_dto(unit, UnitMeta::default(), sortie, 0, 0, air, 0);
+            dto.side = self.view_side(dto.side);
             dto.hp = 1;
             let mut sample = MaskedMobile {
                 track,
@@ -224,7 +224,7 @@ impl RoundBatch<'_> {
             Some(MaskedLaunch {
                 shot: &r.shot,
                 type_id: &rules?.get_by_index(r.key)?.id,
-                side: r.side,
+                side: self.session.view_side(r.side),
                 muzzle: r.muzzle,
                 rider: r.rider,
                 occupant: r.occupant,
@@ -239,7 +239,10 @@ impl RoundBatch<'_> {
 
 impl BattleSession {
     pub fn drain_masked_explosions(&mut self) -> impl Iterator<Item = CombatEffect> + '_ {
-        self.underlay.effects.drain(..)
+        self.underlay
+            .effects
+            .drain(..)
+            .map(Self::project_effect(self.local_side))
     }
 }
 
@@ -255,7 +258,7 @@ mod tests {
             x: 1,
             y,
             kind,
-            side: SIDE_PLAYER,
+            side: rera21_sim::battle::SIDE_PLAYER,
             hp: 100,
         };
         let mut battle = Battle::new(

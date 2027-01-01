@@ -93,6 +93,9 @@ pub extern "C" fn battle_v2(len: u32) -> u32 {
         BATTLE_BUFFER_V2.with_borrow_mut(|slot| {
             let bytes = battle_buffer_v2_bytes(slot);
             let reply = match bytes.get(..len as usize) {
+                #[cfg(feature = "parallel-diagnostics")]
+                Some(input) => crate::parallel_replay::frame(&mut session.borrow_mut(), input),
+                #[cfg(not(feature = "parallel-diagnostics"))]
                 Some(input) => session.borrow_mut().handle_frame(input),
                 None => BattleResponse::error("input_too_large"),
             };

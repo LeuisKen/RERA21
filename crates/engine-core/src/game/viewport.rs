@@ -416,10 +416,9 @@ impl Game {
     pub(super) fn can_zoom(&self) -> bool {
         self.battle_surface()
             && !self.hud.paused
-            && !self.mission_locked()
             && self.press_origin.is_none()
             && self
-                .hover
+                .battle_hover()
                 .is_some_and(|pt| self.viewport.field.contains(pt))
     }
     pub(crate) fn wheel_lines(&mut self, lines: f32) {

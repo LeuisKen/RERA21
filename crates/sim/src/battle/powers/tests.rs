@@ -592,7 +592,7 @@ fn combat_crew_rolls_use_the_lost_foundation_once_without_presentation() {
 #[test]
 fn a_planted_charge_raises_the_chance_while_its_planter_lives() {
     // One cell, so each loss rolls once: 1 in 2 with the charge, else 1 in 3.
-    let escapes = |planted, planter_lives| {
+    let escapes = |planted: bool, planter_lives: bool| {
         let lost = |seed: &u32| {
             let unit = |id, side, kind, x| Unit {
                 id,

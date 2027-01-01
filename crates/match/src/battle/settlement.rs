@@ -126,9 +126,13 @@ impl Settlement {
             return;
         }
 
-        // Sync local player credits into the lifecycle ledger each step.
+        // Sync human credits into the lifecycle ledger each step.
         // AI purses are mirrored by the session (`sync_side_funds`) before / after economy.
-        self.players.set_credits(SIDE_PLAYER, b.credits());
+        for seat in self.seats.iter().filter(|s| s.cpu == 0) {
+            if let Some(credits) = b.human_credits(seat.side) {
+                self.players.set_credits(seat.side, credits);
+            }
+        }
         // Baseline NotifyTick order: countdown / warn first, then credit+factory clears.
         self.players.tick_stalemate();
         let factories = factory_owners(b, rules, meta, &self.seats);
@@ -361,19 +365,16 @@ impl Settlement {
     ) {
         if plan.enabled {
             // Donor credits already cleared in Players; keep sim bank in lockstep.
-            if side == SIDE_PLAYER {
-                b.set_economy(0);
+            if let Some(credits) = b.human_credits(side) {
+                b.spend_human(side, credits);
             }
             for i in 0..plan.ally_len as usize {
                 let ally = plan.allies[i];
-                if ally != SIDE_PLAYER {
-                    continue;
-                }
                 let mut add = plan.credit_each;
                 if i == 0 {
                     add = add.saturating_add(plan.credit_rem);
                 }
-                b.set_economy(b.credits().saturating_add(add));
+                b.grant_human(ally, add);
             }
             let _ = b.skirmish_transfer_assets(side, plan.beneficiary);
         }
@@ -402,12 +403,17 @@ impl Settlement {
 
     /// Dialog result: 0 if the local player is not defeated or still has an undefeated ally.
     fn end_result(&self, b: &Battle) -> u8 {
-        if !self.defeated(SIDE_PLAYER) {
+        self.result_for(b, SIDE_PLAYER)
+    }
+
+    pub(super) fn result_for(&self, b: &Battle, viewer: u8) -> u8 {
+        if !self.defeated(viewer) {
             return 0;
         }
-        let ally_lives = self.seats.iter().any(|s| {
-            s.side != SIDE_PLAYER && !self.defeated(s.side) && b.allied(SIDE_PLAYER, s.side)
-        });
+        let ally_lives = self
+            .seats
+            .iter()
+            .any(|s| s.side != viewer && !self.defeated(s.side) && b.allied(viewer, s.side));
         if ally_lives { 0 } else { 1 }
     }
 }

@@ -64,7 +64,9 @@ impl Settlement {
 impl BattleSession {
     /// A decided skirmish still runs its final animation turns before scoring.
     pub fn skirmish_announcement(&self) -> Option<u8> {
-        self.settlement.announcement()
+        self.settlement
+            .announcement()
+            .map(|result| self.local_result(result))
     }
 
     /// A mission's declared result, `0` for the player. The battle itself has
@@ -94,13 +96,22 @@ impl BattleSession {
     }
 
     pub fn skirmish_kills(&self, side: u8) -> u32 {
-        self.settlement.players().seat(side).units_killed()
+        self.settlement
+            .players()
+            .seat(self.view_side(side))
+            .units_killed()
     }
 
     /// No campaign or provisional scores. Repeated reads do not draw bonuses.
     pub fn skirmish_results(&self) -> Option<Vec<SkirmishResult>> {
         self.battle.as_ref()?.winner()?;
-        (!self.settlement.players().order().is_empty()).then(|| self.settlement.standings())
+        (!self.settlement.players().order().is_empty()).then(|| {
+            let mut rows = self.settlement.standings();
+            for row in &mut rows {
+                row.side = self.view_side(row.side);
+            }
+            rows
+        })
     }
 }
 

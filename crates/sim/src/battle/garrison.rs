@@ -1271,7 +1271,10 @@ impl Battle {
             return false;
         }
         let u = self.units[ui];
-        if !matches!(u.side, SIDE_PLAYER | SIDE_ENEMY | SIDE_ALLY) && !self.ai_team_active(u.side) {
+        if !matches!(u.side, SIDE_PLAYER | SIDE_ENEMY | SIDE_ALLY)
+            && !self.ai_team_active(u.side)
+            && !self.remote_human(u.side)
+        {
             return false;
         }
         if u.hp <= 0 || u.kind != KIND_INFANTRY {

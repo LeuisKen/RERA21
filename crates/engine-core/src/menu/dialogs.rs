@@ -117,6 +117,45 @@ pub(super) fn bevel(c: &mut Canvas, (x, y, w, h): Rect) {
     c.outline(x + 1, y + 1, w - 1, h - 1, shade);
 }
 
+pub(super) fn button(c: &mut Canvas, rect: Rect, name: &str, hover: (i32, i32), enabled: bool) {
+    let (x, y, w, h) = rect;
+    let hot = enabled && contains(hover, rect);
+    c.rect(x, y, w, h, [10, 6, 6, 255]);
+    bevel(c, rect);
+    let red = if hot {
+        218
+    } else if enabled {
+        144
+    } else {
+        39
+    };
+    for dy in 2..h - 2 {
+        let light = red * (h - (h - 1 - 2 * dy).abs()) / h;
+        c.rect(
+            x + 3,
+            y + dy,
+            w - 6,
+            1,
+            [
+                (red / 6 + light) as u8,
+                if hot { (light / 3) as u8 } else { 5 },
+                4,
+                255,
+            ],
+        );
+    }
+    font::label(
+        c,
+        name,
+        x + 2,
+        y + (h - 13) / 2,
+        w - 4,
+        13,
+        true,
+        if enabled { INK } else { [157, 157, 147, 255] },
+    );
+}
+
 pub(crate) fn slider(
     c: &mut Canvas,
     bar: Rect,
@@ -276,6 +315,17 @@ impl List {
         rect: Rect,
         len: usize,
         arrows: [Option<&Image>; 2],
+        row: impl FnMut(&mut Canvas, usize, i32, i32, i32),
+    ) {
+        self.draw_selection(c, rect, len, arrows, Some(self.index), row)
+    }
+    pub(super) fn draw_selection(
+        &self,
+        c: &mut Canvas,
+        rect: Rect,
+        len: usize,
+        arrows: [Option<&Image>; 2],
+        selected: Option<usize>,
         mut row: impl FnMut(&mut Canvas, usize, i32, i32, i32),
     ) {
         let (x, y, w, h) = rect;
@@ -285,7 +335,7 @@ impl List {
         bevel(c, (x, y, w, h));
         for i in self.start..(self.start + visible).min(len) {
             let top = y + 2 + (i - self.start) as i32 * STEP;
-            if i == self.index {
+            if selected == Some(i) {
                 c.rect(x + 2, top, width - 4, STEP, FOCUS)
             }
             row(c, i, x + 4, top + 1, width - 8);
@@ -325,6 +375,7 @@ pub(super) struct Name {
     rect: Rect,
     size: u32,
     limit: Option<usize>,
+    masked: bool,
 }
 
 impl Default for Name {
@@ -343,11 +394,25 @@ impl Name {
             rect,
             size,
             limit,
+            masked: false,
         }
     }
 
+    pub(super) fn masked(mut self) -> Self {
+        self.masked = true;
+        self
+    }
+
+    fn width(&self, character: &str) -> i32 {
+        font::line_width(if self.masked { "*" } else { character }, self.size)
+    }
+
     pub(super) fn text(&self) -> &str {
-        self.value.trim()
+        if self.masked {
+            &self.value
+        } else {
+            self.value.trim()
+        }
     }
 
     pub(super) fn select_initial(&mut self, text: &str) {
@@ -440,7 +505,7 @@ impl Name {
         let mut remaining = self.rect.2 - 12;
         self.first = self.at;
         for (i, ch) in self.value[..self.at].char_indices().rev() {
-            remaining -= font::line_width(&self.value[i..i + ch.len_utf8()], self.size);
+            remaining -= self.width(&self.value[i..i + ch.len_utf8()]);
             if remaining < 0 {
                 break;
             }
@@ -455,7 +520,7 @@ impl Name {
         let mut last = 0;
         for (n, ch) in visible.char_indices() {
             let stop = n + ch.len_utf8();
-            let right = last + font::line_width(&visible[n..stop], self.size);
+            let right = last + self.width(&visible[n..stop]);
             if x - self.rect.0 - 4 < (right + last) / 2 {
                 break;
             }
@@ -470,17 +535,15 @@ impl Name {
         if self.all {
             c.rect(x + 2, y + 2, w - 4, h - 4, FOCUS)
         }
-        font::label(
-            c,
-            &self.value[start..],
-            x + 4,
-            y + 4,
-            w - 8,
-            self.size,
-            false,
-            INK,
-        );
-        let at = font::line_width(&self.value[start..self.at], self.size);
+        let mask;
+        let (display, cursor) = if self.masked {
+            mask = "*".repeat(self.value[start..].chars().count());
+            (mask.as_str(), self.value[start..self.at].chars().count())
+        } else {
+            (&self.value[start..], self.at - start)
+        };
+        font::label(c, display, x + 4, y + 4, w - 8, self.size, false, INK);
+        let at = font::line_width(&display[..cursor], self.size);
         c.rect(x + 4 + at, y + 3, 1, h - 6, [255; 4]);
     }
 }

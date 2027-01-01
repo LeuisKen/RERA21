@@ -117,7 +117,17 @@ The library uses `maps/ra2` and `maps/yuri` inside the settings directory. Both 
 
 **Start a 160-player offline skirmish.** In either game profile, open Single Player → Skirmish → Select Map → Random Map, choose 160 seats and confirm. [View the Red Alert 2 lobby](https://github.com/user-attachments/assets/df975a44-d82d-459d-8c49-9022189b74cc). The generated map starts with 20 teams of eight. Existing maps keep their own capacity. Scroll through the roster or enter a seat number and press Enter. Select or lock seats before applying a batch edit, or undo the last batch. The first 30 colors are named. Other swatches show `#RRGGBB`.
 
-Append `--map rmg-v3-160-13-0111000.rmg --seed 71 --direct` to the desktop command to reproduce an opening with map seed 13 and match seed 71. Online session validation currently accepts up to 12 seats including AI. Public matchmaking is still in development.
+Append `--map rmg-v3-160-13-0111000.rmg --seed 71 --direct` to the desktop command to reproduce an opening with map seed 13 and match seed 71.
+
+**Play on a LAN.** Use the same desktop build, game profile, map and mod. Choose Multiplayer → LAN Game → Create Game. Guests can double-click the room or choose Direct IP and enter the host’s IPv4 or IPv6 address, such as `192.168.1.10` or `[fd00::10]:32121`.
+
+Use a trusted LAN where all players can reach one another. The initial host uses port 32121 for gameplay (TCP) and discovery (UDP). Each guest listens on a temporary TCP port for host transfers. A password controls admission. Game traffic is unencrypted.
+
+The host counts toward the **12 human players**. For 12 players against 148 computer opponents, select a 160-seat random map and click Co-op vs AI. Players join team 1 and computers fill team 2. Guests must ready up again after settings change.
+
+**In battle**, click **LAN Stats +** at the top right to see the host, turn window and each player’s round-trip time, lag in ticks and transfer rates. The host can select **Transfer host → Confirm & stay** to keep playing as a guest. If the host disconnects, recovery starts automatically. Both paths select the next connected player in seat order.
+
+For three or more players, recovery requires a majority of the last agreed human roster. If only two players remain and their connection breaks, the host yields to the guest. Recovery stops if the remaining clients cannot reconnect or disagree on orders or battle state.
 
 Loading a saved game leaves your usual lobby settings intact. Launching with `--map` or `--campaign` keeps lobby edits for that session only. An explicit `--speed` takes precedence over the saved speed, even after importing game files.
 

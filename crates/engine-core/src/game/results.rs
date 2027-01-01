@@ -9,13 +9,29 @@ impl Game {
             self.quit = true;
             return;
         }
+        let lan = self.cfg.setup.lan_humans != 0;
         self.leave_battle();
+        if lan {
+            return;
+        }
         if let Some(menu) = &mut self.menu {
             menu.resume_skirmish(&mut self.cfg);
         }
     }
 
     pub(super) fn resign_skirmish(&mut self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.lan.active() {
+            if self
+                .session
+                .as_deref()
+                .is_none_or(BattleSession::local_human_defeated)
+            {
+                return false;
+            }
+            self.lan_submit(crate::lan::Input::Resign);
+            return true;
+        }
         if self.cfg.campaign
             || !self
                 .session

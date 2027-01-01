@@ -44,7 +44,7 @@ impl Battle {
             return false;
         };
         self.winner.is_none()
-            && self.visible_ivan_ticks(target).is_some()
+            && self.ivan_ticks_for(target, self.units[ui].side).is_some()
             && self.disarm_pair(ui, ti)
     }
 
@@ -91,7 +91,7 @@ impl Battle {
         let (Some(ui), Some(ti)) = (self.index_of(id), self.index_of(target)) else {
             return false;
         };
-        self.units[ui].side == super::SIDE_PLAYER
+        self.player_controls_at(ui)
             && self.units[ui].hp > 0
             && self.units[ti].hp > 0
             && !self.is_controlled(id)

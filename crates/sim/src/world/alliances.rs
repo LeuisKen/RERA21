@@ -56,6 +56,9 @@ struct PairRow {
 #[derive(Clone, Debug)]
 pub struct AllianceTable {
     rows: Vec<PairRow>,
+    /// Triangular index of unordered pairs. One-based row offsets preserve
+    /// zero for absent edges. Grows only to the largest allied side in use.
+    positions: Vec<u16>,
     /// Registered combatant bits (seat presence; independent of team id).
     combatant: [bool; SIDE_SLOTS],
     /// AI / CPU seat bits (human seats stay false).
@@ -72,6 +75,7 @@ impl AllianceTable {
     pub fn new() -> Self {
         Self {
             rows: Vec::new(),
+            positions: Vec::new(),
             combatant: [false; SIDE_SLOTS],
             ai: [false; SIDE_SLOTS],
         }
@@ -99,6 +103,7 @@ impl AllianceTable {
 
     pub fn clear(&mut self) {
         self.rows.clear();
+        self.positions.clear();
         self.combatant = [false; SIDE_SLOTS];
         self.ai = [false; SIDE_SLOTS];
     }
@@ -158,35 +163,17 @@ impl AllianceTable {
         if a == b || !self.is_combatant(a) || !self.is_combatant(b) {
             return false;
         }
-        let mut hostile_touching_a = false;
-        let mut hostile_touching_b = false;
-        let mut other_hostile = false;
-        for s in 0..=SIDE_MAX {
-            if !self.is_combatant(s) {
-                continue;
-            }
-            for t in (s + 1)..=SIDE_MAX {
-                if !self.is_combatant(t) {
-                    continue;
-                }
-                if self.are_mutual(s, t) {
-                    continue;
-                }
-                let touches_a = s == a || t == a;
-                let touches_b = s == b || t == b;
-                let is_ab = (s == a && t == b) || (s == b && t == a);
-                if touches_a && !touches_b {
-                    hostile_touching_a = true;
-                }
-                if touches_b && !touches_a {
-                    hostile_touching_b = true;
-                }
-                if !is_ab {
-                    other_hostile = true;
-                }
-            }
-        }
-        hostile_touching_a && hostile_touching_b && other_hostile
+        // A hostile touching either endpoint (excluding the proposed
+        // edge itself) already witnesses another hostile pair.
+        let hostile_remains = |side| {
+            (0..=SIDE_MAX).any(|other| {
+                other != a
+                    && other != b
+                    && self.is_combatant(other)
+                    && !self.are_mutual(side, other)
+            })
+        };
+        hostile_remains(a) && hostile_remains(b)
     }
 
     pub fn request(&mut self, from: u8, to: u8) -> bool {
@@ -366,13 +353,16 @@ impl AllianceTable {
         self.find_index(a, b).map(|i| &self.rows[i])
     }
 
+    fn pair_key(a: u8, b: u8) -> usize {
+        let hi = usize::from(a.max(b));
+        hi * (hi - 1) / 2 + usize::from(a.min(b))
+    }
+
     fn find_index(&self, a: u8, b: u8) -> Option<usize> {
         if a == b {
             return None;
         }
-        self.rows
-            .iter()
-            .position(|row| (row.a == a && row.b == b) || (row.a == b && row.b == a))
+        usize::from(*self.positions.get(Self::pair_key(a, b))?).checked_sub(1)
     }
 
     fn push(
@@ -386,6 +376,12 @@ impl AllianceTable {
         if a == b {
             return false;
         }
+        let key = Self::pair_key(a, b);
+        if self.positions.len() <= key {
+            self.positions.resize(key + 1, 0);
+        }
+        // At most 256 * 255 / 2 distinct pairs of u8 side IDs.
+        self.positions[key] = (self.rows.len() + 1) as u16;
         self.rows.push(PairRow {
             a,
             b,
@@ -398,7 +394,11 @@ impl AllianceTable {
 
     fn remove_at(&mut self, i: usize) {
         if i < self.rows.len() {
-            self.rows.swap_remove(i);
+            let removed = self.rows.swap_remove(i);
+            self.positions[Self::pair_key(removed.a, removed.b)] = 0;
+            if let Some(moved) = self.rows.get(i) {
+                self.positions[Self::pair_key(moved.a, moved.b)] = (i + 1) as u16;
+            }
         }
     }
 }
@@ -443,6 +443,24 @@ mod tests {
         assert!(t.are_allied(1, SIDE_MAX));
         t.clear();
         assert_eq!(t.pair_count(), 0);
+    }
+
+    #[test]
+    fn swap_removal_and_clear_keep_directional_indexes_valid() {
+        let mut t = AllianceTable::new();
+        for pair in [(0, 1), (4, SIDE_MAX), (5, 6)] {
+            assert!(t.set_formed(pair.0, pair.1, true, false));
+        }
+        assert!(t.break_alliance(4, SIDE_MAX));
+        assert!(!t.are_allied(4, SIDE_MAX));
+        assert!(t.are_allied(5, 6));
+        assert!(!t.are_allied(6, 5));
+        assert!(t.set_formed(6, 5, true, true));
+        assert!(t.are_mutual(5, 6));
+        t.clear();
+        assert!(!t.are_allied(5, 6));
+        assert!(t.set_formed(SIDE_MAX, 4, true, false));
+        assert!(!t.are_allied(4, SIDE_MAX));
     }
 
     #[test]

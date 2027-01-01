@@ -1148,6 +1148,10 @@ pub struct Battle {
     /// YR-style garrison admission (buildup ready + center playable). Default off.
     strict_garrison: bool,
     production: Option<production::Production>,
+    /// Command and sidebar context only. Units, alliances and clocks retain canonical IDs.
+    human_side: u8,
+    resolving_human_orders: bool,
+    human_banks: Vec<(u8, production::Production)>,
     /// Reserved kind-2 footprints by unit id (sorted). Anchor is the unit cell.
     structures: Vec<StructureFootprint>,
     gates: BTreeMap<u32, gates::Gate>,
@@ -1358,6 +1362,9 @@ impl Battle {
             drive_stop_radius: 576,
             strict_garrison: false,
             production: None,
+            human_side: SIDE_PLAYER,
+            resolving_human_orders: false,
+            human_banks: Vec::new(),
             structures: Vec::new(),
             gates: BTreeMap::new(),
             construction: Default::default(),
@@ -2278,7 +2285,11 @@ impl Battle {
             result = (result ^ u64::from(word)).wrapping_mul(1_099_511_628_211);
         };
         mix(self.tick);
-        mix(self.credits());
+        mix(self.human_credits(SIDE_PLAYER).unwrap_or_default());
+        for &(side, _) in &self.human_banks {
+            mix(u32::from(side));
+            mix(self.human_credits(side).unwrap_or_default());
+        }
         for (side, slot, remaining) in self.mission_blackouts() {
             mix(u32::from(side));
             mix(slot);
@@ -3232,7 +3243,7 @@ impl Battle {
                 // full mission / target gates (including default ThreatPosed) before
                 // joining this passive path; current KIND_TANK+turret filter is a
                 // temporary turret-chain slice, not the complete mechanism.
-                let local_guard = (side == SIDE_PLAYER || house_defense)
+                let local_guard = (side == SIDE_PLAYER || self.remote_human(side) || house_defense)
                     && (self.is_braced(ui)
                         || (self.units[ui].kind == KIND_BASE
                             && (self.control_primary(&self.agents[ui])
@@ -3332,7 +3343,11 @@ impl Battle {
         }
         for ei in 0..self.units.len() {
             let side = self.units[ei].side;
-            if !self.is_combatant(side) || side == SIDE_PLAYER || self.units[ei].hp <= 0 {
+            if !self.is_combatant(side)
+                || side == SIDE_PLAYER
+                || self.remote_human(side)
+                || self.units[ei].hp <= 0
+            {
                 continue;
             }
             if self.agents[ei].worker {
@@ -3365,7 +3380,9 @@ impl Battle {
 
     fn player_retaliation(&mut self) {
         for pi in 0..self.units.len() {
-            if self.units[pi].side != SIDE_PLAYER || self.units[pi].hp <= 0 {
+            if (self.units[pi].side != SIDE_PLAYER && !self.remote_human(self.units[pi].side))
+                || self.units[pi].hp <= 0
+            {
                 continue;
             }
             if !self.agents[pi].retaliate {

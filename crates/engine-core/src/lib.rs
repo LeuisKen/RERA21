@@ -9,6 +9,7 @@ mod bottom;
 mod branding;
 mod campaign;
 mod canvas;
+mod clipboard;
 mod commands;
 mod config;
 mod cursor;
@@ -20,6 +21,7 @@ mod game;
 mod host_hooks;
 mod hud;
 mod input;
+mod lan;
 mod library;
 mod lighting;
 #[cfg(any(test, not(target_arch = "wasm32")))]

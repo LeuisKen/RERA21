@@ -40,6 +40,8 @@ pollster = "0.4"
 cpal = { version = "0.17.3", default-features = false }
 chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
 ring = "0.17"
+socket2 = "0.6"
+mio = { version = "1", features = ["os-poll", "net"] }
 zip = { version = "6.0", default-features = false, features = ["deflate-flate2"] }
 tempfile = "3.27"
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }

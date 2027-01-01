@@ -10,18 +10,61 @@ fn yes(value: &str) -> bool {
             .any(|s| s.eq_ignore_ascii_case(value.trim()))
 }
 
-/// Playback time for a single impact. The first object visit is handled by
-/// the simulation. Only the SHP frame directory is needed at scenario load.
-pub(super) fn power_art(lib: &Library, art: &Ini, name: &str) -> (u32, u32, u16) {
-    let stem = art.get(name, "Image").unwrap_or(name).trim();
-    let Ok(bytes) = lib.read(&format!("{}.shp", stem.to_ascii_lowercase())) else {
-        return (0, 0, 0);
-    };
-    let Ok(shp) = Shp::parse(&bytes) else {
-        return (0, 0, 0);
-    };
-    let (duration, step) = sequence_clock(art, name, shp.frame_count());
-    (duration / step, step, shp.height as u16)
+/// The same resolved clip feeds the simulation clock and the optional LAN
+/// check. Only the parsed frame directory is relevant, never pixel contents.
+pub(super) struct Timings<'a> {
+    lib: &'a Library,
+    art: &'a Ini,
+    pub(super) inputs: Option<&'a mut super::digest::Inputs>,
+}
+
+impl<'a> Timings<'a> {
+    pub(super) fn new(
+        lib: &'a Library,
+        art: &'a Ini,
+        inputs: Option<&'a mut super::digest::Inputs>,
+    ) -> Self {
+        Self { lib, art, inputs }
+    }
+
+    fn sheet(&mut self, name: &str) -> Option<(usize, u16)> {
+        let image = self.art.get(name, "Image").unwrap_or(name).trim();
+        let file = format!("{}.shp", image.to_ascii_lowercase());
+        let bytes = self.lib.read(&file).ok()?;
+        let shp = Shp::parse(&bytes).ok()?;
+        if let Some(inputs) = &mut self.inputs {
+            inputs.sheet(file, shp.frame_count());
+        }
+        Some((shp.frame_count(), shp.height as u16))
+    }
+
+    pub(super) fn power_art(&mut self, name: &str) -> (u32, u32, u16) {
+        let Some((frames, height)) = self.sheet(name) else {
+            return (0, 0, 0);
+        };
+        let (duration, step) = sequence_clock(self.art, name, frames);
+        (duration / step, step, height)
+    }
+
+    pub(super) fn ticks(&mut self, name: &str) -> u32 {
+        self.clock(name).0
+    }
+
+    pub(super) fn clock(&mut self, name: &str) -> (u32, u32) {
+        let Some((frames, _)) = self.sheet(name) else {
+            return (0, 0);
+        };
+        sequence_clock(self.art, name, frames)
+    }
+
+    pub(super) fn damage_fires(&mut self, session: &super::BattleSession) {
+        // These few sheets are resolved separately by Art::bind_damage_fires.
+        if self.inputs.is_some() {
+            for name in session.damage_fire_types() {
+                let _ = self.sheet(name);
+            }
+        }
+    }
 }
 
 pub(super) fn death_sequence(
@@ -43,23 +86,6 @@ pub(super) fn death_sequence(
         relative("LoopEnd", frames),
         value("LoopCount").unwrap_or(1),
     )
-}
-
-pub(super) fn animation_ticks(lib: &Library, art: &Ini, name: &str) -> u32 {
-    animation_clock(lib, art, name).0
-}
-
-/// Total playable ticks and the time between frame changes.
-pub(super) fn animation_clock(lib: &Library, art: &Ini, name: &str) -> (u32, u32) {
-    let image = art.get(name, "Image").unwrap_or(name).trim();
-    let file = format!("{}.shp", image.to_ascii_lowercase());
-    let Ok(bytes) = lib.read(&file) else {
-        return (0, 0);
-    };
-    let Ok(shp) = Shp::parse(&bytes) else {
-        return (0, 0);
-    };
-    sequence_clock(art, name, shp.frame_count())
 }
 
 fn sequence_clock(art: &Ini, name: &str, frame_count: usize) -> (u32, u32) {
@@ -128,7 +154,7 @@ pub(super) fn authored(
 }
 
 pub(super) fn configure(
-    lib: &Library,
+    timings: &mut Timings<'_>,
     rules: &Ini,
     art: &Sections,
     bindings: &crate::art::LossArt,
@@ -136,6 +162,7 @@ pub(super) fn configure(
     width: i32,
     height: i32,
 ) -> GroundMarks {
+    let lib = timings.lib;
     let types = rules
         .section("SmudgeTypes")
         .unwrap_or_default()
@@ -193,6 +220,9 @@ pub(super) fn configure(
             if let Some((_, _, w, h)) = shp.frame_bounds(middle) {
                 e.wide = w > 60 && h > 50;
             }
+        }
+        if let Some(inputs) = &mut timings.inputs {
+            inputs.ground_effect(name, e.delay, e.wide);
         }
         marks.animation(name, e);
     }

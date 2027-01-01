@@ -63,7 +63,7 @@ impl BattleSession {
                 rules,
                 &self.unit_meta,
                 pad,
-                super::SIDE_PLAYER,
+                self.actor(),
                 dock::miner_dock_allow(rules, &self.unit_meta, id),
             )
         {
@@ -168,7 +168,7 @@ impl BattleSession {
                         rules,
                         &self.unit_meta,
                         pad,
-                        super::SIDE_PLAYER,
+                        self.actor(),
                         dock::miner_dock_allow(rules, &self.unit_meta, id),
                     )
             })

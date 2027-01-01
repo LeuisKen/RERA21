@@ -76,6 +76,8 @@ pub struct RailNav {
     pub show_labels: bool,
     /// Draw the page title on the rail top.
     pub show_title: bool,
+    /// Use a contrasting label on the bright multiplayer highlight sheet.
+    pub(super) lan_room: bool,
     /// Forced `sdmpbtn` frame for the setup nameplate; `None` keeps idle frame 0.
     pub mp_frame: Option<usize>,
     /// When set, blit this `sdwrntmp` frame and suppress the normal preview hole fill cue.
@@ -91,6 +93,7 @@ impl Default for RailNav {
             slide: None,
             show_labels: true,
             show_title: true,
+            lan_room: false,
             mp_frame: None,
             preview_anim_frame: None,
             sdtp_open: false,
@@ -224,7 +227,16 @@ impl Skin {
         let preview_pages = page == "setup" || page == "maps";
         let warn_pages = matches!(
             page,
-            "main" | "single" | "results" | "options" | "display" | "load" | "campaign"
+            "main"
+                | "single"
+                | "gallery"
+                | "multiplayer"
+                | "lan"
+                | "results"
+                | "options"
+                | "display"
+                | "load"
+                | "campaign"
         );
         let preview_hole = preview_pages
             && (nav.preview_anim_frame.is_none() || nav.slide.is_some_and(|s| !s.leaving));
@@ -332,6 +344,16 @@ impl Skin {
                 );
             }
             if nav.show_labels && occupied[row] {
+                let menu_highlight = nav.lan_room
+                    || matches!(page, "main" | "single" | "gallery" | "multiplayer" | "lan");
+                let ink = if menu_highlight && frame == FRAME_HOT && self.sdbtnanm.len() > FRAME_HOT
+                {
+                    [59, 12, 0, 255]
+                } else if menu_highlight && !enabled[row] {
+                    super::dialogs::TRACK
+                } else {
+                    YELLOW
+                };
                 super::font::label(
                     c,
                     labels[row],
@@ -340,7 +362,7 @@ impl Skin {
                     RAIL_W,
                     BTN_TEXT_SIZE,
                     true,
-                    YELLOW,
+                    ink,
                 );
             }
         }

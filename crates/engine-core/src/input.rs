@@ -231,14 +231,14 @@ pub struct Input {
 impl Input {
     /// Record per-side friend/foe once at skirmish start from seat rows.
     ///
-    /// Active seats: row 0 always, other rows with `cpu > 0`. Same non-zero
+    /// Active seats: human and AI rows. Same non-zero
     /// team as the player is allied (not selectable / not ordered through);
     /// other combatants are hostile. Absent call keeps legacy enemy side 1.
     pub fn set_skirmish(&mut self, setup: &crate::config::Setup) {
         let mut present = [false; SKIRMISH_SIDE_SLOTS];
         let mut team = [0u8; SKIRMISH_SIDE_SLOTS];
         for (row, seat) in setup.rows.iter().enumerate() {
-            if row > 0 && seat.cpu == 0 {
+            if !setup.occupied(row) {
                 continue;
             }
             let side = crate::config::Setup::side_for_row(row) as usize;

@@ -11,7 +11,7 @@ fn main() -> io::Result<()> {
         let request = line?;
         bytes.clear();
         let start = Instant::now();
-        let response = session.handle_frame(request.as_bytes());
+        let response = rera21_match::parallel_replay::frame(&mut session, request.as_bytes());
         serde_json::to_writer(&mut bytes, &response)?;
         let nanos = start.elapsed().as_nanos();
         let stamp = session.sync_stamp().expect("active battle");

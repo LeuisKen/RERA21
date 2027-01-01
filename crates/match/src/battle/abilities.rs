@@ -221,7 +221,7 @@ impl SessionAbilities {
         }
     }
 
-    fn bind_crew_prices(
+    pub(super) fn bind_crew_prices(
         &mut self,
         battle: &mut Battle,
         rules: &Rules,
@@ -237,7 +237,15 @@ impl SessionAbilities {
             return;
         }
         self.crew_prices[seat] = Some((prices, house));
-        battle.set_crew_quotes(side, house, self.return_quotes(rules, prices, side == 0));
+        battle.set_crew_quotes(
+            side,
+            house,
+            self.return_quotes(
+                rules,
+                prices,
+                side == 0 || battle.human_credits(side).is_some(),
+            ),
+        );
         battle.set_experience_prices(side, self.experience_prices(rules, prices));
     }
 

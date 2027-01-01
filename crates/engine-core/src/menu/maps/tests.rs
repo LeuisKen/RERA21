@@ -13,6 +13,7 @@ fn empty_catalog() -> Catalog {
         ),
         list: MapList::new(&Library::empty(crate::library::ProfileId::Yuri)),
         random: None,
+        random_draft: None,
         budget: generated::Budget::read(&Library::empty(ProfileId::Yuri), "yuri"),
         manager: manager::Manager::new(ProfileId::Yuri),
         selected: 0,
@@ -485,7 +486,7 @@ fn generated_picker_keeps_capacity_on_reroll_and_restores_the_same_map() {
         let mut cat = Catalog::new(&lib, &cfg);
         cat.open(&cfg, false);
         let original = cat.name(false).to_owned();
-        cat.roll_candidate(13);
+        cat.random_action(|| 13);
         assert_eq!(cat.players(true), SOLO_MAX_SEATS);
         assert_eq!(cat.name(false), original);
         assert_eq!(
@@ -498,7 +499,7 @@ fn generated_picker_keeps_capacity_on_reroll_and_restores_the_same_map() {
         cat.press((x + 139, y - 57), 1);
         let n = rera21_profiles::seats::ONLINE_INITIAL_SEATS;
         assert_eq!(cat.players(true), n);
-        cat.roll_candidate(21);
+        cat.random_action(|| 21);
         assert_eq!(cat.name(true), RandomMap::new(n, 21).name());
         assert_eq!(cat.name(false), original);
         assert!(cat.commit(&mut cfg));
@@ -517,13 +518,20 @@ fn generated_picker_keeps_capacity_on_reroll_and_restores_the_same_map() {
             battlefield_label(&lib, &cfg, &HashMap::new(), None)
         );
         restored.open(&cfg, false);
-        restored.roll_candidate(22);
+        assert!(!restored.is_random());
+        assert!(restored.name(true).is_empty());
+        restored.random_action(|| panic!("opening an existing recipe must preserve its seed"));
+        assert_eq!(restored.name(true), cfg.map);
+        restored.random_action(|| 22);
+        assert_eq!(restored.name(true), RandomMap::new(n, 22).name());
         restored.press((x + 198, y + 14), 2);
         assert!(restored.random.is_none());
         assert_eq!(restored.name(false), cfg.map);
+        restored.random_action(|| panic!("switching views keeps the draft"));
+        assert_eq!(restored.name(true), RandomMap::new(n, 22).name());
         restored.open(&cfg, true);
         let campaign_pick = restored.name(true).to_owned();
-        restored.roll_candidate(14);
+        restored.random_action(|| panic!("campaign maps cannot be randomized"));
         assert_eq!(restored.name(true), campaign_pick);
         assert!(restored.random.is_none());
     }
@@ -549,8 +557,10 @@ fn random_options_edit_seed_reroll_and_cancel_without_rewriting_a_legacy_pick() 
         let classic = generated::name(8, 9);
         assert!(cat.apply_name(&classic, true));
         cat.open(&cfg, false);
+        assert!(!cat.is_random());
+        cat.random_action(|| panic!("a legacy map keeps its original recipe"));
         assert_eq!(cat.name(true), classic);
-        cat.roll_candidate(77);
+        cat.random_action(|| 77);
         let (x, y, w, _) = cat.random.as_ref().unwrap().seed_rect();
         cat.press((x + 3, y + 4), 1);
         cat.input_text("4294967296");
@@ -571,10 +581,12 @@ fn random_options_edit_seed_reroll_and_cancel_without_rewriting_a_legacy_pick() 
         map.ore = 0;
         map.water = 2;
         assert!(cat.apply_name(&map.name(), false));
-        cat.roll_candidate(8);
+        cat.random_action(|| 8);
         map.seed = 8;
         assert_eq!(cat.name(true), map.name());
         cat.open(&cfg, false);
+        assert!(!cat.is_random());
+        cat.random_action(|| panic!("reopening discards uncommitted edits"));
         assert_eq!(cat.name(true), classic);
     }
 }

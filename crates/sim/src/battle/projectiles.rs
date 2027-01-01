@@ -3179,7 +3179,7 @@ impl Battle {
             if victim_id == flight.to_id {
                 primary_hurt = true;
                 // Friendly fire (affects_allies / allied firer) must not arm player retaliate.
-                if self.units[vi].side == SIDE_PLAYER
+                if (self.units[vi].side == SIDE_PLAYER || self.remote_human(self.units[vi].side))
                     && self
                         .retaliation_source(vi, flight.from_id, flight.firer_side)
                         .is_some()

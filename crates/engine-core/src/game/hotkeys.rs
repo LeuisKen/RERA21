@@ -246,6 +246,11 @@ impl Game {
                 }
             }
             AllToCheer => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.lan.active() {
+                    self.lan_submit(crate::lan::Input::Cheer);
+                    return;
+                }
                 if let (Some(session), Some(BattleResponse::State { tick, .. })) =
                     (&mut self.session, self.state.as_ref())
                 {

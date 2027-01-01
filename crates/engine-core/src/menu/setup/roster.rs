@@ -8,7 +8,10 @@ use super::{
     team_limit,
 };
 use crate::canvas::Canvas;
-use crate::menu::{dialogs::bevel, font::label};
+use crate::menu::{
+    dialogs::{bevel, button},
+    font::label,
+};
 use crate::seat_color;
 use rera21_profiles::seats::{COLOR_COUNT, MAX_TEAMS, TARGET_TEAM_SIZE};
 use std::ops::Range;
@@ -22,6 +25,7 @@ const SELECTED: [u8; 4] = [139, 19, 11, 255];
 #[derive(Default)]
 pub(super) struct Roster {
     page: usize,
+    humans: u32,
     color_page: usize,
     digits: Option<usize>,
     wheel_remainder: f32,
@@ -70,46 +74,68 @@ fn roster_tab(page: usize, n: usize) -> Rect {
     (x + edge(page), y, edge(page + 1) - edge(page), h)
 }
 
-fn button(c: &mut Canvas, rect: Rect, name: &str, hover: (i32, i32), enabled: bool) {
-    let (x, y, w, h) = rect;
-    let hot = enabled && contains(hover, rect);
-    c.rect(x, y, w, h, BLACK);
-    bevel(c, rect);
-    let red = if hot {
-        218
-    } else if enabled {
-        144
-    } else {
-        39
-    };
-    for dy in 2..h - 2 {
-        let light = red * (h - (h - 1 - 2 * dy).abs()) / h;
-        c.rect(
-            x + 3,
-            y + dy,
-            w - 6,
-            1,
-            [
-                (red / 6 + light) as u8,
-                if hot { (light / 3) as u8 } else { 5 },
-                4,
-                255,
-            ],
-        );
-    }
-    label(
-        c,
-        name,
-        x + 2,
-        y + (h - 13) / 2,
-        w - 4,
-        13,
-        true,
-        if enabled { YELLOW } else { DIM },
-    );
-}
-
 impl Roster {
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    pub(super) fn sync_room(&mut self, reset: bool, local: usize, humans: u32) {
+        if reset {
+            *self = Self {
+                page: local / COMPACT_ROWS,
+                ..Default::default()
+            };
+        }
+        self.humans = humans;
+        self.colors.clear();
+    }
+
+    pub(super) fn draw_pages(&self, c: &mut Canvas, n: usize, hover: (i32, i32), english: bool) {
+        let range = self.visible(n);
+        button(
+            c,
+            BACK,
+            if english { "Prev" } else { "上一页" },
+            hover,
+            range.start > 0,
+        );
+        button(
+            c,
+            NEXT,
+            if english { "Next" } else { "下一页" },
+            hover,
+            range.end < n,
+        );
+        label(
+            c,
+            if english {
+                "Type a slot number and press Enter"
+            } else {
+                "输入席位编号并按回车键定位"
+            },
+            53,
+            14,
+            286,
+            13,
+            false,
+            INK,
+        );
+        for row in range.clone() {
+            label(
+                c,
+                seat_number((row + 1) as u8, ""),
+                17,
+                row_y(row) + 5,
+                35,
+                13,
+                true,
+                INK,
+            );
+        }
+        let pages = match self.digits {
+            Some(number) => format!("{number} / {n}    Enter"),
+            None => format!("{} - {} / {n}", range.start + 1, range.end),
+        };
+        label(c, &pages, 404, 14, 143, 13, true, INK);
+    }
+
     pub(super) fn visible(&self, n: usize) -> Range<usize> {
         let first = self.page.min(n.saturating_sub(1) / COMPACT_ROWS) * COMPACT_ROWS;
         first..(first + COMPACT_ROWS).min(n)
@@ -227,6 +253,19 @@ impl Roster {
     pub(super) fn press(&mut self, xy: (i32, i32), rows: &mut [Seat]) -> bool {
         let n = rows.len();
         self.digits = None;
+        if contains(xy, BACK) {
+            self.page = self.page.saturating_sub(1);
+            return true;
+        }
+        if contains(xy, NEXT) {
+            self.page = (self.page + 1).min((n - 1) / COMPACT_ROWS);
+            return true;
+        }
+        // LAN guests own their seats. Batch editing, locks and undo are
+        // offline-only controls, including their old hit areas.
+        if self.humans != 0 {
+            return false;
+        }
         for row in self.visible(n) {
             let bits = if contains(xy, stamp(row)) {
                 &mut self.selected
@@ -238,14 +277,6 @@ impl Roster {
             };
             bits.resize(n, false);
             bits[row] = !bits[row];
-            return true;
-        }
-        if contains(xy, BACK) {
-            self.page = self.page.saturating_sub(1);
-            return true;
-        }
-        if contains(xy, NEXT) {
-            self.page = (self.page + 1).min((n - 1) / COMPACT_ROWS);
             return true;
         }
         if contains(xy, INDEX) {
@@ -535,6 +566,7 @@ const NEXT_COLOR: Rect = (510, 427, 81, 27);
 /// the swatch, name (or RGB value) and reservation state can be read together.
 pub(super) struct Picker {
     open: OpenDrop,
+    humans: u32,
     n: usize,
     values: Range<usize>,
     columns: usize,
@@ -565,6 +597,7 @@ impl Roster {
         };
         Some(Picker {
             open,
+            humans: self.humans,
             n,
             values,
             columns,
@@ -607,7 +640,7 @@ impl Picker {
     fn owners(&self, rows: &[Seat]) -> [usize; SOLO_MAX_SEATS + 1] {
         let mut taken = [0; SOLO_MAX_SEATS + 1];
         for (i, &seat) in rows.iter().enumerate() {
-            if !seat_active(i, seat) {
+            if !seat_active(i, seat) && !super::human(self.humans, i) {
                 continue;
             }
             match self.open.field {
@@ -659,7 +692,8 @@ impl Picker {
             let (x, y, w, h) = self.cell(id);
             let disabled = taken[id] > 0
                 && (self.open.field == Field::Color
-                    || (self.open.field == Field::Start && Roster::marked(locked, taken[id] - 1)));
+                    || (self.open.field == Field::Start
+                        && (self.humans != 0 || Roster::marked(locked, taken[id] - 1))));
             let hovered = hot == Some(id) && !disabled;
             let edge = if hovered {
                 YELLOW
@@ -785,7 +819,7 @@ impl Panel {
             if taken > 0
                 && (picker.open.field == Field::Color
                     || (picker.open.field == Field::Start
-                        && Roster::marked(&self.roster.locked, taken - 1)))
+                        && (self.room.is_some() || Roster::marked(&self.roster.locked, taken - 1))))
             {
                 return;
             }

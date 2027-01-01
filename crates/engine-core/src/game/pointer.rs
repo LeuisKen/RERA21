@@ -8,6 +8,8 @@ use rera21_assets::ini::Ini;
 type Point = (i32, i32);
 
 pub(super) enum Capture {
+    #[cfg(not(target_arch = "wasm32"))]
+    Lan(super::lan_panel::Hit),
     Field,
     Waypoint(usize),
     Hud(crate::hud::PressedControl),

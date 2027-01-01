@@ -402,9 +402,15 @@ impl Battle {
         self.player_controls_owner(unit.side, self.agents[index].house)
     }
 
+    #[inline]
+    pub(super) fn remote_human(&self, side: u8) -> bool {
+        !self.human_banks.is_empty() && side != SIDE_PLAYER && self.human_credits(side).is_some()
+    }
+
     /// Cargo keeps its owner's command rights while outside the live roster.
     pub(super) fn player_controls_owner(&self, side: u8, owner: Option<(u32, u8)>) -> bool {
-        side == SIDE_PLAYER
+        side == self.human_side
+            || self.resolving_human_orders && self.remote_human(side)
             || self.campaign
                 && self.owner_slot(side, owner).is_some_and(|slot| {
                     self.diplomacy.player_house == Some(slot)

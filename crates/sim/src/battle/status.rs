@@ -77,6 +77,9 @@ pub(super) struct Status {
     /// Detonated buildings leave the active roster on their next visit.
     retiring_fuses: Vec<(u64, u32)>,
     drains: Vec<DrainLink>,
+    /// Multiplayer transfers in firing order, settled by the match while
+    /// it has access to both human and computer wallets.
+    refinery_transfers: Vec<(u8, u8, u32)>,
     magnets: Vec<MagnetLink>,
     lift_bindings: Vec<LiftBinding>,
     poison: Vec<Poison>,
@@ -193,7 +196,18 @@ struct IvanCharge {
     until: u32,
     attacker: u32,
     owner: u8,
-    visible_to_player: bool,
+    /// Per-owner visibility from the most recent detection pulse.
+    visible_to: [u64; 4],
+}
+
+impl IvanCharge {
+    fn visible_to(&self, side: u8) -> bool {
+        self.visible_to[usize::from(side / 64)] & (1 << (side % 64)) != 0
+    }
+
+    fn reveal_to(&mut self, side: u8) {
+        self.visible_to[usize::from(side / 64)] |= 1 << (side % 64);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -624,15 +638,19 @@ impl Battle {
             .status
             .ivan
             .iter()
-            .filter(|e| e.visible_to_player)
+            .filter(|e| e.visible_to(self.human_side))
             .map(|e| e.target)
     }
 
     /// The overlay and the local disarm cursor share the last detection pass.
     pub fn visible_ivan_ticks(&self, id: u32) -> Option<u32> {
+        self.ivan_ticks_for(id, self.human_side)
+    }
+
+    pub(in crate::battle) fn ivan_ticks_for(&self, id: u32, viewer: u8) -> Option<u32> {
         let charges = &self.control.status.ivan;
         let i = charges.binary_search_by_key(&id, |e| e.target).ok()?;
-        charges[i].visible_to_player.then_some(charges[i].until)
+        charges[i].visible_to(viewer).then_some(charges[i].until)
     }
 
     pub fn configure_bomb_sight(&mut self, id: u32, cells: u16) {
@@ -1225,7 +1243,7 @@ impl Battle {
                         until: delay,
                         attacker,
                         owner,
-                        visible_to_player: false,
+                        visible_to: [0; 4],
                     },
                 );
                 // An attachment schedules the second subsequent update for
@@ -2208,28 +2226,29 @@ impl Battle {
         pos
     }
 
-    fn player_detects_charge(&self, ti: usize) -> bool {
+    fn refresh_charge_sight(&self, ti: usize, charge: &mut IvanCharge) {
+        charge.visible_to = [0; 4];
+        charge.reveal_to(charge.owner);
         let point = self.object_center_256(ti);
-        self.control
-            .status
-            .bomb_detectors
-            .iter()
-            .any(|&(id, sight)| {
-                let Some(ui) = self.index_of(id) else {
-                    return false;
-                };
-                if self.units[ui].hp <= 0 || self.units[ui].side != SIDE_PLAYER {
-                    return false;
-                }
-                let detector = self.object_center_256(ui);
-                let distance2 = (0..3)
-                    .map(|axis| {
-                        let d = i64::from(point[axis]) - i64::from(detector[axis]);
-                        d * d
-                    })
-                    .sum::<i64>();
-                distance2 < (i64::from(sight) * 256).pow(2)
-            })
+        for &(id, sight) in &self.control.status.bomb_detectors {
+            let Some(ui) = self.index_of(id) else {
+                continue;
+            };
+            let detector = self.units[ui];
+            if detector.hp <= 0 || charge.visible_to(detector.side) {
+                continue;
+            }
+            let position = self.object_center_256(ui);
+            let distance2 = (0..3)
+                .map(|axis| {
+                    let d = i64::from(point[axis]) - i64::from(position[axis]);
+                    d * d
+                })
+                .sum::<i64>();
+            if distance2 < (i64::from(sight) * 256).pow(2) {
+                charge.reveal_to(detector.side);
+            }
+        }
     }
 
     fn detonate_attached_charge(&mut self, i: usize, ti: usize) {
@@ -2279,8 +2298,9 @@ impl Battle {
                 continue;
             }
             if refresh {
-                let visible = row.owner == SIDE_PLAYER || self.player_detects_charge(ti);
-                self.control.status.ivan[i].visible_to_player = visible;
+                let mut refreshed = row;
+                self.refresh_charge_sight(ti, &mut refreshed);
+                self.control.status.ivan[i] = refreshed;
             }
             // Timer.tick: decrement then fire when remaining hits 0 this step.
             let left = row.until.saturating_sub(1);
@@ -2389,6 +2409,11 @@ impl Battle {
         }
     }
 
+    /// Completed drain visits as (payer, recipient, maximum amount).
+    pub fn take_refinery_transfers(&mut self) -> Vec<(u8, u8, u32)> {
+        core::mem::take(&mut self.control.status.refinery_transfers)
+    }
+
     fn tick_drains(&mut self) {
         if self.control.status.drains.is_empty() {
             return;
@@ -2428,8 +2453,6 @@ impl Battle {
             let delay = self.control.status.combat.drain_money_frame_delay;
             if amount > 0 && delay > 0 && self.tick >= row.next_credit {
                 // Baseline: siphon only when victim is a refinery (drainable).
-                // Player ledger is the only cash store on Battle; multi-seat house
-                // credits remain a cross-card gap beyond player↔enemy.
                 let ai = self.index_of(row.attacker).unwrap();
                 let ti = self.index_of(row.victim).unwrap();
                 let drainable = profile_of(&self.control.status.profiles, row.victim)
@@ -2438,7 +2461,12 @@ impl Battle {
                 if drainable {
                     let as_side = self.units[ai].side;
                     let vs_side = self.units[ti].side;
-                    if as_side == SIDE_PLAYER && vs_side == SIDE_ENEMY {
+                    if !self.human_banks.is_empty() {
+                        self.control
+                            .status
+                            .refinery_transfers
+                            .push((vs_side, as_side, amount));
+                    } else if as_side == SIDE_PLAYER && vs_side == SIDE_ENEMY {
                         self.grant(amount);
                     } else if as_side == SIDE_ENEMY && vs_side == SIDE_PLAYER {
                         let take = self.credits().min(amount);

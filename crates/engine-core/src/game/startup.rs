@@ -62,6 +62,8 @@ pub(super) enum Step {
 
 /// Everything a battle starts with (large components boxed to stay off the 1 MB iOS stack).
 pub(super) struct Parts {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub lan_digest: Option<[u8; 32]>,
     /// Waypoint that the first view of a mission is centered on.
     pub home: Option<u32>,
     pub land: Box<Terrain>,
@@ -141,6 +143,14 @@ impl Startup {
         self.percent = bump_percent(self.percent, next);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn opening(&self) -> Result<([u8; 32], u64), String> {
+        let parts = self.parts.as_ref().ok_or("Missing LAN battle")?;
+        let hash = parts.lan_digest.ok_or("Missing LAN scenario digest")?;
+        let stamp = parts.session.sync_stamp().ok_or("Invalid opening")?;
+        Ok((hash, stamp))
+    }
+
     /// Finish async assembly into owned battle parts.
     pub(super) fn into_parts(mut self) -> Result<Box<Parts>, String> {
         self.parts
@@ -175,7 +185,36 @@ pub(super) fn mount_side(lib: &mut Library, faction: u8) -> Result<(), String> {
 
 /// Scenario / session load (includes campaign initial facings; skirmish empty).
 pub(super) fn load_scenario(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, String> {
-    scenario::load(lib, cfg)
+    let mut scene = scenario::load(lib, cfg)?;
+    if cfg.setup.lan_humans != 0 {
+        let setup = &mut cfg.setup;
+        let local = setup.lan_local;
+        if local >= setup.rows.len()
+            || !scene
+                .session
+                .set_local_human(crate::config::Setup::side_for_row(local))
+        {
+            return Err("Missing local LAN house".into());
+        }
+        scene.state = scene
+            .session
+            .dispatch(rera21_match::battle::Request::State {});
+        // Only the presentation roster is projected. Resolve palette conflicts
+        // in canonical order before swapping the two visible house labels.
+        let colors = setup.resolved_colors();
+        for (i, s) in setup.rows.iter_mut().enumerate() {
+            if let Some(c) = colors[crate::config::Setup::side_for_row(i) as usize] {
+                s.color = c;
+            }
+        }
+        setup.rows.swap(0, local);
+        if local < setup.lan_names.len() {
+            setup.lan_names.swap(0, local);
+        }
+        cfg.faction = crate::config::faction_for_country(setup.rows[0].country);
+        mount_side(lib, cfg.faction)?;
+    }
+    Ok(scene)
 }
 
 /// Map decor overlays.
@@ -194,6 +233,7 @@ pub(super) fn assemble(
     decor: Box<Decor>,
 ) -> Box<Parts> {
     let LoadedScenario {
+        lan_digest,
         land,
         session,
         state,
@@ -241,6 +281,7 @@ pub(super) fn assemble(
         input.set_skirmish(&cfg.setup);
     }
     Box::new(Parts {
+        lan_digest,
         home: home_waypoint(cfg.campaign, &map),
         land: Box::new(land),
         session: Box::new(session),

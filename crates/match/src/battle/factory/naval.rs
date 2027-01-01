@@ -2,13 +2,15 @@
 
 use std::collections::HashMap;
 
+#[cfg(test)]
+use super::SIDE_PLAYER;
 use super::catalog::{
     P_AIR, P_BUILDING, P_INFANTRY, P_SHIP, P_WAR, PrimaryState, compatible_owners,
     is_aircraft_factory, is_pad_aircraft,
 };
 use super::{
     Battle, FACTORY_BUILDING, FACTORY_INFANTRY, FACTORY_UNIT, KIND_BUILDING, KIND_INFANTRY,
-    KIND_VEHICLE, Rules, SIDE_PLAYER, Techno, Unit, UnitMeta, eq_id, live_foundation,
+    KIND_VEHICLE, Rules, Techno, Unit, UnitMeta, eq_id, live_foundation,
 };
 use crate::battle::foundation::Foundation;
 use crate::rules::within_build_reach as rects_within;
@@ -31,10 +33,10 @@ pub(super) fn is_war_factory(techno: &Techno) -> bool {
 
 /// Own side always; other sides only under ally-build + living alliance.
 fn placement_anchor_side(b: &Battle, side: u8, ally_build: bool) -> bool {
-    if side == SIDE_PLAYER {
+    if side == b.human_side() {
         return true;
     }
-    ally_build && b.allied(side, SIDE_PLAYER)
+    ally_build && b.allied(side, b.human_side())
 }
 
 /// A normal own building grants reach directly. With ally building
@@ -57,7 +59,7 @@ pub(super) fn adjacent_to_own(
         let tid = meta.get(&unit.id).and_then(|m| m.type_id.as_deref());
         let provider = tid.and_then(|id| rules.get(id));
         let own_base =
-            unit.side == SIDE_PLAYER && provider.is_none_or(|t| rules.base_normal(t.index));
+            unit.side == b.human_side() && provider.is_none_or(|t| rules.base_normal(t.index));
         let shared_base =
             ally_build && provider.is_some_and(|t| rules.allows_ally_placement(t.index));
         if !own_base && !shared_base {
@@ -84,7 +86,7 @@ pub(super) fn shipyard_anchor(
         b,
         meta,
         rules,
-        SIDE_PLAYER,
+        b.human_side(),
         primary.get(P_SHIP),
         |t| is_shipyard(t) && compatible_owners(rules, t, product),
         |u, tid, _| {
@@ -132,7 +134,7 @@ pub(super) fn find_factory_anchor(
             b,
             meta,
             rules,
-            SIDE_PLAYER,
+            b.human_side(),
             primary.get(P_INFANTRY),
             |t| eq_id(&t.factory, FACTORY_INFANTRY) && compatible_owners(rules, t, product),
             |u, _, _| Some((u.x, u.y)),
@@ -141,7 +143,7 @@ pub(super) fn find_factory_anchor(
             b,
             meta,
             rules,
-            SIDE_PLAYER,
+            b.human_side(),
             primary.get(P_AIR),
             |t| is_aircraft_factory(t) && compatible_owners(rules, t, product),
             |u, _, _| Some((u.x, u.y)),
@@ -153,7 +155,7 @@ pub(super) fn find_factory_anchor(
             b,
             meta,
             rules,
-            SIDE_PLAYER,
+            b.human_side(),
             primary.get(P_WAR),
             |t| is_war_factory(t) && compatible_owners(rules, t, product),
             |u, _, _| Some((u.x, u.y)),
@@ -162,7 +164,7 @@ pub(super) fn find_factory_anchor(
             b,
             meta,
             rules,
-            SIDE_PLAYER,
+            b.human_side(),
             primary.get(P_BUILDING),
             |t| eq_id(&t.factory, FACTORY_BUILDING) && compatible_owners(rules, t, product),
             |u, _, _| Some((u.x, u.y)),

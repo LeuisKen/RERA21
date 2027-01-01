@@ -40,7 +40,7 @@ impl super::BattleSession {
         let b = self.battle.as_ref()?;
         let u = super::unit_by_sorted_id(b.units(), id)?;
         let ready = u.hp > 0
-            && u.side == SIDE_PLAYER
+            && u.side == b.human_side()
             && !b.is_controlled(id)
             && b.buildup(id).is_none()
             && b.winner().is_none();
@@ -64,7 +64,7 @@ impl super::BattleSession {
             return false;
         };
         let (w, h) = factory::techno_foundation(plan.target);
-        battle.can_unfold(SIDE_PLAYER, id, w, h)
+        battle.can_unfold(battle.human_side(), id, w, h)
     }
 
     /// Whether a living vehicle on the map is a base that can expand under the
@@ -158,7 +158,7 @@ fn deploy_player(
     let unit = super::unit_by_sorted_id(battle.units(), id)
         .copied()
         .ok_or("invalid_request")?;
-    if unit.side != SIDE_PLAYER || unit.hp <= 0 {
+    if unit.side != battle.human_side() || unit.hp <= 0 {
         return Err("invalid_request");
     }
     let type_id = meta
@@ -192,13 +192,13 @@ fn deploy_player(
         match phase {
             DeployPhase::Order => {
                 if !battle
-                    .request_unfold(SIDE_PLAYER, id, w, h, plan.target.deploy_facing)
+                    .request_unfold(battle.human_side(), id, w, h, plan.target.deploy_facing)
                     .ok_or("cannot_place")?
                 {
                     return Ok(false);
                 }
             }
-            DeployPhase::Aligned if !battle.can_unfold(SIDE_PLAYER, id, w, h) => {
+            DeployPhase::Aligned if !battle.can_unfold(battle.human_side(), id, w, h) => {
                 return Err("cannot_place");
             }
             DeployPhase::Aligned => {}
@@ -236,14 +236,42 @@ fn deploy_player(
 
 /// Complete pivots before other match effects, using live occupancy and
 /// damage. A blocked vehicle stays mobile. No second order receipt is sent.
+#[cfg(test)]
 pub(super) fn finish_unfolds(
     battle: &mut Battle,
     rules: &Rules,
     factory: &mut Factory,
     meta: &mut HashMap<u32, UnitMeta>,
 ) {
+    finish_human_unfolds(
+        battle,
+        rules,
+        factory,
+        meta,
+        &mut std::collections::BTreeMap::new(),
+    );
+}
+
+pub(super) fn finish_human_unfolds(
+    battle: &mut Battle,
+    rules: &Rules,
+    factory: &mut Factory,
+    meta: &mut HashMap<u32, UnitMeta>,
+    humans: &mut std::collections::BTreeMap<u8, super::humans::Human>,
+) {
     battle.visit_unfolds(|battle, side, id| {
-        if side == SIDE_PLAYER {
+        if let Some(human) = humans.get_mut(&side) {
+            battle.select_human(side);
+            let _ = deploy_player(
+                battle,
+                rules,
+                &mut human.factory,
+                meta,
+                id,
+                DeployPhase::Aligned,
+            );
+            battle.select_human(SIDE_PLAYER);
+        } else if side == SIDE_PLAYER {
             if super::unit_by_sorted_id(battle.units(), id).is_some_and(|u| u.kind == KIND_VEHICLE)
             {
                 let _ = deploy_player(battle, rules, factory, meta, id, DeployPhase::Aligned);
@@ -723,7 +751,7 @@ pub(super) fn can_morph_unit(
     if battle.winner().is_some() {
         return false;
     }
-    if unit.side != SIDE_PLAYER || unit.hp <= 0 {
+    if unit.side != battle.human_side() || unit.hp <= 0 {
         return false;
     }
     let Some(type_id) = meta.get(&unit.id).and_then(|m| m.type_id.as_deref()) else {

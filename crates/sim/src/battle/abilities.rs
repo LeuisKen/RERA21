@@ -2079,8 +2079,9 @@ impl Battle {
                     continue;
                 }
                 let purchase = view.purchase;
-                let credits = if pad_side == super::SIDE_PLAYER {
-                    self.credits()
+                let human = pad_side == super::SIDE_PLAYER || self.remote_human(pad_side);
+                let credits = if human {
+                    self.human_credits(pad_side).unwrap_or_default()
                 } else {
                     u32::MAX
                 };
@@ -2089,7 +2090,7 @@ impl Battle {
                 if heal <= 0 {
                     continue;
                 }
-                if cost > 0 && pad_side == super::SIDE_PLAYER && !self.spend_repair_credits(cost) {
+                if cost > 0 && human && !self.spend_human(pad_side, cost) {
                     continue;
                 }
                 if self.heal_hitpoints(pid, heal) {
@@ -2164,14 +2165,6 @@ impl Battle {
         }
         // Docked / hospital / transport riders keep HP on the cargo entry.
         self.heal_carried(id, amount)
-    }
-
-    /// Spend player credits on repairs via the production ledger.
-    fn spend_repair_credits(&mut self, amount: u32) -> bool {
-        if amount == 0 {
-            return true;
-        }
-        self.spend(amount)
     }
 }
 

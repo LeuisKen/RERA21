@@ -27,7 +27,7 @@ impl Contact {
     }
 
     pub(crate) fn copy(self) -> CopyNotice {
-        self.write_to(write_clipboard)
+        self.write_to(crate::clipboard::write)
     }
 
     fn write_to(self, write: impl FnOnce(&'static str) -> bool) -> CopyNotice {
@@ -37,27 +37,6 @@ impl Contact {
         });
         CopyNotice { contact: self, ok }
     }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-fn write_clipboard(value: &'static str) -> bool {
-    use arboard::Clipboard;
-    use std::cell::RefCell;
-    // On X11 the clipboard owner must stay alive to serve paste requests.
-    thread_local! {
-        static OWNER: RefCell<Option<Clipboard>> = const { RefCell::new(None) };
-    }
-    OWNER.with_borrow_mut(|slot| {
-        if slot.is_none() {
-            *slot = Clipboard::new().ok();
-        }
-        slot.as_mut().is_some_and(|c| c.set_text(value).is_ok())
-    })
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-fn write_clipboard(_: &'static str) -> bool {
-    false
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

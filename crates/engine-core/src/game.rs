@@ -6,7 +6,11 @@ mod debrief;
 #[cfg(test)]
 mod defeat_tests;
 mod hotkeys;
+#[cfg(not(target_arch = "wasm32"))]
+mod lan_panel;
 mod mobile;
+#[cfg(not(target_arch = "wasm32"))]
+mod network;
 mod pace;
 mod panels;
 mod plan;
@@ -95,6 +99,10 @@ impl RadarPower<'_> {
 
 /// Orchestrates library, menu, battle session, HUD, motion, and the battle clock.
 pub struct Game {
+    #[cfg(not(target_arch = "wasm32"))]
+    lan: Box<crate::lan::Link>,
+    #[cfg(not(target_arch = "wasm32"))]
+    lan_panel: lan_panel::Panel,
     pub(crate) display: crate::display::DisplayState,
     viewport: viewport::Viewport,
     mobile: Option<Box<mobile::Controls>>,
@@ -366,6 +374,10 @@ impl Game {
         let mut clock = LocalPace::default();
         clock.set_local_speed(cfg.local_speed());
         let mut game = Box::new(Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            lan: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            lan_panel: Default::default(),
             display: crate::display::DisplayState::load(),
             viewport: viewport::Viewport::default(),
             mobile: cfg!(any(target_os = "ios", target_os = "android")).then(Box::default),
@@ -604,6 +616,10 @@ impl Game {
             self.panel_pointer(action, x, y);
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.lan_panel_pointer(action) {
+            return;
+        }
         let zone = self.viewport.field.zone(x, y, self.hud.menu);
         let (fx, fy) = self.viewport.field.point((x, y));
         let block_field = self.hud.paused || self.mission_locked();
@@ -736,6 +752,10 @@ impl Game {
     }
 
     fn wheel(&mut self, lines: f32) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.lan_panel_hit().is_some() {
+            return;
+        }
         if let Some(results) = &mut self.results {
             results.wheel(lines);
             return;
@@ -783,6 +803,8 @@ impl Game {
     #[must_use]
     pub(crate) fn frame(&mut self, dt_ms: f64, c: &mut Canvas) -> Option<BattleFrame> {
         self.touch_frame();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.lan_frame();
         if let Some(page) = &mut self.asset_page {
             if let Some(outcome) = page.frame(c) {
                 self.asset_outcome(outcome);
@@ -914,14 +936,51 @@ impl Game {
         })
     }
 
+    fn battle_enabled(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.lan.active() {
+            return self.lan.playing();
+        }
+        !self.hud.paused && !self.hud.menu
+    }
     pub(crate) fn running(&self) -> bool {
         self.host_available
-            && !self.hud.paused
-            && !self.hud.menu
+            && self.battle_enabled()
             && !self.skip_frame_dt
             && !self.is_loading()
             && self.session.is_some()
             && matches!(self.state, Some(BattleResponse::State { winner: None, .. }))
+    }
+
+    /// A pending join and a room waiting for players need socket service
+    /// before there is a battle clock. Discovery alone has no waiting peer.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn needs_lan_frames(&self) -> bool {
+        cfg!(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows"
+        )) && (self.lan.view.busy || self.lan.view.room.is_some())
+            && !self.settled_skirmish()
+    }
+
+    /// Advance a covered desktop peer without composing menus or the world.
+    /// Loading still uses the regular staged path, including its delivery gate.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn hidden_lan_frame(&mut self, c: &mut Canvas) {
+        self.lan_frame();
+        if self.startup.is_some() {
+            c.labels.begin();
+            self.frame_loading(c);
+            self.finish_hidden_frame();
+        } else if self.lan.active() {
+            self.skip_frame_dt = false;
+            self.pending_order_tick = None;
+            self.discard_prepared_view();
+            if let Some(session) = self.session.as_mut() {
+                session.finish_feedback_frame();
+            }
+        }
     }
 
     /// A pause, game over and system suspension can overlap. Focus and
@@ -1546,6 +1605,7 @@ impl Game {
     fn deliver_parts(&mut self, parts: Box<Parts>) {
         self.saves = saves::Saves::new(&self.lib, &self.cfg);
         let Parts {
+            lan_digest: _,
             home,
             mut land,
             mut session,
@@ -1611,12 +1671,16 @@ impl Game {
         }
         self.chrono.release();
         self.script_cam.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.lan_panel =
+                lan_panel::Panel::new(self.menu.as_deref().is_some_and(Menu::lan_english));
+        }
         // Setup has already stopped its movie. Retain the mounted lobby and
         // map catalog so returning from the standings needs no second scan.
-        self.parked_lobby = self
-            .menu
-            .take()
-            .filter(|m| !self.cfg.campaign && m.page() == "setup");
+        self.parked_lobby = self.menu.take().filter(|m| {
+            self.cfg.setup.lan_humans == 0 && !self.cfg.campaign && m.page() == "setup"
+        });
         self.press_origin = None;
         self.hover = None;
         self.body_hit = None;
@@ -1633,6 +1697,14 @@ impl Game {
             .as_ref()
             .is_some_and(|s| s.step == startup::Step::Deliver)
         {
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.lan.active() {
+                match self.lan_ready() {
+                    Ok(false) => return self.draw_loading(c),
+                    Ok(true) => {}
+                    Err(e) => return self.abandon_load(e, c),
+                }
+            }
             match self.startup.take() {
                 Some(startup) => match startup.into_parts() {
                     Ok(parts) => {
@@ -1658,21 +1730,33 @@ impl Game {
             }
         }
 
+        self.draw_loading(c);
+
+        let Some(startup) = self.startup.as_mut() else {
+            return;
+        };
+        match startup::advance(startup, &mut self.lib, &mut self.cfg, Instant::now()) {
+            Err(err) => self.abandon_load(err, c),
+            #[cfg(not(target_arch = "wasm32"))]
+            Ok(_) if self.lan.active() && startup.percent < startup::PCT_DONE => {
+                if let Err(err) = self.lan.report_progress(startup.percent) {
+                    self.abandon_load(err, c);
+                }
+            }
+            Ok(_) => {}
+        }
+    }
+
+    fn draw_loading(&self, c: &mut Canvas) {
         if let Some(startup) = self.startup.as_ref() {
             c.clear([12, 14, 22, 255]);
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.lan.active() {
+                return startup
+                    .screen
+                    .draw_lan(c, startup.percent, self.lan.load_progress());
+            }
             startup.draw(c);
-        }
-
-        let now = Instant::now();
-        let result = {
-            let Some(startup) = self.startup.as_mut() else {
-                return;
-            };
-            startup::advance(startup, &mut self.lib, &mut self.cfg, now)
-        };
-        match result {
-            Ok(_) => {}
-            Err(err) => self.abandon_load(err, c),
         }
     }
 
@@ -1728,6 +1812,10 @@ impl Game {
     }
 
     fn leave_battle(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            *self.lan = Default::default();
+        }
         self.clear_battle();
         // Restore Random sentinel / fixed lobby picks before Menu rebuild.
         self.restore_lobby();
@@ -1750,6 +1838,12 @@ impl Game {
 
     /// A mission that follows another one loads without a menu to fall back on.
     fn abandon_load(&mut self, err: String, c: &mut Canvas) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.lan.active() {
+            self.lan_failed(err);
+            self.draw_shell_message(c);
+            return;
+        }
         if let Some(startup) = self.startup.take() {
             startup.abort_into(&mut self.lib);
         }
@@ -1865,6 +1959,9 @@ impl Game {
     }
 
     fn adjust_speed(&mut self, delta: i32) {
+        if self.cfg.setup.lan_humans != 0 {
+            return;
+        }
         let cur = self.clock.speed() as i32;
         let next = (cur + delta).clamp(0, MAX_SPEED as i32) as u32;
         self.clock.set_local_speed(next);
@@ -1878,6 +1975,10 @@ impl Game {
     }
 
     fn battle_hover(&self) -> Option<(i32, i32)> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.lan_panel_hit().is_some() {
+            return None;
+        }
         self.hover.filter(|_| !self.mission_locked())
     }
 
@@ -1957,6 +2058,8 @@ impl Game {
     }
 
     fn abort_field_gesture(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.lan_panel.cancel_confirmation();
         self.press_origin = None;
         self.mouse_scroll.stop();
         self.input.abort_press();
@@ -2167,7 +2270,7 @@ impl Game {
         if self.cam != cam_before {
             self.cam = clamp_cam(self.cam_lim, self.cam);
         }
-        if speed != self.clock.speed() {
+        if self.cfg.setup.lan_humans == 0 && speed != self.clock.speed() {
             self.clock.set_local_speed(speed);
             self.cfg.set_local_speed(speed);
         }
@@ -2313,6 +2416,11 @@ impl Game {
     }
 
     fn run_steps(&mut self, steps: u32) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.lan.active() {
+            self.lan_steps(steps);
+            return;
+        }
         // Re-read selection each batch so mid-burst deaths drop from Step orders.
         for n in step_batches(steps) {
             if self.hud.paused || self.hud.menu || self.session.is_none() {
@@ -2360,16 +2468,6 @@ impl Game {
         } else {
             request
         };
-        let stepping = matches!(request, Request::Step { .. });
-        let attacking = matches!(
-            request,
-            Request::Attack { .. }
-                | Request::AttackTerrain { .. }
-                | Request::ForceAttack { .. }
-                | Request::AttackGround { .. }
-                | Request::AttackMove { .. }
-        );
-        let placing = matches!(request, Request::Place { .. });
         if let Request::Support { key, x, y } = &request
             && self
                 .session
@@ -2386,6 +2484,26 @@ impl Game {
             };
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.lan.active() {
+            self.lan_submit(crate::lan::Input::Order(request));
+            return;
+        }
+        self.apply_order(request, _input_at);
+    }
+
+    fn apply_order(&mut self, request: Request, _input_at: Option<Instant>) {
+        let tick = self.tick();
+        let stepping = matches!(request, Request::Step { .. });
+        let attacking = matches!(
+            request,
+            Request::Attack { .. }
+                | Request::AttackTerrain { .. }
+                | Request::ForceAttack { .. }
+                | Request::AttackGround { .. }
+                | Request::AttackMove { .. }
+        );
+        let placing = matches!(request, Request::Place { .. });
         let supporting = matches!(
             request,
             Request::Support { .. } | Request::ChronoShift { .. }
@@ -2437,8 +2555,10 @@ impl Game {
             false
         };
         let sound = self.audio.receipt(&request, self.state.as_ref(), session);
-        self.saves
-            .record(tick, &request, self.cfg.campaign, session);
+        if self.cfg.setup.lan_humans == 0 {
+            self.saves
+                .record(tick, &request, self.cfg.campaign, session);
+        }
         let announced = debrief::announced(session);
         let cue = OrderCue::from_request(&request, session);
         let resp = match request {
@@ -2447,9 +2567,14 @@ impl Game {
                 self.step_selection = selected;
                 response
             }
+            other if self.cfg.setup.lan_humans != 0 => {
+                session.dispatch_human(session.local_side(), other)
+            }
             other => session.dispatch(other),
         };
-        if let BattleResponse::State { tick: now, .. } = &resp {
+        if self.cfg.setup.lan_humans == 0
+            && let BattleResponse::State { tick: now, .. } = &resp
+        {
             self.saves.checkpoint(tick, *now, session);
         }
         // A single step batch can both declare and finish a skirmish. In that
@@ -3262,6 +3387,8 @@ impl Game {
             );
         }
         self.hud.draw_notices(c);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.draw_lan_panel(c);
         if let Some(result) = self.verdict() {
             self.hud.draw_outcome(
                 c,
@@ -3369,7 +3496,7 @@ fn report_seats(setup: &Setup) -> Vec<serde_json::Value> {
     let colors = setup.resolved_colors();
     let mut seats = Vec::new();
     for (row, seat) in setup.rows.iter().enumerate() {
-        if row > 0 && seat.cpu == 0 {
+        if !setup.occupied(row) {
             continue;
         }
         let side = Setup::side_for_row(row);

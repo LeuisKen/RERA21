@@ -1518,9 +1518,8 @@ fn country_maps_to_faction_and_player_setup() {
     assert_eq!(player_faction_from_setup(&setup), 0);
 }
 
-#[test]
-fn resolved_skirmish_setup_fills_random_from_match_seed() {
-    let mut cfg = Config {
+fn skirmish_cfg(setup: Setup) -> Config {
+    Config {
         lobby_launch: Default::default(),
         manage_mods: false,
         mod_id: None,
@@ -1539,8 +1538,241 @@ fn resolved_skirmish_setup_fills_random_from_match_seed() {
         frames: None,
         snapshot: None,
         script: None,
-        setup: Setup::default(),
+        setup,
+    }
+}
+
+/// Open rows with fixed countries and random colors and starts.
+fn lan_setup(humans: u32, rows: usize) -> Setup {
+    let seat = Seat {
+        country: 4,
+        color: crate::seat_color::RANDOM_COLOR,
+        ..Seat::default()
     };
+    Setup {
+        lan_humans: humans,
+        rows: vec![seat; rows],
+        ..Setup::default()
+    }
+}
+
+#[test]
+fn lan_humans_start_online_without_a_computer() {
+    let mut setup = lan_setup(0b1_0001, 8);
+    setup.rows[4].country = 1;
+    let mut req = StartRequest::default();
+    bind_skirmish_seats(&mut req, &setup).unwrap();
+    assert!(req.online);
+    let seats: Vec<_> = req.skirmish_seats.iter().map(|s| (s.side, s.cpu)).collect();
+    assert_eq!(seats, [(0, 0), (6, 0)], "the mask uses rows, not sides");
+    assert_eq!(
+        req.skirmish_countries,
+        [(0, String::from("Russians")), (6, String::from("French"))]
+    );
+    assert_eq!(req.player_country.as_deref(), Some("Russians"));
+
+    // The same rows are still an incomplete offline skirmish.
+    setup.lan_humans = 0;
+    assert!(
+        bind_skirmish_seats(&mut req, &setup)
+            .unwrap_err()
+            .contains("at least one computer")
+    );
+    setup.rows[1].cpu = 1;
+    bind_skirmish_seats(&mut req, &setup).unwrap();
+    assert!(!req.online);
+    assert_eq!(req.skirmish_seats.len(), 2);
+}
+
+#[test]
+fn lan_roster_mixes_computers_and_ignores_a_stale_cpu_level() {
+    let mut setup = lan_setup(0b101, 8);
+    setup.rows[1].cpu = 3;
+    setup.rows[2].cpu = 2;
+    let mut req = StartRequest::default();
+    bind_skirmish_seats(&mut req, &setup).unwrap();
+    assert!(req.online);
+    let seats: Vec<_> = req.skirmish_seats.iter().map(|s| (s.side, s.cpu)).collect();
+    assert_eq!(seats, [(0, 0), (1, 3), (4, 0)]);
+    assert!(req.skirmish_countries.iter().all(|(_, id)| !id.is_empty()));
+
+    // Allied players can face a computer, but not an empty field.
+    setup.rows[0].team = 1;
+    setup.rows[2].team = 1;
+    assert_eq!(active_skirmish_seats(&setup).unwrap().len(), 3);
+    setup.rows[1].team = 1;
+    let err = active_skirmish_seats(&setup).unwrap_err();
+    assert!(err.contains("hostile opponent"), "{err}");
+}
+
+#[test]
+fn lan_roster_rejects_bad_masks_and_unresolved_countries() {
+    for (mask, rows) in [(0b10, 8), (0b1_0000_0001, 8), ((1 << 31) | 1, 12)] {
+        let err = active_skirmish_seats(&lan_setup(mask, rows)).unwrap_err();
+        assert!(err.contains("invalid LAN roster"), "{mask:b}: {err}");
+    }
+    let err = active_skirmish_seats(&lan_setup(1, 8)).unwrap_err();
+    assert!(err.contains("another player"), "{err}");
+
+    let mut setup = lan_setup(0b11, 8);
+    setup.rows[2].country = RANDOM_COUNTRY;
+    assert!(
+        active_skirmish_seats(&setup).is_ok(),
+        "closed rows do not play"
+    );
+    setup.rows[1].country = RANDOM_COUNTRY;
+    let err = active_skirmish_seats(&setup).unwrap_err();
+    assert!(err.contains("seat 1: unresolved country"), "{err}");
+}
+
+#[test]
+fn lan_roster_seats_twelve_players_and_fills_the_map_with_computers() {
+    assert_eq!((ONLINE_INITIAL_SEATS, SOLO_MAX_SEATS), (12, 160));
+    let mut setup = lan_setup((1 << ONLINE_INITIAL_SEATS) - 1, SOLO_MAX_SEATS);
+    for seat in &mut setup.rows[ONLINE_INITIAL_SEATS..] {
+        seat.cpu = 2;
+    }
+    let mut req = StartRequest::default();
+    bind_skirmish_seats(&mut req, &setup).unwrap();
+    assert!(req.online);
+    let seats: Vec<_> = req.skirmish_seats.iter().map(|s| (s.side, s.cpu)).collect();
+    let expected: Vec<_> = (0..SOLO_MAX_SEATS)
+        .map(|row| {
+            let cpu = if row < ONLINE_INITIAL_SEATS { 0 } else { 2 };
+            (Setup::side_for_row(row), cpu)
+        })
+        .collect();
+    assert_eq!(seats, expected);
+    assert_eq!(seats.iter().filter(|(_, cpu)| *cpu != 0).count(), 148);
+    assert_eq!(req.skirmish_countries.len(), SOLO_MAX_SEATS);
+    let colors: HashSet<_> = setup.resolved_colors().into_iter().flatten().collect();
+    assert_eq!(colors.len(), SOLO_MAX_SEATS);
+
+    let mut map = empty_map();
+    for id in 0..SOLO_MAX_SEATS as u32 {
+        map.waypoints.insert(id, (id as i32 * 10, 1));
+    }
+    let active = active_skirmish_seats(&setup).unwrap();
+    let assign = |map: &Map, capacity| assign_start_origins(map, &mut active.clone(), capacity, 0);
+    let origins: HashSet<_> = assign(&map, Some(SOLO_MAX_SEATS))
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(origins.len(), SOLO_MAX_SEATS);
+
+    // The available starts limit the total. An ordinary map offers eight,
+    // whatever its other waypoints are.
+    for capacity in [Some(SOLO_MAX_SEATS - 1), None] {
+        let err = assign(&map, capacity).unwrap_err();
+        assert!(err.contains("no free start"), "{capacity:?}: {err}");
+    }
+    map.waypoints.remove(&(SOLO_MAX_SEATS as u32 - 1));
+    let err = assign(&map, Some(SOLO_MAX_SEATS)).unwrap_err();
+    assert!(err.contains("no free start"), "{err}");
+
+    setup.rows.push(setup.rows[SOLO_MAX_SEATS - 1]);
+    let err = active_skirmish_seats(&setup).unwrap_err();
+    assert!(err.contains("invalid skirmish roster"), "{err}");
+}
+
+#[test]
+fn lan_players_cannot_use_rows_past_the_first_twelve() {
+    let last = ONLINE_INITIAL_SEATS - 1;
+    let seats = active_skirmish_seats(&lan_setup(1 | (1 << last), SOLO_MAX_SEATS)).unwrap();
+    assert_eq!(
+        seats.iter().map(|(row, _)| *row).collect::<Vec<_>>(),
+        [0, last]
+    );
+
+    for row in [ONLINE_INITIAL_SEATS, 31] {
+        for rows in [row + 1, SOLO_MAX_SEATS] {
+            let mut setup = lan_setup(0b11 | (1 << row), rows);
+            // A CPU level left on the row must not hide the player.
+            for cpu in [0, 2] {
+                setup.rows[row].cpu = cpu;
+                let err = active_skirmish_seats(&setup).unwrap_err();
+                assert!(
+                    err.contains(&format!(
+                        "LAN seat {row}: players can only use the first 12"
+                    )),
+                    "{err}"
+                );
+            }
+            // The same row is open to a computer.
+            setup.lan_humans = 0b11;
+            let seats = active_skirmish_seats(&setup).unwrap();
+            assert_eq!(seats.len(), 3);
+            assert_eq!((seats[2].0, seats[2].1.cpu), (row, 2));
+        }
+    }
+}
+
+#[test]
+fn lan_peers_resolve_the_same_random_countries_colors_and_starts() {
+    let mut map = empty_map();
+    for id in 0..4u32 {
+        map.waypoints.insert(id, (id as i32 * 10, id as i32 * 3));
+    }
+    let open = |setup: Setup| {
+        let cfg = skirmish_cfg(setup);
+        let setup = resolved_skirmish_setup(&cfg);
+        let mut seats = active_skirmish_seats(&setup).unwrap();
+        let (_, first) = rera21_match::battle::OpeningSequence::load_map(
+            cfg.match_seed(),
+            false,
+            seats.len(),
+            4,
+            &[],
+            &[],
+            |_| None,
+        );
+        let origins = assign_start_origins(&map, &mut seats, None, first).unwrap();
+        let mut req = StartRequest::default();
+        bind_skirmish_seats(&mut req, &setup).unwrap();
+        (
+            req.skirmish_countries,
+            setup.resolved_colors(),
+            origins,
+            setup.rows[3].country,
+        )
+    };
+    let mut countries = HashSet::new();
+    let mut starts = HashSet::new();
+    for seed in 1..=32 {
+        // Rows 0 and 2 are players, row 1 is a computer and row 3 is closed.
+        let mut host = lan_setup(0b101, 4);
+        host.seed = Some(seed);
+        host.rows[1].cpu = 2;
+        for seat in &mut host.rows {
+            seat.country = RANDOM_COUNTRY;
+        }
+        let guest: Setup = serde_json::from_slice(&serde_json::to_vec(&host).unwrap()).unwrap();
+        let opening = open(host);
+        assert_eq!(opening, open(guest), "seed {seed}");
+
+        let (ids, colors, origins, closed) = opening;
+        assert_eq!(
+            ids.iter().map(|(side, _)| *side).collect::<Vec<_>>(),
+            [0, 1, 4]
+        );
+        assert_eq!(closed, RANDOM_COUNTRY);
+        let used: HashSet<_> = [0, 1, 4].map(|side: usize| colors[side].unwrap()).into();
+        assert_eq!(used.len(), 3);
+        assert_eq!(colors[5], None);
+        assert_eq!(origins.iter().collect::<HashSet<_>>().len(), 3);
+        countries.insert(ids[2].1.clone());
+        starts.insert(origins[2]);
+    }
+    assert!(
+        countries.len() > 1,
+        "a guest's random country must be drawn"
+    );
+    assert!(starts.len() > 1, "random starts must follow the seed");
+}
+
+#[test]
+fn resolved_skirmish_setup_fills_random_from_match_seed() {
+    let mut cfg = skirmish_cfg(Setup::default());
     cfg.setup.seed = Some(12345);
     cfg.setup.rows[0].country = 0;
     cfg.setup.rows[1].country = RANDOM_COUNTRY;

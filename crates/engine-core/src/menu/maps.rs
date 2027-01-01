@@ -125,6 +125,8 @@ pub struct Catalog {
     modes: Vec<MapMode>,
     pub(super) list: MapList,
     random: Option<random::Panel>,
+    /// Exact recipe to resume when switching from the list back to the editor.
+    random_draft: Option<String>,
     budget: generated::Budget,
     pub(super) manager: manager::Manager,
     pub selected: usize,
@@ -207,6 +209,7 @@ impl Catalog {
             modes: map_modes(lib, &csf),
             list: MapList::new(lib),
             random: None,
+            random_draft: None,
             budget: generated::Budget::read(lib, profile),
             manager: manager::Manager::new(lib.profile()),
             selected: 0,
@@ -251,7 +254,29 @@ impl Catalog {
         cat
     }
 
-    fn restore_map(&mut self, saved: &SkirmishMap, profile: &str) {
+    /// Resolve the actual advertised map, including maps outside the current
+    /// offline mode. A missing local map must never show a different preview.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    pub(super) fn select_lan_map(&mut self, name: &str, capacity: usize) {
+        self.leave_campaign_browse();
+        self.mode = self
+            .skirmish
+            .iter()
+            .find(|entry| entry.name.eq_ignore_ascii_case(name))
+            .and_then(|entry| {
+                self.modes
+                    .iter()
+                    .position(|m| mode_matches(&entry.modes, &m.filter))
+            })
+            .unwrap_or_default();
+        self.committed_mode = self.mode;
+        self.rebuild_filter();
+        if !self.apply_name(name, true) {
+            self.committed_players = capacity;
+        }
+    }
+
+    pub(super) fn restore_map(&mut self, saved: &SkirmishMap, profile: &str) {
         // Only accept a saved pick from the current skirmish catalog. An
         // imported map may be gone or the profile may now use another pack.
         self.mode = saved.mode;
@@ -298,10 +323,11 @@ impl Catalog {
         self.clear_candidate();
     }
 
-    /// Enter browse mode. Re-open restores the already-committed skirmish pick / mode.
+    /// Open the authored list even when the room uses a generated map.
     /// Preview-only: does not rewrite `committed_*` (cancel keeps skirmish pick).
     pub fn open(&mut self, cfg: &Config, campaign: bool) {
         self.manager.close();
+        self.random_draft = None;
         self.campaign = campaign;
         self.opened = true;
         if campaign {
@@ -325,7 +351,12 @@ impl Catalog {
             } else {
                 String::new()
             };
-            self.apply_name(&want, false);
+            if generated::parse(&want).is_some() {
+                self.random_draft = Some(want);
+                self.select_index(self.selected);
+            } else {
+                self.apply_name(&want, false);
+            }
         }
     }
 
@@ -428,7 +459,10 @@ impl Catalog {
                     },
                     None,
                 ),
-                Some(random::Action::Browse) => self.select_index(self.selected),
+                Some(random::Action::Browse) => {
+                    self.park_random();
+                    self.select_index(self.selected);
+                }
                 None => {}
             }
             return;
@@ -454,12 +488,22 @@ impl Catalog {
         }
     }
 
-    /// The first roll opens the capacity picker. Re-rolls preserve the chosen
-    /// size. Only "Use map" can change the active map or the lobby roster.
-    pub(super) fn roll_candidate(&mut self, seed: u32) {
+    fn park_random(&mut self) {
+        if self.random.take().is_some() {
+            self.random_draft = Some(std::mem::take(&mut self.candidate_name));
+        }
+    }
+
+    /// Only request a seed for a new map or an explicit reroll.
+    pub(super) fn random_action(&mut self, next_seed: impl FnOnce() -> u32) {
         if !self.opened || self.campaign {
             return;
         }
+        if let Some(name) = self.random_draft.take() {
+            self.apply_name(&name, false);
+            return;
+        }
+        let seed = next_seed();
         let map = self.random.as_ref().map_or_else(
             || RandomMap::new(SOLO_MAX_SEATS, seed),
             |panel| RandomMap {
@@ -474,6 +518,7 @@ impl Catalog {
     fn choose_random(&mut self, map: RandomMap, legacy: Option<&str>) {
         self.list.cancel();
         self.manager.notice.clear();
+        self.random_draft = None;
         self.random = Some(random::Panel::new(self.list.layout, map, legacy.is_some()));
         self.candidate_name = legacy.map_or_else(|| map.name(), str::to_owned);
         self.candidate_label = random::nameplate(&self.candidate_name, map.players);
@@ -574,6 +619,7 @@ impl Catalog {
                 }
                 self.register(*installed);
                 self.rebuild_filter();
+                self.park_random();
                 self.apply_name(&name, false);
                 self.manager.close();
                 self.manager.notice = "已選取，按「使用地圖」返回房間".into();
@@ -612,7 +658,11 @@ impl Catalog {
         }
         self.commit_pick();
         self.committed_mode = self.mode.min(self.modes.len().saturating_sub(1));
-        if generated::parse(&cfg.map).is_some() || self.committed_players > CLASSIC_MAX_SEATS {
+        // A network room keeps its human rows and existing AI choices.
+        // The host can explicitly fill all remaining slots with Co-op vs AI.
+        if cfg.setup.lan_humans == 0
+            && (generated::parse(&cfg.map).is_some() || self.committed_players > CLASSIC_MAX_SEATS)
+        {
             cfg.setup.populate_generated(self.committed_players);
         }
         normalize_setup(cfg, self.committed_players);
@@ -1257,7 +1307,7 @@ pub(super) fn normalize_setup(cfg: &mut Config, players: usize) {
     }
     let mut used = vec![false; n + 1];
     for (i, seat) in cfg.setup.rows[..n].iter_mut().enumerate() {
-        let active = i == 0 || seat.cpu > 0;
+        let active = i == 0 || seat.cpu > 0 || super::setup::human(cfg.setup.lan_humans, i);
         if !active {
             continue;
         }

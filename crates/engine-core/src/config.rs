@@ -43,7 +43,7 @@ pub const RANDOM_COUNTRY: u8 = 10;
 /// One skirmish seat: human (row 0, `cpu == 0`) or AI / closed.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Seat {
-    /// 0 off (or human on row 0), 1 easy, 2 medium, 3 hard.
+    /// 0 off (or a human seat), 1 easy, 2 medium, 3 hard.
     pub cpu: u8,
     /// 0 America .. 9 Yuri, 10 random.
     pub country: u8,
@@ -58,6 +58,13 @@ pub struct Seat {
 /// Skirmish setup shared by the menu and battle start.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Setup {
+    /// Occupied human rows in a LAN room. Zero keeps offline skirmish semantics.
+    #[serde(default, skip_serializing_if = "is_offline")]
+    pub lan_humans: u32,
+    #[serde(skip)]
+    pub(crate) lan_local: usize,
+    #[serde(skip)]
+    pub(crate) lan_names: Vec<String>,
     pub credits: u32,
     pub unit_count: u32,
     /// Keep player choices when the shell is recreated after a match.
@@ -74,6 +81,10 @@ pub struct Setup {
     pub rows: Vec<Seat>,
     /// Explicit `--seed`, or a once-per-start host seed; `None` → CRC32 of map name.
     pub seed: Option<u32>,
+}
+
+fn is_offline(mask: &u32) -> bool {
+    *mask == 0
 }
 
 impl Default for Setup {
@@ -96,6 +107,9 @@ impl Default for Setup {
             team: 0,
         };
         Self {
+            lan_humans: 0,
+            lan_local: 0,
+            lan_names: Vec::new(),
             credits: 10_000,
             unit_count: 10,
             skirmish_sliders_initialized: false,
@@ -110,6 +124,11 @@ impl Default for Setup {
 }
 
 impl Setup {
+    pub(crate) fn occupied(&self, row: usize) -> bool {
+        self.rows
+            .get(row)
+            .is_some_and(|s| seat_active(self.lan_humans, row, *s))
+    }
     /// A new large map opens ready to play. Re-rolling its terrain keeps
     /// closed seats, edits and assignments made in the current roster.
     pub(crate) fn populate_generated(&mut self, count: usize) {
@@ -147,7 +166,7 @@ impl Setup {
         let mut rng = Random::from_seed(seed);
         let mut out = vec![0u8; self.rows.len()];
         for (row, seat) in self.rows.iter().enumerate() {
-            if !seat_active(row, *seat) {
+            if !seat_active(self.lan_humans, row, *seat) {
                 out[row] = seat.country;
                 continue;
             }
@@ -163,7 +182,7 @@ impl Setup {
     /// Write resolved countries onto enabled seats only (closed rows untouched).
     pub fn apply_countries(&mut self, countries: &[u8]) {
         for (row, seat) in self.rows.iter_mut().enumerate() {
-            if !seat_active(row, *seat) {
+            if !seat_active(self.lan_humans, row, *seat) {
                 continue;
             }
             seat.country = countries[row];
@@ -180,7 +199,7 @@ impl Setup {
             COLOR_COUNT
         };
         for (row, &seat) in self.rows.iter().enumerate() {
-            if seat_active(row, seat)
+            if seat_active(self.lan_humans, row, seat)
                 && usize::from(seat.color) < count
                 && !used[seat.color as usize]
             {
@@ -190,7 +209,7 @@ impl Setup {
         }
         let mut free = (0..count).filter(|&idx| !used[idx]);
         for (row, &seat) in self.rows.iter().enumerate() {
-            if seat_active(row, seat) {
+            if seat_active(self.lan_humans, row, seat) {
                 out[Self::side_for_row(row) as usize]
                     .get_or_insert_with(|| free.next().expect("one color per active seat") as u8);
             }
@@ -210,7 +229,7 @@ impl Setup {
             return false;
         }
         for (row, seat) in self.rows.iter().enumerate() {
-            if !seat_active(row, *seat) {
+            if !seat_active(self.lan_humans, row, *seat) {
                 continue;
             }
             if Self::side_for_row(row) == side {
@@ -242,8 +261,8 @@ pub(crate) fn valid_rows(rows: &[Seat], profile: &str, capacity: usize) -> bool 
         })
 }
 
-fn seat_active(row: usize, seat: Seat) -> bool {
-    row == 0 || seat.cpu > 0
+fn seat_active(mask: u32, row: usize, seat: Seat) -> bool {
+    row == 0 || seat.cpu > 0 || mask.checked_shr(row as u32).is_some_and(|v| v & 1 != 0)
 }
 
 /// Multiplayer country pool size for random draws (RA2=9, Yuri=10).

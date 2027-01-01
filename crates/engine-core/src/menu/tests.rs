@@ -164,7 +164,7 @@ fn rail_geometry_matches_row_centers_and_rejects_left_panel() {
 }
 
 #[test]
-fn navigation_main_single_setup_and_unsupported_notice() {
+fn navigation_main_single_setup_and_multiplayer() {
     let root = temp_root("nav");
     write_bytes(&root.join("xmp29u2.map"), map_skirmish("XMP").as_bytes());
     let lib = open_yuri_lib(&root);
@@ -175,13 +175,21 @@ fn navigation_main_single_setup_and_unsupported_notice() {
     assert_eq!(menu.page(), "main");
     assert!(!menu.quit);
 
-    // Unsupported entries are normal buttons → honest notice, no fake online state.
-    assert!(!click_rail(&mut menu, &mut cfg, &lib, 1));
-    assert_eq!(menu.page(), "notice");
-    assert!(!menu.notice.is_empty());
+    // Web hosts omit multiplayer, so Options follows Single Player directly.
+    assert!(menu.row_enabled(MAIN_OPTIONS, &cfg));
+    if cfg!(target_arch = "wasm32") {
+        assert_eq!(MAIN_OPTIONS, 1);
+    } else {
+        assert_eq!(MAIN_OPTIONS, 2);
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 1));
+        assert_eq!(menu.page(), "multiplayer");
+        assert!(menu.row_enabled(0, &cfg));
+        assert!(menu.row_enabled(1, &cfg));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 8));
+    }
+    assert!(menu.take_action().is_none());
     assert_eq!(cfg.speed, speed);
     assert_eq!(cfg.map, map);
-    assert!(!click_rail(&mut menu, &mut cfg, &lib, 8));
     assert_eq!(menu.page(), "main");
 
     assert!(!click_rail(&mut menu, &mut cfg, &lib, 0));
@@ -203,13 +211,120 @@ fn navigation_main_single_setup_and_unsupported_notice() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+mod lan;
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[test]
+fn desktop_rail_groups_match_actions_for_both_profiles() {
+    for profile in ["ra2", "yuri"] {
+        let root = temp_root(profile);
+        let lib = if profile == "ra2" {
+            write_ra2_base(&root);
+            Library::open(std::slice::from_ref(&root), profile).unwrap()
+        } else {
+            open_yuri_lib(&root)
+        };
+        let mut cfg = base_cfg(&root);
+        cfg.profile = profile.into();
+        let mut menu = Menu::new(&lib, &cfg);
+        let rows = menu.rail_rows(&cfg, &menu.maps, false);
+        assert_eq!(
+            rows,
+            [
+                (0, menu.lan.t("單人遊戲", "Single Player"), true),
+                (1, menu.lan.t("联机", "Multiplayer"), true),
+                (2, menu.lan.t("選項", "Options"), true),
+                (3, menu.lan.t("遊戲資源", "Game Resources"), true),
+                (4, menu.lan.t("MOD 管理", "Mod Manager"), true),
+                (7, menu.lan.t("全屏", "Fullscreen"), true),
+                (8, menu.lan.t("退出遊戲", "Exit Game"), true),
+            ]
+        );
+        let hint = |row| {
+            hover_hint(
+                "main",
+                (700, 220 + 42 * row),
+                &cfg,
+                &rows,
+                &menu.maps,
+                &menu.lan,
+            )
+        };
+        assert!(hint(7).contains("F11") && hint(7).contains("Alt+Enter"));
+        assert!(hint(5).is_empty() && hint(6).is_empty());
+
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 3));
+        assert!(matches!(menu.take_action(), Some(MenuAction::GameData)));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 4));
+        assert!(matches!(menu.take_action(), Some(MenuAction::Mods)));
+        for gap in [5, 6] {
+            assert!(!click_rail(&mut menu, &mut cfg, &lib, gap));
+            assert!(!menu.cues.button);
+            assert!(menu.take_action().is_none());
+        }
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 0));
+        let rows = menu.rail_rows(&cfg, &menu.maps, false);
+        assert_eq!(
+            rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 8]
+        );
+        assert_eq!(rows[3].1, menu.lan.t("動畫及製作人員", "Movies & Credits"));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 3));
+        assert_eq!(menu.page(), "gallery");
+        assert_eq!(menu.gallery.credits_file(), gallery::credits_name(profile));
+        assert!(!menu.key("Escape", &mut cfg));
+        assert_eq!(menu.page(), "single");
+        let _ = fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[test]
+fn fullscreen_button_only_commits_window_mode_on_matching_release() {
+    let root = temp_root("main-fullscreen");
+    let lib = open_yuri_lib(&root);
+    let mut cfg = base_cfg(&root);
+    let mut menu = Menu::new(&lib, &cfg);
+    let mut display = DisplayState::default();
+    let original = display.applied();
+    display.draft_mut().zoom_percent = 125;
+    let (x, y) = phys_of_logic(700, 514);
+    let (_, exit_y) = phys_of_logic(700, 556);
+    assert!(!menu.pointer_with_display("down", x, y, &mut cfg, &lib, &mut display));
+    assert!(menu.cues.button);
+    assert!(!menu.pointer_with_display("up", x, exit_y, &mut cfg, &lib, &mut display));
+    assert!(!menu.quit && display.take_change().is_none());
+    for fullscreen in [true, false] {
+        let previous = display.applied();
+        for action in ["down", "up"] {
+            assert!(!menu.pointer_with_display(action, x, y, &mut cfg, &lib, &mut display));
+        }
+        assert_eq!(display.take_change(), Some(previous));
+        assert_eq!(display.applied().fullscreen, fullscreen);
+        assert_eq!(display.applied().zoom_percent, original.zoom_percent);
+        assert_eq!(display.draft().zoom_percent, 125);
+        assert!(!menu.quit && !menu.transitioning() && menu.take_action().is_none());
+        let rows = menu.rail_rows(&cfg, &menu.maps, display.applied().fullscreen);
+        let caption = if fullscreen {
+            menu.lan.t("退出全屏", "Exit Fullscreen")
+        } else {
+            menu.lan.t("全屏", "Fullscreen")
+        };
+        assert!(rows.contains(&(7, caption, true)));
+    }
+    assert!(!click_rail(&mut menu, &mut cfg, &lib, 8));
+    assert!(menu.quit);
+    let _ = fs::remove_dir_all(root);
+}
+
 #[test]
 fn skirmish_assists_need_a_matching_press_and_release() {
     let root = temp_root("options-assists");
     let lib = open_yuri_lib(&root);
     let mut cfg = base_cfg(&root);
     let mut menu = Menu::new(&lib, &cfg);
-    assert!(!click_rail(&mut menu, &mut cfg, &lib, 4));
+    assert!(!click_rail(&mut menu, &mut cfg, &lib, MAIN_OPTIONS));
     assert_eq!(menu.page(), "options");
     let _ = menu.take_action();
     let press = |m: &mut Menu, cfg: &mut Config, action: &str, row: usize| {
@@ -246,7 +361,7 @@ fn options_adjusts_speed_and_press_release_must_match_row() {
     let lib = open_yuri_lib(&root);
     let mut cfg = base_cfg(&root);
     let mut menu = Menu::new(&lib, &cfg);
-    assert!(!click_rail(&mut menu, &mut cfg, &lib, 4));
+    assert!(!click_rail(&mut menu, &mut cfg, &lib, MAIN_OPTIONS));
     assert_eq!(menu.page(), "options");
 
     assert!(!click_rail(&mut menu, &mut cfg, &lib, 1));
@@ -280,14 +395,16 @@ fn maps_use_and_cancel_round_trip_keeps_setup_page() {
     assert!(!click_rail(&mut menu, &mut cfg, &lib, 2)); // → maps
     assert_eq!(menu.page(), "maps");
 
-    // Disabled 隨機地圖.
+    // The random editor is a separate action in the map browser.
     assert!(!click_rail(&mut menu, &mut cfg, &lib, 1));
     assert_eq!(menu.page(), "maps");
+    assert!(menu.maps.is_random());
 
     assert!(!click_rail(&mut menu, &mut cfg, &lib, 8)); // cancel
     assert_eq!(menu.page(), "setup");
 
     assert!(!click_rail(&mut menu, &mut cfg, &lib, 2)); // maps again
+    assert!(!menu.maps.is_random());
     assert!(!click_rail(&mut menu, &mut cfg, &lib, 0)); // use map
     assert_eq!(menu.page(), "setup");
 
@@ -1006,7 +1123,7 @@ fn nav_anim_blocks_until_ui_clock_advances() {
     assert_eq!(menu.page(), "main");
     assert!(menu.transitioning());
     // Clicks ignored mid-transition.
-    assert!(!click_rail(&mut menu, &mut cfg, &lib, 4));
+    assert!(!click_rail(&mut menu, &mut cfg, &lib, MAIN_OPTIONS));
     assert_eq!(menu.page(), "main");
 
     menu.advance_ui_clock(PHASE_MS);
@@ -1028,6 +1145,41 @@ fn nav_anim_blocks_until_ui_clock_advances() {
     assert_eq!(menu.page(), "setup");
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn gallery_slides_back_to_single_for_keyboard_and_pointer() {
+    let root = temp_root("gallery-slide");
+    install_nav_sheets(&root);
+    let lib = open_yuri_lib(&root);
+    let mut cfg = base_cfg(&root);
+    let mut menu = Menu::new(&lib, &cfg);
+    menu.set_capture_time(Instant::now());
+    menu.apply_page("single");
+    for key in ["Enter", "NumpadEnter", "Escape", ""] {
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 3));
+        assert!(menu.cues.button);
+        assert_eq!(menu.page(), "single");
+        assert_eq!(menu.cues.motion.take(), Some("guimoveoutsound"));
+        menu.advance_ui_clock(PHASE_MS);
+        assert_eq!(menu.page(), "gallery");
+        assert_eq!(menu.cues.motion.take(), Some("guimoveinsound"));
+        assert!(!menu.key("Escape", &mut cfg));
+        menu.advance_ui_clock(PHASE_MS);
+        assert_eq!(menu.page(), "gallery");
+        assert!(!menu.transitioning());
+        if key.is_empty() {
+            assert!(!click_rail(&mut menu, &mut cfg, &lib, 8));
+        } else {
+            assert!(!menu.key(key, &mut cfg));
+        }
+        assert_eq!(menu.page(), "gallery");
+        menu.advance_ui_clock(PHASE_MS);
+        assert_eq!(menu.page(), "single");
+        menu.advance_ui_clock(PHASE_MS);
+        assert!(!menu.transitioning());
+    }
+    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
@@ -1117,7 +1269,7 @@ fn display_choices_only_take_effect_on_apply() {
             assert!(!m.pointer_with_display(action, x, y, cfg, &lib, d));
         }
     };
-    click_rail(&mut menu, &mut cfg, &lib, 4);
+    click_rail(&mut menu, &mut cfg, &lib, MAIN_OPTIONS);
     assert!(matches!(menu.take_action(), Some(MenuAction::Sound)));
     click_rail(&mut menu, &mut cfg, &lib, 2);
     assert_eq!(menu.page(), "display");
@@ -1338,6 +1490,8 @@ fn gallery_opens_disables_missing_and_returns() {
     let mut cfg = base_cfg(&root);
     let mut menu = Menu::new(&lib, &cfg);
 
+    assert!(!click_rail(&mut menu, &mut cfg, &lib, 0));
+    assert_eq!(menu.page(), "single");
     assert!(!click_rail(&mut menu, &mut cfg, &lib, 3));
     assert_eq!(menu.page(), "gallery");
     // Trailer missing → disabled; intro + credits present.
@@ -1360,8 +1514,11 @@ fn gallery_opens_disables_missing_and_returns() {
     assert!(!menu.key("Escape", &mut cfg));
     assert!(!menu.gallery.playing());
     assert!(!click_rail(&mut menu, &mut cfg, &lib, 8));
-    assert_eq!(menu.page(), "main");
+    assert_eq!(menu.page(), "single");
     assert!(!menu.gallery.playing());
+    assert!(matches!(menu.take_action(), Some(MenuAction::List)));
+    assert!(!menu.key("Escape", &mut cfg));
+    assert_eq!(menu.page(), "main");
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -1415,12 +1572,14 @@ fn gallery_list_keeps_rail_without_left_status_and_stops_backdrop_for_credits() 
     let mut menu = Menu::new(&lib, &cfg);
     let mut canvas = Canvas::new();
 
+    assert!(!click_rail(&mut menu, &mut cfg, &lib, 0));
+    assert_eq!(menu.page(), "single");
     assert!(!click_rail(&mut menu, &mut cfg, &lib, 3));
     assert_eq!(menu.page(), "gallery");
     menu.draw(&mut canvas, &cfg, (100, 100));
     assert!(!menu.gallery.playing());
     // List page keeps rail actions; credits file is probed but not shown as a left table.
-    let rows = menu.gallery.rail_rows();
+    let rows = menu.gallery.rail_rows(|zh, _| zh);
     assert_eq!(rows[2].1, "滾動名單");
     assert!(rows[2].2);
     assert_eq!(menu.gallery.credits_file(), super::gallery::CREDITS_YURI);
@@ -1471,7 +1630,7 @@ fn shell_sliders_use_menu_coordinates_and_share_game_audio_settings() {
     let lib = open_yuri_lib(&root);
     let mut cfg = base_cfg(&root);
     let mut menu = Menu::new(&lib, &cfg);
-    click_rail(&mut menu, &mut cfg, &lib, 4);
+    click_rail(&mut menu, &mut cfg, &lib, MAIN_OPTIONS);
     assert!(matches!(menu.take_action(), Some(MenuAction::Sound)));
     let mut settings = Settings::default();
     menu.sound_settings(settings);

@@ -295,20 +295,27 @@ impl Gallery {
     }
 
     /// Rail rows: three media slots + back. Disabled when missing.
-    pub fn rail_rows(&self) -> Vec<(usize, &'static str, bool)> {
+    pub fn rail_rows(
+        &self,
+        t: impl Fn(&'static str, &'static str) -> &'static str,
+    ) -> Vec<(usize, &'static str, bool)> {
         vec![
             (
                 Slot::Trailer.rail_row(),
-                Slot::Trailer.label(),
+                t(Slot::Trailer.label(), "Trailer"),
                 self.trailer,
             ),
-            (Slot::Intro.rail_row(), Slot::Intro.label(), self.intro),
+            (
+                Slot::Intro.rail_row(),
+                t(Slot::Intro.label(), "Intro"),
+                self.intro,
+            ),
             (
                 Slot::Credits.rail_row(),
-                Slot::Credits.label(),
+                t(Slot::Credits.label(), "Credits"),
                 self.credits,
             ),
-            (8, "上一頁", true),
+            (8, t("上一頁", "Back"), true),
         ]
     }
 

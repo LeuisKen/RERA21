@@ -5,8 +5,8 @@ use super::naval::{is_shipyard, is_war_factory, needs_shipyard};
 use super::queues::{Q_AIRCRAFT, Q_DEFENSES, Q_INFANTRY, Q_LAND, Q_NAVAL, Q_STRUCTURES};
 use super::{
     Battle, Card, FACTORY_BUILDING, FACTORY_INFANTRY, KIND_BUILDING, KIND_INFANTRY, KIND_VEHICLE,
-    Rules, SIDE_PLAYER, TAB_AIRCRAFT, TAB_DEFENSES, TAB_INFANTRY, TAB_STRUCTURES, TAB_VEHICLES,
-    Techno, UnitMeta, eq_id, techno_foundation,
+    Rules, TAB_AIRCRAFT, TAB_DEFENSES, TAB_INFANTRY, TAB_STRUCTURES, TAB_VEHICLES, Techno,
+    UnitMeta, eq_id, techno_foundation,
 };
 use crate::rules::PrereqCategory;
 
@@ -271,7 +271,7 @@ impl PadBook {
         // One pad pass → free dock cells. Keyed by (x, y); first free dock wins.
         let mut free_cells: Vec<((i32, i32), u32, u8)> = Vec::new();
         for unit in b.units() {
-            if unit.side != SIDE_PLAYER || unit.hp <= 0 || unit.kind != KIND_BUILDING {
+            if unit.side != b.human_side() || unit.hp <= 0 || unit.kind != KIND_BUILDING {
                 continue;
             }
             if b.buildup(unit.id).is_some() {
@@ -312,7 +312,7 @@ impl PadBook {
 
         let mut reclaim: Vec<(u32, u8, u32)> = Vec::new();
         for unit in b.units() {
-            if unit.side != SIDE_PLAYER || unit.hp <= 0 || unit.kind == KIND_BUILDING {
+            if unit.side != b.human_side() || unit.hp <= 0 || unit.kind == KIND_BUILDING {
                 continue;
             }
             if self.holds_craft(unit.id) || b.aircraft_airborne(unit.id) {
@@ -708,7 +708,7 @@ pub(super) fn find_air_pad(
     for pass in 0..2u8 {
         for i in 0..n {
             let u = &b.units()[i];
-            if u.side != SIDE_PLAYER || u.hp <= 0 || u.kind != KIND_BUILDING {
+            if u.side != b.human_side() || u.hp <= 0 || u.kind != KIND_BUILDING {
                 continue;
             }
             if pass == 0 && prefer.is_some() {

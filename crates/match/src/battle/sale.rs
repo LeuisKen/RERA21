@@ -97,7 +97,7 @@ impl BattleSession {
         let b = self.battle.as_ref().ok_or("no_session")?;
         let rules = self.rules.as_ref().ok_or("invalid_request")?;
         if !unit_by_sorted_id(b.units(), id)
-            .is_some_and(|u| u.side == SIDE_PLAYER && u.kind == KIND_BASE && u.hp > 0)
+            .is_some_and(|u| u.side == b.human_side() && u.kind == KIND_BASE && u.hp > 0)
         {
             return Err("invalid_target");
         }
@@ -183,7 +183,11 @@ impl BattleSession {
                     b.begin_buildup(id, order.finish_at.saturating_sub(tick));
                 }
             } else if tick == order.reverse_at {
+                if order.kind == SaleOrder::Player {
+                    self.select_actor(order.side);
+                }
                 self.evacuate_sale(id, order.kind);
+                self.select_actor(SIDE_PLAYER);
             }
             if tick < order.finish_at {
                 self.sales[retained] = order;
@@ -200,7 +204,11 @@ impl BattleSession {
                 seller = Some(order.side);
                 liquidations.push((id, refund));
             } else {
+                if order.kind == SaleOrder::Player {
+                    self.select_actor(order.side);
+                }
                 let result = self.complete_sale(id, order.kind);
+                self.select_actor(SIDE_PLAYER);
                 debug_assert!(result.is_ok(), "accepted sale failed at final visit");
             }
         }
@@ -241,7 +249,7 @@ impl BattleSession {
         );
         let refund = if let SaleOrder::Liquidation { refund } = order {
             refund
-        } else if u.side == SIDE_PLAYER {
+        } else if u.side == b.human_side() {
             self.factory.structure_refund(rules, t)
         } else {
             super::factory::PriceBook::for_country(rules, country).refund(rules, t, false)
@@ -250,6 +258,7 @@ impl BattleSession {
             b.queue_sale_crew(id, refund, faction);
         }
         if order == SaleOrder::Player
+            && u.side == self.local_side
             && (t.undeploys_into.is_empty() || t.foundation != Some((1, 1)))
         {
             self.sale_cues.push(SaleCue::Started {
@@ -327,7 +336,7 @@ impl BattleSession {
         }
         self.settlement
             .note_destroy_building(false, false, wall, insignificant, false);
-        if announce {
+        if announce && b.human_side() == self.local_side {
             self.sale_cues.push(SaleCue::Completed {
                 tick: b.tick_count(),
             });

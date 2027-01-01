@@ -30,6 +30,10 @@ impl ScreenSight {
         }
     }
 
+    pub(in crate::battle) fn empty_like(&self) -> Self {
+        Self::new(self.plane.width, self.plane.height, self.by_height)
+    }
+
     pub(in crate::battle) fn refresh(&mut self, battle: &Battle) {
         let plane = &mut self.plane;
         let reset = self.revision != plane.revision;
@@ -338,7 +342,7 @@ impl ScreenSight {
             {
                 Self::observe_release(battle, shot, aircraft_radius, plane, None);
             }
-            if shot.viewer == super::SIDE_PLAYER {
+            if shot.viewer == battle.human_side() {
                 Self::observe_release(battle, shot, aircraft_radius, world, screen.as_deref_mut());
             }
         }
@@ -363,7 +367,7 @@ impl ScreenSight {
             {
                 plane_fire(plane);
             }
-            if shot.viewer == super::SIDE_PLAYER
+            if shot.viewer == battle.human_side()
                 && plane_fire(world)
                 && let Some(layer) = screen.as_deref_mut()
                 && Self::paint::<true>(&mut layer.plane, layer.by_height, battle, source, z, None)

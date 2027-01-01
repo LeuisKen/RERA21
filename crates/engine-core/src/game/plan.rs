@@ -496,12 +496,15 @@ impl Plan {
         true
     }
 
+    fn linear(&self) -> bool {
+        self.branches.iter().all(|b| b.repeat.is_none())
+            && self.branches.iter().map(|b| b.nodes.len()).sum::<usize>() == self.steps.len()
+    }
+
     fn take_program(&mut self) -> Vec<PlannedOrder> {
         // A linear plan without a join is already in the precise input
         // order, including interleaved commands from independent squads.
-        if self.branches.iter().all(|b| b.repeat.is_none())
-            && self.branches.iter().map(|b| b.nodes.len()).sum::<usize>() == self.steps.len()
-        {
+        if self.linear() {
             return std::mem::take(&mut self.steps);
         }
         self.compile()
@@ -870,6 +873,24 @@ impl Game {
     }
     pub(super) fn execute_plan(&mut self) {
         if !self.plan.active {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.lan.active() {
+            let linear = self.plan.linear();
+            let steps = self.plan.take_program();
+            if !steps.is_empty() {
+                let command = crate::lan::Input::Plan(steps);
+                if let Err(reason) = self.lan.submit(&command) {
+                    if linear && let crate::lan::Input::Plan(steps) = command {
+                        self.plan.steps = steps;
+                    }
+                    self.message = Some(reason);
+                    return;
+                }
+            }
+            self.audio.general("endplanningmodesound");
+            self.plan.clear_route();
             return;
         }
         self.audio.general("endplanningmodesound");

@@ -11,8 +11,7 @@ use alloc::vec::Vec;
 use crate::orders::{OrderFocus, OrderKind, OrderSpec};
 
 use super::{
-    Battle, KIND_BASE, Order, SIDE_NEUTRAL, SIDE_PLAYER, maneuvers::Maneuver,
-    scenario::RecruitMission,
+    Battle, KIND_BASE, Order, SIDE_NEUTRAL, maneuvers::Maneuver, scenario::RecruitMission,
 };
 
 // Local object interactions have no wire discriminant. Keep the capability
@@ -29,6 +28,7 @@ enum QueuedKind {
 /// One queued / in-flight order for a unit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Pending {
+    issuer: u8,
     kind: QueuedKind,
     focus: OrderFocus,
     /// Shared by all recipients of a single command, even for identical targets.
@@ -93,7 +93,8 @@ pub struct OrderBank {
     /// Packed pairs `(lo, hi)` of allied sides from runtime toggles.
     ally_pairs: Vec<(u8, u8)>,
     next_sequence: u64,
-    cheer_ready_at: u32,
+    first_cheer_at: u32,
+    cheer_ready_at: BTreeMap<u8, u32>,
     cheer_cooldown: u32,
     pending_total: u32,
 }
@@ -182,7 +183,8 @@ impl Battle {
     /// clock already runs for 100 steps when the match starts.
     pub fn set_cheer_cooldown(&mut self, ticks: u32) {
         self.order_bank.cheer_cooldown = ticks;
-        self.order_bank.cheer_ready_at = ticks.saturating_add(1).saturating_sub(100);
+        self.order_bank.cheer_ready_at.clear();
+        self.order_bank.first_cheer_at = ticks.saturating_add(1).saturating_sub(100);
     }
 
     /// Filter the request in place for script and boarding interruptions.
@@ -663,13 +665,20 @@ impl Battle {
     /// no soldier is able to cheer. A map trigger calls [`Self::cheer`] and
     /// neither waits nor starts the time.
     pub fn order_cheer(&mut self, ids: &[u32]) -> bool {
-        if self.winner.is_some() || self.tick < self.order_bank.cheer_ready_at {
+        let ready = self
+            .order_bank
+            .cheer_ready_at
+            .get(&self.human_side)
+            .copied()
+            .unwrap_or(self.order_bank.first_cheer_at);
+        if self.winner.is_some() || self.tick < ready {
             return false;
         }
-        self.order_bank.cheer_ready_at = self
+        let next = self
             .tick
             .saturating_add(self.order_bank.cheer_cooldown)
             .saturating_add(1);
+        self.order_bank.cheer_ready_at.insert(self.human_side, next);
         self.cheer(ids);
         true
     }
@@ -831,6 +840,7 @@ impl Battle {
                 added |= self.order_bank.enqueue(
                     id,
                     Pending {
+                        issuer: self.human_side,
                         kind: QueuedKind::Object(action),
                         rank: 0,
                         focus: OrderFocus::Unit { id: target },
@@ -855,6 +865,7 @@ impl Battle {
             added |= self.order_bank.enqueue(
                 id,
                 Pending {
+                    issuer: self.human_side,
                     kind: QueuedKind::Entry(kind),
                     rank: 0,
                     focus: OrderFocus::Unit { id: target },
@@ -941,6 +952,7 @@ impl Battle {
                 self.order_bank.enqueue(
                     id,
                     Pending {
+                        issuer: self.human_side,
                         kind: QueuedKind::Patrol,
                         focus: OrderFocus::Cell { x, y },
                         sequence,
@@ -961,7 +973,13 @@ impl Battle {
         let mut ready = core::mem::take(&mut self.order_bank.ready);
         ready.clear();
         queues.retain(|&id, queue| {
-            if !self.player_recipient(id, true) {
+            if !self.player_recipient(id, true)
+                || !self.human_banks.is_empty()
+                    && queue.front().is_some_and(|head| {
+                        self.index_of(id)
+                            .is_none_or(|i| self.units[i].side != head.issuer)
+                    })
+            {
                 self.order_bank.pending_total -= queue.len() as u32;
                 return false;
             }
@@ -984,8 +1002,10 @@ impl Battle {
             ready.sort_unstable_by_key(|(id, p)| (p.sequence, p.rank, *id));
             self.order_bank.advancing = true;
             let mut ids = core::mem::take(&mut self.order_bank.scratch);
+            let previous = self.human_side;
             for group in ready.chunk_by(|a, b| a.1.sequence == b.1.sequence) {
                 let head = group[0].1;
+                self.human_side = head.issuer;
                 let kind = match head.kind {
                     QueuedKind::Standard(kind) => kind,
                     QueuedKind::Patrol => OrderKind::AttackMove,
@@ -1020,6 +1040,7 @@ impl Battle {
                     }
                 }
             }
+            self.human_side = previous;
             ids.clear();
             self.order_bank.scratch = ids;
             self.order_bank.advancing = false;
@@ -1059,6 +1080,7 @@ impl Battle {
             self.order_bank.enqueue(
                 id,
                 Pending {
+                    issuer: self.human_side,
                     kind: QueuedKind::Standard(spec.kind),
                     rank,
                     focus: spec.focus,
@@ -1434,8 +1456,8 @@ impl Battle {
         if self.units[di].hp <= 0 || self.units[di].kind != KIND_BASE {
             return false;
         }
-        if !self.orders_allied(SIDE_PLAYER, self.units[di].side)
-            && self.units[di].side != SIDE_PLAYER
+        if !self.orders_allied(self.human_side, self.units[di].side)
+            && self.units[di].side != self.human_side
         {
             return false;
         }

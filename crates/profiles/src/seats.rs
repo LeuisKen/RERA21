@@ -18,14 +18,17 @@ pub const RANDOM_COLOR: u8 = u8::MAX;
 pub const SIDE_SLOTS: usize = SOLO_MAX_SEATS + 3;
 pub const SIDE_MAX: u8 = (SIDE_SLOTS - 1) as u8;
 const _: () = assert!(
-    ONLINE_INITIAL_SEATS <= ONLINE_MAX_SEATS
+    ONLINE_MAX_SEATS <= u32::BITS as usize
+        && ONLINE_INITIAL_SEATS <= ONLINE_MAX_SEATS
         && ONLINE_MAX_SEATS <= SOLO_MAX_SEATS
         && SOLO_MAX_SEATS + 2 <= SIDE_SLOTS
         && SIDE_SLOTS <= u8::MAX as usize
 );
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum SessionKind {
+    /// Total active seats a map can hold, including AI.
     Solo,
+    /// Connected humans. Additional computer seats use the map capacity.
     Online,
 }
 impl SessionKind {

@@ -10,10 +10,6 @@ use super::{
 };
 use rera21_sim::battle::{BaseRefresh, BaseSite, HomeBase, KIND_TANK, mean_cell};
 
-fn owned_here(unit: &Unit) -> bool {
-    owned_by(SIDE_PLAYER, unit)
-}
-
 fn owned_by(side: u8, unit: &Unit) -> bool {
     unit.side == side && unit.hp > 0 && !unit.in_parasite_limbo()
 }
@@ -102,7 +98,7 @@ impl BattleSession {
         let battle = self.battle.as_ref()?;
         let units = battle.units();
         let rules = self.rules.as_ref();
-        let building = |u: &Unit| u.kind == KIND_BASE && owned_here(u);
+        let building = |u: &Unit| u.kind == KIND_BASE && owned_by(battle.human_side(), u);
         let yard = |u: &Unit| {
             rules
                 .and_then(|r| techno_for(&self.unit_meta, r, u.id))
@@ -128,7 +124,7 @@ impl BattleSession {
             return battle.object_center(u.id);
         }
         let scripted = battle
-            .base_center_cell(SIDE_PLAYER)
+            .base_center_cell(battle.human_side())
             .filter(|&(x, y)| (0..self.width).contains(&x) && (0..self.height).contains(&y));
         if buildings.count() == 0 {
             // Mobile bases participate only after the last structure is gone.
@@ -138,7 +134,7 @@ impl BattleSession {
                     .enumerate()
                     .filter(|&(_, u)| {
                         u.kind == KIND_TANK
-                            && owned_here(u)
+                            && owned_by(battle.human_side(), u)
                             && techno_for(&self.unit_meta, rules, u.id).is_some_and(|t| {
                                 !rules.aircraft_type(t.index)
                                     && rules
@@ -162,7 +158,7 @@ impl BattleSession {
         let Some(battle) = self.battle.as_mut() else {
             return;
         };
-        let refresh = battle.take_base_refresh(SIDE_PLAYER);
+        let refresh = battle.take_base_refresh(battle.human_side());
         if opening || refresh.is_some() {
             self.home_center = self.settle_home_center(refresh);
         }
@@ -175,13 +171,20 @@ impl BattleSession {
             .units()
             .iter()
             .enumerate()
-            .filter(|&(_, u)| u.kind == KIND_BASE && owned_here(u));
+            .filter(|&(_, u)| u.kind == KIND_BASE && owned_by(battle.human_side(), u));
         let last = buildings
             .clone()
             .max_by_key(|&(i, _)| battle.sight_visit_order(i))
             .map(|(_, u)| u.id);
         let prices = self.factory.crew_prices();
-        let sites = base_sites(battle, rules, &self.unit_meta, prices, SIDE_PLAYER, refresh);
+        let sites = base_sites(
+            battle,
+            rules,
+            &self.unit_meta,
+            prices,
+            battle.human_side(),
+            refresh,
+        );
         let mean = mean_cell(&sites);
         if let Some(mission) = self.mission.as_mut() {
             mission.hunt_center = mean;

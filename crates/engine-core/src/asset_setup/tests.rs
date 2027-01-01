@@ -266,6 +266,28 @@ fn player_zip_to_menu_and_offline_reopen() {
         .unwrap();
 }
 
+fn open_game_data(game: &mut crate::game::Game, c: &mut Canvas) {
+    // The menu accepts clicks only after the entrance animation finishes.
+    let start = Instant::now();
+    let mut elapsed = Duration::ZERO;
+    loop {
+        game.set_capture_time(start + elapsed);
+        let _ = game.frame(15., c);
+        game.presented();
+        let state: serde_json::Value = serde_json::from_str(&game.report()).unwrap();
+        if state["transitioning"] == false {
+            assert_eq!(state["page"], "main");
+            break;
+        }
+        elapsed += Duration::from_millis(15);
+        assert!(elapsed < Duration::from_secs(5), "menu never became ready");
+    }
+    assert!(game.in_shell());
+    assert!(game.asset_page.is_none());
+    game.pointer("down", 1140, 554, false, false);
+    game.pointer("up", 1140, 554, false, false);
+}
+
 fn import_and_reopen() {
     let zip = PathBuf::from(std::env::var_os("RERA21_TEST_ZIP").unwrap());
     let tmp = tempdir().unwrap();
@@ -298,25 +320,7 @@ fn import_and_reopen() {
     .unwrap();
     let mut c = Canvas::new();
     let mut game = crate::game::Game::new(cfg.clone()).unwrap();
-    // The menu accepts clicks only after the entrance animation finishes.
-    let start = Instant::now();
-    let mut elapsed = Duration::ZERO;
-    loop {
-        game.set_capture_time(start + elapsed);
-        let _ = game.frame(15., &mut c);
-        game.presented();
-        let state: serde_json::Value = serde_json::from_str(&game.report()).unwrap();
-        if state["transitioning"] == false {
-            assert_eq!(state["page"], "main");
-            break;
-        }
-        elapsed += Duration::from_millis(15);
-        assert!(elapsed < Duration::from_secs(5), "menu never became ready");
-    }
-    assert!(game.in_shell());
-    assert!(game.asset_page.is_none());
-    game.pointer("down", 1140, 689, false, false);
-    game.pointer("up", 1140, 689, false, false);
+    open_game_data(&mut game, &mut c);
     assert!(game.asset_page.is_some());
     game.key("Escape");
     let _ = game.frame(0., &mut c);

@@ -45,7 +45,7 @@ impl BattleSession {
         }
         if fed == Some(false) {
             // Do not let a later alliance merge restore pre-loss exploration.
-            self.bindings.apply_side_sight(SIDE_PLAYER, false);
+            self.bindings.apply_side_sight(self.actor(), false);
             if !self.satellite.gaps.is_empty() {
                 return Some(Vec::new());
             }
@@ -81,6 +81,16 @@ impl BattleSession {
             return;
         }
         if self.mission.is_none() {
+            for (&side, human) in &self.humans {
+                if core::mem::take(&mut owners[usize::from(side)]) {
+                    let factory = if side == battle.human_side() {
+                        &self.factory
+                    } else {
+                        &human.factory
+                    };
+                    battle.detection_set_power(side, factory.control_powered());
+                }
+            }
             for opponent in &self.opponents {
                 let side = opponent.side();
                 if core::mem::take(&mut owners[usize::from(side)]) {
@@ -149,11 +159,11 @@ impl SatelliteSight {
         world: &mut VisionState,
         screen: &mut ScreenSight,
     ) -> Option<bool> {
-        let online = battle.spy_sat_active(SIDE_PLAYER);
+        let online = battle.spy_sat_active(battle.human_side());
         self.next.clear();
         for (ui, radius) in battle.active_gap_sites() {
             let unit = &battle.units()[ui];
-            if unit.side == SIDE_PLAYER || battle.allied(SIDE_PLAYER, unit.side) {
+            if unit.side == battle.human_side() || battle.allied(battle.human_side(), unit.side) {
                 continue;
             }
             let Some([x, y, z]) = battle.sight_origin(ui) else {

@@ -149,6 +149,7 @@ def stage(work, folder, binary, label):
                 "CFBundleIconFile": icon.name,
                 "CFBundleVersion": os.environ.get("GITHUB_RUN_NUMBER", "1"),
                 "NSHighResolutionCapable": True,
+                "NSLocalNetworkUsageDescription": "Find, join and host RERA21 matches on your local network. 在局域网内查找、加入或创建游戏房间。",
             }
             if label.startswith("v"):
                 info["CFBundleVersion"] = info["CFBundleShortVersionString"] = label[1:]

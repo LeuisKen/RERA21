@@ -22,6 +22,10 @@ impl Battle {
         explored: &dyn Fn(u8, i32, i32) -> bool,
         apply: impl FnOnce(&mut Self),
     ) {
+        // Admission is scoped to the issuing seat. During the shared step,
+        // already-admitted boarding, capture and repair visits must continue
+        // for every human owner, independent of the local camera.
+        self.resolving_human_orders = !self.human_banks.is_empty();
         self.tick_body_frames();
         if self.settled_deployments != 0 {
             self.deployment_cues.drain(..self.settled_deployments);
@@ -136,5 +140,6 @@ impl Battle {
         self.settled_deployments = self.deployment_cues.len();
         self.settled_facilities = self.facility_cues.len();
         self.finish_wound_tick();
+        self.resolving_human_orders = false;
     }
 }

@@ -70,7 +70,7 @@ pub(in crate::battle) fn spawn_via_war_factory(
 
     // A campaign factory order is bound to one named house's producer.
     // A skirmish primary can fall back to the rest of its side's factories.
-    let passes = if owner != super::SIDE_PLAYER
+    let passes = if owner != live.battle.human_side()
         && prefer
             .and_then(|id| live.battle.mission_house(id))
             .is_some()
