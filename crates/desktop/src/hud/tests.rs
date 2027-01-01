@@ -2956,6 +2956,7 @@ fn tab_hotkey_only_navigates_populated_mobile_and_support_tabs() {
     for tab in [TAB_INFANTRY, TAB_VEHICLE, TAB_DEFENSE] {
         hud.tab_hotkey(tab, &state, &mut input);
         assert_eq!(hud.active_tab, tab);
+        assert!(!hud.take_tab_click());
         assert_eq!(input.mode, Mode::Normal);
         assert_eq!(input.selected, [5]);
     }
@@ -3023,9 +3024,12 @@ fn a_mission_and_a_click_open_only_tabs_that_have_items() {
     for ((x, y), open) in [
         (empty, TAB_VEHICLE),
         ((tabs[0].1, tabs[0].2), TAB_STRUCTURES),
+        ((tabs[0].1, tabs[0].2), TAB_STRUCTURES),
     ] {
         hud.click(x, y, &state, &mut input, &mut speed, &land, &mut cam);
         assert_eq!(hud.active_tab, open);
+        assert_eq!(hud.take_tab_click(), (x, y) != empty);
+        assert!(!hud.take_tab_click());
     }
     let _ = fs::remove_dir_all(&root);
 }
