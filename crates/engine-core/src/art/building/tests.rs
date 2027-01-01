@@ -1619,7 +1619,7 @@ fn a_sequence_plays_the_cels_before_its_loop_once() {
     ]);
     let theater = super::super::theater_info("temperate");
     let cels = |name: &str| {
-        let v = load_anim_variant(&lib, &ini, &theater, name, false).unwrap();
+        let v = load_anim_variant(&lib, &ini, &theater, name, SheetUse::Loop).unwrap();
         (0..7).map(|step| v.cel(v.settle(step))).collect::<Vec<_>>()
     };
     assert_eq!(cels("RISE"), [0, 1, 2, 3, 4, 3, 4]);
@@ -2264,7 +2264,7 @@ fn factory_door_cache_key_uses_frames_not_raw_time() {
         blackout: false,
     });
 
-    // rate 450 → ticks/elapsed 0 and 1 share visible frame 0.
+    // rate 450 → ticks 0 and 1 share visible frame 0.
     let under_a = factory_door_cache_key(
         "GAWEAP",
         0,
@@ -2277,10 +2277,7 @@ fn factory_door_cache_key_uses_frames_not_raw_time() {
     let under_b = factory_door_cache_key(
         "GAWEAP",
         0,
-        DoorPose {
-            elapsed: 1,
-            ..DoorPose::default()
-        },
+        DoorPose::default(),
         false,
         door_clock(99),
         &plan,
@@ -2294,38 +2291,13 @@ fn factory_door_cache_key_uses_frames_not_raw_time() {
     let front_a =
         factory_door_cache_key("GAWEAP", 0, DoorPose::default(), true, door_clock(0), &plan)
             .expect("front");
-    let front_b = factory_door_cache_key(
-        "GAWEAP",
-        0,
-        DoorPose {
-            elapsed: 1,
-            ..DoorPose::default()
-        },
-        true,
-        door_clock(1),
-        &plan,
-    )
-    .expect("front");
+    let front_b =
+        factory_door_cache_key("GAWEAP", 0, DoorPose::default(), true, door_clock(1), &plan)
+            .expect("front");
     assert_eq!(front_a, front_b);
     assert!(front_a.contains("DeployingAnim:0"));
     assert!(front_a.contains("ActiveAnim:0"));
     assert!(!front_a.contains("IdleAnim:"));
-
-    // Frame advance on door elapsed changes under key; tick alone does not.
-    let under_next = factory_door_cache_key(
-        "GAWEAP",
-        0,
-        DoorPose {
-            elapsed: 2,
-            ..DoorPose::default()
-        },
-        false,
-        door_clock(0),
-        &plan,
-    )
-    .expect("under");
-    assert_ne!(under_a, under_next);
-    assert!(under_next.contains("UnderDoorAnim:1"));
 
     // Damaged selects damaged door sheets in the key identity via damaged flag.
     let dmg = factory_door_cache_key(
@@ -2344,7 +2316,7 @@ fn factory_door_cache_key_uses_frames_not_raw_time() {
     assert!(dmg.contains("|1|0|"));
 
     // A factory reuses the body attachment's clock while drawing the
-    // front sheet. Door elapsed and animation speed are independent.
+    // front sheet. Door state and animation speed are independent.
     let active = &mut plan.overlays.last_mut().unwrap().normal;
     active.normalized = true;
     active.rate = 220;
@@ -2354,13 +2326,10 @@ fn factory_door_cache_key_uses_frames_not_raw_time() {
             speed,
             steps: None,
         };
-        let door = DoorPose {
-            elapsed: 2,
-            ..DoorPose::default()
-        };
+        let door = DoorPose::default();
         let key = factory_door_cache_key("GAWEAP", 0, door, true, time, &plan).unwrap();
         assert!(key.contains(expected));
-        assert!(key.contains("DeployingAnim:1"));
+        assert!(key.contains("DeployingAnim:0"));
         let clock = OverlayClock {
             tick: time.tick,
             speed,
@@ -2373,6 +2342,49 @@ fn factory_door_cache_key_uses_frames_not_raw_time() {
         };
         let body = composite_key("GAWEAP", 0, clock, &StructurePose::default(), &plan);
         assert!(body.contains(expected));
+    }
+}
+
+#[test]
+fn factory_door_pose_ignores_loop_ranges_and_keeps_shadows_separate() {
+    let px = [1u8; 16];
+    let shadow = [0u8; 16];
+    let (_root, lib) = bib_fixture_lib(&[
+        ("ground.shp", &raw_shp(4, 4, &[&px, &px, &shadow, &shadow])),
+        ("roof.shp", &raw_shp(4, 4, &[&px, &px, &shadow, &shadow])),
+        ("single.shp", &raw_shp(4, 4, &[&px, &shadow])),
+        ("alt.shp", &raw_shp(4, 4, &[&px, &px])),
+    ]);
+    let theater = super::super::theater_info("temperate");
+    let art = Ini::parse(b"[FACTORY]\nUnderDoorAnim=GROUND\nDeployingAnim=SINGLE\nUnderRoofDoorAnim=ROOF\nRoofDeployingAnim=ALT\n[GROUND]\nLoopStart=0\nLoopEnd=0\n[ROOF]\nLoopEnd=9\nRate=400\nLoopCount=-1\n[ALT]\nShadow=no\n").unwrap();
+    let section = art.section("FACTORY");
+    let ground = load_factory_door_layers(&lib, &art, &theater, section).unwrap();
+    let roof = load_factory_layers(
+        &lib,
+        &art,
+        &theater,
+        section,
+        "UnderRoofDoorAnim",
+        "RoofDeployingAnim",
+    )
+    .unwrap();
+    for (layer, shadow_start, damaged_index) in [
+        (&ground.under, 2, 1),
+        (&ground.deploying, 1, 0),
+        (&roof.under, 2, 1),
+        (&roof.deploying, 0, 1),
+    ] {
+        assert_eq!(layer.normal.shadow_start, shadow_start);
+        for damaged in [false, true] {
+            let pose = DoorPose {
+                damaged,
+                roof: layer.key.contains("Roof"),
+            };
+            assert_eq!(
+                door_cel(layer, pose).frame,
+                if damaged { damaged_index } else { 0 }
+            );
+        }
     }
 }
 
@@ -2575,7 +2587,7 @@ fn factory_door_layers_damaged_anim_offsets_and_fallback() {
     assert!(face_d.w >= 8);
     assert!(art.cache.len() > before);
 
-    // Door frame advances with delivery elapsed (rate 900 → 1 frame/tick).
+    // Structural layers remain stable across animation ticks.
     let plan = art.building_plan(&lib, "MOCKWEAP").unwrap();
     let key0 = factory_door_cache_key(
         "MOCKWEAP",
@@ -2589,20 +2601,16 @@ fn factory_door_layers_damaged_anim_offsets_and_fallback() {
     let key1 = factory_door_cache_key(
         "MOCKWEAP",
         0,
-        DoorPose {
-            elapsed: 1,
-            ..DoorPose::default()
-        },
+        DoorPose::default(),
         false,
-        door_clock(10),
+        door_clock(11),
         &plan,
     )
     .unwrap();
-    assert_ne!(key0, key1);
+    assert_eq!(key0, key1);
     assert!(key0.contains("UnderDoorAnim:0"));
-    assert!(key1.contains("UnderDoorAnim:1"));
 
-    // Front Active advances with tick; Deploying stays on elapsed frame 0 (rate 450).
+    // Front Active advances with tick; Deploying stays on the healthy frame.
     let f0 = factory_door_cache_key(
         "MOCKWEAP",
         0,

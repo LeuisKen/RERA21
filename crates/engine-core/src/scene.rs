@@ -1620,10 +1620,9 @@ fn unit_sprite<'a>(
             && let Some((_, elapsed)) = door::unit_factory_delivery(session, unit)
         {
             let roof = session.is_some_and(|s| s.factory_roof_open(unit.id));
-            if let Some(elapsed) = door::door_age(roof, elapsed) {
+            if door::door_visible(roof, elapsed) {
                 let clock = Playback::of(tick, unit.id);
                 let door = DoorPose {
-                    elapsed,
                     damaged: damage.layers,
                     roof,
                 };

@@ -273,8 +273,6 @@ struct Berth<'a> {
 /// Delivery through the doors of a factory.
 #[derive(Clone, Copy, Default)]
 pub struct DoorPose {
-    /// Ticks since the doors began to open.
-    pub elapsed: u32,
     pub damaged: bool,
     /// The vehicle leaves through the roof.
     pub roof: bool,
@@ -1699,18 +1697,19 @@ fn load_building_plan(
     let specs = layer_specs(section);
     let mut overlays = Vec::new();
     for spec in specs {
-        let Some(normal) = load_anim_variant(lib, art_ini, theater, &spec.name, false) else {
+        let Some(normal) = load_anim_variant(lib, art_ini, theater, &spec.name, SheetUse::Loop)
+        else {
             continue;
         };
         let damaged = if spec.damaged.is_empty() {
             None
         } else {
-            load_anim_variant(lib, art_ini, theater, &spec.damaged, false)
+            load_anim_variant(lib, art_ini, theater, &spec.damaged, SheetUse::Loop)
         };
         let garrisoned = if spec.garrisoned.is_empty() {
             None
         } else {
-            load_anim_variant(lib, art_ini, theater, &spec.garrisoned, false)
+            load_anim_variant(lib, art_ini, theater, &spec.garrisoned, SheetUse::Loop)
         };
         overlays.push(OverlayLayer {
             key: spec.key,
@@ -2058,14 +2057,20 @@ fn load_named_overlay_layer(
     key: &'static str,
 ) -> Option<OverlayLayer> {
     let name = clean_name(section_get(section, key))?;
-    let intro = matches!(key, "SpecialAnim" | "SpecialAnimTwo");
-    let normal = load_anim_variant(lib, art_ini, theater, &name, intro)?;
+    let usage = match key {
+        "UnderDoorAnim" | "DeployingAnim" | "UnderRoofDoorAnim" | "RoofDeployingAnim" => {
+            SheetUse::Door
+        }
+        "SpecialAnim" | "SpecialAnimTwo" => SheetUse::WithIntro,
+        _ => SheetUse::Loop,
+    };
+    let normal = load_anim_variant(lib, art_ini, theater, &name, usage)?;
     let damaged_name =
         clean_name(section_get(section, &format!("{key}Damaged"))).unwrap_or_default();
     let damaged = if damaged_name.is_empty() {
         None
     } else {
-        load_anim_variant(lib, art_ini, theater, &damaged_name, intro)
+        load_anim_variant(lib, art_ini, theater, &damaged_name, usage)
     };
     Some(OverlayLayer {
         key,
@@ -2111,10 +2116,11 @@ fn load_factory_layers(
     Some(FactoryDoorLayers { under, deploying })
 }
 
-/// Visible door-sheet frame of a delivery (holds last on finite LoopCount).
+/// An explicit damaged sheet replaces the built-in damaged pose.
 fn door_cel(layer: &OverlayLayer, door: DoorPose) -> LayerCel<'_> {
     let variant = overlay_variant(layer, door.damaged);
-    layer.cel(variant, anim_frame(timing_of(variant), door.elapsed))
+    let damaged_pose = door.damaged && layer.damaged.is_none() && variant.count > 1;
+    layer.cel(variant, usize::from(damaged_pose))
 }
 
 fn overlay_variant(layer: &OverlayLayer, damaged: bool) -> &AnimVariant {
@@ -2269,14 +2275,22 @@ fn resolve_buildup_variant(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SheetUse {
+    Loop,
+    WithIntro,
+    Door,
+}
+
 fn load_anim_variant(
     lib: &Library,
     art_ini: &Ini,
     theater: &TheaterInfo,
     active_name: &str,
-    include_intro: bool,
+    usage: SheetUse,
 ) -> Option<AnimVariant> {
-    let cfg = resolve_anim_art_config(art_ini, active_name, false);
+    let include_intro = usage == SheetUse::WithIntro;
+    let cfg = resolve_anim_art_config(art_ini, active_name, usage == SheetUse::Door);
     let shp = resolve_shp(lib, &cfg.image_stem, cfg.use_theater, theater)?;
     let bytes = lib.read(&shp).ok()?;
     let parsed = rera21_assets::shp::Shp::parse(&bytes).ok()?;
@@ -2292,6 +2306,12 @@ fn load_anim_variant(
         frame_count
     };
     let mut range = resolve_anim_frame_range(&cfg, body_count.max(1));
+    if usage == SheetUse::Door {
+        // Door sheets share the building's damage poses and trailing shadow bank.
+        // Loop ranges describe playback only when the image is used as an animation.
+        range.start = 0;
+        range.count = body_count;
+    }
     // A deployment with a single-frame hold enters at Start, not LoopStart.
     if include_intro
         && range.count == 1
