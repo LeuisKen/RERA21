@@ -50,6 +50,8 @@ mod pointer;
 pub use browser::Client;
 #[cfg(target_arch = "wasm32")]
 use browser::{host_audio, host_files, host_font, host_read};
+#[cfg(target_os = "android")]
+pub use host_hooks::set_android_resumed;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 pub use host_hooks::set_touch_insets;
 #[cfg(not(target_arch = "wasm32"))]

@@ -154,6 +154,8 @@ enum Command {
     MovieFinish(u64),
     MovieEnd(u64),
     Clear,
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    WakeOutput,
     #[cfg(not(target_arch = "wasm32"))]
     Quit,
 }
@@ -286,6 +288,10 @@ impl Audio {
     }
     fn send(&self, c: Command) {
         let _ = self.out.tx.send(c);
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub fn set_active(&mut self, active: bool) {
+        self.out.set_active(active);
     }
     pub fn advance(&mut self, ms: f64) {
         self.out.advance(ms);

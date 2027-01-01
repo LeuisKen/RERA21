@@ -1,8 +1,8 @@
 //! Negotiate the output clock and burst size with the active Android route.
 use super::{BufferPlan, Device, MIX_FRAMES, Ring};
 use ndk::audio::{
-    AudioCallbackResult, AudioDirection, AudioError, AudioFormat, AudioPerformanceMode,
-    AudioSharingMode, AudioStreamBuilder, AudioUsage,
+    AudioCallbackResult, AudioDirection, AudioFormat, AudioPerformanceMode, AudioSharingMode,
+    AudioStreamBuilder, AudioUsage,
 };
 use std::sync::{Arc, OnceLock, atomic::Ordering};
 
@@ -38,7 +38,7 @@ impl Device {
                 let samples = unsafe {
                     std::slice::from_raw_parts_mut(data.cast::<f32>(), frames as usize * 2)
                 };
-                ring.read(samples, 2);
+                ring.read_mobile(samples, 2, crate::host_hooks::android_resumed());
                 AudioCallbackResult::Continue
             }))
             .error_callback(Box::new(|_, error| eprintln!("Audio stream: {error}")))
@@ -72,10 +72,6 @@ impl Device {
             ring,
             plan,
         })
-    }
-
-    pub(super) fn play(&self) -> Result<(), AudioError> {
-        self.stream.request_start()
     }
 }
 

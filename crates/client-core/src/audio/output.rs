@@ -65,6 +65,8 @@ impl BufferPlan {
 }
 
 struct Ring {
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
+    playing: std::sync::atomic::AtomicBool,
     data: Box<[AtomicU32]>,
     produced: AtomicUsize,
     consumed: AtomicUsize,
@@ -74,6 +76,8 @@ struct Ring {
 impl Ring {
     fn new(size: usize) -> Self {
         Self {
+            #[cfg(any(target_os = "android", target_os = "ios", test))]
+            playing: std::sync::atomic::AtomicBool::new(cfg!(target_os = "ios")),
             data: (0..size.next_power_of_two())
                 .map(|_| AtomicU32::new(0))
                 .collect(),
@@ -81,6 +85,21 @@ impl Ring {
             consumed: AtomicUsize::new(0),
             underruns: AtomicUsize::new(0),
             missing: AtomicUsize::new(0),
+        }
+    }
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
+    fn read_mobile<T: SizedSample + FromSample<f32>>(
+        &self,
+        samples: &mut [T],
+        channels: usize,
+        resumed: bool,
+    ) {
+        // A pause is asynchronous. Silence any callbacks still in flight
+        // without consuming the music/movie timeline or counting underruns.
+        if resumed && self.playing.load(Ordering::Acquire) {
+            self.read(samples, channels);
+        } else {
+            samples.fill(T::EQUILIBRIUM);
         }
     }
     fn queued(&self) -> usize {
@@ -140,7 +159,12 @@ fn stream<T: SizedSample + FromSample<f32>>(
     let ch = usize::from(config.channels);
     dev.build_output_stream(
         config,
-        move |data: &mut [T], _| ring.read(data, ch),
+        move |data: &mut [T], _| {
+            #[cfg(target_os = "ios")]
+            ring.read_mobile(data, ch, true);
+            #[cfg(not(target_os = "ios"))]
+            ring.read(data, ch);
+        },
         |e| eprintln!("Audio stream: {e}"),
         None,
     )
@@ -277,6 +301,7 @@ impl Output {
             .spawn(move || pump(mixer, rx, sink))
             .map_err(|e| eprintln!("Audio worker: {e}"))
             .ok();
+        #[cfg(not(target_os = "android"))]
         if let Some(d) = &device
             && let Err(e) = d.play()
         {
@@ -288,6 +313,36 @@ impl Output {
             capture: None,
             _device: device,
             worker,
+        }
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub(super) fn set_active(&self, active: bool) {
+        let Some(device) = &self._device else { return };
+        let playing = &device.ring.playing;
+        if playing.load(Ordering::Relaxed) == active {
+            return;
+        }
+        playing.store(active, Ordering::Release);
+        if active {
+            let _ = self.tx.send(Command::WakeOutput);
+            #[cfg(target_os = "android")]
+            let result = device.stream.request_start();
+            #[cfg(target_os = "ios")]
+            let result = device.stream.play();
+            if let Err(err) = result {
+                // A rapid return may arrive while the pause is still pending.
+                // Leave the stream eligible for the next foreground event.
+                playing.store(false, Ordering::Release);
+                eprintln!("Audio resume: {err}");
+            }
+        } else {
+            #[cfg(target_os = "android")]
+            let result = device.stream.request_pause();
+            #[cfg(target_os = "ios")]
+            let result = device.stream.pause();
+            if let Err(err) = result {
+                eprintln!("Audio pause: {err}");
+            }
         }
     }
     pub fn advance(&mut self, dt: f64) {
@@ -314,6 +369,18 @@ fn pump(mut mixer: Mixer, rx: Receiver<Command>, mut sink: Option<(Arc<Ring>, Bu
     let mut last_missing = 0;
     let period = Duration::from_secs_f64(buf.len() as f64 / f64::from(mixer.rate));
     loop {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if let Some((ring, _)) = &sink
+            && !ring.playing.load(Ordering::Acquire)
+        {
+            // No timer polling in the background. Resume and Quit both
+            // arrive on this channel, so a wake cannot be lost.
+            match rx.recv() {
+                Ok(Command::Quit) | Err(_) => return,
+                Ok(cmd) => mixer.handle(cmd),
+            }
+            continue;
+        }
         for cmd in rx.try_iter() {
             if matches!(cmd, Command::Quit) {
                 return;
@@ -364,6 +431,26 @@ fn pump(mut mixer: Mixer, rx: Receiver<Command>, mut sink: Option<(Arc<Ring>, Bu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mobile_pause_preserves_buffer_and_does_not_count_silence_as_starvation() {
+        let ring = Ring::new(8);
+        ring.push(&[[0.25, -0.25], [0.5, -0.5]]);
+        for (playing, resumed) in [(false, true), (true, false), (false, false), (false, true)] {
+            ring.playing.store(playing, Ordering::Release);
+            let mut samples = [1f32; 12];
+            ring.read_mobile(&mut samples, 2, resumed);
+            assert_eq!(samples, [0.; 12]);
+            assert_eq!(ring.queued(), 2);
+        }
+        ring.playing.store(true, Ordering::Release);
+        let mut samples = [0f32; 4];
+        ring.read_mobile(&mut samples, 2, true);
+        assert!(samples[0] > 0.24 && samples[1] < -0.24);
+        assert!(samples[2] > 0.49 && samples[3] < -0.49);
+        assert_eq!(ring.queued(), 0);
+        assert_eq!(ring.missing.load(Ordering::Relaxed), 0);
+        assert_eq!(ring.underruns.load(Ordering::Relaxed), 0);
+    }
     #[test]
     fn effect_service_is_quantized_to_polls_without_catch_up() {
         let mut clock = EffectClock::default();

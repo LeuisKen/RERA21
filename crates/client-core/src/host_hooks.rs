@@ -4,6 +4,23 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Mutex;
+#[cfg(target_os = "android")]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+// Hosts that only supply surface events retain surface-based playback.
+#[cfg(target_os = "android")]
+static ANDROID_RESUMED: AtomicBool = AtomicBool::new(true);
+
+/// Publish Activity pause/resume independently of the native window lifetime.
+#[cfg(target_os = "android")]
+pub fn set_android_resumed(resumed: bool) {
+    ANDROID_RESUMED.store(resumed, Ordering::Release);
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn android_resumed() -> bool {
+    ANDROID_RESUMED.load(Ordering::Acquire)
+}
 
 type ClipboardReader = fn() -> Option<String>;
 type FilePicker = fn(bool, bool);

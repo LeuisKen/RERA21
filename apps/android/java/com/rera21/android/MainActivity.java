@@ -31,6 +31,7 @@ public final class MainActivity extends NativeActivity {
 
     private native boolean nativeAttach();
     private native void nativeDetach();
+    private native void nativeResumed(boolean resumed);
     private native void nativeInsets(int left, int top, int right, int bottom);
     private native void nativePicked(String path);
 
@@ -145,6 +146,17 @@ public final class MainActivity extends NativeActivity {
                     | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
                     | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
         }
+    }
+
+    // Publish the new state before NativeActivity wakes the native event loop.
+    @Override protected void onResume() {
+        nativeResumed(true);
+        super.onResume();
+    }
+
+    @Override protected void onPause() {
+        nativeResumed(false);
+        super.onPause();
     }
 
     @Override public void onWindowFocusChanged(boolean focused) {

@@ -578,6 +578,8 @@ impl Mixer {
                     self.movie = None;
                 }
             }
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            Command::WakeOutput => {}
             #[cfg(not(target_arch = "wasm32"))]
             Command::Quit => {}
         }

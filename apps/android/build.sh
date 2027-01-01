@@ -71,7 +71,7 @@ if [[ "${1:-}" != --check-java ]]; then
     "$bin/llvm-readelf" -h "$lib" >"$tmp/elf"
     grep -Eq 'Machine: +AArch64' "$tmp/elf" || { echo 'Expected an arm64-v8a library' >&2; exit 1; }
     "$bin/llvm-nm" -D --defined-only "$lib" >"$tmp/symbols"
-    for entry in ANativeActivity_onCreate Java_com_rera21_android_MainActivity_native{Attach,Detach,Insets,Picked}; do
+    for entry in ANativeActivity_onCreate Java_com_rera21_android_MainActivity_native{Attach,Detach,Resumed,Insets,Picked}; do
         grep -q " $entry\$" "$tmp/symbols" || { echo "Missing export $entry" >&2; exit 1; }
     done
     mkdir -p "$tmp/lib/arm64-v8a"

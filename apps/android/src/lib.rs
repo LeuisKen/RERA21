@@ -64,7 +64,24 @@ pub extern "system" fn Java_com_rera21_android_MainActivity_nativeAttach(
         return false.into();
     };
     *slot = Some(Arc::new(Host { vm, activity }));
+    rera21_client_core::set_android_resumed(false);
     true.into()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rera21_android_MainActivity_nativeResumed(
+    env: JNIEnv,
+    activity: JObject,
+    resumed: jboolean,
+) {
+    if let Ok(slot) = HOST.lock()
+        && let Some(host) = slot.as_ref()
+        && env
+            .is_same_object(host.activity.as_obj(), activity)
+            .unwrap_or(false)
+    {
+        rera21_client_core::set_android_resumed(resumed != 0);
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -78,6 +95,7 @@ pub extern "system" fn Java_com_rera21_android_MainActivity_nativeDetach(
             .is_same_object(host.activity.as_obj(), activity)
             .unwrap_or(false)
     {
+        rera21_client_core::set_android_resumed(false);
         *slot = None;
     }
 }

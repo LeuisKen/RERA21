@@ -931,6 +931,11 @@ impl Game {
         self.match_time.sample(self.hud.ui_now(), active)
     }
 
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub(crate) fn set_audio_active(&mut self, active: bool) {
+        self.audio.set_active(active);
+    }
+
     pub(crate) fn set_host_available(&mut self, active: bool) -> bool {
         let changed = self.host_available != active;
         if changed {

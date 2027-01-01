@@ -1154,6 +1154,8 @@ impl ApplicationHandler for App {
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         #[cfg(target_os = "macos")]
         self.mouse.release(None);
+        #[cfg(target_os = "ios")]
+        self.game.set_audio_active(false);
         self.visibility.suspended = true;
         self.update_visibility();
         // Android invalidates the native window when this callback returns.
@@ -1168,6 +1170,8 @@ impl ApplicationHandler for App {
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         self.visibility.suspended = false;
+        #[cfg(target_os = "ios")]
+        self.game.set_audio_active(true);
         if self.window.is_some() {
             self.update_visibility();
             if self.surface_needs_resize && self.surface_w > 0 && self.surface_h > 0 {
@@ -1439,6 +1443,14 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Android delivers this even for Activity pauses that leave the
+        // native window intact. Keep stream control on its owning thread.
+        #[cfg(target_os = "android")]
+        self.game.set_audio_active(
+            crate::host_hooks::android_resumed()
+                && self.window.is_some()
+                && self.visibility.host_available(),
+        );
         // A hidden window may receive no further redraws after focus loss.
         #[cfg(target_os = "macos")]
         if self.mouse.releasing() {
