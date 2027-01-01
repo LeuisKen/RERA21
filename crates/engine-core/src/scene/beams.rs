@@ -56,9 +56,11 @@ pub(super) fn retain(art: &mut Art, land: &Terrain, snap: &Snapshot<'_>) {
                 ..
             }) => (-128, i32::from(height), -128),
             _ if shot.projectile_position.is_some() => {
+                // The position already contains the height that `draw_one` adds.
                 let [x, y, z] = shot.projectile_position.unwrap();
                 let level = i32::from(land.z_at(shot.x, shot.y)) + i32::from(shot.source_lift);
-                (x - shot.x * 256, z - level * 104, y - shot.y * 256)
+                let base = level * 104 + clearance(land, shot.x, shot.y, shot.source_air_height);
+                (x - shot.x * 256, z - base, y - shot.y * 256)
             }
             _ => muzzle_delta_for(art, snap.units, shot),
         };
@@ -79,6 +81,11 @@ pub(super) fn retain(art: &mut Art, land: &Terrain, snap: &Snapshot<'_>) {
             }
         }
     }
+}
+
+/// Height of a unit above the level of its cell: the slope and the flight.
+fn clearance(land: &Terrain, x: i32, y: i32, air_height: u32) -> i32 {
+    land.rise(x, y, 0, 0).saturating_add_unsigned(air_height)
 }
 
 /// The same snapshot may be presented more than once, including tick zero.
@@ -202,8 +209,8 @@ fn draw_one(c: &mut Canvas, land: &Terrain, cam: (i32, i32), beam: &BeamEntry, n
         i32::from(support.unwrap_or(0)),
         corner,
     );
-    source.1 += f64::from(beam.source_air_height) + f64::from(land.rise(beam.x, beam.y, 0, 0));
-    target.1 += f64::from(beam.target_air_height) + f64::from(land.rise(beam.tx, beam.ty, 0, 0));
+    source.1 += f64::from(clearance(land, beam.x, beam.y, beam.source_air_height));
+    target.1 += f64::from(clearance(land, beam.tx, beam.ty, beam.target_air_height));
     let src_iso = beam_world3_to_iso(source.0, source.1, source.2);
     let dst_iso = beam_world3_to_iso(target.0, target.1, target.2);
     let src_scr = world_to_screen(cam, src_iso);
