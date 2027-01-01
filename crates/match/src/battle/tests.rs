@@ -7,6 +7,7 @@ mod disc_drain;
 mod gate_entry;
 mod guard_after_script;
 mod hover_attack_start;
+mod miner_shroud;
 mod recycle;
 mod shrouded_targets;
 mod site_blast;
