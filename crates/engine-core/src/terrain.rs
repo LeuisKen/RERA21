@@ -1519,6 +1519,14 @@ pub(crate) fn test_terrain_with_map(
 }
 
 #[cfg(test)]
+impl Terrain {
+    pub(crate) fn set_test_ramp(&mut self, x: i32, y: i32, ramp: u8) {
+        let index = self.by_cell.get(&(x, y)).unwrap();
+        self.cells[index].ramp = ramp;
+    }
+}
+
+#[cfg(test)]
 fn synthetic_radar_color(terrain: u8) -> [u8; 3] {
     match terrain {
         TERRAIN_WATER => [40, 90, 200],
