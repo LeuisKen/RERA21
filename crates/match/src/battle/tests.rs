@@ -1,3 +1,4 @@
+mod charge_crew;
 mod recycle;
 mod site_blast;
 mod tank_bunker;

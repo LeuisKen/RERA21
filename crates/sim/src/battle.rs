@@ -2158,8 +2158,9 @@ impl Battle {
                 self.destroy_dock_contacts(ui);
                 self.admit_combat_loss(ui);
                 self.leave_rubble(ui);
-                if cause != LossCause::Forced {
-                    self.record_crew_site(ui, cause == LossCause::Demolition);
+                // Damage that ignores the defenses of a building spares nobody.
+                if !matches!(cause, LossCause::Forced | LossCause::Demolition) {
+                    self.record_crew_site(ui);
                 }
                 self.emit_visual(ui, CombatVisualKind::BuildingDeath);
             }

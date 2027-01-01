@@ -1552,3 +1552,44 @@ fn sabotage_uses_a_diagonal_entrance_only_while_open() {
     }
     panic!("the planter did not reach the building");
 }
+
+#[test]
+fn a_charge_kills_the_soldiers_inside_an_absorbing_building() {
+    // The same building and soldier, lost to a charge and to plain damage.
+    for (charge, survivors) in [(true, 0), (false, 1)] {
+        let mut b = walking_planter(9);
+        let rider = u(3, SIDE_ENEMY, KIND_INFANTRY, 2, 3);
+        assert!(b.reinforce(rider));
+        assert!(b.configure_quarters(
+            2,
+            Quarters {
+                infantry_absorb: true,
+                ..Quarters::default()
+            }
+        ));
+        assert!(b.configure_lift(2, 5, 1, 1));
+        assert!(b.configure_lift(3, 0, 1, 1));
+        assert!(b.script_facility_enter(
+            SIDE_ENEMY,
+            3,
+            2,
+            crate::battle::scenario::FACILITY_BIO_REACTOR,
+            4
+        ));
+        assert!(b.is_carried(3));
+        for _ in 0..200 {
+            if !charge && b.charged(2) {
+                assert!(b.power_damage(2, 9999, 2, SIDE_PLAYER, true) > 0);
+            }
+            b.tick();
+            if b.index_of(2).is_none() {
+                break;
+            }
+        }
+        assert!(b.index_of(2).is_none());
+        assert_eq!(b.demolitions().len(), usize::from(charge));
+        assert!(!b.is_carried(3));
+        let out = b.units().iter().filter(|u| u.id == 3).count();
+        assert_eq!(out, survivors, "charge {charge}");
+    }
+}

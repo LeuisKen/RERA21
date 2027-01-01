@@ -1315,6 +1315,9 @@ impl Battle {
             // A destroyed shelter cannot retry or eject through its rubble.
             kill_all = true;
         }
+        // A garrison walks out above. Nobody else leaves a building that an
+        // explosive charge has destroyed.
+        kill_all |= self.demolitions.iter().any(|d| d.target == carrier);
         self.ensure_occupancy();
         while let Some(ci) = self.transport.cargo.last_slot(carrier) {
             let entry = self.transport.cargo.remove(ci);
