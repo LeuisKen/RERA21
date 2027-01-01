@@ -1,4 +1,4 @@
-use super::super::{BattleResponse, BattleSession};
+use super::super::{BattleResponse, BattleSession, Request};
 use rera21_sim::battle::{CampaignEvent, CombatVisualKind};
 use rera21_sim::combat::debris::Profile;
 use serde_json::json;
@@ -301,4 +301,103 @@ fn a_repeating_tag_without_a_clock_runs_once_for_each_loss() {
     let mut session = two_tag_session("1,13,0,1|1,36,0,0,0,0,0,0,A", &[clear]);
     assert_eq!(run_to(&mut session, 17), 0b1100);
     assert_eq!(run_to(&mut session, 60), 0);
+}
+
+/// Three soldiers enter a house and three a truck. Then a trigger runs.
+#[test]
+fn soldiers_walk_out_of_a_house_that_a_trigger_destroys() {
+    const GARRISON: [u32; 3] = [11, 12, 13];
+    const RIDERS: [u32; 3] = [21, 22, 23];
+    for action in ["32,0,0", "120,0,0"] {
+        let soldier = |id: u32, x: i32, y: i32| json!({"id": id, "side": 0, "kind": 0, "x": x, "y": y, "hp": 100});
+        let mut units = vec![
+            json!({"id": 1, "side": 3, "kind": 2, "x": 8, "y": 8, "hp": 400}),
+            json!({"id": 2, "side": 0, "kind": 1, "x": 20, "y": 8, "hp": 240}),
+        ];
+        for (i, (walker, rider)) in GARRISON.into_iter().zip(RIDERS).enumerate() {
+            units.push(soldier(walker, 11, 7 + i as i32));
+            units.push(soldier(rider, 22, 7 + i as i32));
+        }
+        let mut types = json!({"1": "House", "2": "Truck"});
+        let mut owners = json!({"1": "Town", "2": "Greece"});
+        for id in GARRISON.into_iter().chain(RIDERS) {
+            types[id.to_string()] = json!("Soldier");
+            owners[id.to_string()] = json!("Greece");
+        }
+        let request = json!({
+            "op": "start", "profileId": "ra2", "campaign": true,
+            "width": 32, "height": 16, "blocked": [], "units": units,
+            "types": types, "owners": owners, "foundations": {"1": [2, 2]},
+            "objectTags": {"1": "marked", "2": "marked"},
+            "rules": {
+                "InfantryTypes": [["0", "Soldier"]], "VehicleTypes": [["0", "Truck"]],
+                "BuildingTypes": [["0", "House"]],
+                "Soldier": [["Strength", "100"], ["Speed", "4"], ["Size", "1"],
+                            ["Occupier", "yes"], ["Primary", "Gun"]],
+                "Truck": [["Strength", "240"], ["Speed", "4"], ["Passengers", "3"],
+                          ["SizeLimit", "2"]],
+                "House": [["Strength", "400"], ["CanBeOccupied", "yes"], ["TechLevel", "-1"],
+                          ["MaxNumberOccupants", "5"]],
+                "Gun": [["Damage", "10"], ["Range", "4"], ["ROF", "20"]]
+            },
+            "scenario": {
+                "Basic": [["Player", "Greece"]],
+                "Houses": [["0", "Greece"], ["1", "Town"]],
+                "Greece": [["Country", "Greeks"], ["Allies", "Greece"]],
+                "Town": [["Country", "Neutral"], ["Allies", "Town,Greece"]],
+                "Tags": [["marked", "0,Marked,trigger"]],
+                "Triggers": [["trigger", "Greece,<none>,Trigger,0,1,1,1,0"]],
+                "Events": [["trigger", "1,13,0,20"]],
+                "Actions": [["trigger", format!("1,{action},0,0,0,0,A")]]
+            }
+        });
+        let mut session = BattleSession::new();
+        let start = session.handle(&serde_json::to_vec(&request).unwrap());
+        assert!(matches!(start, BattleResponse::State { .. }), "{start:?}");
+        for request in [
+            Request::Garrison {
+                ids: GARRISON.to_vec(),
+                target: 1,
+            },
+            Request::Board {
+                ids: RIDERS.to_vec(),
+                target: 2,
+            },
+        ] {
+            session.dispatch(request);
+        }
+        let outside = |session: &BattleSession, ids: [u32; 3]| {
+            let battle = session.battle.as_ref().unwrap();
+            let living = battle
+                .units()
+                .iter()
+                .filter(|u| ids.contains(&u.id) && u.hp > 0);
+            living.cloned().collect::<Vec<_>>()
+        };
+        let house = |session: &BattleSession| {
+            let battle = session.battle.as_ref().unwrap();
+            battle.units().iter().any(|u| u.id == 1 && u.hp > 0)
+        };
+        let mut inside = false;
+        while house(&session) {
+            let battle = session.battle.as_ref().unwrap();
+            assert!(battle.tick_count() < 600, "{action}");
+            inside = battle.passengers().count() == 6;
+            session.step(1, &[]);
+        }
+        assert!(inside, "{action}");
+        let walkers = outside(&session, GARRISON);
+        assert_eq!(walkers.len(), 3, "{action}");
+        for unit in &walkers {
+            assert_eq!(unit.hp, 100, "{action}");
+            assert!(
+                (6..=11).contains(&unit.x) && (6..=11).contains(&unit.y),
+                "{unit:?}"
+            );
+        }
+        assert!(outside(&session, RIDERS).is_empty(), "{action}");
+        let battle = session.battle.as_ref().unwrap();
+        let riders = if action.starts_with("32,") { 0 } else { 3 };
+        assert_eq!(battle.passengers().count(), riders, "{action}");
+    }
 }
