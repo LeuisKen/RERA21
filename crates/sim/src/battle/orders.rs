@@ -11,8 +11,7 @@ use alloc::vec::Vec;
 use crate::orders::{OrderFocus, OrderKind, OrderSpec};
 
 use super::{
-    Battle, KIND_BASE, Order, SIDE_NEUTRAL, SIDE_PLAYER, maneuvers::Maneuver,
-    scenario::RecruitMission,
+    Battle, KIND_BASE, Order, SIDE_NEUTRAL, maneuvers::Maneuver, scenario::RecruitMission,
 };
 
 // Local object interactions have no wire discriminant. Keep the capability

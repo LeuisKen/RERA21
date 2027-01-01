@@ -1,5 +1,5 @@
 use super::*;
-use crate::battle::{KIND_INFANTRY, KIND_TANK, SIDE_ENEMY, Unit, default_hp};
+use crate::battle::{KIND_INFANTRY, KIND_TANK, SIDE_ENEMY, SIDE_PLAYER, Unit, default_hp};
 use alloc::vec;
 
 fn roster(count: u32, kind: u8) -> Battle {
@@ -258,6 +258,29 @@ fn an_accepted_cheer_key_starts_its_waiting_time_without_a_soldier() {
     b.tick = 43;
     assert!(b.order_cheer(&[]));
     assert!(!b.order_cheer(&ids));
+}
+
+#[test]
+fn each_seat_observes_the_initial_and_repeat_cheer_delays() {
+    let mut b = roster(1, KIND_INFANTRY);
+    b.set_cheer_cooldown(120);
+    b.tick = 20;
+    for side in [SIDE_PLAYER, 4] {
+        b.select_human(side);
+        assert!(!b.order_cheer(&[]));
+    }
+    b.tick = 21;
+    for side in [4, SIDE_PLAYER] {
+        b.select_human(side);
+        assert!(b.order_cheer(&[]));
+        assert!(!b.order_cheer(&[]));
+    }
+    b.tick = 141;
+    assert!(!b.order_cheer(&[]));
+    b.tick = 142;
+    assert!(b.order_cheer(&[]));
+    b.select_human(4);
+    assert!(b.order_cheer(&[]));
 }
 
 #[test]
