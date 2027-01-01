@@ -282,6 +282,11 @@ impl Menu {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn lan_english(&self) -> bool {
+        self.lan.english
+    }
+
     pub(crate) fn lan_capacity(&self) -> usize {
         let slots = self.maps.players(false);
         // The map can hold more AI seats than connected players.

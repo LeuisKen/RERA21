@@ -1,4 +1,5 @@
-use super::{Event, MAGIC, MAX_FRAME, PeerId};
+use super::{MAGIC, MAX_FRAME, queue::MAX_BYTES, worker::SOCKET};
+use mio::{Interest, Registry, net::TcpStream};
 use ring::{
     hmac,
     rand::{SecureRandom, SystemRandom},
@@ -6,7 +7,6 @@ use ring::{
 use std::{
     collections::VecDeque,
     io::{self, Read, Write},
-    net::TcpStream,
     time::{Duration, Instant},
 };
 
@@ -22,6 +22,8 @@ enum Admission {
 
 pub(super) struct Peer {
     stream: TcpStream,
+    watching_writes: bool,
+    pub(super) traffic: (u64, u64),
     admission: Admission,
     input: Vec<u8>,
     output: VecDeque<u8>,
@@ -32,11 +34,12 @@ pub(super) struct Peer {
 
 impl Peer {
     pub(super) fn client(stream: TcpStream) -> io::Result<Self> {
-        stream.set_nonblocking(true)?;
         stream.set_nodelay(true)?;
         let now = Instant::now();
         Ok(Self {
             stream,
+            watching_writes: false,
+            traffic: (0, 0),
             admission: Admission::AwaitChallenge,
             input: Vec::new(),
             output: VecDeque::new(),
@@ -68,8 +71,8 @@ impl Peer {
         matches!(self.admission, Admission::Ready)
     }
 
-    pub(super) fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
-        if self.output.len() + bytes.len() + 4 > 2 * 1024 * 1024 {
+    pub(super) fn enqueue(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if self.output.len() + bytes.len() + 4 > MAX_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "LAN peer is too slow",
@@ -77,37 +80,59 @@ impl Peer {
         }
         self.output.extend((bytes.len() as u32).to_be_bytes());
         self.output.extend(bytes);
-        self.flush()
+        Ok(())
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.enqueue(bytes)?;
+        self.flush().map(|_| ())
+    }
+
+    pub(super) fn flush(&mut self) -> io::Result<bool> {
         // Keep the unwritten tail, including a partial length prefix.
         for _ in 0..8 {
             if self.output.is_empty() {
-                break;
+                return Ok(false);
             }
             match self.stream.write(self.output.as_slices().0) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(n) => {
+                    self.traffic.0 += n as u64;
                     self.output.drain(..n);
                     self.last_write = Instant::now();
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
             }
         }
+        Ok(!self.output.is_empty())
+    }
+
+    // On Windows a WouldBlock read re-arms all interests. Watching a socket
+    // that's already writable would wake the idle worker continuously.
+    pub(super) fn update_interest(&mut self, registry: &Registry) -> io::Result<()> {
+        let pending = !self.output.is_empty();
+        if pending != self.watching_writes {
+            let mut interest = Interest::READABLE;
+            if pending {
+                interest |= Interest::WRITABLE;
+            }
+            registry.reregister(&mut self.stream, SOCKET, interest)?;
+            self.watching_writes = pending;
+        }
         Ok(())
     }
 
+    // Return true when we ran out of budget before reaching WouldBlock.
     pub(super) fn poll(
         &mut self,
-        id: PeerId,
         key: &hmac::Key,
-        events: &mut Vec<Event>,
-    ) -> io::Result<()> {
+        messages: &mut Vec<Vec<u8>>,
+        playing: bool,
+    ) -> io::Result<bool> {
         if (!self.ready() && self.started.elapsed() > Duration::from_secs(10))
-            || self.last_read.elapsed() > Duration::from_secs(90)
+            || self.last_read.elapsed() > Duration::from_secs(if playing { 20 } else { 90 })
         {
             return Err(io::ErrorKind::TimedOut.into());
         }
@@ -115,10 +140,9 @@ impl Peer {
             && self.output.is_empty()
             && self.last_write.elapsed() > Duration::from_secs(5)
         {
-            self.send(&[])?;
-        } else {
-            self.flush()?;
+            self.enqueue(&[])?;
         }
+        let write_again = self.flush()?;
 
         // Bound work independently per connection. Never reserve from an
         // untrusted frame length. A partial frame remains until the next poll.
@@ -141,32 +165,32 @@ impl Peer {
                 if self.ready() {
                     // A zero-length frame is a heartbeat.
                     if size != 0 {
-                        events.push(Event::Message(id, bytes));
+                        messages.push(bytes);
                     }
                 } else {
                     self.admit(&bytes, key)?;
-                    if self.ready() {
-                        events.push(Event::Connected(id));
-                    }
                 }
                 self.last_read = Instant::now();
                 frames += 1;
                 if frames == 64 {
                     self.input.drain(..consumed);
-                    return Ok(());
+                    return Ok(true);
                 }
             }
             self.input.drain(..consumed);
             consumed = 0;
             match self.stream.read(&mut scratch) {
                 Ok(0) => return Err(io::ErrorKind::ConnectionAborted.into()),
-                Ok(n) => self.input.extend_from_slice(&scratch[..n]),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Ok(n) => {
+                    self.traffic.1 += n as u64;
+                    self.input.extend_from_slice(&scratch[..n]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(write_again),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     fn admit(&mut self, bytes: &[u8], key: &hmac::Key) -> io::Result<()> {
@@ -204,25 +228,46 @@ impl Peer {
 fn fragmented_prefix_and_body_then_oversized_length() {
     use std::net::{Ipv4Addr, TcpListener};
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let mut writer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let mut writer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     writer.set_nodelay(true).unwrap();
-    let mut peer = Peer::client(listener.accept().unwrap().0).unwrap();
+    let reader = listener.accept().unwrap().0;
+    reader.set_nonblocking(true).unwrap();
+    let mut peer = Peer::client(TcpStream::from_std(reader)).unwrap();
     peer.admission = Admission::Ready;
     let key = hmac::Key::new(hmac::HMAC_SHA256, &[]);
     let mut events = Vec::new();
     for bytes in [&[0, 0][..], &[0, 2, 7]] {
         writer.write_all(bytes).unwrap();
-        peer.poll(1, &key, &mut events).unwrap();
+        peer.poll(&key, &mut events, false).unwrap();
         assert!(events.is_empty());
     }
     writer.write_all(&[8, 255, 255, 255, 255]).unwrap();
     for _ in 0..100 {
-        if let Err(error) = peer.poll(1, &key, &mut events) {
+        if let Err(error) = peer.poll(&key, &mut events, false) {
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-            assert!(matches!(events.as_slice(), [Event::Message(1, data)] if data == &[7, 8]));
+            assert_eq!(events, [vec![7, 8]]);
             return;
         }
         std::thread::sleep(Duration::from_millis(1));
     }
     panic!("oversized frame was not rejected");
+}
+
+#[cfg(test)]
+#[test]
+fn read_deadline_shortens_only_during_play() {
+    use std::net::{Ipv4Addr, TcpListener};
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let _writer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let reader = listener.accept().unwrap().0;
+    reader.set_nonblocking(true).unwrap();
+    let mut peer = Peer::client(TcpStream::from_std(reader)).unwrap();
+    peer.admission = Admission::Ready;
+    peer.last_read = Instant::now() - Duration::from_secs(21);
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &[]);
+    assert!(!peer.poll(&key, &mut Vec::new(), false).unwrap());
+    assert_eq!(
+        peer.poll(&key, &mut Vec::new(), true).unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
 }

@@ -201,9 +201,21 @@ export function lanScenario({ profile, ticks = 32, localRow }) {
   // Independent little-endian wire fixtures. Both engines must reproduce
   // these bytes, decode them, then apply the result for the attributed side.
   const word = n => [n & 255, n >>> 8 & 255, n >>> 16 & 255, n >>> 24];
+  // One selected unit, delta from zero. The unsigned word remains the
+  // canonical representation whenever the variable integer is no smaller.
+  function selection(id) {
+    let value = ((id << 1) ^ (id >> 31)) >>> 0;
+    const payload = [];
+    while (value >= 128) {
+      payload.push(128 | (value & 127));
+      value >>>= 7;
+    }
+    payload.push(value);
+    return payload.length < 4 ? [1, 128, ...payload] : [1, 0, ...word(id)];
+  }
   function move({ side, id, x, y }, dx) {
     requests.push([side, { op: 'move', ids: [id], x: x + dx, y: y + 3 },
-      [1, 1, 0, ...word(id), ...word(x + dx), ...word(y + 3)]]);
+      [1, ...selection(id), ...word(x + dx), ...word(y + 3)]]);
   }
   const scouts = humans.map(seat => {
     seat.cpu = 0;
@@ -220,7 +232,7 @@ export function lanScenario({ profile, ticks = 32, localRow }) {
     start.types[id] = 'HOSP';
     targets.set(side, id);
     requests.push([side, { op: 'attack', ids: [tank.id], target: id },
-      [5, 1, 0, ...word(tank.id), ...word(id)]]);
+      [5, ...selection(tank.id), ...word(id)]]);
   }
   const builder = humans.at(-1).side;
   const typeId = profile === 'ra2' ? 'NAPOWR' : 'YAPOWR';

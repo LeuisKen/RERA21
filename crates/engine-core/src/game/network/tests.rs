@@ -291,6 +291,9 @@ fn scenario(profile: &str, large: bool) {
             ai.iter().filter(|s| s.first_order.is_some()).count()
         );
         assert_eq!(started, ai.len());
+        if std::env::var("RERA21_LAN_MIGRATION").as_deref() == Ok("1") {
+            mounted_migration(&mut h, &mut games, profile, &opening);
+        }
         games.pop();
         advance(&mut games, profile, 8);
         assert!(games[0].session.as_ref().unwrap().skirmish_census()[count - 1].defeated);
@@ -364,6 +367,148 @@ fn scenario(profile: &str, large: bool) {
         }
     }
 }
+
+// Stop at a common sealed turn. Both the voluntary and unexpected elections
+// must keep every surviving session and its original lobby row intact.
+fn wait_for_host(games: &mut [Box<Game>], profile: &str, host: usize, started: Instant) {
+    let deadline = started + Duration::from_secs(30);
+    loop {
+        for g in games.iter_mut() {
+            g.lan_frame();
+            assert!(
+                g.session.is_some(),
+                "{profile} lost battle during migration to row {host}: {:?} {}",
+                g.message,
+                g.lan.view.status
+            );
+        }
+        if games.iter().all(|g| {
+            g.lan.monitor().is_some_and(|m| {
+                m.host == host
+                    && !m.migrating
+                    && m.local == g.cfg.setup.lan_local
+                    && m.rows.len() == games.len()
+            })
+        }) {
+            eprintln!(
+                "{profile} migration host_row={host} peers={} tick={} wait_ms={}",
+                games.len(),
+                games[0].tick(),
+                started.elapsed().as_millis()
+            );
+            return;
+        }
+        if Instant::now() >= deadline {
+            for g in games.iter() {
+                eprintln!(
+                    "{profile} row={} tick={} host/migrating/peers={:?} status={}",
+                    g.lan.local(),
+                    g.tick(),
+                    g.lan.monitor().map(|m| (m.host, m.migrating, m.rows.len())),
+                    g.lan.view.status,
+                );
+            }
+            panic!(
+                "{profile} migration to row {host} timed out after {:?}",
+                started.elapsed()
+            )
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn mounted_migration(
+    h: &mut Harness,
+    games: &mut Vec<Box<Game>>,
+    profile: &str,
+    opening: &[(u32, i32, i32)],
+) {
+    let click = |g: &mut Game, offset| {
+        let x = g.viewport.field.width - offset;
+        for edge in ["move", "down"] {
+            g.pointer(edge, x, 28, false, false);
+        }
+        assert!(
+            matches!(g.press_origin, Some(crate::game::Capture::Lan(_))),
+            "LAN press reached the world"
+        );
+        g.pointer("up", x, 28, false, false);
+    };
+    click(&mut games[0], 72);
+    h.capture(&mut games[0], "migration-monitor");
+    click(&mut games[0], 236);
+    h.capture(&mut games[0], "migration-confirm");
+    for host in [1, 2] {
+        let stamp = games[0].session.as_ref().unwrap().sync_stamp().unwrap();
+        let started = Instant::now();
+        if host == 1 {
+            click(&mut games[0], 418);
+            assert!(games[0].lan.monitor().is_some_and(|m| m.migrating));
+        } else {
+            // Destroy the actual current host without using a leave or resign action.
+            let departed = games.remove(1);
+            assert_eq!(departed.lan.local(), 1);
+            drop(departed);
+        }
+        wait_for_host(games, profile, host, started);
+        for g in games.iter() {
+            assert_eq!(g.session.as_ref().unwrap().sync_stamp(), Some(stamp));
+        }
+        let index = games.iter().position(|g| g.lan.local() == host).unwrap();
+        let g = &mut games[index];
+        click(g, 72);
+        h.capture(g, &format!("migration-host-{host}"));
+        // Return a known mobile unit to its opening area. Look up the exact ID
+        // because a disconnected ally's units may be redistributed to survivors.
+        let (id, x, y) = opening[host];
+        let position = |g: &Game| {
+            let Some(BattleResponse::State { units, .. }) = &g.state else {
+                panic!("missing battle")
+            };
+            let u = units.iter().find(|u| u.id == id && u.side == 0).unwrap();
+            (u.x, u.y)
+        };
+        let from = position(g);
+        assert_ne!(from, (x, y));
+        let prior = g.session.as_ref().unwrap().player_order_target(id);
+        g.input.selected = vec![id];
+        g.dispatch(Request::Move {
+            ids: vec![id],
+            x,
+            y,
+        });
+        assert_eq!(position(g), from);
+        advance(games, profile, 1);
+        let g = &mut games[index];
+        let order = g.session.as_ref().unwrap().player_order_target(id);
+        assert!(
+            (matches!(order, Some(rera21_match::battle::OrderTarget::Move { .. }))
+                && prior != order)
+                || position(g) == (x, y),
+            "{profile} row {host} unit {id} missing move order {prior:?} -> {order:?}"
+        );
+        h.capture(g, &format!("migration-order-{host}"));
+        advance(games, profile, 31);
+        let to = position(&games[index]);
+        assert_ne!(
+            from, to,
+            "{profile} new host row {host} did not move unit {id}"
+        );
+        for peer in games.iter() {
+            let seats = peer.session.as_ref().unwrap().skirmish_census();
+            assert!(!seats[0].defeated && !seats[host].defeated);
+            assert_eq!(seats[1].defeated, host == 2);
+        }
+        eprintln!(
+            "{profile} host_row={host} moved unit={id} {from:?} -> {to:?} tick={} dropped_row_1={}",
+            games[0].tick(),
+            host == 2
+        );
+        h.capture(&mut games[index], &format!("migration-moved-{host}"));
+        h.capture(&mut games[0], &format!("migration-guest-{host}"));
+    }
+}
+
 #[test]
 #[ignore = "requires RERA21_ASSETS, localhost port 32121 and both IP families"]
 fn lan_mounted_desktop_battle() {

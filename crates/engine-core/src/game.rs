@@ -6,6 +6,8 @@ mod debrief;
 #[cfg(test)]
 mod defeat_tests;
 mod hotkeys;
+#[cfg(not(target_arch = "wasm32"))]
+mod lan_panel;
 mod mobile;
 #[cfg(not(target_arch = "wasm32"))]
 mod network;
@@ -99,6 +101,8 @@ impl RadarPower<'_> {
 pub struct Game {
     #[cfg(not(target_arch = "wasm32"))]
     lan: Box<crate::lan::Link>,
+    #[cfg(not(target_arch = "wasm32"))]
+    lan_panel: lan_panel::Panel,
     pub(crate) display: crate::display::DisplayState,
     viewport: viewport::Viewport,
     mobile: Option<Box<mobile::Controls>>,
@@ -372,6 +376,8 @@ impl Game {
         let mut game = Box::new(Self {
             #[cfg(not(target_arch = "wasm32"))]
             lan: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            lan_panel: Default::default(),
             display: crate::display::DisplayState::load(),
             viewport: viewport::Viewport::default(),
             mobile: cfg!(any(target_os = "ios", target_os = "android")).then(Box::default),
@@ -610,6 +616,10 @@ impl Game {
             self.panel_pointer(action, x, y);
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.lan_panel_pointer(action) {
+            return;
+        }
         let zone = self.viewport.field.zone(x, y, self.hud.menu);
         let (fx, fy) = self.viewport.field.point((x, y));
         let block_field = self.hud.paused || self.mission_locked();
@@ -742,6 +752,10 @@ impl Game {
     }
 
     fn wheel(&mut self, lines: f32) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.lan_panel_hit().is_some() {
+            return;
+        }
         if let Some(results) = &mut self.results {
             results.wheel(lines);
             return;
@@ -1657,6 +1671,11 @@ impl Game {
         }
         self.chrono.release();
         self.script_cam.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.lan_panel =
+                lan_panel::Panel::new(self.menu.as_deref().is_some_and(Menu::lan_english));
+        }
         // Setup has already stopped its movie. Retain the mounted lobby and
         // map catalog so returning from the standings needs no second scan.
         self.parked_lobby = self.menu.take().filter(|m| {
@@ -1943,6 +1962,10 @@ impl Game {
     }
 
     fn battle_hover(&self) -> Option<(i32, i32)> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.lan_panel_hit().is_some() {
+            return None;
+        }
         self.hover.filter(|_| !self.mission_locked())
     }
 
@@ -2022,6 +2045,8 @@ impl Game {
     }
 
     fn abort_field_gesture(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.lan_panel.cancel_confirmation();
         self.press_origin = None;
         self.mouse_scroll.stop();
         self.input.abort_press();
@@ -3349,6 +3374,8 @@ impl Game {
             );
         }
         self.hud.draw_notices(c);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.draw_lan_panel(c);
         if let Some(result) = self.verdict() {
             self.hud.draw_outcome(
                 c,

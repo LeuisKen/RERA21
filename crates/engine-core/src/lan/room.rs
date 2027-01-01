@@ -16,8 +16,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod meters;
+mod recovery;
+use recovery::{Change, Contact, Migration};
+
 type Result<T> = std::result::Result<T, String>;
-const PROTOCOL: u32 = 1;
+const PROTOCOL: u32 = 2;
 const CONTROL: u8 = 0;
 const SUBMIT: u8 = 1;
 
@@ -28,8 +32,9 @@ enum Msg {
     Ready(u64, bool),
     Edit(u64, Seat),
     Begin(u64, u32),
-    Loaded([u8; 32], u64),
-    Go,
+    Loaded([u8; 32], u64, Contact),
+    Go(BTreeMap<usize, Contact>),
+    Change(Change),
     Error(String),
 }
 fn packet(m: Msg) -> Vec<u8> {
@@ -198,6 +203,12 @@ pub(crate) struct Link {
     begin: Option<u32>,
     loaded: BTreeMap<usize, ([u8; 32], u64)>,
     pending: Pending,
+    upload: turn::Stream,
+    download: turn::Stream,
+    outbox: turn::Outbox,
+    migration: Migration,
+    meters: meters::Meters,
+    upstream: Option<SocketAddr>,
     queue: VecDeque<Turn>,
     next: u32,
     done: u32,
@@ -385,10 +396,9 @@ impl Link {
                 if pw.len() > 64 {
                     return Err("Password exceeds 64 bytes".into());
                 }
-                self.io = Some(
-                    Transport::join(transport::parse_address(&addr).map_err(err)?, &pw)
-                        .map_err(err)?,
-                );
+                let remote = transport::parse_address(&addr).map_err(err)?;
+                self.upstream = Some(remote);
+                self.io = Some(Transport::join(remote, &pw).map_err(err)?);
                 self.view.busy = true;
                 self.waiting = Some(Instant::now());
                 Ok(())
@@ -485,7 +495,11 @@ impl Link {
         }
         let row = *self.peers.get(&id).ok_or("Not a member")?;
         match m {
-            Msg::Loaded(hash, stamp) if self.phase == Phase::Loading => {
+            Msg::Loaded(hash, stamp, contact)
+                if self.phase == Phase::Loading && !self.loaded.contains_key(&row) =>
+            {
+                let addr = self.io()?.peer_addr(id).ok_or("Missing player endpoint")?;
+                self.migration.insert(row, contact, addr)?;
                 self.record_load(row, hash, stamp)
             }
             Msg::Ready(rev, flag) if !self.active() && rev == self.revision => {
@@ -543,10 +557,15 @@ impl Link {
                 self.begin(seed);
                 Ok(())
             }
-            Msg::Go if self.phase == Phase::Loading && self.loaded.contains_key(&self.local()) => {
-                self.phase = Phase::Playing;
-                self.waiting = None;
-                Ok(())
+            Msg::Go(roster)
+                if self.phase == Phase::Loading && self.loaded.contains_key(&self.local()) =>
+            {
+                self.migration.accept_roster(
+                    roster,
+                    self.room()?.setup.lan_humans,
+                    self.local(),
+                )?;
+                self.play()
             }
             Msg::Error(reason) => Err(reason.chars().take(160).collect()),
             _ => Err("Unexpected LAN message".into()),
@@ -555,7 +574,8 @@ impl Link {
     pub(crate) fn loaded(&mut self, hash: [u8; 32], stamp: u64) -> Result<()> {
         self.record_load(self.local(), hash, stamp)?;
         if !self.host {
-            self.send(HOST, &packet(Msg::Loaded(hash, stamp)))?
+            let contact = self.migration.listen()?;
+            self.send(HOST, &packet(Msg::Loaded(hash, stamp, contact)))?
         }
         Ok(())
     }
@@ -565,34 +585,67 @@ impl Link {
         }
         self.loaded.insert(row, (hash, stamp));
         if self.host && self.loaded.len() == self.peers.len() + 1 {
-            self.broadcast(&packet(Msg::Go))?;
-            self.phase = Phase::Playing;
-            self.waiting = None;
+            self.broadcast(&packet(Msg::Go(self.migration.roster())))?;
+            self.play()?;
         }
         Ok(())
     }
+    fn play(&mut self) -> Result<()> {
+        self.io()?.set_playing(true);
+        self.phase = Phase::Playing;
+        self.waiting = None;
+        self.migration.members = self.room()?.setup.lan_humans;
+        self.reset_meters();
+        Ok(())
+    }
+    fn accept_turn(&mut self, full: Vec<u8>) -> Result<()> {
+        if self.queue.len() >= turn::WINDOW as usize {
+            return Err("LAN window exceeded".into());
+        }
+        let commands =
+            turn::decode(&full, self.next, self.room()?.setup.lan_humans).ok_or("Invalid turn")?;
+        self.outbox.confirm(self.local(), &full)?;
+        self.migration.remember(full, &commands);
+        self.next += 1;
+        self.queue.push_back(commands);
+        Ok(())
+    }
     fn incoming(&mut self, id: PeerId, b: &[u8]) -> Result<()> {
+        if !self.host && self.playing() {
+            self.meters.last_owner = Some(Instant::now())
+        }
         match b.split_first() {
             Some((&CONTROL, body)) if body.len() <= 32768 => {
                 let m = serde_json::from_slice(body).map_err(|_| "Invalid LAN message")?;
-                if self.host {
+                if let Msg::Change(change) = m {
+                    self.change(id, change)
+                } else if self.host {
                     self.host_control(id, m)
                 } else {
                     self.guest_control(m)
                 }
             }
+            Some((&turn::COMMIT, _)) if self.migration.active() => self.receive_tail(id, b),
+            _ if self.migration.active() => Err("Unsealed migration packet".into()),
+            Some((&meters::PING, data)) if !self.host && self.playing() && data.len() == 4 => {
+                let mut pong = [meters::PONG; 5];
+                pong[1..].copy_from_slice(data);
+                self.send_to_host(&pong)
+            }
+            Some((&meters::PONG, data)) if self.host && self.playing() && data.len() == 4 => {
+                self.probe_reply(id, data)
+            }
+            Some((&meters::REPORT, data)) if !self.host && self.playing() => self.read_report(data),
             Some((&SUBMIT, body)) if self.host && self.playing() => {
                 let row = *self.peers.get(&id).ok_or("Not a member")?;
-                self.pending.push(row, body.to_vec())
+                let full = self.upload.order(row, body, false).ok_or("Bad selection")?;
+                self.pending.push(row, full.into_owned())
             }
             Some((&turn::COMMIT, _))
                 if !self.host && self.playing() && self.queue.len() < turn::WINDOW as usize =>
             {
-                let commands = turn::decode(b, self.next, self.room()?.setup.lan_humans)
-                    .ok_or("Invalid turn")?;
-                self.queue.push_back(commands);
-                self.next += 1;
-                Ok(())
+                let full = self.download.frame(b, false).ok_or("Bad turn encoding")?;
+                self.accept_turn(full.into_owned())
             }
             Some((&turn::RECEIPT, body)) if self.host && self.playing() && body.len() == 12 => {
                 let row = *self.peers.get(&id).ok_or("Not a member")?;
@@ -612,6 +665,9 @@ impl Link {
     }
     fn drop_peer(&mut self, id: PeerId, why: String) -> Result<()> {
         if !self.host {
+            if self.playing() {
+                return self.transfer(self.migration.offered());
+            }
             return Err(why);
         }
         if let Some(row) = self.peers.remove(&id) {
@@ -665,6 +721,9 @@ impl Link {
             return Ok(());
         };
         let mut events = io.poll();
+        if self.migration.active() {
+            return self.poll_transfer(events);
+        }
         // poll has already retired disconnected sockets. Remove *all* their rows
         // before publishing any lobby edits from this same batch.
         if self.host && events.iter().any(|e| matches!(e, Event::Disconnected(..))) {
@@ -684,6 +743,9 @@ impl Link {
             if self.peers.len() != old && !self.active() {
                 self.refresh(true)?;
             }
+        }
+        if self.host && self.playing() {
+            self.require_majority()?;
         }
         for event in events {
             match event {
@@ -720,36 +782,82 @@ impl Link {
                     }
                 }
             }
+            // A planned handoff replaces the connection. Ignore any terminal
+            // event for the former socket left in the same polling batch.
+            if self.migration.active() {
+                break;
+            }
+        }
+        if self.playing() && !self.migration.active() {
+            self.check_offer()?;
+            if !self.migration.active() {
+                self.watch_battle()?
+            }
         }
         Ok(())
+    }
+    fn send_to_host(&mut self, b: &[u8]) -> Result<()> {
+        match self.io()?.send(HOST, b) {
+            Ok(()) => Ok(()),
+            // The receive queue drains before the disconnect notification.
+            // Preserve in-flight orders until the recovery barrier completes.
+            Err(e) if e.kind() == std::io::ErrorKind::NotConnected => Ok(()),
+            Err(e) => Err(err(e)),
+        }
     }
     pub(crate) fn submit(&mut self, input: &Input) -> Result<()> {
         if !self.playing() {
             return Err("Waiting for players".into());
         }
         let b = input.pack().ok_or("Order cannot be encoded")?;
-        if self.host {
-            self.pending.push(0, b)
-        } else {
-            let mut msg = vec![SUBMIT];
-            msg.extend(b);
-            self.send(HOST, &msg)
+        self.enqueue(b)
+    }
+    fn enqueue(&mut self, b: Vec<u8>) -> Result<()> {
+        let row = self.local();
+        self.outbox.check(b.len())?;
+        if !self.migration.active() {
+            if self.host {
+                self.pending.push(row, b.clone())?;
+            } else {
+                let packed = self.upload.order(row, &b, true).ok_or("Invalid command")?;
+                let mut msg = Vec::with_capacity(packed.len() + 1);
+                msg.push(SUBMIT);
+                msg.extend_from_slice(&packed);
+                if let Err(e) = self.send_to_host(&msg) {
+                    self.upload = turn::Stream::default();
+                    return Err(e);
+                }
+            }
         }
+        self.outbox.sent(b);
+        Ok(())
+    }
+    // Check against the membership from before this turn. Losing the last
+    // connection must not allow a former host to seal itself a smaller quorum.
+    fn require_majority(&self) -> Result<()> {
+        if (self.peers.len() + 1) * 2 <= self.migration.members.count_ones() as usize {
+            return Err("Lost LAN majority".into());
+        }
+        Ok(())
     }
     pub(crate) fn turn(&mut self) -> Result<Option<Turn>> {
         if !self.playing() {
             return Ok(None);
         }
-        if !self.host {
+        if !self.host || self.migration.active() {
             return Ok(self.queue.pop_front());
         }
+        if self.migration.offered() {
+            return Ok(None);
+        }
+        self.require_majority()?;
         let lag = self
             .peers
             .values()
             .map(|&i| self.done - self.receipts[i])
             .max()
             .unwrap_or(0);
-        if lag >= turn::WINDOW || (self.done.is_multiple_of(turn::CHECK) && lag > 0) {
+        if self.over_budget() || (self.done.is_multiple_of(turn::CHECK) && lag > 0) {
             self.waiting.get_or_insert_with(Instant::now);
             return Ok(None);
         }
@@ -757,7 +865,15 @@ impl Link {
         let b = self.pending.seal(self.done);
         let cmd =
             turn::decode(&b, self.done, self.room()?.setup.lan_humans).ok_or("Invalid command")?;
-        self.broadcast(&b)?;
+        self.outbox.confirm(self.local(), &b)?;
+        let wire = self
+            .download
+            .frame(&b, true)
+            .ok_or("Invalid sealed orders")?;
+        self.broadcast(&wire)?;
+        self.require_majority()?;
+        self.migration.remember(b, &cmd);
+        self.next += 1;
         Ok(Some(cmd))
     }
     pub(crate) fn checkpoint(&self) -> bool {
@@ -765,14 +881,14 @@ impl Link {
     }
     pub(crate) fn finish(&mut self, stamp: u64) -> Result<()> {
         self.done += 1;
-        if self.host {
+        if self.host || self.migration.active() {
             self.stamp = stamp;
             return Ok(());
         }
         let mut b = [turn::RECEIPT; 13];
         b[1..5].copy_from_slice(&self.done.to_le_bytes());
         b[5..].copy_from_slice(&stamp.to_le_bytes());
-        self.send(HOST, &b)
+        self.send_to_host(&b)
     }
 }
 

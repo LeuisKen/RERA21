@@ -1,11 +1,12 @@
 //! Discovery is optional. Search the default LAN interface and loopback, then
 //! reply only to the sender. A reply never exceeds the size of its query.
-use super::{MAGIC, PORT};
+use super::{MAGIC, PORT, worker::SOCKET};
+use mio::{Interest, Registry, net::TcpListener};
 use ring::rand::{SecureRandom, SystemRandom};
 use socket2::{Domain, Socket, Type};
 use std::{
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     time::{Duration, Instant},
 };
 
@@ -38,18 +39,22 @@ fn query() -> [u8; PACKET] {
 }
 
 pub(super) struct Beacon {
-    sockets: Vec<UdpSocket>,
+    sockets: Vec<mio::net::UdpSocket>,
     response: Vec<u8>,
 }
 
 impl Beacon {
-    pub(super) fn new(tcp_port: u16, listeners: &[TcpListener]) -> Self {
+    pub(super) fn new(tcp_port: u16, listeners: &[TcpListener], registry: &Registry) -> Self {
         let sockets = listeners
             .iter()
             .filter_map(|listener| {
                 let mut addr = listener.local_addr().ok()?;
                 addr.set_port(PORT);
-                bind(addr).ok()
+                let mut socket = mio::net::UdpSocket::from_std(bind(addr).ok()?);
+                registry
+                    .register(&mut socket, SOCKET, Interest::READABLE)
+                    .ok()?;
+                Some(socket)
             })
             .collect();
         let mut response = MAGIC.to_vec();
@@ -65,18 +70,21 @@ impl Beacon {
         self.response.extend_from_slice(bytes);
     }
 
-    pub(super) fn poll(&self) {
+    pub(super) fn poll(&self) -> bool {
+        let mut again = false;
         let mut buf = [0; PACKET + 1];
         for socket in &self.sockets {
-            for _ in 0..16 {
+            for index in 0..16 {
                 let Ok((len, sender)) = socket.recv_from(&mut buf) else {
                     break;
                 };
+                again |= index == 15;
                 if buf[..len] == query() {
                     let _ = socket.send_to(&self.response, sender);
                 }
             }
         }
+        again
     }
 }
 
@@ -152,11 +160,12 @@ impl Discovery {
 #[test]
 fn local_discovery_uses_datagram_source_and_advertised_tcp_port_once() {
     // Use only loopback and ephemeral ports so tests never scan an actual LAN.
-    let mut beacon = Beacon::new(4567, &[]);
+    let poll = mio::Poll::new().unwrap();
+    let mut beacon = Beacon::new(4567, &[], poll.registry());
     beacon.set(b"room");
     let host = bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
     let address = host.local_addr().unwrap();
-    beacon.sockets.push(host);
+    beacon.sockets.push(mio::net::UdpSocket::from_std(host));
     let mut browser = Discovery::new().unwrap();
     browser.sent = Some(Instant::now());
     let client = &browser.sockets[0];

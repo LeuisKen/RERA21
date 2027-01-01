@@ -33,11 +33,23 @@ impl Game {
             self.show_load_error(reason);
         }
     }
+    fn lan_poll(&mut self) -> Result<(), String> {
+        self.lan.poll()?;
+        if self.lan.needs_stamp() {
+            let stamp = self
+                .session
+                .as_deref()
+                .and_then(super::BattleSession::sync_stamp)
+                .ok_or("Missing battle during transfer")?;
+            self.lan.recovered(stamp)?;
+        }
+        Ok(())
+    }
     pub(super) fn lan_frame(&mut self) {
         if self.settled_skirmish() {
             return;
         }
-        if let Err(reason) = self.lan.poll() {
+        if let Err(reason) = self.lan_poll() {
             self.lan_failed(reason)
         }
         if std::mem::take(&mut self.lan.dirty)
@@ -81,7 +93,7 @@ impl Game {
         }
     }
     fn lan_advance(&mut self, steps: u32) -> Result<(), String> {
-        self.lan.poll()?;
+        self.lan_poll()?;
         for _ in 0..steps {
             if self.settled_skirmish() {
                 break;

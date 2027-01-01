@@ -22,7 +22,7 @@ const CHEER: u8 = 4;
 const DROP: u8 = 5;
 pub(super) const COMMIT: u8 = 4;
 pub(super) const RECEIPT: u8 = 5;
-pub(super) const WINDOW: u32 = 8;
+pub(super) const WINDOW: u32 = 16;
 pub(super) const CHECK: u32 = 32;
 const FRAME: usize = 256 * 1024;
 const MAX_ORDER: usize = FRAME / 4;
@@ -69,24 +69,28 @@ impl Input {
 pub(super) struct Pending {
     rows: [VecDeque<Vec<u8>>; ONLINE_MAX_SEATS],
     size: usize,
+    bytes: [usize; ONLINE_MAX_SEATS],
     first: usize,
 }
 impl Pending {
     pub(super) fn drop_seat(&mut self, row: usize) {
         let q = &mut self.rows[row];
-        self.size -= q.drain(..).map(|b| b.len()).sum::<usize>();
+        self.size -= self.bytes[row];
+        self.bytes[row] = 1;
+        q.clear();
         q.push_back(vec![DROP]);
         self.size += 1;
     }
     pub(super) fn push(&mut self, row: usize, data: Vec<u8>) -> Result<(), String> {
         let q = &mut self.rows[row];
         if q.len() >= MAX_COUNT
-            || self.size + data.len() > FRAME * 4
+            || self.bytes[row] + data.len() > FRAME * 4
             || matches!(Input::unpack(&data), None | Some(Input::Drop))
         {
             return Err("Invalid or excessive LAN orders".into());
         }
         self.size += data.len();
+        self.bytes[row] += data.len();
         q.push_back(data);
         Ok(())
     }
@@ -108,6 +112,7 @@ impl Pending {
                     break;
                 }
                 self.size -= next.len();
+                self.bytes[row] -= next.len();
                 size += next.len() + 5;
                 batch.push((row, q.pop_front().unwrap()));
             }
@@ -168,3 +173,6 @@ mod tests {
         ));
     }
 }
+
+mod wire;
+pub(super) use wire::{Outbox, Stream};

@@ -2,7 +2,10 @@
 //!
 //! Covers player battle ops only. `Start` / `Step` / `State` are rejected: the
 //! host owns session lifetime and the step clock; peers must not attribute them.
-//! Selection order is preserved byte-for-byte (formation ties / feedback).
+//! Selection order, duplicates, and the full `u32` id range are preserved.
+//! Id lists use stateless delta+varint compression when that shrinks the
+//! payload; otherwise the original raw `u32` list is kept. Formation reuse
+//! across orders is left to the caller.
 
 use crate::battle::Request;
 
@@ -11,6 +14,9 @@ use crate::battle::Request;
 const MAX_IDS: usize = 16_000;
 /// Cap for `typeId` / support keys; aligned with rules name / support limits.
 const MAX_STR: usize = 256;
+/// High bit of the id-count `u16`: delta+varint payload instead of raw `u32`s.
+/// Safe because [`MAX_IDS`] < `0x8000`.
+const IDS_DELTA: u16 = 0x8000;
 
 const OP_MOVE: u8 = 1;
 const OP_GATHER: u8 = 2;
@@ -261,6 +267,21 @@ pub fn encode(req: &Request) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Range occupied by the selection on the wire, excluding opcode and
+/// fixed-size target. This only describes layout. Always validate with decode.
+pub fn selection(bytes: &[u8]) -> Option<&[u8]> {
+    let tail = match *bytes.first()? {
+        OP_MOVE | OP_GATHER | OP_ATTACK_GROUND | OP_ATTACK_MOVE | OP_GUARD_AREA => 8,
+        OP_ATTACK_TERRAIN => 9,
+        OP_GROUP_TARGET | OP_DOCK | OP_ATTACK | OP_FORCE_ATTACK | OP_ESCORT | OP_BOARD
+        | OP_DISARM_CHARGE | OP_REPAIR_TARGET | OP_ENTER_FACILITY | OP_GARRISON => 4,
+        OP_STOP | OP_GUARD | OP_SCATTER | OP_DEPLOY_SELECTED => 0,
+        _ => return None,
+    };
+    let ids = bytes.get(1..bytes.len().checked_sub(tail)?)?;
+    (ids.len() >= 3).then_some(ids)
+}
+
 /// Decode one battle order. Requires exact consumption of `bytes`.
 pub fn decode(bytes: &[u8]) -> Option<Request> {
     let mut r = Reader { bytes, at: 0 };
@@ -450,11 +471,47 @@ fn put_ids(out: &mut Vec<u8>, ids: &[u32]) -> Option<()> {
         return None;
     }
     let n = u16::try_from(ids.len()).ok()?;
-    out.extend_from_slice(&n.to_le_bytes());
+
+    let start = out.len();
+    out.reserve(2 + ids.len());
+    out.extend_from_slice(&(n | IDS_DELTA).to_le_bytes());
+    let mut prev = 0u32;
     for &id in ids {
-        put_u32(out, id);
+        put_varint(out, zigzag_encode(id.wrapping_sub(prev) as i32));
+        prev = id;
+    }
+
+    // Prefer raw when compression is not strictly smaller (equal → raw).
+    if out.len() - start - 2 >= ids.len() * 4 {
+        out.truncate(start);
+        out.extend_from_slice(&n.to_le_bytes());
+        for &id in ids {
+            put_u32(out, id);
+        }
     }
     Some(())
+}
+
+fn put_varint(out: &mut Vec<u8>, mut v: u32) {
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+            out.push(b);
+        } else {
+            out.push(b);
+            break;
+        }
+    }
+}
+
+fn zigzag_encode(n: i32) -> u32 {
+    ((n << 1) ^ (n >> 31)) as u32
+}
+
+fn zigzag_decode(n: u32) -> i32 {
+    ((n >> 1) as i32) ^ -((n & 1) as i32)
 }
 
 fn put_str(out: &mut Vec<u8>, s: &str) -> Option<()> {
@@ -521,15 +578,55 @@ impl<'a> Reader<'a> {
     }
 
     fn ids(&mut self) -> Option<Vec<u32>> {
-        let n = usize::from(self.u16()?);
+        let header = self.u16()?;
+        let compressed = (header & IDS_DELTA) != 0;
+        let n = usize::from(header & !IDS_DELTA);
         if n == 0 || n > MAX_IDS {
             return None;
         }
+        let available = self.bytes.len() - self.at;
+        if available < if compressed { n } else { 4 * n } {
+            return None;
+        }
         let mut ids = Vec::with_capacity(n);
-        for _ in 0..n {
-            ids.push(self.u32()?);
+        if compressed {
+            let mut prev = 0u32;
+            for _ in 0..n {
+                let id = prev.wrapping_add(zigzag_decode(self.varint()?) as u32);
+                ids.push(id);
+                prev = id;
+            }
+        } else {
+            for _ in 0..n {
+                ids.push(self.u32()?);
+            }
         }
         Some(ids)
+    }
+
+    /// Unsigned LEB128 `u32`. Rejects truncated, overlong, and overflowing forms.
+    fn varint(&mut self) -> Option<u32> {
+        let mut result = 0u32;
+        for shift in (0..32).step_by(7) {
+            let b = self.u8()?;
+            if shift == 28 {
+                // Fifth byte: at most 4 value bits, must terminate, and not overlong.
+                if (b & !0x0f) != 0 || b == 0 {
+                    return None;
+                }
+                result |= u32::from(b) << 28;
+                return Some(result);
+            }
+            result |= u32::from(b & 0x7f) << shift;
+            if (b & 0x80) == 0 {
+                // Non-canonical trailing zero byte (overlong).
+                if b == 0 && shift > 0 {
+                    return None;
+                }
+                return Some(result);
+            }
+        }
+        None
     }
 
     fn str(&mut self) -> Option<String> {
@@ -731,6 +828,66 @@ mod tests {
     }
 
     #[test]
+    fn id_list_boundaries_and_full_u32() {
+        // Single id, including 0 / max.
+        for id in [0u32, 1, u32::MAX] {
+            roundtrip(Request::Stop { ids: vec![id] });
+        }
+
+        // Duplicates, reverse order, and wrapping-adjacent values.
+        roundtrip(Request::Guard {
+            ids: vec![9, 1, 9, 2, u32::MAX, 0, 0x8000_0000, 0x8000_0000, 42],
+        });
+
+        // Max-length list still round-trips (clustered → compressed).
+        let many: Vec<u32> = (0..MAX_IDS as u32).collect();
+        let bytes = encode(&Request::Scatter { ids: many.clone() }).expect("encode max");
+        match decode(&bytes).expect("decode max") {
+            Request::Scatter { ids } => assert_eq!(ids, many),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(encode(&Request::Scatter { ids: many }).unwrap(), bytes);
+
+        // Empty / over-cap rejected on encode.
+        assert!(encode(&Request::Stop { ids: Vec::new() }).is_none());
+        assert!(
+            encode(&Request::Guard {
+                ids: vec![1u32; MAX_IDS + 1]
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn delta_compresses_clustered_ids() {
+        let ids: Vec<u32> = (1_000..1_100).collect();
+        let bytes = encode(&Request::Stop { ids }).expect("encode");
+        let header = u16::from_le_bytes([bytes[1], bytes[2]]);
+        assert_ne!(header & IDS_DELTA, 0, "clustered ids should use delta");
+        assert_eq!(header & !IDS_DELTA, 100);
+        let payload = bytes.len() - 3;
+        let raw_payload = 100 * 4;
+        assert!(
+            payload < raw_payload / 2,
+            "payload {payload} vs raw {raw_payload}"
+        );
+    }
+
+    #[test]
+    fn falls_back_to_raw_when_delta_not_smaller() {
+        // Alternating 0 / 2^30 yields 5-byte zigzags; delta payload > raw.
+        let ids: Vec<u32> = (0..8)
+            .map(|i| if i % 2 == 0 { 0 } else { 0x4000_0000 })
+            .collect();
+        let bytes = encode(&Request::Stop { ids: ids.clone() }).expect("encode");
+        let header = u16::from_le_bytes([bytes[1], bytes[2]]);
+        assert_eq!(header & IDS_DELTA, 0, "unhelpful delta must stay raw");
+        assert_eq!(header, 8);
+        assert_eq!(bytes.len(), 1 + 2 + 8 * 4);
+        roundtrip(Request::Stop { ids });
+    }
+
+    #[test]
     fn bad_packets() {
         assert!(
             encode(&Request::Move {
@@ -747,13 +904,33 @@ mod tests {
         // Truncated move: op + count only.
         assert!(decode(&[OP_MOVE, 1, 0]).is_none());
 
-        // Empty id list.
+        // Empty id list (raw and delta-flagged).
         assert!(decode(&[OP_STOP, 0, 0]).is_none());
+        assert!(decode(&[OP_STOP, 0x00, 0x80]).is_none());
         assert!(encode(&Request::Stop { ids: Vec::new() }).is_none());
 
         // Over-long id list.
         let too_many = vec![1u32; MAX_IDS + 1];
         assert!(encode(&Request::Guard { ids: too_many }).is_none());
+
+        // Count above MAX_IDS with delta flag.
+        let over = (MAX_IDS as u16 + 1) | IDS_DELTA;
+        assert!(decode(&[OP_STOP, over.to_le_bytes()[0], over.to_le_bytes()[1]]).is_none());
+
+        // Truncated / overlong / overflowing delta varints.
+        // Valid compressed [1]: header 0x8001, zigzag(1)=2.
+        match decode(&[OP_STOP, 0x01, 0x80, 0x02]) {
+            Some(Request::Stop { ids }) => assert_eq!(ids, vec![1]),
+            other => panic!("{other:?}"),
+        }
+        assert!(decode(&[OP_STOP, 0x01, 0x80, 0x80]).is_none()); // truncated
+        assert!(decode(&[OP_STOP, 0x01, 0x80, 0x82, 0x00]).is_none()); // overlong
+        assert!(decode(&[OP_STOP, 0x01, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00]).is_none()); // 5-byte overlong
+        assert!(decode(&[OP_STOP, 0x01, 0x80, 0xff, 0xff, 0xff, 0xff, 0x10]).is_none()); // overflow
+        assert!(decode(&[OP_STOP, 0x01, 0x80, 0xff, 0xff, 0xff, 0xff, 0x8f]).is_none()); // 6th needed
+
+        // Compressed count claims more varints than remain.
+        assert!(decode(&[OP_STOP, 0x02, 0x80, 0x02]).is_none());
 
         // Trailing byte after a complete Cancel.
         assert!(decode(&[OP_CANCEL, 0]).is_none());

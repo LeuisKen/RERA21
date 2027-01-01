@@ -119,9 +119,15 @@ The library uses `maps/ra2` and `maps/yuri` inside the settings directory. Both 
 
 Append `--map rmg-v3-160-13-0111000.rmg --seed 71 --direct` to the desktop command to reproduce an opening with map seed 13 and match seed 71.
 
-**Play on a LAN.** Use the same desktop build, game profile, map and mod. Choose Multiplayer → LAN Game → Create Game. Guests can double-click the room or choose Direct IP and enter the host’s IPv4 or IPv6 address, such as `192.168.1.10` or `[fd00::10]:32121`. TCP port 32121 carries gameplay. UDP on the same port helps players find rooms. Use a trusted network. A password controls admission but does not encrypt game traffic.
+**Play on a LAN.** Use the same desktop build, game profile, map and mod. Choose Multiplayer → LAN Game → Create Game. Guests can double-click the room or choose Direct IP and enter the host’s IPv4 or IPv6 address, such as `192.168.1.10` or `[fd00::10]:32121`.
 
-The host counts toward the **12 human players**. For 12 players against 148 computer opponents, select a 160-seat random map in the room and click Co-op vs AI. Players join team 1 and computers fill the remaining seats on team 2. After the host changes settings, guests need to ready up again. A disconnected guest leaves the battle. Closing the host ends the session.
+Use a trusted LAN where all players can reach one another. The initial host uses port 32121 for gameplay (TCP) and discovery (UDP). Each guest listens on a temporary TCP port for host transfers. A password controls admission. Game traffic is unencrypted.
+
+The host counts toward the **12 human players**. For 12 players against 148 computer opponents, select a 160-seat random map and click Co-op vs AI. Players join team 1 and computers fill team 2. Guests must ready up again after settings change.
+
+**In battle**, click **LAN Stats +** at the top right to see the host, turn window and each player’s round-trip time, lag in ticks and transfer rates. The host can select **Transfer host → Confirm & stay** to keep playing as a guest. If the host disconnects, recovery starts automatically. Both paths select the next connected player in seat order.
+
+For three or more players, recovery requires a majority of the last agreed human roster. If only two players remain and their connection breaks, the host yields to the guest. Recovery stops if the remaining clients cannot reconnect or disagree on orders or battle state.
 
 Loading a saved game leaves your usual lobby settings intact. Launching with `--map` or `--campaign` keeps lobby edits for that session only. An explicit `--speed` takes precedence over the saved speed, even after importing game files.
 

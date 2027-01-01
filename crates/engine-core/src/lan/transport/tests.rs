@@ -1,5 +1,11 @@
+mod traffic;
+
 use super::*;
-use std::time::Instant;
+use std::{
+    collections::BTreeMap,
+    thread,
+    time::{Duration, Instant},
+};
 
 fn wait(mut done: impl FnMut() -> bool) {
     let started = Instant::now();
@@ -130,5 +136,161 @@ fn wrong_password_and_full_room_do_not_emit_connections() {
         assert!(host.poll().is_empty());
         matches!(extra.poll().as_slice(), [Event::Disconnected(HOST, error)] if error.contains("full"))
     });
-    assert_eq!(host.peers.len(), ONLINE_INITIAL_SEATS - 1);
+    assert_eq!(
+        host.queues.lock().unwrap().peers.len(),
+        ONLINE_INITIAL_SEATS - 1
+    );
+}
+
+#[test]
+fn worker_progresses_without_game_polls_and_counts_wire_bytes() {
+    let mut host = Transport::host(0, "wire").unwrap();
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, host.port()));
+    let mut guest = Transport::join(addr, "wire").unwrap();
+    // Neither end pumps a socket. Admission runs even when both games are busy.
+    wait(|| {
+        guest.traffic(HOST) == (36, 50)
+            && host
+                .queues
+                .lock()
+                .unwrap()
+                .peers
+                .values()
+                .any(|peer| peer.ready)
+    });
+    assert!(matches!(guest.poll().as_slice(), [Event::Connected(HOST)]));
+    assert_eq!(guest.peer_addr(HOST), Some(addr));
+    let [Event::Connected(id)] = host.poll()[..] else {
+        panic!("missing guest")
+    };
+    assert_eq!(host.peer_addr(id).unwrap().ip(), addr.ip());
+    assert_eq!(host.traffic(id), (50, 36));
+
+    // More frames than one network pass or one game poll will consume.
+    for value in 0..150u16 {
+        guest.send(HOST, &value.to_be_bytes()).unwrap();
+    }
+    let expected = 36 + 150 * (4 + 2);
+    wait(|| host.traffic(id) == (50, expected) && guest.traffic(HOST) == (expected, 50));
+    let mut next = 0u16;
+    wait(|| {
+        let batch = host.poll();
+        assert!(batch.len() <= 64);
+        for event in batch {
+            assert!(matches!(event, Event::Message(from, frame)
+                if from == id && frame == next.to_be_bytes()));
+            next += 1;
+        }
+        next == 150
+    });
+    assert!(host.poll().is_empty());
+}
+
+#[test]
+fn queued_frames_precede_local_close_and_do_not_leak_into_the_next_room() {
+    for explicit_disconnect in [true, false] {
+        let mut host = Transport::host(0, "").unwrap();
+        let port = host.port();
+        let (mut guest, id) = join(&mut host, Ipv4Addr::LOCALHOST.into(), "");
+        host.send(id, b"first").unwrap();
+        host.send(id, b"final error").unwrap();
+        if explicit_disconnect {
+            host.disconnect(id);
+            assert!(host.send(id, b"stale").is_err());
+            assert_eq!(host.peer_addr(id), None);
+        }
+        drop(host);
+        let mut received = Vec::new();
+        wait(|| {
+            received.extend(guest.poll());
+            matches!(received.last(), Some(Event::Disconnected(HOST, _)))
+        });
+        assert!(matches!(&received[..], [
+            Event::Message(HOST, a), Event::Message(HOST, b), Event::Disconnected(HOST, _)
+        ] if a == b"first" && b == b"final error"));
+        assert!(guest.poll().is_empty());
+        assert_eq!(guest.peer_addr(HOST), None);
+        let mut replacement = Transport::host(port, "").unwrap();
+        assert_eq!(replacement.port(), port);
+        assert!(replacement.poll().is_empty());
+    }
+}
+
+#[test]
+fn pending_admission_can_be_cancelled_and_idle_listener_rebound() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut guest = Transport::join(listener.local_addr().unwrap(), "").unwrap();
+    guest.disconnect(HOST);
+    wait(|| guest.queues.lock().unwrap().peers.is_empty());
+    assert!(guest.poll().is_empty());
+
+    let host = Transport::host(0, "").unwrap();
+    let port = host.port();
+    assert_ne!(port, 0);
+    assert!(Transport::host(port, "").is_err());
+    drop(host);
+    assert_eq!(Transport::host(port, "").unwrap().port(), port);
+}
+
+#[test]
+fn idle_connections_sleep_and_migration_listeners_ignore_advertisements() {
+    let mut host = Transport::host(0, "").unwrap();
+    assert!(!host.allow_discovery);
+    host.advertise(b"not a new lobby");
+    let (mut guest, _) = join(&mut host, Ipv4Addr::LOCALHOST.into(), "");
+    host.set_playing(true);
+    guest.set_playing(true);
+    let passes = || {
+        (
+            host.queues.lock().unwrap().passes,
+            guest.queues.lock().unwrap().passes,
+        )
+    };
+    let before = passes();
+    thread::sleep(Duration::from_millis(80));
+    let after = passes();
+    // Allow for delayed wake notifications and spurious readiness, but
+    // persistent writable interest on idle sockets would spin thousands of times.
+    assert!(
+        after.0 - before.0 < 32 && after.1 - before.1 < 32,
+        "{before:?} -> {after:?}"
+    );
+}
+
+#[test]
+fn slow_consumer_retires_only_the_overflowing_sender_after_its_queued_frames() {
+    let mut host = Transport::host(0, "").unwrap();
+    let (mut sender, id) = join(&mut host, Ipv4Addr::LOCALHOST.into(), "");
+    let (mut other, other_id) = join(&mut host, Ipv4Addr::LOCALHOST.into(), "");
+    let start = host.traffic(id).1;
+    for _ in 0..queue::MAX_FRAMES {
+        sender.send(HOST, b"a").unwrap();
+    }
+    wait(|| host.traffic(id).1 == start + queue::MAX_FRAMES as u64 * 5);
+    sender.send(HOST, b"overflow").unwrap();
+    wait(|| matches!(sender.poll().as_slice(), [Event::Disconnected(HOST, _)]));
+    other.send(HOST, b"still connected").unwrap();
+    let mut received = 0;
+    let mut closed = false;
+    let mut healthy = false;
+    wait(|| {
+        for event in host.poll() {
+            match event {
+                Event::Message(from, frame) if from == id && frame == b"a" => received += 1,
+                Event::Disconnected(from, reason) if from == id => {
+                    assert_eq!(received, queue::MAX_FRAMES);
+                    assert!(reason.contains("slow"));
+                    closed = true;
+                }
+                Event::Message(from, frame) if from == other_id && frame == b"still connected" => {
+                    healthy = true
+                }
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+        closed && healthy
+    });
+    assert!(host.send(id, b"old").is_err());
+    host.send(other_id, b"ok").unwrap();
+    wait(|| matches!(other.poll().as_slice(), [Event::Message(HOST, frame)] if frame == b"ok"));
 }

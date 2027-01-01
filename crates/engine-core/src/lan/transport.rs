@@ -1,25 +1,23 @@
 //! Native, host-authoritative LAN transport. Peer IDs belong to TCP connections,
-//! never to a seat or a value supplied by a remote player. Only the bounded
-//! connect attempt runs off-thread. All later progress happens in poll/send.
+//! never to a seat or a value supplied by a remote player. One worker owns all
+//! room sockets. The game only enqueues frames and drains completed events.
 mod discovery;
 mod peer;
+mod queue;
 #[cfg(test)]
 mod tests;
+mod worker;
 
-use discovery::Beacon;
 pub(super) use discovery::Discovery;
-use peer::Peer;
+use queue::Queues;
 use rera21_profiles::seats::ONLINE_INITIAL_SEATS;
-use ring::hmac;
 use socket2::{Domain, Socket, Type};
 use std::{
-    collections::BTreeMap,
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
-    sync::mpsc::{self, Receiver, TryRecvError},
-    thread,
-    time::Duration,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket},
+    sync::{Arc, Mutex},
 };
+use worker::Worker;
 
 pub(super) type PeerId = u32;
 pub(super) const HOST: PeerId = 0;
@@ -94,138 +92,154 @@ pub(super) fn local_ips(port: u16) -> Vec<SocketAddr> {
 
 pub(super) struct Transport {
     port: u16,
-    listeners: Vec<TcpListener>,
-    beacon: Option<Beacon>,
-    connecting: Option<Receiver<io::Result<TcpStream>>>,
-    key: hmac::Key,
-    next_id: PeerId,
-    peers: BTreeMap<PeerId, Peer>,
+    allow_discovery: bool,
+    queues: Arc<Mutex<Queues>>,
+    worker: Worker,
 }
 
 impl Transport {
-    fn new(port: u16, password: &str) -> Self {
-        Self {
-            port,
-            listeners: Vec::new(),
-            beacon: None,
-            connecting: None,
-            key: hmac::Key::new(hmac::HMAC_SHA256, password.as_bytes()),
-            next_id: HOST + 1,
-            peers: BTreeMap::new(),
-        }
-    }
-
     pub(super) fn host(port: u16, password: &str) -> io::Result<Self> {
-        let mut host = Self::new(port, password);
-        // Use separate listeners, without relying on OS-specific v4 mapping.
-        // Never split a busy port between two rooms on different families.
-        for ip in [
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-        ] {
-            match listen(SocketAddr::new(ip, host.port)) {
-                Ok(listener) => {
-                    host.port = listener.local_addr()?.port();
-                    host.listeners.push(listener);
-                }
-                Err(e) if e.kind() == io::ErrorKind::AddrInUse => return Err(e),
-                Err(e) if ip.is_ipv6() && host.listeners.is_empty() => return Err(e),
-                Err(_) => (),
+        // The ephemeral port chosen for IPv4 can already belong to an
+        // IPv6-only listener. Retry both sockets together, never split ports.
+        let allow_discovery = port != 0;
+        let mut retries = if port == 0 { 8 } else { 0 };
+        let (port, listeners) = loop {
+            match bind_listeners(port) {
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse && retries > 0 => retries -= 1,
+                result => break result?,
             }
-        }
-        Ok(host)
+        };
+        let queues = Arc::new(Mutex::new(Queues::default()));
+        let worker = Worker::start(queues.clone(), password, port, listeners, None)?;
+        Ok(Self {
+            port,
+            allow_discovery,
+            queues,
+            worker,
+        })
     }
 
     pub(super) fn join(addr: SocketAddr, password: &str) -> io::Result<Self> {
-        let mut client = Self::new(addr.port(), password);
-        let (tx, rx) = mpsc::channel();
-        thread::Builder::new()
-            .name("lan-connect".into())
-            .spawn(move || {
-                let _ = tx.send(TcpStream::connect_timeout(&addr, Duration::from_secs(5)));
-            })?;
-        client.connecting = Some(rx);
-        Ok(client)
+        let queues = Arc::new(Mutex::new(Queues::default()));
+        let worker = Worker::start(
+            queues.clone(),
+            password,
+            addr.port(),
+            Vec::new(),
+            Some(addr),
+        )?;
+        Ok(Self {
+            port: addr.port(),
+            allow_discovery: false,
+            queues,
+            worker,
+        })
     }
 
     pub(super) fn port(&self) -> u16 {
         self.port
     }
 
-    /// Empty disables discovery. Failure to bind UDP leaves direct join usable.
+    pub(super) fn peer_addr(&self, id: PeerId) -> Option<SocketAddr> {
+        self.queues
+            .lock()
+            .unwrap()
+            .peers
+            .get(&id)
+            .filter(|peer| peer.connected())
+            .map(|peer| peer.addr)
+    }
+
+    /// Successful socket writes and reads, including admission and frame headers.
+    pub(super) fn traffic(&self, id: PeerId) -> (u64, u64) {
+        self.queues
+            .lock()
+            .unwrap()
+            .peers
+            .get(&id)
+            .map_or((0, 0), |peer| peer.traffic)
+    }
+
+    /// A vanished player must not strand the match behind the loading timeout.
+    pub(super) fn set_playing(&mut self, playing: bool) {
+        self.queues.lock().unwrap().playing = playing;
+        self.worker.wake();
+    }
+
+    /// Empty disables discovery. Only the most recent revision is needed.
     pub(super) fn advertise(&mut self, bytes: &[u8]) {
-        if self.listeners.is_empty() || bytes.is_empty() || bytes.len() > discovery::MAX_AD {
-            self.beacon = None;
-        } else {
-            self.beacon
-                .get_or_insert_with(|| Beacon::new(self.port, &self.listeners))
-                .set(bytes);
+        // A migration listener uses an ephemeral TCP port and must never
+        // take the room browser's UDP port, even when promoted to host.
+        if !self.allow_discovery {
+            return;
         }
+        let bytes = if bytes.len() <= discovery::MAX_AD {
+            bytes
+        } else {
+            &[]
+        };
+        self.queues.lock().unwrap().advertise = Some(bytes.to_vec());
+        self.worker.wake();
     }
 
     pub(super) fn send(&mut self, id: PeerId, bytes: &[u8]) -> io::Result<()> {
-        let peer = self
-            .peers
-            .get_mut(&id)
-            .filter(|p| p.ready())
-            .ok_or(io::ErrorKind::NotConnected)?;
         if bytes.is_empty() || bytes.len() > MAX_FRAME {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        peer.send(bytes)
+        let frame = bytes.to_vec();
+        self.queues
+            .lock()
+            .unwrap()
+            .peers
+            .get_mut(&id)
+            .filter(|peer| peer.connected())
+            .ok_or(io::ErrorKind::NotConnected)?
+            .outgoing
+            .push(frame)?;
+        self.worker.wake();
+        Ok(())
     }
 
     pub(super) fn disconnect(&mut self, id: PeerId) {
-        self.peers.remove(&id);
-        if id == HOST {
-            self.connecting = None;
+        if let Some(peer) = self.queues.lock().unwrap().peers.get_mut(&id) {
+            peer.closing = true;
         }
+        self.worker.wake();
     }
 
     pub(super) fn poll(&mut self) -> Vec<Event> {
-        let mut events = Vec::new();
-        if let Some(beacon) = &self.beacon {
-            beacon.poll();
-        }
-        if let Some(rx) = &self.connecting {
-            let result = match rx.try_recv() {
-                Ok(result) => result.and_then(Peer::client),
-                Err(TryRecvError::Empty) => return events,
-                Err(TryRecvError::Disconnected) => Err(io::ErrorKind::ConnectionAborted.into()),
-            };
-            self.connecting = None;
-            match result {
-                Ok(peer) => {
-                    self.peers.insert(HOST, peer);
-                }
-                Err(e) => events.push(Event::Disconnected(HOST, e.to_string())),
-            }
-        }
-        for listener in &self.listeners {
-            for _ in 0..ONLINE_INITIAL_SEATS {
-                let Ok((stream, _)) = listener.accept() else {
-                    break;
-                };
-                if self.peers.len() >= ONLINE_INITIAL_SEATS - 1 || self.next_id == PeerId::MAX {
-                    Peer::reject_full(stream);
-                } else if let Ok(peer) = Peer::server(stream) {
-                    self.peers.insert(self.next_id, peer);
-                    self.next_id += 1;
-                }
-            }
-        }
-        self.peers.retain(|&id, peer| {
-            if let Err(error) = peer.poll(id, &self.key, &mut events) {
-                // Pre-admission failures never create a lobby participant.
-                if id == HOST || peer.ready() {
-                    events.push(Event::Disconnected(id, error.to_string()));
-                }
-                return false;
-            }
-            true
-        });
-        events
+        self.queues.lock().unwrap().poll()
     }
+}
+
+impl Drop for Transport {
+    fn drop(&mut self) {
+        self.queues.lock().unwrap().stop = true;
+        // The worker only uses nonblocking sockets. Wait for it to release
+        // all listeners so the very next room can reuse the same port.
+        self.worker.shutdown();
+    }
+}
+
+fn bind_listeners(mut port: u16) -> io::Result<(u16, Vec<TcpListener>)> {
+    let mut listeners = Vec::new();
+    // Use separate listeners, without relying on OS-specific v4 mapping.
+    // Never split a busy port between two rooms on different families.
+    for ip in [
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    ] {
+        match listen(SocketAddr::new(ip, port)) {
+            Ok(listener) => {
+                port = listener.local_addr()?.port();
+                listeners.push(listener);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => return Err(e),
+            Err(e) if ip.is_ipv6() && listeners.is_empty() => return Err(e),
+            Err(_) => (),
+        }
+    }
+    Ok((port, listeners))
 }
 
 fn listen(addr: SocketAddr) -> io::Result<TcpListener> {

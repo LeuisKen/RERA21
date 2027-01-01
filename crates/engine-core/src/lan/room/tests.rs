@@ -77,7 +77,7 @@ fn room_revision_binds_ready_state_to_one_seat_and_setup() {
     guest.guest_control(Msg::Snapshot(Box::new(r), 4)).unwrap();
     assert!(guest.guest_control(Msg::Begin(2, 0)).is_err());
     guest.guest_control(Msg::Begin(4, 0)).unwrap();
-    assert!(guest.guest_control(Msg::Go).is_err());
+    assert!(guest.guest_control(Msg::Go(BTreeMap::new())).is_err());
     guest.record_load(1, [1; 32], 5).unwrap();
     assert!(guest.record_load(2, [2; 32], 5).is_err());
     assert!(guest.record_load(2, [1; 32], 6).is_err());
@@ -128,4 +128,230 @@ fn disconnect_during_send_is_committed_in_next_turn() {
     ));
     h.finish(0).unwrap();
     assert!(h.turn().unwrap().unwrap().is_empty());
+}
+
+// A real socket takeover with different delivered prefixes. Row 2 has received
+// its own first order, row 1 (the successor) and row 3 have not. No peer has
+// received the second one. Both orders must execute precisely once.
+#[test]
+fn partial_fanout_recovers_to_longest_history_and_requeues_only_unsealed_orders() {
+    let mut r = coop();
+    let mut survivors = Vec::new();
+    let mut roster = Migration::default();
+    for row in 1..=3 {
+        assert_eq!(r.join(format!("P{row}")), Some(row));
+        let mut g = Link {
+            phase: Phase::Playing,
+            ..Link::default()
+        };
+        let c = g.migration.listen().unwrap();
+        roster
+            .insert(row, c, SocketAddr::from(([127, 0, 0, 1], 1)))
+            .unwrap();
+        survivors.push(g);
+    }
+    for (i, g) in survivors.iter_mut().enumerate() {
+        let mut room = r.clone();
+        room.local = i + 1;
+        g.migration.members = room.setup.lan_humans;
+        g.migration
+            .accept_roster(roster.roster(), room.setup.lan_humans, room.local)
+            .unwrap();
+        g.view.room = Some(room);
+        g.reset_meters();
+    }
+    let mut p = Pending::default();
+    let first = Input::Cheer.pack().unwrap();
+    p.push(2, first.clone()).unwrap();
+    let mut log = [Vec::new(), Vec::new(), Vec::new()];
+    survivors[1].outbox.sent(first);
+    survivors[1].outbox.sent(Input::Resign.pack().unwrap());
+    // Include an entire window of lost turns. No participant may keep sealing
+    // while any survivor still needs the old coordinator's history.
+    for tick in 0..turn::WINDOW {
+        survivors[1].accept_turn(p.seal(tick)).unwrap();
+    }
+    for g in &mut survivors {
+        g.transfer(false).unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while !log.iter().all(|r| r.len() >= 3) {
+        for (g, record) in survivors.iter_mut().zip(&mut log) {
+            g.poll().unwrap();
+            if g.needs_stamp() {
+                g.recovered(g.done.into()).unwrap();
+            }
+            if let Some(t) = g.turn().unwrap() {
+                for (row, input) in t {
+                    record.push((
+                        row,
+                        match input {
+                            Input::Cheer => 0,
+                            Input::Resign => 1,
+                            Input::Drop => 2,
+                            _ => unreachable!(),
+                        },
+                    ));
+                }
+                g.finish(0).unwrap();
+            }
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    for events in log {
+        assert_eq!(events, [(2, 0), (0, 2), (2, 1)]);
+    }
+}
+
+#[test]
+fn old_host_cannot_seal_a_smaller_electorate_after_a_liveness_failure() {
+    let mut link = Link {
+        host: true,
+        phase: Phase::Playing,
+        ..Default::default()
+    };
+    link.migration.members = 0b11;
+    link.pending.drop_seat(1);
+    assert!(link.turn().is_err());
+    assert_eq!(link.migration.members, 0b11);
+    link.migration.members = 0b1111;
+    link.peers.insert(8, 1);
+    assert!(link.require_majority().is_err());
+    link.migration.members = 0b111;
+    assert!(link.require_majority().is_ok());
+}
+
+fn until(deadline: Instant, mut ready: impl FnMut() -> bool) {
+    while !ready() {
+        assert!(Instant::now() < deadline, "LAN transfer stalled");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+fn playing_group(size: usize) -> Vec<Link> {
+    let mut room = coop();
+    for i in 1..size {
+        room.join(format!("Player {i}")).unwrap();
+    }
+    let mut host = Transport::host(0, "test").unwrap();
+    let mut group: Vec<_> = (0..size)
+        .map(|local| {
+            let mut link = Link {
+                phase: Phase::Loading,
+                host: local == 0,
+                ..Default::default()
+            };
+            room.local = local;
+            link.view.room = Some(room.clone());
+            link
+        })
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for seat in 1..size {
+        let addr = SocketAddr::from(([127, 0, 0, 1], host.port()));
+        let mut io = Transport::join(addr, "test").unwrap();
+        let mut connected = false;
+        until(deadline, || {
+            for e in host.poll() {
+                if let Event::Connected(id) = e {
+                    group[0].peers.insert(id, seat);
+                }
+            }
+            connected |= io
+                .poll()
+                .iter()
+                .any(|e| matches!(e, Event::Connected(HOST)));
+            connected && group[0].peers.len() == seat
+        });
+        group[seat].io = Some(io);
+        group[seat].upstream = Some(addr);
+    }
+    group[0].io = Some(host);
+    for g in &mut group {
+        g.loaded([1; 32], 19).unwrap()
+    }
+    until(deadline, || {
+        for g in &mut group {
+            g.poll().unwrap()
+        }
+        group.iter().all(Link::playing)
+    });
+    group
+}
+#[test]
+fn coordinator_rotation_preserves_members_and_budgets_and_checks_every_stamp() {
+    let mut group = playing_group(3);
+    for old in 0..3 {
+        let owner = (old + 1) % 3;
+        group[old].handoff().unwrap();
+        assert!(group[old].turn().unwrap().is_none());
+        group[old].submit(&Input::Cheer).unwrap();
+        until(Instant::now() + Duration::from_secs(10), || {
+            for g in &mut group {
+                g.poll().unwrap();
+                if g.needs_stamp() {
+                    g.recovered(91).unwrap()
+                }
+            }
+            group.iter().all(|g| {
+                g.monitor()
+                    .is_some_and(|m| !m.migrating && m.host == owner && m.rows.len() == 3)
+            })
+        });
+        let checkpoint = group[0].done;
+        let mut heard = [0; 3];
+        until(Instant::now() + Duration::from_secs(10), || {
+            for g in &mut group {
+                g.poll().unwrap();
+                if g.done < checkpoint + 32
+                    && let Some(turn) = g.turn().unwrap()
+                {
+                    for (row, input) in turn {
+                        assert!(matches!(input, Input::Cheer));
+                        assert_eq!(row, old);
+                        heard[g.local()] += 1;
+                    }
+                    g.finish(91).unwrap();
+                }
+            }
+            group.iter().all(|g| g.done == checkpoint + 32)
+        });
+        assert_eq!(heard, [1, 1, 1]);
+    }
+    group[0].handoff().unwrap();
+    until(Instant::now() + Duration::from_secs(10), || {
+        for g in &mut group {
+            let result = g.poll().and_then(|()| {
+                if g.needs_stamp() {
+                    g.recovered(g.local() as u64)
+                } else {
+                    Ok(())
+                }
+            });
+            if let Err(e) = result {
+                assert!(e.contains("Inconsistent recovered battle"), "{e}");
+                return true;
+            }
+        }
+        false
+    });
+}
+#[test]
+fn two_players_only_the_designated_successor_can_continue_on_loss() {
+    let mut group = playing_group(2);
+    let mut guest = group.pop().unwrap();
+    drop(group);
+    until(Instant::now() + Duration::from_secs(10), || {
+        guest.poll().unwrap();
+        if guest.needs_stamp() {
+            guest.recovered(19).unwrap()
+        }
+        guest.host && !guest.migration.active()
+    });
+    assert!(matches!(
+        guest.turn().unwrap().unwrap()[..],
+        [(0, Input::Drop)]
+    ));
+    guest.finish(0).unwrap();
+    assert!(guest.turn().unwrap().unwrap().is_empty());
 }

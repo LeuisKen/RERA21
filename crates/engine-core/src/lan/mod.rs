@@ -58,3 +58,26 @@ pub(crate) struct Player {
     pub name: String,
     pub ready: bool,
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+mod pacing;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub(crate) struct Monitor {
+    pub host: usize,
+    pub local: usize,
+    pub window: u32,
+    pub migrating: bool,
+    pub rows: Vec<NetRow>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct NetRow {
+    pub row: usize,
+    pub name: String,
+    pub rtt_ms: u32,
+    pub lag: u32,
+    pub tx_bps: u64,
+    pub rx_bps: u64,
+}
