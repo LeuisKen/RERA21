@@ -442,10 +442,8 @@ fn expand_card(src: &Canvas, c: &mut Canvas, r: Rect, full_height: i32) {
     let (x, y, w, h) = (r.x as usize, r.y as usize, r.w as usize, r.h as usize);
     let pixels = as_pixels_mut(&mut c.pixels);
     let mut top = 0;
-    for (row, line) in crate::canvas::as_pixels(&src.pixels)
-        .chunks_exact(W)
-        .enumerate()
-    {
+    let (rows, _) = crate::canvas::as_pixels(&src.pixels).as_chunks::<W>();
+    for (row, line) in rows.iter().enumerate() {
         let bottom = (((row + 1) * full_height as usize + H / 2) / H).min(h);
         let dst = (y + top) * c.w + x;
         let mut left = 0;
