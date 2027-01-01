@@ -74,7 +74,7 @@ impl Game {
         if rate != self.hud.panel_scroll_rate() {
             self.mouse_scroll.set_rate(self.hud.panel_scroll_rate());
         }
-        if speed != self.clock.speed() {
+        if self.cfg.setup.lan_humans == 0 && speed != self.clock.speed() {
             self.clock.set_local_speed(speed);
             self.cfg.set_local_speed(speed);
         }
@@ -161,6 +161,10 @@ impl Game {
             return;
         };
         match action {
+            #[cfg(not(target_arch = "wasm32"))]
+            MenuAction::Lan(action) => self.lan_action(action),
+            #[cfg(target_arch = "wasm32")]
+            MenuAction::Lan(_) => self.show_load_error("LAN requires the desktop client.".into()),
             MenuAction::GameData => self.manage_assets(),
             MenuAction::Mods => self.manage_mods(None),
             MenuAction::SaveAssists => {

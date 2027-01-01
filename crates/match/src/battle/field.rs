@@ -92,6 +92,10 @@ impl super::BattleSession {
             let value = battle.credits().saturating_add(amount as u32);
             battle.set_economy(value);
             value
+        } else if let Some(battle) = self.battle.as_mut()
+            && battle.grant_human(side, amount as u32)
+        {
+            battle.human_credits(side).unwrap()
         } else if let Some(opp) = self.opponents.iter_mut().find(|o| o.side() == side) {
             opp.apply_credit_delta(amount);
             opp.credits()
@@ -544,7 +548,7 @@ impl super::BattleSession {
         let Some(wall) = rules.get(type_id).and_then(|t| rules.wall_material(t)) else {
             return;
         };
-        b.preview_wall(wall, super::SIDE_PLAYER, x, y, |cx, cy| {
+        b.preview_wall(wall, b.human_side(), x, y, |cx, cy| {
             if self.explored_cell(cx, cy) {
                 emit(cx, cy);
             }
@@ -553,7 +557,7 @@ impl super::BattleSession {
 
     pub fn can_sell_wall(&self, x: i32, y: i32) -> bool {
         self.battle.as_ref().is_some_and(|b| {
-            b.wall_owner(x, y) == Some(super::SIDE_PLAYER)
+            b.wall_owner(x, y) == Some(b.human_side())
                 && b.field_wall(x, y)
                     .and_then(|o| b.wall_type(o.overlay_id))
                     .is_some_and(|w| w.sellable)

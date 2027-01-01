@@ -183,3 +183,83 @@ export function parallelScenario({ profile, size = 'quick', seed = 43, ticks = 3
   }
   return { requests, verify };
 }
+
+// Reuse the 160-seat opening. Only the first twelve seats are human. The
+// worker replays this tape from each human's view of the same ordered world.
+export function lanScenario({ profile, ticks = 32, localRow }) {
+  const { requests: [start] } = parallelScenario({ profile, size: 'opening', ticks: 1 });
+  start.online = true;
+  start.shroud = true;
+  const humans = start.skirmishSeats.slice(0, 12);
+  const local = humans[localRow].side;
+  const country = start.skirmishCountries[1][1];
+  Object.assign(start.rules, sections({
+    Countries: ['Americans', country], Americans: { Side: 'GDI' },
+    [country]: { Side: profile === 'ra2' ? 'Nod' : 'ThirdSide' },
+  }));
+  const requests = [start, [local, null, []]];
+  // Independent little-endian wire fixtures. Both engines must reproduce
+  // these bytes, decode them, then apply the result for the attributed side.
+  const word = n => [n & 255, n >>> 8 & 255, n >>> 16 & 255, n >>> 24];
+  function move({ side, id, x, y }, dx) {
+    requests.push([side, { op: 'move', ids: [id], x: x + dx, y: y + 3 },
+      [1, 1, 0, ...word(id), ...word(x + dx), ...word(y + 3)]]);
+  }
+  const scouts = humans.map(seat => {
+    seat.cpu = 0;
+    const scout = start.units.find(u => u.side === seat.side && u.kind === 0);
+    move(scout, 0);
+    return scout;
+  });
+  // Each player can see their own target, but not the distant players' targets.
+  const targets = new Map();
+  for (const { side } of humans) {
+    const tank = start.units.find(u => u.side === side && u.kind === 1);
+    const id = start.units.length + 1;
+    start.units.push({ id, kind: 2, side: start.skirmishSeats[12].side, x: tank.x + 5, y: tank.y, hp: 800 });
+    start.types[id] = 'HOSP';
+    targets.set(side, id);
+    requests.push([side, { op: 'attack', ids: [tank.id], target: id },
+      [5, 1, 0, ...word(tank.id), ...word(id)]]);
+  }
+  const builder = humans.at(-1).side;
+  const typeId = profile === 'ra2' ? 'NAPOWR' : 'YAPOWR';
+  requests.push([builder, { op: 'build', typeId }, [18, 6, 0, ...Buffer.from(typeId)]]);
+  const lastOrder = requests.length - 1;
+  const tickAt = requests.map(() => 0);
+  for (let tick = 1; tick <= ticks; tick++) {
+    // Give every player another turn in reverse seat order during live combat.
+    if (tick === 17) {
+      for (const scout of [...scouts].reverse()) {
+        move(scout, 4);
+        tickAt.push(tick - 1);
+      }
+    }
+    requests.push({ op: 'step', ticks: 1 });
+    tickAt.push(tick);
+  }
+
+  function verify(index, state) {
+    const label = profile + ' LAN side ' + local + ' request ' + index;
+    assert.equal(state.error, undefined, label);
+    assert.equal(state.tick, tickAt[index], label);
+    if (!index) return;
+    const live = new Map(state.units.map(u => [u.id, u]));
+    const own = scouts[localRow];
+    const other = scouts[(localRow + 6) % scouts.length];
+    if (index <= lastOrder) {
+      assert.equal(live.get(own.id)?.side, 0, label + ' wrong local house');
+      assert.ok(!live.has(other.id), label + ' remote view exposed');
+      const spent = local === builder && index === lastOrder ? 20 : 0;
+      assert.equal(state.credits, (local === 0 ? 10075 : 10000) - spent, label + ' wrong wallet');
+    }
+    if (state.tick === 16) {
+      assert.ok(live.get(own.id)?.y > own.y, label + ' scout did not move');
+      assert.ok(live.get(targets.get(local))?.hp < 1000, label + ' target undamaged');
+    }
+    if (state.tick === 32) {
+      assert.ok(live.get(own.id)?.x > own.x, label + ' second order did not apply');
+    }
+  }
+  return { requests, verify };
+}

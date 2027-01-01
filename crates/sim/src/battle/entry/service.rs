@@ -243,7 +243,9 @@ impl Battle {
         let purchase = self.abilities.rows[ui].veteran.cost;
         let share = purchase / (self.unit_max_hp(ui) / heal).max(1) as u32;
         let cost = (u64::from(share) * u64::from(dock.percent_1000) / 1000).max(1) as u32;
-        (self.units[ui].side != SIDE_PLAYER || self.spend(cost)).then_some(heal)
+        let side = self.units[ui].side;
+        ((side != SIDE_PLAYER && !self.remote_human(side)) || self.spend_human(side, cost))
+            .then_some(heal)
     }
 
     fn push_service_cue(&mut self, pad: Unit, finished: bool) {

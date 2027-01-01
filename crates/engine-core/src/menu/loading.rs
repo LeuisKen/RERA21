@@ -6,7 +6,7 @@
 
 use super::{load_csf, setup::SeatDisplay};
 use crate::canvas::{Canvas, Image, as_pixels_mut};
-use crate::config::{Config, Seat, Setup, country_count_for_profile};
+use crate::config::{Config, Setup, country_count_for_profile};
 use crate::library::Library;
 use rera21_assets::ini::Ini;
 use rera21_assets::pal::Palette;
@@ -105,6 +105,7 @@ struct SeatLine {
     team: String,
     start: String,
     local: bool,
+    human: bool,
 }
 
 /// Full-screen loading chrome shown while a match boots.
@@ -222,7 +223,9 @@ impl LoadingScreen {
         display: &SeatDisplay,
     ) -> Self {
         let countries = skirmish_countries(cfg);
-        let local_country = countries[0];
+        // The loading screen uses the original room order. The battle swaps
+        // the local commander into the first display slot only after loading.
+        let local_country = countries[cfg.setup.lan_local];
         let accent = accent_for_country(local_country);
         let (shp, pal) = country_assets(local_country, cfg.profile.as_str());
         let background = load_shp_frame(lib, shp, pal, 0);
@@ -324,12 +327,25 @@ impl LoadingScreen {
             let y = STATUS_Y;
             fill_rect(c, x, y, 446, 246, PANEL_BG);
             c.outline(x, y, 446, 246, self.accent);
-            paint_seat_row(c, &self.seats[0], x + 6, y + 5, percent);
+            if let Some(local) = self.seats.iter().find(|s| s.local) {
+                paint_seat_row(c, local, x + 6, y + 5, percent);
+            }
+            // At most twelve human names in three lines above the full grid.
+            let network = self.seats.iter().any(|s| s.human && !s.local);
+            if network {
+                for (index, seat) in self.seats.iter().filter(|s| s.human).enumerate() {
+                    let nx = x + 8 + (index as i32 % 4) * 108;
+                    let ny = y + 24 + (index as i32 / 4) * 16;
+                    c.rect(nx, ny + 2, 9, 9, seat.color);
+                    super::font::label(c, &seat.name, nx + 12, ny, 93, 12, false, WHITE);
+                }
+            }
+            let (top, pitch, height) = if network { (76, 17, 14) } else { (33, 21, 17) };
             let cols = 16;
             for (i, seat) in self.seats.iter().enumerate() {
                 let sx = x + 8 + (i as i32 % cols) * 27;
-                let sy = y + 33 + (i as i32 / cols) * 21;
-                c.rect(sx, sy, 24, 17, seat.color);
+                let sy = y + top + (i as i32 / cols) * pitch;
+                c.rect(sx, sy, 24, height, seat.color);
                 let [r, g, b, _] = seat.color;
                 let ink = if 299 * r as u32 + 587 * g as u32 + 114 * b as u32 > 134000 {
                     [0, 0, 0, 255]
@@ -338,7 +354,7 @@ impl LoadingScreen {
                 };
                 super::font::label(c, &seat.number, sx + 1, sy + 2, 22, 11, true, ink);
                 if seat.local {
-                    c.outline(sx - 1, sy - 1, 26, 19, WHITE);
+                    c.outline(sx - 1, sy - 1, 26, height + 2, WHITE);
                 }
             }
         } else {
@@ -454,6 +470,12 @@ fn paint_seat_row(c: &mut Canvas, seat: &SeatLine, x: i32, y: i32, load: u8) {
     cx += 78;
     super::font::label(c, &seat.start, cx, y, 56, 12, false, WHITE);
     cx += 62;
+    if seat.human && !seat.local {
+        // Remote peers report completion at the barrier, not a percentage.
+        super::font::label(c, "LAN", cx, y, 92, 12, false, WHITE);
+        super::font::label(c, &seat.name, cx + 106, y, 200, 12, false, seat.color);
+        return;
+    }
     c.outline(cx, y + 2, PROGRESS_BAR_W, PROGRESS_BAR_H, seat.color);
     let inner = i32::from(load).saturating_mul(PROGRESS_BAR_W - 4) / 100;
     if inner > 0 {
@@ -479,13 +501,26 @@ fn collect_seats(
     let colors = cfg.setup.resolved_colors();
     let mut out = Vec::new();
     for (row, &seat) in cfg.setup.rows[..n].iter().enumerate() {
-        if !seat_active(row, seat) {
+        if !cfg.setup.occupied(row) {
             continue;
         }
         let side = Setup::side_for_row(row) as usize;
         let color_idx = colors.get(side).copied().flatten().unwrap_or(seat.color);
-        let name = if row == 0 {
-            local_name.to_owned()
+        let local = row == cfg.setup.lan_local;
+        let human = local || super::setup::human(cfg.setup.lan_humans, row);
+        let name = if human {
+            cfg.setup
+                .lan_names
+                .get(row)
+                .filter(|name| !name.is_empty())
+                .cloned()
+                .unwrap_or_else(|| {
+                    if local {
+                        local_name.to_owned()
+                    } else {
+                        format!("Player {}", row + 1)
+                    }
+                })
         } else {
             CPU_LABELS[seat.cpu.min(3) as usize].to_string()
         };
@@ -517,14 +552,11 @@ fn collect_seats(
             color: palette.color(color_idx),
             team,
             start,
-            local: row == 0,
+            local,
+            human,
         });
     }
     out
-}
-
-fn seat_active(row: usize, seat: Seat) -> bool {
-    row == 0 || seat.cpu > 0
 }
 
 /// Same one-shot match-seed draw as scenario / battle (idempotent if already concrete).

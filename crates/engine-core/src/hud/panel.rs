@@ -256,6 +256,7 @@ impl Graphics {
 }
 struct Seat {
     side: u8,
+    name: Option<String>,
     country: u8,
     number: u8,
     team: u8,
@@ -312,16 +313,22 @@ impl Default for Panel {
 impl Panel {
     fn numbered(&self) -> bool {
         self.seats
-            .last()
-            .is_some_and(|seat| usize::from(seat.number) > COMPACT_ROWS)
+            .first()
+            .into_iter()
+            .chain(self.seats.last())
+            .any(|seat| usize::from(seat.number) > COMPACT_ROWS)
+    }
+
+    fn seat(&self, side: u8) -> Option<&Seat> {
+        let i = self.seats.binary_search_by_key(&side, |s| s.side).ok()?;
+        self.seats.get(i)
     }
 
     pub(super) fn seat_identity(&self, side: u8) -> Option<(u8, u8, u8)> {
         if !self.numbered() {
             return None;
         }
-        let i = self.seats.binary_search_by_key(&side, |s| s.side).ok()?;
-        let seat = &self.seats[i];
+        let seat = self.seat(side)?;
         Some((seat.number, seat.team, seat.country))
     }
 
@@ -380,9 +387,11 @@ impl Panel {
             }
             "Enter" | "NumpadEnter" => {
                 let number = self.roster.digits?;
-                if let Ok(index) = self
+                // Guest seats are sorted by local side, not by lobby number.
+                if let Some(index) = self
                     .seats
-                    .binary_search_by_key(&number, |s| u16::from(s.number))
+                    .iter()
+                    .position(|s| u16::from(s.number) == number)
                 {
                     self.roster = Roster {
                         page: index.saturating_sub(1) / PEER_ROWS,
@@ -621,11 +630,27 @@ impl Hud {
             } else {
                 panel.map_label = menu::battlefield_label(lib, cfg, &assets.csf, title);
                 for (row, seat) in cfg.setup.rows.iter().enumerate() {
-                    if row == 0 || seat.cpu > 0 {
+                    if cfg.setup.occupied(row) {
+                        // The battle view swaps the local guest and the host.
+                        // Keep public lobby numbers stable on every machine.
+                        let local = cfg.setup.lan_local;
+                        let lobby = if row == 0 {
+                            local
+                        } else if row == local {
+                            0
+                        } else {
+                            row
+                        };
                         panel.seats.push(Seat {
                             side: Setup::side_for_row(row),
+                            name: cfg
+                                .setup
+                                .lan_names
+                                .get(row)
+                                .filter(|name| !name.is_empty())
+                                .cloned(),
                             country: seat.country,
-                            number: (row + 1) as u8,
+                            number: (lobby + 1) as u8,
                             team: seat.team,
                         });
                     }
@@ -642,8 +667,16 @@ impl Hud {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(fallback)
     }
+    pub(crate) fn lobby_seat_number(&self, side: u8) -> Option<usize> {
+        self.panel
+            .seat(side)
+            .map(|s| usize::from(s.number))
+            .or_else(|| rera21_profiles::seats::row_for_side(side).map(|r| r + 1))
+    }
     pub(crate) fn skirmish_player_name(&self, side: u8) -> &str {
-        if side != 0 {
+        if let Some(name) = self.panel.seat(side).and_then(|s| s.name.as_deref()) {
+            name
+        } else if side != 0 {
             self.panel_text("gui:aiplayers", "Computer")
         } else if self.panel.local_name.is_empty() {
             self.panel_text("gui:player", "Player")
@@ -1145,6 +1178,7 @@ mod tests {
         h.panel.seats = numbers
             .map(|number| Seat {
                 side: Setup::side_for_row(usize::from(number - 1)),
+                name: None,
                 number,
                 country: 0,
                 team: 0,
@@ -1232,6 +1266,39 @@ mod tests {
             tap(&mut compact, 650, ROSTER_PAGE_Y + 12),
             PanelCommand::None
         );
+    }
+
+    #[test]
+    fn lan_guest_keeps_original_lobby_numbers() {
+        let lib = Library::empty(crate::library::ProfileId::Yuri);
+        let mut cfg = crate::config::parse_from([], None).unwrap();
+        // The projected guest display puts the original twelfth seat first.
+        cfg.setup.rows.resize(12, Default::default());
+        cfg.setup.lan_local = 11;
+        cfg.setup.lan_humans = 1 | (1 << 11);
+        cfg.setup.lan_names.resize(12, String::new());
+        cfg.setup.lan_names[0] = "Guest".into();
+        cfg.setup.lan_names[11] = "Host".into();
+        let mut hud = Hud::default();
+        hud.configure_panel(&lib, &cfg, None);
+        hud.show_panel(PanelPage::Diplomacy);
+        let host = Setup::side_for_row(11);
+        assert_eq!(hud.lobby_seat_number(0), Some(12));
+        assert_eq!(hud.lobby_seat_number(host), Some(1));
+        assert_eq!(hud.skirmish_player_name(0), "Guest");
+        assert_eq!(hud.skirmish_player_name(host), "Host");
+        assert_eq!(hud.skirmish_player_name(1), "Computer");
+        assert!(hud.panel.roster_rows().map(|s| s.number).eq([12, 2, 1]));
+        for key in ["Digit1", "Enter"] {
+            assert_eq!(hud.dialog_key(key), Some(PanelCommand::None));
+        }
+        assert_eq!(hud.panel.roster.highlight, Some(1));
+        let mut colors = [None; rera21_profiles::seats::SIDE_SLOTS];
+        colors[0] = Some(0);
+        colors[host as usize] = Some(2);
+        hud.set_seat_colors(colors);
+        assert_eq!(hud.defeat_message(0), "#012 Guest has been defeated!");
+        assert_eq!(hud.defeat_message(host), "#001 Host has been defeated!");
     }
 
     #[test]

@@ -143,6 +143,38 @@ fn disarm_sight_is_strict_and_refreshes_independently_of_the_fuse() {
 }
 
 #[test]
+fn multiplayer_detection_tracks_the_planting_owner_and_each_detector_independently() {
+    let mut b = disarm_fixture(2, KIND_TANK);
+    b.units[0].side = 4;
+    assert!(b.set_skirmish_seats([(0, 0, false), (1, 0, false), (4, 0, false)]));
+    assert!(b.register_human_bank(1, 100));
+    assert!(b.register_human_bank(4, 100));
+    b.tick_status();
+    b.tick_status();
+    assert_eq!(b.visible_ivan_ticks(2), None);
+    assert!(b.detected_ivan_targets().next().is_none());
+    assert!(!b.can_disarm_charge(1, 2));
+    assert!(b.select_human(1)); // The planter has no detector.
+    assert_eq!(
+        b.detected_ivan_targets().collect::<alloc::vec::Vec<_>>(),
+        [2]
+    );
+    assert!(b.select_human(4));
+    assert!(b.can_disarm_charge(1, 2));
+    b.configure_bomb_sight(1, 0);
+    b.configure_bomb_sight(3, 10);
+    for _ in 0..46 {
+        b.tick_status();
+    }
+    assert_eq!(b.visible_ivan_ticks(2), None);
+    assert!(b.order_disarm_charge(&[1], 2).is_empty());
+    for side in [1, 0] {
+        assert!(b.select_human(side));
+        assert!(b.visible_ivan_ticks(2).is_some());
+    }
+}
+
+#[test]
 fn disarm_tracks_the_object_refuses_ordinary_units_and_clears_only_the_fuse() {
     for kind in [KIND_TANK, KIND_BASE] {
         let mut b = disarm_fixture(2, kind);

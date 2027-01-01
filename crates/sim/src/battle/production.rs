@@ -159,6 +159,82 @@ fn agent_with_mobility(mode: u8) -> Agent {
 }
 
 impl Battle {
+    /// Register the wallets of the other human houses in canonical side order.
+    /// The ordinary single-player path keeps its original ledger and no extra allocation.
+    pub fn register_human_bank(&mut self, side: u8, credits: u32) -> bool {
+        if side == SIDE_PLAYER
+            || !self.skirmish_configured()
+            || !self.is_combatant(side)
+            || self.ai_team_active(side)
+            || self.human_credits(side).is_some()
+        {
+            return false;
+        }
+        let mut bank = Production::new(
+            self.stock(),
+            self.max_roster_or_passenger_id().saturating_add(1),
+        );
+        bank.ledger.balance = u64::from(credits);
+        bank.economy_locked = true;
+        self.human_banks.push((side, bank));
+        self.human_banks.sort_unstable_by_key(|&(owner, _)| owner);
+        true
+    }
+
+    #[inline]
+    pub fn human_side(&self) -> u8 {
+        self.human_side
+    }
+
+    /// Select an existing person's controls. A change never reassigns a unit.
+    pub fn select_human(&mut self, side: u8) -> bool {
+        if side != SIDE_PLAYER && self.account(side).is_none() {
+            return false;
+        }
+        self.human_side = side;
+        true
+    }
+
+    fn account(&self, side: u8) -> Option<&Production> {
+        if side == SIDE_PLAYER {
+            self.production.as_ref()
+        } else {
+            self.human_banks
+                .iter()
+                .find(|(owner, _)| *owner == side)
+                .map(|(_, bank)| bank)
+        }
+    }
+
+    fn account_mut(&mut self, side: u8) -> Option<&mut Production> {
+        if side == SIDE_PLAYER {
+            self.production.as_mut()
+        } else {
+            self.human_banks
+                .iter_mut()
+                .find(|(owner, _)| *owner == side)
+                .map(|(_, bank)| bank)
+        }
+    }
+
+    pub fn human_credits(&self, side: u8) -> Option<u32> {
+        self.account(side)
+            .map(|p| u32::try_from(p.available()).unwrap_or(u32::MAX))
+    }
+
+    pub fn grant_human(&mut self, side: u8, amount: u32) -> bool {
+        let Some(bank) = self.account_mut(side) else {
+            return false;
+        };
+        bank.grant_income(u64::from(amount));
+        true
+    }
+
+    pub fn spend_human(&mut self, side: u8, amount: u32) -> bool {
+        self.account_mut(side)
+            .is_some_and(|bank| bank.pay_produce(u64::from(amount)))
+    }
+
     /// Enable production/economy for this battle. `stock` selects stock-resources income rules.
     pub fn enable_production(&mut self, stock: bool) {
         let next_id = self.max_roster_or_passenger_id().saturating_add(1);
@@ -172,7 +248,7 @@ impl Battle {
         if self.production.is_none() {
             self.enable_production(false);
         }
-        let p = self.production.as_mut().unwrap();
+        let p = self.account_mut(self.human_side).unwrap();
         p.economy_locked = true;
         p.stock = 0;
         p.ledger.balance = u64::from(credits);
@@ -183,7 +259,7 @@ impl Battle {
 
     /// Spend from the production ledger (stock-first when stock mode). `amount == 0` succeeds.
     pub fn spend(&mut self, amount: u32) -> bool {
-        let Some(p) = self.production.as_mut() else {
+        let Some(p) = self.account_mut(self.human_side) else {
             return false;
         };
         if amount == 0 {
@@ -194,7 +270,7 @@ impl Battle {
 
     /// Grant credits through the production ledger / stock income path.
     pub fn grant(&mut self, amount: u32) {
-        let Some(p) = self.production.as_mut() else {
+        let Some(p) = self.account_mut(self.human_side) else {
             return;
         };
         p.grant_income(u64::from(amount));
@@ -208,8 +284,17 @@ impl Battle {
         self.refund_if_player_base_lost();
         self.tick_income();
         self.tick_player_queue();
-        self.tick_enemy_reinforce();
-        self.tick_stalemate_break();
+        if self.human_banks.is_empty() {
+            self.tick_enemy_reinforce();
+            self.tick_stalemate_break();
+        } else {
+            for n in 0..self.human_banks.len() {
+                self.human_side = self.human_banks[n].0;
+                self.refund_if_player_base_lost();
+                self.tick_player_queue();
+            }
+            self.human_side = SIDE_PLAYER;
+        }
     }
 
     /// Insert a scripted reinforcement near `unit`'s requested cell (land mobility).
@@ -962,27 +1047,27 @@ impl Battle {
     }
 
     pub fn credits(&self) -> u32 {
-        let Some(p) = self.production.as_ref() else {
+        let Some(p) = self.account(self.human_side) else {
             return 0;
         };
         u32::try_from(p.available()).unwrap_or(u32::MAX)
     }
 
     pub fn queue(&self) -> &[u8] {
-        self.production
-            .as_ref()
+        self.account(self.human_side)
             .map(|p| p.queue.as_slice())
             .unwrap_or(&[])
     }
 
     pub fn remaining(&self) -> u32 {
-        self.production.as_ref().map(|p| p.remaining).unwrap_or(0)
+        self.account(self.human_side)
+            .map(|p| p.remaining)
+            .unwrap_or(0)
     }
 
     /// Stock-resources economy flag passed to [`Battle::enable_production`].
     pub fn stock(&self) -> bool {
-        self.production
-            .as_ref()
+        self.account(self.human_side)
             .map(|p| p.stock_mode)
             .unwrap_or(false)
     }
@@ -996,14 +1081,14 @@ impl Battle {
         }
         let cost = kind_cost(kind).ok_or("invalid_kind")?;
         let build = kind_build_time(kind).ok_or("invalid_kind")?;
-        if !self.has_living_base(SIDE_PLAYER) {
+        if !self.has_living_base(self.human_side) {
             return Err("no_base");
         }
-        let p = self.production.as_ref().unwrap();
+        let p = self.account(self.human_side).unwrap();
         if p.available() < cost {
             return Err("no_credits");
         }
-        let p = self.production.as_mut().unwrap();
+        let p = self.account_mut(self.human_side).unwrap();
         if !p.pay_produce(cost) {
             return Err("no_credits");
         }
@@ -1022,7 +1107,7 @@ impl Battle {
         if self.winner.is_some() {
             return Err("finished");
         }
-        let p = self.production.as_mut().unwrap();
+        let p = self.account_mut(self.human_side).unwrap();
         let Some(kind) = p.queue.pop() else {
             return Err("empty_queue");
         };
@@ -1039,7 +1124,7 @@ impl Battle {
     fn repair_site(&self, id: u32) -> Result<(usize, i32), &'static str> {
         let i = self.index_of(id).ok_or("invalid_target")?;
         let unit = self.units[i];
-        if unit.side != SIDE_PLAYER {
+        if unit.side != self.human_side {
             return Err("invalid_target");
         }
         self.damaged_structure(i)
@@ -1090,8 +1175,7 @@ impl Battle {
         {
             return self.units[i].side != SIDE_PLAYER && self.damaged_structure(i).is_ok();
         }
-        self.production
-            .as_ref()
+        self.account(self.human_side)
             .is_some_and(|p| p.repairs.binary_search(&id).is_ok())
             && self.can_repair_structure(id)
     }
@@ -1099,7 +1183,7 @@ impl Battle {
     /// Local clicks toggle. Explicit orders may be replayed without toggling twice.
     pub fn repair(&mut self, id: u32) -> Result<(), &'static str> {
         self.check_repair(id)?;
-        let repairs = &mut self.production.as_mut().unwrap().repairs;
+        let repairs = &mut self.account_mut(self.human_side).unwrap().repairs;
         match repairs.binary_search(&id) {
             Ok(i) => {
                 repairs.remove(i);
@@ -1116,7 +1200,7 @@ impl Battle {
         if enabled && !self.can_repair_structure(id) {
             return false;
         }
-        let Some(p) = self.production.as_mut() else {
+        let Some(p) = self.account_mut(self.human_side) else {
             return false;
         };
         match p.repairs.binary_search(&id) {
@@ -1204,7 +1288,16 @@ impl Battle {
     }
 
     pub(super) fn tick_building_repairs(&mut self) {
-        let Some(p) = self.production.as_mut() else {
+        self.tick_owned_repairs();
+        for n in 0..self.human_banks.len() {
+            self.human_side = self.human_banks[n].0;
+            self.tick_owned_repairs();
+        }
+        self.human_side = SIDE_PLAYER;
+    }
+
+    fn tick_owned_repairs(&mut self) {
+        let Some(p) = self.account_mut(self.human_side) else {
             return;
         };
         if p.repairs.is_empty() {
@@ -1224,13 +1317,12 @@ impl Battle {
                 return true;
             }
             let price = self.repair_price(i, max);
-            self.production
-                .as_mut()
+            self.account_mut(self.human_side)
                 .unwrap()
                 .pay_repair(u64::from(price))
                 && self.restore_structure(i, max)
         });
-        self.production.as_mut().unwrap().repairs = repairs;
+        self.account_mut(self.human_side).unwrap().repairs = repairs;
     }
 
     /// Clear orders on living player units. Works even when production is disabled.
@@ -1277,10 +1369,12 @@ impl Battle {
 
     /// Advance production `next_id` after an exact factory exit spawn (no spiral).
     pub(super) fn note_spawned_id(&mut self, id: u32) {
-        if let Some(p) = self.production.as_mut()
-            && p.next_id <= id
+        for p in self
+            .production
+            .iter_mut()
+            .chain(self.human_banks.iter_mut().map(|(_, bank)| bank))
         {
-            p.next_id = id.saturating_add(1);
+            p.next_id = p.next_id.max(id.saturating_add(1));
         }
     }
 
@@ -1308,7 +1402,7 @@ impl Battle {
                 return false;
             }
         }
-        any && self.has_living_base(SIDE_PLAYER) && self.has_living_base(SIDE_ENEMY)
+        any && self.has_living_base(self.human_side) && self.has_living_base(SIDE_ENEMY)
     }
 
     #[cfg(test)]
@@ -1320,10 +1414,10 @@ impl Battle {
     }
 
     fn refund_if_player_base_lost(&mut self) {
-        if self.has_living_base(SIDE_PLAYER) {
+        if self.has_living_base(self.human_side) {
             return;
         }
-        if let Some(p) = self.production.as_mut()
+        if let Some(p) = self.account_mut(self.human_side)
             && !p.queue.is_empty()
         {
             p.refund_queue();
@@ -1335,7 +1429,7 @@ impl Battle {
         if self.campaign {
             return;
         }
-        let Some(p) = self.production.as_mut() else {
+        let Some(p) = self.account_mut(self.human_side) else {
             return;
         };
         if p.economy_locked {
@@ -1349,11 +1443,11 @@ impl Battle {
     }
 
     fn tick_player_queue(&mut self) {
-        if !self.has_living_base(SIDE_PLAYER) {
+        if !self.has_living_base(self.human_side) {
             return;
         }
         let (kind, ready) = {
-            let Some(p) = self.production.as_mut() else {
+            let Some(p) = self.account_mut(self.human_side) else {
                 return;
             };
             if p.queue.is_empty() {
@@ -1368,11 +1462,11 @@ impl Battle {
         if !ready {
             return;
         }
-        if !self.try_spawn_unit(SIDE_PLAYER, kind, Order::Idle) {
+        if !self.try_spawn_unit(self.human_side, kind, Order::Idle) {
             // Keep the head order while egress is blocked.
             return;
         }
-        let Some(p) = self.production.as_mut() else {
+        let Some(p) = self.account_mut(self.human_side) else {
             return;
         };
         p.queue.remove(0);
@@ -1395,7 +1489,7 @@ impl Battle {
             return;
         }
         {
-            let Some(p) = self.production.as_mut() else {
+            let Some(p) = self.account_mut(self.human_side) else {
                 return;
             };
             if p.economy_locked {
@@ -1419,7 +1513,7 @@ impl Battle {
         }
         let stalemate = self.only_bases_alive();
         {
-            let Some(p) = self.production.as_mut() else {
+            let Some(p) = self.account_mut(self.human_side) else {
                 return;
             };
             if p.economy_locked {
@@ -1461,7 +1555,7 @@ impl Battle {
 
     fn insert_spawned(&mut self, side: u8, kind: u8, x: i32, y: i32, order: Order) -> bool {
         let id = {
-            let Some(p) = self.production.as_mut() else {
+            let Some(p) = self.account_mut(self.human_side) else {
                 return false;
             };
             // Never mint the unsourced-attacker sentinel as a living unit id.
@@ -1469,6 +1563,7 @@ impl Battle {
             p.next_id = id.saturating_add(1);
             id
         };
+        self.note_spawned_id(id);
         let unit = Unit {
             id,
             side,

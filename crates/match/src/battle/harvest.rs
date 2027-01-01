@@ -442,9 +442,14 @@ impl Default for Harvest {
 
 impl Harvest {
     /// The commanded destination survives a temporary queue cell or approach turn.
+    #[cfg(test)]
     pub(super) fn order_target(&self, id: u32) -> Option<super::OrderTarget> {
+        self.order_target_for(id, SIDE_PLAYER)
+    }
+
+    pub(super) fn order_target_for(&self, id: u32, side: u8) -> Option<super::OrderTarget> {
         let miner = self.miners.get(&id)?;
-        if miner.side != SIDE_PLAYER {
+        if miner.side != side {
             return None;
         }
         match miner.phase {

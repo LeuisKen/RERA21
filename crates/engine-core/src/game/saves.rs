@@ -350,6 +350,9 @@ impl Game {
     }
 
     pub(crate) fn save_game(&mut self, name: &str, replace: Option<&str>) -> Result<(), String> {
+        if self.cfg.setup.lan_humans != 0 {
+            return Err("Single-player saves are unavailable in LAN games.".into());
+        }
         self.save_to(&Store::for_session(&self.cfg)?, name, replace)
     }
 
@@ -423,6 +426,9 @@ impl Game {
     }
 
     pub(crate) fn load_game(&mut self, id: &str) -> Result<(), String> {
+        if self.cfg.setup.lan_humans != 0 {
+            return Err("Single-player saves are unavailable in LAN games.".into());
+        }
         if self.is_loading() {
             return Err("已经在读取存档。".into());
         }

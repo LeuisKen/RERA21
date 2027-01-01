@@ -876,6 +876,13 @@ impl Game {
         let steps = self.plan.take_program();
         self.plan.clear_route();
         let tick = self.tick();
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.lan.active() {
+            if !steps.is_empty() {
+                self.lan_submit(crate::lan::Input::Plan(steps))
+            }
+            return;
+        }
         self.saves.record_plan(tick, &steps);
         let committed = self
             .session

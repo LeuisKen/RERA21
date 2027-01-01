@@ -47,24 +47,18 @@ fn scenario_metadata_uses_authored_labels_palette_and_local_coordinates() {
 
 #[test]
 fn seat_active_keeps_human_and_cpu_only() {
-    let human = Seat {
-        cpu: 0,
-        country: 0,
-        color: 0,
-        start: 1,
-        team: 1,
-    };
-    let closed = Seat::default();
-    let ai = Seat {
-        cpu: 2,
-        country: 4,
-        color: 1,
-        start: 2,
-        team: 0,
-    };
-    assert!(seat_active(0, human));
-    assert!(!seat_active(1, closed));
-    assert!(seat_active(1, ai));
+    let mut cfg = skirmish_config();
+    cfg.setup.lan_humans = 0b101;
+    cfg.setup.lan_local = 2;
+    cfg.setup.lan_names = vec!["Host".into(), String::new(), "Guest".into()];
+    let seats = collect_seats(&cfg, &HashMap::new(), 8, &Default::default(), "offline");
+    assert_eq!(seats.len(), 3);
+    assert_eq!(seats[0].name, "Host");
+    assert!(seats[0].human && !seats[0].local);
+    assert_eq!(seats[1].name, CPU_LABELS[2]);
+    assert!(!seats[1].human);
+    assert_eq!(seats[2].name, "Guest");
+    assert!(seats[2].local && seats[2].human);
 }
 
 #[test]
@@ -213,6 +207,7 @@ fn empty_skirmish_draw_presents_without_art() {
             team: "小队: --".into(),
             start: "位置: --".into(),
             local: true,
+            human: true,
         }],
         title_art: None,
         mission_art: None,

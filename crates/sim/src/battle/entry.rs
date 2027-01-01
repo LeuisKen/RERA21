@@ -154,7 +154,8 @@ impl Battle {
     /// The building owns the action. A client may supply only actors and target.
     pub fn facility_kind(&self, target: u32) -> Option<BuildingUse> {
         let i = self.index_of(target)?;
-        if self.service_owner(i, SIDE_PLAYER) && self.facility_structure_ok(i, BuildingUse::Service)
+        if self.service_owner(i, self.human_side)
+            && self.facility_structure_ok(i, BuildingUse::Service)
         {
             return Some(BuildingUse::Service);
         }
@@ -172,8 +173,8 @@ impl Battle {
         } else {
             return None;
         };
-        ((self.units[i].side == SIDE_PLAYER
-            || kind.allied_entry() && self.service_owner(i, SIDE_PLAYER))
+        ((self.units[i].side == self.human_side
+            || kind.allied_entry() && self.service_owner(i, self.human_side))
             && self.facility_structure_ok(i, kind))
         .then_some(kind)
     }
@@ -198,7 +199,8 @@ impl Battle {
             let Some(ui) = self.index_of(id) else {
                 return false;
             };
-            if self.units[ui].side != SIDE_PLAYER || !self.can_request_entry(ui, ti, kind, true) {
+            if self.units[ui].side != self.human_side || !self.can_request_entry(ui, ti, kind, true)
+            {
                 return false;
             }
             let cost = u32::from(self.entry_cost(ui, kind));
@@ -215,16 +217,16 @@ impl Battle {
 
     /// Static admission for a whole batch (player) or one unit (script path via side).
     pub fn can_enter(&self, ids: &[u32], target: u32, kind: BuildingUse) -> bool {
-        self.enter_admission(ids, target, kind, SIDE_PLAYER, true)
+        self.enter_admission(ids, target, kind, self.human_side, true)
             .is_some()
     }
 
     /// Player enter order. Whole-batch validation; no partial mutate on failure.
     pub fn enter(&mut self, ids: &[u32], target: u32, kind: BuildingUse) -> bool {
-        let Some(batch) = self.enter_admission(ids, target, kind, SIDE_PLAYER, true) else {
+        let Some(batch) = self.enter_admission(ids, target, kind, self.human_side, true) else {
             return false;
         };
-        self.commit_enter_batch(&batch, target, kind, SIDE_PLAYER, true)
+        self.commit_enter_batch(&batch, target, kind, self.human_side, true)
     }
 
     /// Campaign / squad enter for one living member of `side`.
@@ -250,7 +252,7 @@ impl Battle {
         let Some(ti) = self.index_of(id) else {
             return false;
         };
-        if self.units[ti].side != SIDE_PLAYER || self.units[ti].hp <= 0 {
+        if self.units[ti].side != self.human_side || self.units[ti].hp <= 0 {
             return false;
         }
         if self.units[ti].kind != KIND_BASE {
@@ -741,7 +743,7 @@ impl Battle {
         side: u8,
         playable: bool,
     ) -> bool {
-        let player = playable && side == SIDE_PLAYER;
+        let player = playable && side == self.human_side;
         if matches!(kind, BuildingUse::Garrison | BuildingUse::BattleBunker) {
             return if player {
                 self.garrison(batch, target)

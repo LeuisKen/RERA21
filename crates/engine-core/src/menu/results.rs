@@ -282,7 +282,7 @@ impl Results {
                     player: hud.skirmish_player_name(r.side).to_owned(),
                     color: color.unwrap_or(YELLOW),
                     fields: [r.killed, r.lost, r.built, r.score].map(|n| n.to_string()),
-                    seat: row_for_side(r.side).map(|row| row + 1),
+                    seat: hud.lobby_seat_number(r.side),
                     own: r.side == 0,
                 }
             })

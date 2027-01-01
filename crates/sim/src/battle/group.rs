@@ -151,7 +151,7 @@ impl Battle {
         }
         if tgt.kind == KIND_BASE {
             if let Some(capture) = self.engineer_target(id, target)
-                && self.visible_ivan_ticks(target).is_none()
+                && self.ivan_ticks_for(target, self.units[ui].side).is_none()
             {
                 return Some(if capture { Capture } else { Repair });
             }

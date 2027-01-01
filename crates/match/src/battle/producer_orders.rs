@@ -2,7 +2,6 @@
 use super::{
     BattleResponse, BattleSession, KIND_BASE, Techno, deploy, techno_for, unit_by_sorted_id,
 };
-use rera21_sim::battle::SIDE_PLAYER;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuildingGround {
@@ -21,7 +20,7 @@ impl BattleSession {
     fn ready_producer(&self, id: u32) -> Option<(&Techno, usize)> {
         let battle = self.battle.as_ref()?;
         let u = unit_by_sorted_id(battle.units(), id)?;
-        if u.side != SIDE_PLAYER
+        if u.side != battle.human_side()
             || u.hp <= 0
             || u.kind != KIND_BASE
             || battle.is_controlled(id)
@@ -131,7 +130,7 @@ impl BattleSession {
                 return;
             };
             if !unit_by_sorted_id(b.units(), id)
-                .is_some_and(|u| u.hp > 0 && u.side == SIDE_PLAYER && u.kind == KIND_BASE)
+                .is_some_and(|u| u.hp > 0 && u.side == b.human_side() && u.kind == KIND_BASE)
                 || b.is_controlled(id)
             {
                 self.packing.remove(i);

@@ -1,0 +1,710 @@
+//! Lobby transitions and the per-client turn barrier. Only the owner of a
+//! connection can change its reserved row. No simulation runs on a socket thread.
+use super::{
+    Action, Player, Room, Seat, Server, View,
+    transport::{self, Discovery, Event, HOST, PeerId, Transport},
+    turn::{self, Input, Pending, Turn},
+};
+use crate::config::{Config, MAX_SPEED, RANDOM_COUNTRY, valid_rows};
+use rera21_profiles::seats::{
+    ONLINE_INITIAL_SEATS, ONLINE_MAX_SEATS, RANDOM_COLOR, SOLO_MAX_SEATS,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
+
+type Result<T> = std::result::Result<T, String>;
+const PROTOCOL: u32 = 1;
+const CONTROL: u8 = 0;
+const SUBMIT: u8 = 1;
+
+#[derive(Serialize, Deserialize)]
+enum Msg {
+    Hello(u32, String, Option<String>, String),
+    Snapshot(Box<Room>, u64),
+    Ready(u64, bool),
+    Edit(u64, Seat),
+    Begin(u64, u32),
+    Loaded([u8; 32], u64),
+    Go,
+    Error(String),
+}
+fn packet(m: Msg) -> Vec<u8> {
+    let mut b = vec![CONTROL];
+    serde_json::to_writer(&mut b, &m).expect("serializable control message");
+    b
+}
+fn err(e: std::io::Error) -> String {
+    e.to_string()
+}
+fn label(s: &str) -> bool {
+    !s.trim().is_empty() && s.len() <= 128 && !s.chars().any(char::is_control)
+}
+fn valid_map(s: &str) -> bool {
+    label(s) && !s.contains(['/', '\\', ':']) && !s.starts_with('.')
+}
+fn human_cap(total: usize) -> usize {
+    total.min(ONLINE_INITIAL_SEATS)
+}
+impl Room {
+    fn verify(&self, profile: &str) -> bool {
+        let n = self.capacity;
+        if !(2..=SOLO_MAX_SEATS).contains(&n)
+            || !valid_map(&self.map)
+            || self.speed > MAX_SPEED
+            || self.setup.credits > 1_000_000_000
+            || self.setup.unit_count > 10_000
+            || !valid_rows(&self.setup.rows, profile, n)
+            || self.players.is_empty()
+            || self.players.len() > human_cap(n)
+            || self.local >= human_cap(n)
+            || self.address.len() > 512
+        {
+            return false;
+        }
+        let mut mask = 0;
+        for p in &self.players {
+            if p.row >= human_cap(n)
+                || mask & (1 << p.row) != 0
+                || !label(&p.name)
+                || self.setup.rows[p.row].cpu != 0
+            {
+                return false;
+            }
+            mask |= 1 << p.row;
+        }
+        if mask & 1 == 0 || mask & (1 << self.local) == 0 || mask != self.setup.lan_humans {
+            return false;
+        }
+        let mut starts = [false; SOLO_MAX_SEATS + 1];
+        let mut colors = [false; rera21_profiles::seats::COLOR_COUNT];
+        for (i, s) in self.setup.rows.iter().enumerate() {
+            if s.cpu == 0 && !self.human(i) {
+                continue;
+            }
+            if i >= n
+                || s.start as usize > n
+                || (s.start != 0 && std::mem::replace(&mut starts[s.start as usize], true))
+                || (s.color != RANDOM_COLOR
+                    && std::mem::replace(&mut colors[s.color as usize], true))
+            {
+                return false;
+            }
+        }
+        true
+    }
+    fn human(&self, row: usize) -> bool {
+        row < ONLINE_INITIAL_SEATS && self.setup.lan_humans & (1 << row) != 0
+    }
+    fn cooperative(&self) -> bool {
+        self.setup
+            .rows
+            .iter()
+            .take(self.capacity)
+            .enumerate()
+            .all(|(i, s)| {
+                if self.human(i) {
+                    s.team == 1
+                } else {
+                    s.cpu > 0 && s.team == 2
+                }
+            })
+    }
+    fn coop(&mut self) {
+        for i in 0..self.capacity {
+            let human = self.human(i);
+            let seat = &mut self.setup.rows[i];
+            if human {
+                seat.team = 1
+            } else {
+                if seat.cpu == 0 {
+                    *seat = bot()
+                }
+                seat.team = 2;
+            }
+        }
+    }
+    fn join(&mut self, name: String) -> Option<usize> {
+        let end = human_cap(self.capacity);
+        let row = (1..end)
+            .filter(|&i| !self.human(i))
+            .min_by_key(|&i| self.setup.rows[i].cpu != 0)?;
+        let coop = self.cooperative();
+        let seat = &mut self.setup.rows[row];
+        if seat.cpu == 0 {
+            *seat = Seat {
+                color: RANDOM_COLOR,
+                country: RANDOM_COUNTRY,
+                ..Default::default()
+            }
+        }
+        seat.cpu = 0;
+        if coop {
+            seat.team = 1
+        }
+        self.players.push(Player {
+            row,
+            name,
+            ready: false,
+        });
+        self.players.sort_unstable_by_key(|p| p.row);
+        self.setup.lan_humans |= 1 << row;
+        Some(row)
+    }
+}
+fn bot() -> Seat {
+    Seat {
+        cpu: 2,
+        team: 2,
+        country: RANDOM_COUNTRY,
+        color: RANDOM_COLOR,
+        start: 0,
+    }
+}
+
+#[derive(Default, PartialEq)]
+enum Phase {
+    #[default]
+    Lobby,
+    Loading,
+    Playing,
+}
+
+#[derive(Default)]
+pub(crate) struct Link {
+    pub(crate) view: View,
+    pub(crate) dirty: bool,
+    discovery: Option<Discovery>,
+    found: BTreeMap<SocketAddr, (Instant, Server)>,
+    io: Option<Transport>,
+    peers: BTreeMap<PeerId, usize>,
+    profile: String,
+    mod_id: Option<String>,
+    name: String,
+    host: bool,
+    revision: u64,
+    phase: Phase,
+    begin: Option<u32>,
+    loaded: BTreeMap<usize, ([u8; 32], u64)>,
+    pending: Pending,
+    queue: VecDeque<Turn>,
+    next: u32,
+    done: u32,
+    receipts: [u32; ONLINE_MAX_SEATS],
+    stamp: u64,
+    waiting: Option<Instant>,
+}
+impl Link {
+    pub(crate) fn playing(&self) -> bool {
+        self.phase == Phase::Playing
+    }
+    pub(crate) fn active(&self) -> bool {
+        self.phase != Phase::Lobby
+    }
+    pub(crate) fn local(&self) -> usize {
+        self.view.room.as_ref().map_or(0, |r| r.local)
+    }
+    pub(crate) fn take_start(&mut self) -> Option<u32> {
+        self.begin.take()
+    }
+    pub(crate) fn status(&mut self, s: String) {
+        self.view.status = s;
+        self.dirty = true
+    }
+    fn room(&self) -> Result<&Room> {
+        self.view.room.as_ref().ok_or_else(|| "Room closed".into())
+    }
+    fn io(&mut self) -> Result<&mut Transport> {
+        self.io.as_mut().ok_or_else(|| "Offline".into())
+    }
+    fn send(&mut self, peer: PeerId, bytes: &[u8]) -> Result<()> {
+        self.io()?.send(peer, bytes).map_err(err)
+    }
+    fn broadcast(&mut self, bytes: &[u8]) -> Result<()> {
+        let Some(io) = self.io.as_mut() else {
+            return Err("Offline".into());
+        };
+        for &peer in self.peers.keys() {
+            io.send(peer, bytes).map_err(err)?
+        }
+        Ok(())
+    }
+    fn browse(&mut self) {
+        *self = Self {
+            profile: std::mem::take(&mut self.profile),
+            dirty: true,
+            ..Default::default()
+        };
+        match Discovery::new() {
+            Ok(d) => self.discovery = Some(d),
+            Err(e) => self.status(err(e)),
+        }
+    }
+    pub(crate) fn fail(&mut self, reason: String) {
+        if self.host {
+            let _ = self.broadcast(&packet(Msg::Error(reason.clone())));
+        }
+        self.browse();
+        self.status(reason);
+    }
+    fn refresh(&mut self, reset: bool) -> Result<()> {
+        let room = self.view.room.as_mut().ok_or("Room closed")?;
+        if !room.verify(&self.profile) {
+            return Err("Invalid room settings".into());
+        }
+        if reset {
+            self.revision += 1;
+            for p in &mut room.players {
+                p.ready = p.row == 0
+            }
+        }
+        self.dirty = true;
+        let advert = Server {
+            address: String::new(),
+            name: room.players[0].name.clone(),
+            map: room.map.clone(),
+            players: room.players.len(),
+            capacity: human_cap(room.capacity),
+        };
+        let io = self.io.as_mut().ok_or("Offline")?;
+        io.advertise(&serde_json::to_vec(&(PROTOCOL, &self.profile, advert)).unwrap());
+        for (&id, &row) in &self.peers {
+            let mut snapshot = room.clone();
+            snapshot.local = row;
+            io.send(
+                id,
+                &packet(Msg::Snapshot(Box::new(snapshot), self.revision)),
+            )
+            .map_err(err)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn action(
+        &mut self,
+        a: Action,
+        cfg: &Config,
+        capacity: usize,
+        name: &str,
+    ) -> Result<()> {
+        if matches!(a, Action::Leave | Action::Browse) {
+            self.profile.clone_from(&cfg.profile);
+            self.browse();
+            return Ok(());
+        }
+        if matches!(a, Action::Close) {
+            *self = Self::default();
+            return Ok(());
+        }
+        if self.active() {
+            return Ok(());
+        }
+        self.dirty = true;
+        self.view.status.clear();
+        if matches!(a, Action::Host(_) | Action::Join(..)) {
+            self.discovery = None;
+            self.name = if label(name) {
+                name.to_owned()
+            } else {
+                "Player".into()
+            };
+            self.profile.clone_from(&cfg.profile);
+            self.mod_id.clone_from(&cfg.mod_id);
+        }
+        match a {
+            Action::Host(pw) => {
+                if pw.len() > 64 {
+                    return Err("Password exceeds 64 bytes".into());
+                }
+                let io = Transport::host(transport::PORT, &pw).map_err(err)?;
+                let addresses = transport::local_ips(io.port())
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("  ");
+                self.host = true;
+                self.io = Some(io);
+                let mut setup = cfg.setup.clone();
+                setup.lan_humans = 1;
+                self.view.room = Some(Room {
+                    local: 0,
+                    players: vec![Player {
+                        row: 0,
+                        name: self.name.clone(),
+                        ready: true,
+                    }],
+                    map: cfg.map.clone(),
+                    setup,
+                    speed: cfg.speed,
+                    capacity,
+                    address: addresses,
+                });
+                self.refresh(true)
+            }
+            Action::Join(addr, pw) => {
+                if pw.len() > 64 {
+                    return Err("Password exceeds 64 bytes".into());
+                }
+                self.io = Some(
+                    Transport::join(transport::parse_address(&addr).map_err(err)?, &pw)
+                        .map_err(err)?,
+                );
+                self.view.busy = true;
+                self.waiting = Some(Instant::now());
+                Ok(())
+            }
+            Action::Ready(flag) if !self.host => {
+                self.send(HOST, &packet(Msg::Ready(self.revision, flag)))
+            }
+            Action::ChangeSeat(s) if !self.host => {
+                self.send(HOST, &packet(Msg::Edit(self.revision, s)))
+            }
+            Action::Configure | Action::Coop if self.host => {
+                let mut room = self.room()?.clone();
+                if matches!(a, Action::Coop) {
+                    room.coop()
+                } else {
+                    room.map.clone_from(&cfg.map);
+                    room.speed = cfg.speed;
+                    room.capacity = capacity;
+                    let mask = room.setup.lan_humans;
+                    room.setup = cfg.setup.clone();
+                    room.setup.lan_humans = mask;
+                }
+                if !room.verify(&self.profile) {
+                    return Err("Invalid or duplicate starting position or color".into());
+                }
+                self.view.room = Some(room);
+                self.refresh(true)
+            }
+            Action::Start if self.host => {
+                let r = self.room()?;
+                if r.players.len() < 2 || !r.players.iter().all(|p| p.ready) {
+                    return Ok(());
+                }
+                let seed = r
+                    .setup
+                    .seed
+                    .unwrap_or_else(rera21_match::battle::fresh_skirmish_seed);
+                self.broadcast(&packet(Msg::Begin(self.revision, seed)))?;
+                self.io()?.advertise(&[]);
+                self.begin(seed);
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+    fn begin(&mut self, seed: u32) {
+        self.phase = Phase::Loading;
+        self.view.busy = true;
+        self.begin = Some(seed);
+        self.waiting = Some(Instant::now());
+    }
+    fn host_control(&mut self, id: PeerId, m: Msg) -> Result<()> {
+        if let Msg::Hello(version, profile, mod_id, name) = m {
+            if self.active()
+                || self.peers.contains_key(&id)
+                || !label(&name)
+                || version != PROTOCOL
+                || profile != self.profile
+                || mod_id != self.mod_id
+            {
+                let _ = self.send(
+                    id,
+                    &packet(Msg::Error("Game profile, MOD or protocol mismatch".into())),
+                );
+                self.io()?.disconnect(id);
+                return Ok(());
+            }
+            let Some(row) = self.view.room.as_mut().and_then(|r| r.join(name)) else {
+                let _ = self.send(id, &packet(Msg::Error("Room full".into())));
+                self.io()?.disconnect(id);
+                return Ok(());
+            };
+            self.peers.insert(id, row);
+            return self.refresh(true);
+        }
+        let row = *self.peers.get(&id).ok_or("Not a member")?;
+        match m {
+            Msg::Loaded(hash, stamp) if self.phase == Phase::Loading => {
+                self.record_load(row, hash, stamp)
+            }
+            Msg::Ready(rev, flag) if !self.active() && rev == self.revision => {
+                if let Some(p) = self
+                    .view
+                    .room
+                    .as_mut()
+                    .and_then(|r| r.players.iter_mut().find(|p| p.row == row))
+                {
+                    p.ready = flag
+                }
+                self.refresh(false)
+            }
+            Msg::Edit(rev, s) if !self.active() && rev == self.revision => {
+                let mut r = self.room()?.clone();
+                if !r.players.iter().any(|p| p.row == row && p.ready) {
+                    r.setup.rows[row] = s;
+                    if r.verify(&self.profile) {
+                        self.view.room = Some(r);
+                        return self.refresh(true);
+                    }
+                }
+                self.refresh(false)
+            }
+            Msg::Edit(..) | Msg::Ready(..) => Ok(()),
+            _ => Err("Unexpected LAN message".into()),
+        }
+    }
+    fn guest_control(&mut self, m: Msg) -> Result<()> {
+        match m {
+            Msg::Snapshot(r, rev)
+                if !self.active()
+                    && rev >= self.revision
+                    && r.local != 0
+                    && r.verify(&self.profile) =>
+            {
+                self.view.room = Some(*r);
+                self.revision = rev;
+                self.view.busy = false;
+                self.waiting = None;
+                self.dirty = true;
+                Ok(())
+            }
+            Msg::Begin(rev, seed)
+                if !self.active()
+                    && self.room().is_ok()
+                    && rev == self.revision
+                    && self.room()?.players.iter().all(|p| p.ready) =>
+            {
+                self.begin(seed);
+                Ok(())
+            }
+            Msg::Go if self.phase == Phase::Loading && self.loaded.contains_key(&self.local()) => {
+                self.phase = Phase::Playing;
+                self.waiting = None;
+                Ok(())
+            }
+            Msg::Error(reason) => Err(reason.chars().take(160).collect()),
+            _ => Err("Unexpected LAN message".into()),
+        }
+    }
+    pub(crate) fn loaded(&mut self, hash: [u8; 32], stamp: u64) -> Result<()> {
+        self.record_load(self.local(), hash, stamp)?;
+        if !self.host {
+            self.send(HOST, &packet(Msg::Loaded(hash, stamp)))?
+        }
+        Ok(())
+    }
+    fn record_load(&mut self, row: usize, hash: [u8; 32], stamp: u64) -> Result<()> {
+        if self.loaded.values().any(|x| x != &(hash, stamp)) {
+            return Err("Map, rules or opening state mismatch".into());
+        }
+        self.loaded.insert(row, (hash, stamp));
+        if self.host && self.loaded.len() == self.peers.len() + 1 {
+            self.broadcast(&packet(Msg::Go))?;
+            self.phase = Phase::Playing;
+            self.waiting = None;
+        }
+        Ok(())
+    }
+    fn incoming(&mut self, id: PeerId, b: &[u8]) -> Result<()> {
+        match b.split_first() {
+            Some((&CONTROL, body)) if body.len() <= 32768 => {
+                let m = serde_json::from_slice(body).map_err(|_| "Invalid LAN message")?;
+                if self.host {
+                    self.host_control(id, m)
+                } else {
+                    self.guest_control(m)
+                }
+            }
+            Some((&SUBMIT, body)) if self.host && self.playing() => {
+                let row = *self.peers.get(&id).ok_or("Not a member")?;
+                self.pending.push(row, body.to_vec())
+            }
+            Some((&turn::COMMIT, _))
+                if !self.host && self.playing() && self.queue.len() < turn::WINDOW as usize =>
+            {
+                let commands = turn::decode(b, self.next, self.room()?.setup.lan_humans)
+                    .ok_or("Invalid turn")?;
+                self.queue.push_back(commands);
+                self.next += 1;
+                Ok(())
+            }
+            Some((&turn::RECEIPT, body)) if self.host && self.playing() && body.len() == 12 => {
+                let row = *self.peers.get(&id).ok_or("Not a member")?;
+                let tick = u32::from_le_bytes(body[..4].try_into().unwrap());
+                let stamp = u64::from_le_bytes(body[4..].try_into().unwrap());
+                if tick != self.receipts[row] + 1 || tick > self.done {
+                    return Err("Unexpected turn receipt".into());
+                }
+                if tick.is_multiple_of(turn::CHECK) && stamp != self.stamp {
+                    return Err(format!("State mismatch at turn {tick}"));
+                }
+                self.receipts[row] = tick;
+                Ok(())
+            }
+            _ => Err("Unexpected LAN frame".into()),
+        }
+    }
+    fn drop_peer(&mut self, id: PeerId, why: String) -> Result<()> {
+        if !self.host {
+            return Err(why);
+        }
+        if let Some(row) = self.peers.remove(&id) {
+            if self.playing() {
+                self.pending.drop_seat(row);
+                return Ok(());
+            }
+            if self.active() {
+                return Err(format!("Player {} disconnected: {why}", row + 1));
+            }
+            if let Some(r) = self.view.room.as_mut() {
+                let coop = r.cooperative();
+                r.players.retain(|p| p.row != row);
+                r.setup.lan_humans &= !(1 << row);
+                r.setup.rows[row] = if coop { bot() } else { Seat::default() };
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn poll(&mut self) -> Result<()> {
+        if let Some(d) = &mut self.discovery {
+            let now = Instant::now();
+            for (addr, msg) in d.poll() {
+                if let Ok((PROTOCOL, profile, mut server)) =
+                    serde_json::from_slice::<(u32, String, Server)>(&msg)
+                    && (self.profile.is_empty() || self.profile == profile)
+                    && label(&server.name)
+                    && valid_map(&server.map)
+                    && (2..=ONLINE_INITIAL_SEATS).contains(&server.capacity)
+                    && server.players <= server.capacity
+                    && (self.found.len() < 128 || self.found.contains_key(&addr))
+                {
+                    server.address = addr.to_string();
+                    self.dirty |= self.found.get(&addr).is_none_or(|(_, s)| s != &server);
+                    self.found.insert(addr, (now, server));
+                }
+            }
+            self.found
+                .retain(|_, (t, _)| now.duration_since(*t) < Duration::from_secs(4));
+            self.dirty |= self.found.len() != self.view.servers.len();
+            if self.dirty {
+                self.view.servers = self.found.values().map(|(_, s)| s.clone()).collect()
+            }
+        }
+        if self.waiting.is_some_and(|t| {
+            t.elapsed() > Duration::from_secs(if self.view.room.is_none() { 15 } else { 120 })
+        }) {
+            return Err("LAN timeout".into());
+        }
+        let Some(io) = &mut self.io else {
+            return Ok(());
+        };
+        let mut events = io.poll();
+        // poll has already retired disconnected sockets. Remove *all* their rows
+        // before publishing any lobby edits from this same batch.
+        if self.host && events.iter().any(|e| matches!(e, Event::Disconnected(..))) {
+            let old = self.peers.len();
+            let mut gone = Vec::new();
+            for event in &events {
+                if let Event::Disconnected(id, why) = event {
+                    self.drop_peer(*id, why.clone())?;
+                    gone.push(*id);
+                }
+            }
+            events.retain(|e| {
+                !gone.contains(match e {
+                    Event::Connected(id) | Event::Message(id, _) | Event::Disconnected(id, _) => id,
+                })
+            });
+            if self.peers.len() != old && !self.active() {
+                self.refresh(true)?;
+            }
+        }
+        for event in events {
+            match event {
+                Event::Connected(id) if self.host => {
+                    if self.active() {
+                        self.io()?.disconnect(id)
+                    }
+                }
+                Event::Connected(_) => self.send(
+                    HOST,
+                    &packet(Msg::Hello(
+                        PROTOCOL,
+                        self.profile.clone(),
+                        self.mod_id.clone(),
+                        self.name.clone(),
+                    )),
+                )?,
+                Event::Disconnected(id, why) => self.drop_peer(id, why)?,
+                Event::Message(id, b) => {
+                    if let Err(e) = self.incoming(id, &b) {
+                        if !self.host || (self.active() && self.peers.contains_key(&id)) {
+                            return Err(e);
+                        }
+                        self.io()?.disconnect(id);
+                        self.drop_peer(id, e)?;
+                        if !self.active() {
+                            self.refresh(true)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn submit(&mut self, input: Input) -> Result<()> {
+        if !self.playing() {
+            return Err("Waiting for players".into());
+        }
+        let b = input.pack().ok_or("Order cannot be encoded")?;
+        if self.host {
+            self.pending.push(0, b)
+        } else {
+            let mut msg = vec![SUBMIT];
+            msg.extend(b);
+            self.send(HOST, &msg)
+        }
+    }
+    pub(crate) fn turn(&mut self) -> Result<Option<Turn>> {
+        if !self.playing() {
+            return Ok(None);
+        }
+        if !self.host {
+            return Ok(self.queue.pop_front());
+        }
+        let lag = self
+            .peers
+            .values()
+            .map(|&i| self.done - self.receipts[i])
+            .max()
+            .unwrap_or(0);
+        if lag >= turn::WINDOW || (self.done.is_multiple_of(turn::CHECK) && lag > 0) {
+            self.waiting.get_or_insert_with(Instant::now);
+            return Ok(None);
+        }
+        self.waiting = None;
+        let b = self.pending.seal(self.done);
+        let cmd =
+            turn::decode(&b, self.done, self.room()?.setup.lan_humans).ok_or("Invalid command")?;
+        self.broadcast(&b)?;
+        Ok(Some(cmd))
+    }
+    pub(crate) fn checkpoint(&self) -> bool {
+        (self.done + 1).is_multiple_of(turn::CHECK)
+    }
+    pub(crate) fn finish(&mut self, stamp: u64) -> Result<()> {
+        self.done += 1;
+        if self.host {
+            self.stamp = stamp;
+            return Ok(());
+        }
+        let mut b = [turn::RECEIPT; 13];
+        b[1..5].copy_from_slice(&self.done.to_le_bytes());
+        b[5..].copy_from_slice(&stamp.to_le_bytes());
+        self.send(HOST, &b)
+    }
+}

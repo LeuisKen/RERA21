@@ -705,7 +705,7 @@ impl Battle {
             return false;
         };
         let unit = self.units[ui];
-        if unit.side != SIDE_PLAYER || unit.hp <= 0 || unit.kind != KIND_BASE {
+        if unit.side != self.human_side || unit.hp <= 0 || unit.kind != KIND_BASE {
             return false;
         }
         self.evacuate_airfield(id);
@@ -811,7 +811,7 @@ impl Battle {
             return false;
         };
         let unit = self.units[ui];
-        if unit.side != SIDE_PLAYER || unit.hp <= 0 {
+        if unit.side != self.human_side || unit.hp <= 0 {
             return false;
         }
         if !morph_kind_allowed(unit.kind, kind) {

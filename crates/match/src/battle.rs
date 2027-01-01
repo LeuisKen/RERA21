@@ -47,6 +47,7 @@ pub use smudges::{GroundEffect, GroundMarks};
 mod gatherers;
 mod harvest;
 mod home;
+mod humans;
 mod live;
 mod map_view;
 pub use map_view::MapView;
@@ -733,7 +734,8 @@ pub struct StartRequest {
     /// Multi-side skirmish seats. Empty → legacy 0/1 mode; non-empty rejects campaign.
     #[serde(default, rename = "skirmishSeats")]
     pub skirmish_seats: Vec<SkirmishSeat>,
-    /// Count every occupied slot against the online limit, including computers.
+    /// Online human seats occupy the first room rows. The remaining map
+    /// starts can still belong to computer opponents.
     #[serde(default, rename = "online", skip_serializing_if = "std::ops::Not::not")]
     pub online: bool,
     /// Short-game win/loss (buildings / base units). Omitted → false.
@@ -1108,6 +1110,8 @@ fn effect_explored(event: &CombatVisual, vision: Option<&VisionState>) -> bool {
 
 /// One live battle per match instance. Failed `start` keeps the previous fight.
 pub struct BattleSession {
+    humans: BTreeMap<u8, humans::Human>,
+    local_side: u8,
     retired: Option<SnapshotBuffers>,
     masked_rows: Vec<(usize, u32)>,
     battle: Option<Battle>,
@@ -1204,6 +1208,8 @@ pub struct BattleSession {
 impl Default for BattleSession {
     fn default() -> Self {
         Self {
+            humans: BTreeMap::new(),
+            local_side: SIDE_PLAYER,
             retired: None,
             masked_rows: Vec::new(),
             battle: None,
@@ -1400,36 +1406,51 @@ impl BattleSession {
         self.feedback.drain_pings()
     }
 
-    /// Resign the local player (side 0) through settlement lifecycle.
+    /// Resign the local player through settlement lifecycle.
     pub fn resign_player(&mut self) -> bool {
+        if !self.humans.is_empty() {
+            return self.resign_human(self.local_side);
+        }
         let Some(battle) = self.battle.as_mut() else {
             return false;
         };
-        self.settlement
-            .resign(battle, self.rules.as_ref(), &self.unit_meta, 0)
+        self.settlement.resign(
+            battle,
+            self.rules.as_ref(),
+            &self.unit_meta,
+            self.local_side,
+        )
     }
 
     /// Drop / leave a skirmish side.
     pub fn drop_player(&mut self, side: u8) -> bool {
+        if !self.humans.is_empty() {
+            self.select_actor(SIDE_PLAYER);
+            self.sync_side_funds();
+        }
         let Some(battle) = self.battle.as_mut() else {
             return false;
         };
-        self.settlement
-            .drop_player(battle, self.rules.as_ref(), &self.unit_meta, side)
+        let ok = self
+            .settlement
+            .drop_player(battle, self.rules.as_ref(), &self.unit_meta, side);
+        self.select_actor(self.local_side);
+        ok
     }
 
     /// Mutual alliance at the instant a player opens the diplomacy screen.
     pub fn skirmish_allied(&self, side: u8) -> bool {
         self.battle.as_ref().is_some_and(|battle| {
+            let side = self.view_side(side);
             battle.is_combatant(side)
-                && battle.allied(SIDE_PLAYER, side)
-                && battle.allied(side, SIDE_PLAYER)
+                && battle.allied(self.local_side, side)
+                && battle.allied(side, self.local_side)
         })
     }
 
     /// Current local seat, including transitions to observer during a match.
     pub fn local_is_observer(&self) -> bool {
-        self.settlement.players().seat(SIDE_PLAYER).observer
+        self.settlement.players().seat(self.actor()).observer
     }
 
     /// Observe-game promotion for `side`.
@@ -1449,8 +1470,17 @@ impl BattleSession {
     /// Drain player lifecycle events (resign / drop / stalemate warning / …).
     pub fn drain_life_events(&mut self) -> Vec<LifeEvent> {
         let players = self.settlement.players_mut();
-        let events = players.drain_events().to_vec();
+        let mut events = players.drain_events().to_vec();
         players.clear_events();
+        for event in &mut events {
+            match event {
+                LifeEvent::Resigned { side, .. }
+                | LifeEvent::Dropped { side, .. }
+                | LifeEvent::Defeated { side, .. }
+                | LifeEvent::Reconnected { side } => *side = self.view_side(*side),
+                LifeEvent::StalemateWarning => {}
+            }
+        }
         events
     }
 
@@ -1483,7 +1513,7 @@ impl BattleSession {
     /// The promotion clock is local presentation data, independent of selection.
     pub fn rank_insignia(&self, unit: &UnitDto) -> Option<(u8, Option<u32>)> {
         let battle = self.battle.as_ref()?;
-        let (level, promoted) = battle.insignia_for(SIDE_PLAYER, unit.id)?;
+        let (level, promoted) = battle.insignia_for(battle.human_side(), unit.id)?;
         Some((
             level as u8,
             promoted.map(|start| battle.tick_count().wrapping_sub(start)),
@@ -1507,12 +1537,13 @@ impl BattleSession {
     /// The unit owner's alliance controls disclosure of shared repair capability.
     pub fn repair_indicator(&self, unit: &UnitDto) -> Option<(bool, bool)> {
         let battle = self.battle.as_ref()?;
-        if unit.kind == KIND_BASE || !battle.allied(unit.side, SIDE_PLAYER) {
+        let owner = self.view_side(unit.side);
+        if unit.kind == KIND_BASE || !battle.allied(owner, self.local_side) {
             return None;
         }
         let infantry = unit.kind == rera21_sim::battle::KIND_INFANTRY;
         let biological = infantry || battle.rank_display(unit.id)?.2;
-        let period = self.facilities.healing_period(unit.side, biological)?;
+        let period = self.facilities.healing_period(owner, biological)?;
         if !infantry
             && self.rules.as_ref().is_some_and(|rules| {
                 techno_for(&self.unit_meta, rules, unit.id)
@@ -1559,7 +1590,7 @@ impl BattleSession {
     pub fn reselect_after_launch(&self, id: u32) -> bool {
         self.battle
             .as_ref()
-            .and_then(|battle| battle.boarding_infantry_type(id, SIDE_PLAYER))
+            .and_then(|battle| battle.boarding_infantry_type(id, battle.human_side()))
             .and_then(|index| self.rules.as_ref()?.abilities(index))
             .is_some_and(|profile| profile.reselect_if_limboed)
     }
@@ -1574,7 +1605,7 @@ impl BattleSession {
         let order = battle
             .player_interaction_target(id)
             .map(|target| OrderTarget::Approach { target })
-            .or_else(|| self.harvest.order_target(id))
+            .or_else(|| self.harvest.order_target_for(id, battle.human_side()))
             .or_else(|| battle.player_order_target(id))?;
         if let OrderTarget::Attack { target }
         | OrderTarget::Approach { target }
@@ -1729,14 +1760,14 @@ impl BattleSession {
     pub fn can_view_capacity(&self, owner: u8) -> bool {
         self.battle
             .as_ref()
-            .is_some_and(|b| b.allied(SIDE_PLAYER, owner))
+            .is_some_and(|b| b.allied(self.local_side, self.view_side(owner)))
     }
 
     fn visible_capacity_owner(&self, id: u32) -> Option<&Battle> {
         let battle = self.battle.as_ref()?;
         let unit = unit_by_sorted_id(battle.units(), id)?;
         (unit.hp > 0
-            && self.can_view_capacity(unit.side)
+            && battle.allied(self.local_side, unit.side)
             && unit_visible(unit, self.vision.as_ref(), battle))
         .then_some(battle)
     }
@@ -1910,7 +1941,7 @@ impl BattleSession {
     pub fn observing_skirmish_defeat(&self) -> bool {
         self.mission.is_none()
             && self.settlement.announcement().is_some()
-            && self.settlement.defeated(SIDE_PLAYER)
+            && self.settlement.defeated(self.local_side)
     }
 
     /// Local radar availability after the most recent economy change. An
@@ -1924,7 +1955,7 @@ impl BattleSession {
             return None;
         }
         let battle = self.battle.as_ref()?;
-        Some(battle.radar_enabled_with_power(0, self.factory.control_powered()))
+        Some(battle.radar_enabled_with_power(battle.human_side(), self.factory.control_powered()))
     }
 
     /// The sidebar scales to installed building ratings, while its colors
@@ -2183,11 +2214,11 @@ impl BattleSession {
     pub fn has_psychic_coverage(&self) -> bool {
         self.battle
             .as_ref()
-            .is_some_and(|b| b.has_psychic_coverage(SIDE_PLAYER))
+            .is_some_and(|b| b.has_psychic_coverage(self.actor()))
     }
 
     pub fn visible_psychic_aim(&self, source: u32) -> Option<[i32; 3]> {
-        let point = self.battle.as_ref()?.psychic_intent(SIDE_PLAYER, source)?;
+        let point = self.battle.as_ref()?.psychic_intent(self.actor(), source)?;
         self.visible_body(source)?;
         Some(point)
     }
@@ -2265,7 +2296,7 @@ impl BattleSession {
     pub fn structure_blacked_out(&self, id: u32) -> Option<bool> {
         let battle = self.visible_body(id)?;
         let side = unit_by_sorted_id(battle.units(), id)?.side;
-        let frames = if side == SIDE_PLAYER {
+        let frames = if side == battle.human_side() {
             self.factory.blackout_frames()
         } else if let Some(slot) = battle.mission_house(id) {
             return Some(battle.mission_blacked_out(slot) || battle.grid_drained(side));
@@ -2437,7 +2468,7 @@ impl BattleSession {
         }
         let battle = self.battle.as_ref()?;
         let unit = unit_by_sorted_id(battle.units(), id)?;
-        if unit.side != 0 || unit.hp <= 0 || unit.kind != 2 {
+        if unit.side != battle.human_side() || unit.hp <= 0 || unit.kind != 2 {
             return None;
         }
         if battle.buildup(id).is_some() {
@@ -2651,7 +2682,10 @@ impl BattleSession {
     /// Keep selection order for formation ties and voice feedback.
     pub fn retain_ground_movers(&self, ids: &mut Vec<u32>) {
         if let Some(battle) = &self.battle {
-            ids.retain(|&id| !battle.infantry_holds_ground(id));
+            ids.retain(|&id| {
+                (self.humans.is_empty() || battle.player_controls(id))
+                    && !battle.infantry_holds_ground(id)
+            });
         }
     }
 
@@ -2870,7 +2904,7 @@ impl BattleSession {
         }
         // In a mission each repairer's house can have its own treaties.
         if tgt.kind != KIND_BASE
-            && (battle.is_campaign() || battle.orders_allied(SIDE_PLAYER, tgt.side))
+            && (battle.is_campaign() || battle.orders_allied(battle.human_side(), tgt.side))
         {
             let repairers: Vec<_> = ids
                 .iter()
@@ -3105,7 +3139,7 @@ impl BattleSession {
     pub fn structure_readout(&self, id: u32) -> Option<StructureReadout> {
         let battle = self.battle.as_ref()?;
         let unit = unit_by_sorted_id(battle.units(), id)?;
-        if unit.side != rera21_sim::battle::SIDE_PLAYER
+        if unit.side != battle.human_side()
             || unit.kind != KIND_BASE
             || unit.hp <= 0
             || (battle.buildup(id).is_some() && !self.packing.iter().any(|order| order.id == id))
@@ -4096,7 +4130,7 @@ impl BattleSession {
         }
 
         // Local pause only when the profile allows and this is not a campaign.
-        let allow_pause = profile.module.opening.allow_pause && !req.campaign;
+        let allow_pause = profile.module.opening.allow_pause && !req.campaign && !req.online;
 
         // A new counter rolls up from zero. The treasury is already spendable.
         self.sidebar_balance = sidebar_balance::Balance::default();
@@ -4182,9 +4216,10 @@ impl BattleSession {
                     .set_credits(opp.side(), opp.credits());
             }
         }
+        self.open_humans(&req.skirmish_seats, &req.skirmish_countries, req.faction);
         // Bind tick-zero arrivals before revealing. Mission effects override live sight.
         if self.vision.is_some() || !self.bindings.broadcasts.is_empty() {
-            self.paint_local_vision();
+            self.visit_humans(Self::paint_local_vision);
         }
         if let (Some(screen), Some(mission), Some(battle)) =
             (&self.screen_sight, &mut self.mission, &self.battle)
@@ -4197,7 +4232,7 @@ impl BattleSession {
         // Seed shared vision + AllyReveal for seats that already share alliances.
         self.sync_opening_shared_vision();
         self.sync_diplomacy_vision(true);
-        self.refresh_home_center(true);
+        self.visit_humans(|session| session.refresh_home_center(true));
         self.state()
     }
 
@@ -4226,7 +4261,9 @@ impl BattleSession {
         } else {
             selected
         };
+        self.select_actor(SIDE_PLAYER);
         let (span, shots, impacts) = self.advance_batch(ticks, selected, &mut continue_batch, true);
+        self.select_actor(self.local_side);
         // Multi-tick batches must respect both event-time and final visibility.
         if span == 1 {
             self.snapshot_visible(shots, impacts)
@@ -4246,7 +4283,9 @@ impl BattleSession {
         let Some(end) = battle.tick_count().checked_add(ticks) else {
             return false;
         };
+        self.select_actor(SIDE_PLAYER);
         self.advance_batch(ticks, selected, || true, false);
+        self.select_actor(self.local_side);
         // Loading a save must not announce eliminations from the replay.
         self.settlement.players_mut().clear_events();
         drop(self.drain_structure_announcements());
@@ -4273,7 +4312,7 @@ impl BattleSession {
         let mut state = rera21_sim::battle::SyncStamp::new(battle.sync_stamp());
         state.word(self.next_id);
         self.wings.stamp(&mut state, battle);
-        self.factory.stamp_production(&mut state);
+        self.stamp_humans(&mut state);
         self.stamp_sales(&mut state);
         for ai in &self.opponents {
             ai.stamp_decisions(&mut state);
@@ -4343,7 +4382,8 @@ impl BattleSession {
                 break;
             }
             if let Some(battle) = &self.battle {
-                self.sidebar_balance.advance(battle.credits());
+                self.sidebar_balance
+                    .advance(battle.human_credits(self.local_side).unwrap_or_default());
             }
             // Settlement runs before Battle::tick clears last turn's visuals.
             // Capture only the new suffix, even on a turn that ends the match.
@@ -4455,9 +4495,31 @@ impl BattleSession {
                         &self.factory,
                         &self.opponents,
                     );
+                    for (&side, human) in &self.humans {
+                        let abilities = &mut self.bindings.abilities;
+                        let house = abilities
+                            .unit_country(battle, 0, side)
+                            .and_then(|name| rules.country(name))
+                            .map_or_else(
+                                || abilities.house_side_for(rules, side),
+                                |country| country.side as u8,
+                            );
+                        abilities.bind_crew_prices(
+                            battle,
+                            rules,
+                            side,
+                            house,
+                            human.factory.crew_prices(),
+                        );
+                    }
                 }
                 let explored = |side, x, y| {
-                    side != SIDE_PLAYER || self.vision.as_ref().is_none_or(|v| v.is_explored(x, y))
+                    let vision = if side == SIDE_PLAYER {
+                        self.vision.as_ref()
+                    } else {
+                        self.humans.get(&side).and_then(|h| h.vision.as_ref())
+                    };
+                    vision.is_none_or(|v| v.is_explored(x, y))
                 };
                 battle.tick_with_sight(&explored, |world| {
                     self.wings.refresh_formations(world);
@@ -4482,6 +4544,7 @@ impl BattleSession {
                     world.sync_flight_ids(&mut self.next_id);
                 });
                 battle.sync_flight_ids(&mut self.next_id);
+                Self::settle_refinery_transfers(battle, &mut self.opponents);
                 if let Some(rules) = rules {
                     control_orders::advance(
                         battle,
@@ -4544,10 +4607,16 @@ impl BattleSession {
                 }
             }
             if let (Some(battle), Some(rules)) = (&mut self.battle, &self.rules) {
-                deploy::finish_unfolds(battle, rules, &mut self.factory, &mut self.unit_meta);
+                deploy::finish_human_unfolds(
+                    battle,
+                    rules,
+                    &mut self.factory,
+                    &mut self.unit_meta,
+                    &mut self.humans,
+                );
             }
             // Order effects once — produced by the single tick_order_queues inside Battle::tick.
-            self.finish_packing();
+            self.visit_humans(Self::finish_packing);
             self.advance_sales();
             self.repair_computer_buildings();
             self.apply_session_order_effects();
@@ -4632,7 +4701,7 @@ impl BattleSession {
             }
             // Only an irrevocable local defeat enters the closing spectator
             // view. Capture it before the last turn consumes the decision.
-            let observe_defeat = self.observing_skirmish_defeat();
+            let deciding = self.mission.is_none() && self.settlement.announcement().is_some();
             if let Some(battle) = self.battle.as_mut() {
                 self.settlement.collect_scores(battle);
                 self.settlement.complete_if_due(battle);
@@ -4640,29 +4709,31 @@ impl BattleSession {
             // Live sight first; scripted drain_sight may reveal or re-cover afterward.
             self.refresh_session_vision();
             self.apply_mission_sight(sight);
-            if let Some(vision) = self.vision.as_mut() {
-                let battle = self.battle.as_ref().unwrap();
-                for scan in self.support.drain_sight() {
-                    apply_scan(
-                        battle,
-                        scan,
-                        self.observer_rings,
-                        vision,
-                        self.screen_sight.as_mut(),
-                        self.bindings.vision_bank_mut(),
-                    );
-                }
-                if observe_defeat {
-                    // Private playback only. Never contribute this effect to a
-                    // faction's sight sources, shared bank or satellite state.
-                    vision.apply_effect(SightEffect::RevealAll);
-                    if let Some(screen) = self.screen_sight.as_mut() {
-                        screen.plane.apply_effect(SightEffect::RevealAll);
+            let scans: Vec<_> = self.support.drain_sight().collect();
+            if deciding || !scans.is_empty() {
+                self.visit_humans(|session| {
+                    let defeated = deciding && session.settlement.defeated(session.actor());
+                    let Some(vision) = session.vision.as_mut() else {
+                        return;
+                    };
+                    for &scan in &scans {
+                        apply_scan(
+                            session.battle.as_ref().unwrap(),
+                            scan,
+                            session.observer_rings,
+                            vision,
+                            session.screen_sight.as_mut(),
+                            session.bindings.vision_bank_mut(),
+                        );
                     }
-                }
-            } else {
-                // An unshrouded session still consumes the one-shot exposure queue.
-                drop(self.support.drain_sight());
+                    if defeated {
+                        // Playback only. Never write to the shared sight bank.
+                        vision.apply_effect(SightEffect::RevealAll);
+                        if let Some(screen) = session.screen_sight.as_mut() {
+                            screen.plane.apply_effect(SightEffect::RevealAll);
+                        }
+                    }
+                });
             }
             // Accumulate after this tick's vision so shroud matches fire-time sight,
             // not a later re-cover in the same fast-forward batch.
@@ -4715,14 +4786,14 @@ impl BattleSession {
         self.facility_cues
             .extend(battle.facility_cues().iter().copied().filter(|cue| {
                 match cue {
-                    FacilityCue::Garrison(g) => g.side == SIDE_PLAYER,
+                    FacilityCue::Garrison(g) => g.side == self.local_side,
                     FacilityCue::Captured {
                         prior_side, side, ..
-                    } => (*prior_side == SIDE_PLAYER) != (*side == SIDE_PLAYER),
-                    FacilityCue::Serviced { side, .. } => *side == SIDE_PLAYER,
+                    } => (*prior_side == self.local_side) != (*side == self.local_side),
+                    FacilityCue::Serviced { side, .. } => *side == self.local_side,
                     FacilityCue::Recycled { side, building, .. }
                     | FacilityCue::Repaired { side, building, .. } => {
-                        *side == SIDE_PLAYER
+                        *side == self.local_side
                             || unit_by_sorted_id(battle.units(), *building)
                                 .is_some_and(|u| unit_visible(u, sight, battle))
                     }
@@ -4732,7 +4803,12 @@ impl BattleSession {
     }
 
     pub fn drain_infiltration_cues(&mut self) -> impl Iterator<Item = InfiltrationCue> + '_ {
-        self.infiltration_cues.drain(..)
+        let viewer = self.local_side;
+        self.infiltration_cues.drain(..).map(move |mut cue| {
+            cue.spy = Self::project_side(viewer, cue.spy);
+            cue.victim = Self::project_side(viewer, cue.victim);
+            cue
+        })
     }
 
     pub fn drain_facility_cues(
@@ -4740,7 +4816,21 @@ impl BattleSession {
     ) -> impl Iterator<Item = (FacilityCue, Option<&str>)> + '_ {
         self.collect_facility_cues();
         let rules = self.rules.as_ref();
-        self.facility_cues.drain(..).map(move |cue| {
+        let viewer = self.local_side;
+        self.facility_cues.drain(..).map(move |mut cue| {
+            let side = match &mut cue {
+                FacilityCue::Garrison(g) => &mut g.side,
+                FacilityCue::Captured {
+                    side, prior_side, ..
+                } => {
+                    *prior_side = Self::project_side(viewer, *prior_side);
+                    side
+                }
+                FacilityCue::Repaired { side, .. }
+                | FacilityCue::Recycled { side, .. }
+                | FacilityCue::Serviced { side, .. } => side,
+            };
+            *side = Self::project_side(viewer, *side);
             let source = match cue {
                 FacilityCue::Captured {
                     source: Some(key), ..
@@ -4776,7 +4866,7 @@ impl BattleSession {
         let sight = self.vision.as_ref();
         self.deployment_cues
             .extend(battle.deployment_cues().iter().copied().filter(|cue| {
-                cue.side == SIDE_PLAYER
+                cue.side == self.local_side
                     || unit_by_sorted_id(battle.units(), cue.id)
                         .is_some_and(|u| unit_visible(u, sight, battle))
             }));
@@ -4787,7 +4877,9 @@ impl BattleSession {
     pub fn drain_deployment_cues(&mut self) -> impl Iterator<Item = (DeploymentCue, &str)> + '_ {
         self.collect_deployment_cues();
         let rules = self.rules.as_ref();
-        self.deployment_cues.drain(..).filter_map(move |cue| {
+        let viewer = self.local_side;
+        self.deployment_cues.drain(..).filter_map(move |mut cue| {
+            cue.side = Self::project_side(viewer, cue.side);
             let name = rules?.get_by_index(cue.source)?.id.as_str();
             Some((cue, name))
         })
@@ -4803,7 +4895,7 @@ impl BattleSession {
         let sight = self.vision.as_ref();
         self.damage_cues
             .extend(battle.damage_cues().iter().copied().filter(|e| {
-                e.side == SIDE_PLAYER
+                e.side == self.local_side
                     || unit_by_sorted_id(battle.units(), e.target)
                         .is_some_and(|u| unit_visible(u, sight, battle))
             }));
@@ -4813,7 +4905,11 @@ impl BattleSession {
     pub fn drain_damage_cues(&mut self) -> impl Iterator<Item = DamageCue> + '_ {
         // A command can also change HP directly between two simulation steps.
         self.collect_damage_cues();
-        self.damage_cues.drain(..)
+        let viewer = self.local_side;
+        self.damage_cues.drain(..).map(move |mut cue| {
+            cue.side = Self::project_side(viewer, cue.side);
+            cue
+        })
     }
 
     pub fn drain_combat_effects(
@@ -5080,6 +5176,7 @@ impl BattleSession {
     }
 
     fn collect_tick_fx(&mut self, shots: &mut Vec<ShotDto>, impacts: &mut Vec<ShotDto>) {
+        self.select_actor(self.local_side);
         self.collect_deployment_cues();
         self.collect_facility_cues();
         self.collect_damage_cues();
@@ -5087,7 +5184,7 @@ impl BattleSession {
         let listening = !self.local_is_observer() && !self.observing_skirmish_defeat();
         let battle = self.battle.as_mut().expect("session present");
         if listening {
-            for i in battle.sensed_enemies(SIDE_PLAYER) {
+            for i in battle.sensed_enemies(battle.human_side()) {
                 let u = &battle.units()[i];
                 if unit_visible_at(u, i, self.vision.as_ref(), battle) {
                     self.sensor_cues.push(SensorCue {
@@ -5151,6 +5248,7 @@ impl BattleSession {
         }
         self.collect_combat_visuals(0);
         self.collect_shots(shots);
+        self.select_actor(SIDE_PLAYER);
     }
 
     fn collect_combat_visuals(&mut self, first: usize) {
@@ -6130,7 +6228,10 @@ impl BattleSession {
                         b.units()
                             .iter()
                             .filter(|u| {
-                                u.side == 0 && u.kind == 2 && u.hp > 0 && u.id >= prior_next
+                                u.side == b.human_side()
+                                    && u.kind == 2
+                                    && u.hp > 0
+                                    && u.id >= prior_next
                             })
                             .map(|u| u.id)
                             .min()
@@ -6167,7 +6268,7 @@ impl BattleSession {
         let rules = self.rules.as_ref()?;
         let eligible = |u: &Unit| {
             u.id != exclude_id
-                && u.side == 0
+                && u.side == battle.human_side()
                 && u.hp > 0
                 && u.kind == KIND_BASE
                 && battle.buildup(u.id).is_none()
@@ -6443,6 +6544,11 @@ impl BattleSession {
         }
         // Snapshot combatant purses before spy settle (player ledger + AI wallets).
         self.facilities.set_side_purse(0, battle.credits());
+        for (&side, human) in &mut self.humans {
+            human.factory.decay_blackout();
+            self.facilities
+                .set_side_purse(side, battle.human_credits(side).unwrap_or_default());
+        }
         for opp in &self.opponents {
             self.facilities.set_side_purse(opp.side(), opp.credits());
         }
@@ -6493,6 +6599,30 @@ impl BattleSession {
                 }
             },
         );
+        // Every factory sees the same owner-ordered world and draws IDs from
+        // the same sequence. Ore, oil and recycling have already run once.
+        for (&side, human) in &mut self.humans {
+            if self.settlement.defeated(side) {
+                continue;
+            }
+            battle.select_human(side);
+            battle.grant(std::mem::take(&mut income[usize::from(side)]));
+            human
+                .factory
+                .set_extra_output(self.facilities.extra_power(side));
+            human.factory.tick_with_side_income(
+                &mut LiveBattle::new(battle, rules, &mut self.unit_meta, &mut self.next_id),
+                Some(factory::FreeCredit::sides(
+                    &mut income,
+                    self.bindings.abilities(),
+                )),
+                |_| {},
+            );
+            self.factory
+                .doorway_births
+                .append(&mut human.factory.doorway_births);
+            battle.select_human(SIDE_PLAYER);
+        }
         let produced = self.next_id > id_before;
         // Feed each Opponent. Defeated seats stay skipped for the rest of the match.
         // Computer miner income already landed in `income` via tick_with_slaves.
@@ -6575,18 +6705,12 @@ impl BattleSession {
             if let InfiltrationKind::SuperWeapon(rule) = cue.kind {
                 self.support.sabotage((cue.victim, cue.victim_house), rule);
             }
-            if cue.spy == SIDE_PLAYER || cue.victim == SIDE_PLAYER {
+            if cue.spy == self.local_side || cue.victim == self.local_side {
                 self.infiltration_cues.push(cue);
             }
         }
         for side in effects.shroud_reset {
-            let touch_player = self.bindings.apply_side_sight(side, false);
-            if touch_player && let Some(vision) = self.vision.as_mut() {
-                vision.apply_effect(SightEffect::Reset);
-                if let Some(screen) = &mut self.screen_sight {
-                    screen.plane.apply_effect(SightEffect::Reset);
-                }
-            }
+            self.apply_human_sight(side, false);
         }
         for (side_i, delta) in effects.side_credits.iter().enumerate() {
             if *delta == 0 {
@@ -6597,6 +6721,18 @@ impl BattleSession {
                 opp.apply_credit_delta(*delta);
             } else if side == 0 {
                 // Player victim losses already hit the ledger inside credit_spy.
+            } else if self.humans.contains_key(&side) {
+                let b = self.battle.as_mut().unwrap();
+                if *delta > 0 {
+                    b.grant_human(side, *delta as u32);
+                } else {
+                    b.spend_human(
+                        side,
+                        delta
+                            .unsigned_abs()
+                            .min(b.human_credits(side).unwrap_or_default()),
+                    );
+                }
             } else {
                 let cur = self.settlement.players().seat(side).credits;
                 let next = if *delta >= 0 {
@@ -6609,16 +6745,24 @@ impl BattleSession {
         }
         if let Some(battle) = &mut self.battle {
             for (owner, frames) in effects.power_blackout {
-                Self::blackout_foreign(battle, &mut self.opponents, owner, frames);
+                if let Some(human) = self.humans.get_mut(&owner.side) {
+                    human.factory.apply_power_blackout(frames);
+                } else {
+                    Self::blackout_foreign(battle, &mut self.opponents, owner, frames);
+                }
             }
         }
         for (spy_side, tech) in effects.stolen_tech {
-            if let Some(opp) = self.opponents.iter_mut().find(|o| o.side() == spy_side) {
+            if let Some(human) = self.humans.get_mut(&spy_side) {
+                human.factory.add_stolen_tech(tech);
+            } else if let Some(opp) = self.opponents.iter_mut().find(|o| o.side() == spy_side) {
                 opp.note_stolen_tech(tech);
             }
         }
         for (spy_side, kind) in effects.veteran_factory {
-            if let Some(opp) = self.opponents.iter_mut().find(|o| o.side() == spy_side) {
+            if let Some(human) = self.humans.get_mut(&spy_side) {
+                human.factory.add_veteran_type(kind);
+            } else if let Some(opp) = self.opponents.iter_mut().find(|o| o.side() == spy_side) {
                 opp.note_veteran_factory(kind);
             }
         }
@@ -6629,7 +6773,12 @@ impl BattleSession {
         if let Some(battle) = self.battle.as_ref() {
             self.settlement
                 .players_mut()
-                .set_credits(0, battle.credits());
+                .set_credits(0, battle.human_credits(0).unwrap_or_default());
+            for &side in self.humans.keys() {
+                self.settlement
+                    .players_mut()
+                    .set_credits(side, battle.human_credits(side).unwrap_or_default());
+            }
         }
         for opp in &self.opponents {
             self.settlement
@@ -6849,11 +6998,15 @@ impl BattleSession {
                 let _ = self.bindings.sync_shared_vision(viewer, &peers);
             }
         }
-        if let (Some(vision), Some(bank)) = (self.vision.as_mut(), self.bindings.vision_bank())
-            && let Some(layer) = bank.get(0)
-        {
-            let _ = vision.merge_explored_from(layer);
-        }
+        self.visit_humans(|session| {
+            let side = session.actor();
+            if let (Some(vision), Some(bank)) =
+                (session.vision.as_mut(), session.bindings.vision_bank())
+                && let Some(layer) = bank.get(side)
+            {
+                let _ = vision.merge_explored_from(layer);
+            }
+        });
         if let Some(battle) = self.battle.as_mut() {
             battle.detection_refresh_diplomacy();
         }
@@ -6971,15 +7124,19 @@ impl BattleSession {
         if let Some(bank) = self.bindings.vision_bank_mut() {
             let _ = bank.reveal_building_for(viewer, x, y, 1, 1, radius);
         }
-        if viewer == SIDE_PLAYER
-            && let Some(vision) = self.vision.as_mut()
-        {
+        if viewer != SIDE_PLAYER && !self.humans.contains_key(&viewer) {
+            return;
+        }
+        let prior = self.actor();
+        self.select_actor(viewer);
+        if let Some(vision) = self.vision.as_mut() {
             vision.reveal_building(x, y, 1, 1, radius);
             if let (Some(screen), Some(battle)) = (&mut self.screen_sight, &self.battle) {
                 let dz = ground_sight_shift(battle, x, y);
                 screen.plane.reveal_building(x - dz, y - dz, 1, 1, radius);
             }
         }
+        self.select_actor(prior);
     }
 
     /// Open the whole map for the local player without discovering anything.
@@ -7186,7 +7343,7 @@ impl BattleSession {
                 collect_bridge_repairs(
                     &mut self.bridge_repairs,
                     battle.drain_radar_pulses(),
-                    SIDE_PLAYER,
+                    self.local_side,
                 );
             }
             return;
@@ -7231,7 +7388,7 @@ impl BattleSession {
             collect_bridge_repairs(
                 &mut self.bridge_repairs,
                 battle.drain_radar_pulses(),
-                SIDE_PLAYER,
+                self.local_side,
             );
             if let Some(bank) = self.bindings.vision_bank_mut() {
                 drain_and_apply_gaps(bank, battle);
@@ -7261,21 +7418,12 @@ impl BattleSession {
             }
         }
         self.bindings.grant_scratch.clear();
-        // Vision by picker side: bank layer + local player DTO when side 0.
+        // Each picker updates the bank and their own world and screen views.
         for &side in &reveal_sides {
-            let touch_player = self.bindings.apply_side_sight(side, true);
-            if touch_player {
-                self.feed_whole_map();
-            }
+            self.apply_human_sight(side, true);
         }
         for &side in &reset_sides {
-            let touch_player = self.bindings.apply_side_sight(side, false);
-            if touch_player && let Some(vision) = self.vision.as_mut() {
-                vision.apply_effect(SightEffect::Reset);
-                if let Some(screen) = &mut self.screen_sight {
-                    screen.plane.apply_effect(SightEffect::Reset);
-                }
-            }
+            self.apply_human_sight(side, false);
         }
         // Single-cell ore upsert — never wipe the rest of the map layer.
         if !ore_cells.is_empty()
@@ -7582,6 +7730,8 @@ impl BattleSession {
         self.support.sync_grid(battle, &self.unit_meta, |side| {
             if side == SIDE_PLAYER {
                 powered
+            } else if let Some(human) = self.humans.get(&side) {
+                human.factory.control_powered()
             } else {
                 opponents
                     .iter()
@@ -7638,6 +7788,11 @@ impl BattleSession {
             if owner.side == SIDE_PLAYER {
                 self.factory.apply_power_blackout(frames);
                 self.factory.refresh(battle, rules, &self.unit_meta);
+            } else if let Some(human) = self.humans.get_mut(&owner.side) {
+                human.factory.apply_power_blackout(frames);
+                battle.select_human(owner.side);
+                human.factory.refresh(battle, rules, &self.unit_meta);
+                battle.select_human(SIDE_PLAYER);
             } else {
                 Self::blackout_foreign(battle, &mut self.opponents, owner, frames);
             }
@@ -7831,11 +7986,16 @@ impl BattleSession {
     }
 
     fn refresh_session_vision(&mut self) {
+        self.visit_humans(Self::refresh_human_vision);
+    }
+
+    fn refresh_human_vision(&mut self) {
         self.paint_local_vision();
         self.refresh_home_center(false);
         // Multi-faction bank: share ordinary sources, not the private satellite feed.
+        let side = self.actor();
         if let Some(bank) = self.bindings.vision_bank_mut() {
-            bank.refresh_side(0, &self.sight_scratch);
+            bank.refresh_side(side, &self.sight_scratch);
         }
         if let (Some(battle), Some(world)) = (&self.battle, &mut self.vision) {
             let aircraft_radius = self.rules.as_ref().map_or(0, |rules| {
@@ -7955,7 +8115,7 @@ impl BattleSession {
                 .unwrap_or(0);
             let uniform = if unit.kind == rera21_sim::battle::KIND_INFANTRY {
                 battle
-                    .disclosed_infantry_type(SIDE_PLAYER, index)
+                    .disclosed_infantry_type(battle.human_side(), index)
                     .and_then(|key| self.rules.as_ref()?.get_by_index(key.checked_sub(1)?))
             } else {
                 None
@@ -7991,6 +8151,7 @@ impl BattleSession {
                 battle.air_height(unit.id),
                 flash_until,
             );
+            dto.side = self.view_side(dto.side);
             dto.shared_control = self.mission.is_some()
                 && unit.side != SIDE_PLAYER
                 && battle.player_controls_at(index);
@@ -8025,11 +8186,12 @@ impl BattleSession {
         if let Some(drops) = descents.as_deref_mut() {
             for drop in drops {
                 drop.bind_visuals(battle);
+                drop.side = self.view_side(drop.side);
             }
         }
         BattleResponse::State {
             tick: battle.tick_count(),
-            winner: battle.winner(),
+            winner: battle.winner().map(|result| self.local_result(result)),
             units,
             credits: battle.credits(),
             queue,
@@ -8164,7 +8326,7 @@ fn cargo_snapshot(
         };
         // Only occupied shelters disclose their garrison to non-allies.
         if host.hp <= 0
-            || (!battle.allied(SIDE_PLAYER, host.side)
+            || (!battle.allied(battle.human_side(), host.side)
                 && !(host.kind == KIND_BASE && battle.is_shelter(carrier)))
             || !unit_visible(host, vision, battle)
         {
@@ -8270,8 +8432,8 @@ fn apply_scan(
             observe(layer, offset);
         }
         if local
-            && side != SIDE_PLAYER
-            && let Some(layer) = bank.get_mut(SIDE_PLAYER)
+            && side != battle.human_side()
+            && let Some(layer) = bank.get_mut(battle.human_side())
         {
             observe(layer, offset);
         }
@@ -8376,7 +8538,7 @@ fn unit_grants_sight(battle: &Battle, index: usize, side: u8) -> bool {
 /// Live sight for player / passive ally, or configured skirmish allies of side 0.
 fn sight_contributor(battle: &Battle, side: u8) -> bool {
     if battle.skirmish_configured() {
-        battle.allied(0, side)
+        battle.allied(battle.human_side(), side)
     } else {
         shares_live_sight(side)
     }
@@ -8401,7 +8563,7 @@ fn unit_visible_at(
     vision::visible_at(
         battle,
         index,
-        SIDE_PLAYER,
+        battle.human_side(),
         vision,
         unit_grants_sight(battle, index, unit.side),
     )
@@ -8460,7 +8622,7 @@ fn shroud_source_visible(id: u32, battle: &Battle, vision: &VisionState) -> bool
     };
     let unit = &battle.units()[i];
     if unit.in_parasite_limbo() {
-        battle.body_visible_at(SIDE_PLAYER, i)
+        battle.body_visible_at(battle.human_side(), i)
     } else {
         unit_visible_at(unit, i, Some(vision), battle)
     }
@@ -8773,19 +8935,16 @@ fn validate_skirmish_seats(req: &StartRequest) -> Result<(), &'static str> {
     if req.campaign {
         return Err("invalid_request");
     }
-    use rera21_profiles::seats::{MAX_TEAMS, SIDE_SLOTS, SessionKind, row_for_side};
-    let mode = if req.online {
-        SessionKind::Online
-    } else {
-        SessionKind::Solo
+    use rera21_profiles::seats::{
+        MAX_TEAMS, ONLINE_INITIAL_SEATS, SIDE_SLOTS, SOLO_MAX_SEATS, row_for_side,
     };
     let n = req.skirmish_seats.len();
-    if n < 2 || n > mode.limit() {
+    if !(2..=SOLO_MAX_SEATS).contains(&n) {
         return Err("invalid_request");
     }
     let mut seen = [false; SIDE_SLOTS];
     for seat in &req.skirmish_seats {
-        if row_for_side(seat.side).is_none_or(|row| row >= mode.limit())
+        if row_for_side(seat.side).is_none_or(|row| seat.cpu == 0 && row >= ONLINE_INITIAL_SEATS)
             || usize::from(seat.team) > MAX_TEAMS
             || seat.cpu > 3
             || (seat.side == 0 && seat.cpu != 0)

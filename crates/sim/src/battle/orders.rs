@@ -26,6 +26,7 @@ enum QueuedKind {
 /// One queued / in-flight order for a unit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Pending {
+    issuer: u8,
     kind: QueuedKind,
     focus: OrderFocus,
     /// Shared by all recipients of a single command, even for identical targets.
@@ -91,6 +92,7 @@ pub struct OrderBank {
     ally_pairs: Vec<(u8, u8)>,
     next_sequence: u64,
     cheer_ready_at: u32,
+    remote_cheer_ready: BTreeMap<u8, u32>,
     cheer_cooldown: Option<u32>,
     pending_total: u32,
 }
@@ -671,7 +673,7 @@ impl Battle {
                 continue;
             }
             any = true;
-            if u.side != SIDE_PLAYER {
+            if u.side != self.human_side {
                 all_player = false;
             }
         }
@@ -680,7 +682,7 @@ impl Battle {
         }
         // Player UI cheer: one shared cooldown (baseline cheerCooldownTicks).
         // Campaign trigger 113 does not gate on cooldown.
-        if all_player && self.tick < self.order_bank.cheer_ready_at {
+        if all_player && self.cheer_on_cooldown(self.human_side) {
             return 0;
         }
         let mut accepted = 0u32;
@@ -690,9 +692,7 @@ impl Battle {
             }
         }
         if accepted > 0 && all_player {
-            self.order_bank.cheer_ready_at = self
-                .tick
-                .saturating_add(self.order_bank.cheer_cooldown.unwrap_or(300));
+            self.start_cheer_cooldown(self.human_side);
         }
         accepted
     }
@@ -847,6 +847,7 @@ impl Battle {
                 added |= self.order_bank.enqueue(
                     id,
                     Pending {
+                        issuer: self.human_side,
                         kind: QueuedKind::Object(action),
                         rank: 0,
                         focus: OrderFocus::Unit { id: target },
@@ -871,6 +872,7 @@ impl Battle {
             added |= self.order_bank.enqueue(
                 id,
                 Pending {
+                    issuer: self.human_side,
                     kind: QueuedKind::Entry(kind),
                     rank: 0,
                     focus: OrderFocus::Unit { id: target },
@@ -957,6 +959,7 @@ impl Battle {
                 self.order_bank.enqueue(
                     id,
                     Pending {
+                        issuer: self.human_side,
                         kind: QueuedKind::Patrol,
                         focus: OrderFocus::Cell { x, y },
                         sequence,
@@ -977,7 +980,13 @@ impl Battle {
         let mut ready = core::mem::take(&mut self.order_bank.ready);
         ready.clear();
         queues.retain(|&id, queue| {
-            if !self.player_recipient(id, true) {
+            if !self.player_recipient(id, true)
+                || !self.human_banks.is_empty()
+                    && queue.front().is_some_and(|head| {
+                        self.index_of(id)
+                            .is_none_or(|i| self.units[i].side != head.issuer)
+                    })
+            {
                 self.order_bank.pending_total -= queue.len() as u32;
                 return false;
             }
@@ -1000,8 +1009,10 @@ impl Battle {
             ready.sort_unstable_by_key(|(id, p)| (p.sequence, p.rank, *id));
             self.order_bank.advancing = true;
             let mut ids = core::mem::take(&mut self.order_bank.scratch);
+            let previous = self.human_side;
             for group in ready.chunk_by(|a, b| a.1.sequence == b.1.sequence) {
                 let head = group[0].1;
+                self.human_side = head.issuer;
                 let kind = match head.kind {
                     QueuedKind::Standard(kind) => kind,
                     QueuedKind::Patrol => OrderKind::AttackMove,
@@ -1036,6 +1047,7 @@ impl Battle {
                     }
                 }
             }
+            self.human_side = previous;
             ids.clear();
             self.order_bank.scratch = ids;
             self.order_bank.advancing = false;
@@ -1075,6 +1087,7 @@ impl Battle {
             self.order_bank.enqueue(
                 id,
                 Pending {
+                    issuer: self.human_side,
                     kind: QueuedKind::Standard(spec.kind),
                     rank,
                     focus: spec.focus,
@@ -1450,8 +1463,8 @@ impl Battle {
         if self.units[di].hp <= 0 || self.units[di].kind != KIND_BASE {
             return false;
         }
-        if !self.orders_allied(SIDE_PLAYER, self.units[di].side)
-            && self.units[di].side != SIDE_PLAYER
+        if !self.orders_allied(self.human_side, self.units[di].side)
+            && self.units[di].side != self.human_side
         {
             return false;
         }
@@ -1531,18 +1544,44 @@ impl Battle {
         true
     }
 
+    fn cheer_on_cooldown(&self, side: u8) -> bool {
+        let ready = if side == SIDE_PLAYER {
+            self.order_bank.cheer_ready_at
+        } else {
+            self.order_bank
+                .remote_cheer_ready
+                .get(&side)
+                .copied()
+                .unwrap_or_default()
+        };
+        self.tick < ready
+    }
+
+    fn start_cheer_cooldown(&mut self, side: u8) {
+        let ready = self
+            .tick
+            .saturating_add(self.order_bank.cheer_cooldown.unwrap_or(300));
+        if side == SIDE_PLAYER {
+            self.order_bank.cheer_ready_at = ready;
+        } else {
+            self.order_bank.remote_cheer_ready.insert(side, ready);
+        }
+    }
+
     fn exec_cheer(&mut self, id: u32) -> bool {
-        // Single-id path (queued / resolve): still honour shared player cooldown.
-        if self.living_player(id) && self.tick < self.order_bank.cheer_ready_at {
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        let side = self.units[i].side;
+        let player = self.living_player(id);
+        if player && self.cheer_on_cooldown(side) {
             return false;
         }
         if !self.cheer_one(id) {
             return false;
         }
-        if self.living_player(id) {
-            self.order_bank.cheer_ready_at = self
-                .tick
-                .saturating_add(self.order_bank.cheer_cooldown.unwrap_or(300));
+        if player {
+            self.start_cheer_cooldown(side);
         }
         true
     }

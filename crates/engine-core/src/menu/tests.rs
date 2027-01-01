@@ -164,7 +164,7 @@ fn rail_geometry_matches_row_centers_and_rejects_left_panel() {
 }
 
 #[test]
-fn navigation_main_single_setup_and_unsupported_notice() {
+fn navigation_main_single_setup_and_multiplayer() {
     let root = temp_root("nav");
     write_bytes(&root.join("xmp29u2.map"), map_skirmish("XMP").as_bytes());
     let lib = open_yuri_lib(&root);
@@ -175,13 +175,21 @@ fn navigation_main_single_setup_and_unsupported_notice() {
     assert_eq!(menu.page(), "main");
     assert!(!menu.quit);
 
-    // Unsupported entries are normal buttons → honest notice, no fake online state.
+    // One multiplayer entry replaces both old network buttons.
+    assert!(!menu.row_enabled(2, &cfg));
     assert!(!click_rail(&mut menu, &mut cfg, &lib, 1));
-    assert_eq!(menu.page(), "notice");
-    assert!(!menu.notice.is_empty());
+    if cfg!(target_arch = "wasm32") {
+        assert_eq!(menu.page(), "main");
+        assert!(!menu.row_enabled(1, &cfg));
+    } else {
+        assert_eq!(menu.page(), "multiplayer");
+        assert!(menu.row_enabled(0, &cfg));
+        assert!(menu.row_enabled(1, &cfg));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 8));
+    }
+    assert!(menu.take_action().is_none());
     assert_eq!(cfg.speed, speed);
     assert_eq!(cfg.map, map);
-    assert!(!click_rail(&mut menu, &mut cfg, &lib, 8));
     assert_eq!(menu.page(), "main");
 
     assert!(!click_rail(&mut menu, &mut cfg, &lib, 0));
@@ -202,6 +210,9 @@ fn navigation_main_single_setup_and_unsupported_notice() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+mod lan;
 
 #[test]
 fn skirmish_assists_need_a_matching_press_and_release() {

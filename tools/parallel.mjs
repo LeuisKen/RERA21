@@ -6,16 +6,20 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { parallelScenario } from './parallel-scenario.mjs';
+import { lanScenario, parallelScenario } from './parallel-scenario.mjs';
 
 const target = resolve(process.env.CARGO_TARGET_DIR || 'target');
 const lanes = [1, 2, 4];
 const scenarios = [];
 for (const profile of ['ra2', 'yuri']) {
+  const ticks = Number(process.env.RERA21_REPLAY_STEPS || 32);
   for (const size of ['quick', 'stress', 'wide', 'timed', 'opening']) {
-    const ticks = Number(process.env.RERA21_REPLAY_STEPS || 32);
     const opts = { profile, size, ticks: size === 'timed' ? 64 : size === 'wide' ? Math.min(64, ticks) : ticks };
     scenarios.push({ name: profile + '-' + size, ...parallelScenario(opts) });
+  }
+  for (let localRow = 0; localRow < 12; localRow++) {
+    const host = profile + '-lan-0';
+    scenarios.push({ name: profile + '-lan-' + localRow, host, ...lanScenario({ profile, ticks, localRow }) });
   }
 }
 
@@ -51,6 +55,15 @@ function inspect(platform, { name, threads, results }) {
       assert.equal(hash, reference[i][1], `${label} snapshot at request ${i}`);
     }
   } else {
+    // Compare full snapshots only for the same perspective. Cross-seat
+    // synchronization must agree even while wallets, unit sides and fog differ.
+    if (scenario.host && name !== scenario.host) {
+      const host = expected.get(scenario.host);
+      assert.notEqual(host[1][1], results[1][1], label + ' identical local projections');
+      for (const [i, [stamp]] of results.entries()) {
+        assert.equal(stamp, host[i][0], `${label} cross-seat sync stamp at request ${i}`);
+      }
+    }
     expected.set(name, results);
   }
   const tasks = results.at(-1)[2] - results[0][2];

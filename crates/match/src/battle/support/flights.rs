@@ -68,7 +68,7 @@ impl DescentView {
 
     pub(in crate::battle) fn bind_visuals(&mut self, battle: &Battle) {
         self.house = battle.mission_house(self.id);
-        if self.local_passenger() {
+        if self.side == battle.human_side() {
             self.local_rank = battle
                 .insignia_for(self.side, self.id)
                 .map(|(level, _)| level as u8);

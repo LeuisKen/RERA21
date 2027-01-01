@@ -105,6 +105,24 @@ fn setup_budget_is_not_capped_again_during_placement() {
 }
 
 #[test]
+fn lan_plan_gives_each_player_a_distinct_color() {
+    let rules = Rules::new(&sample_sections());
+    let mut setup = Setup {
+        lan_humans: 0b101,
+        ..Setup::default()
+    };
+    setup.rows[2].color = crate::seat_color::RANDOM_COLOR;
+    let active = [0, 1, 2].map(|row| (row, setup.rows[row]));
+    let plan = plan_opening(&rules, &setup, "map", &active).unwrap();
+    let seats: Vec<_> = plan
+        .seats
+        .iter()
+        .map(|s| (s.side, s.cpu, s.color))
+        .collect();
+    assert_eq!(seats, [(0, 0, 0), (1, 2, 1), (4, 0, 2)]);
+}
+
+#[test]
 fn opening_ten_uses_the_shared_cost_pool_for_each_country() {
     let sections = sample_sections();
     let rules = Rules::new(&sections);

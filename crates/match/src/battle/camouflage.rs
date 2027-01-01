@@ -2,8 +2,8 @@
 //! a hostile observer's inspectable roster. Manual fire is resolved by cell.
 
 use super::{
-    Battle, BattleResponse, BattleSession, KIND_BASE, SIDE_PLAYER, Unit, VisionState, deck_lift,
-    player_owned, unit_by_sorted_id, unit_visible,
+    Battle, BattleResponse, BattleSession, KIND_BASE, Unit, VisionState, deck_lift, player_owned,
+    unit_by_sorted_id, unit_visible,
 };
 use rera21_sim::battle::OrderTarget;
 
@@ -50,7 +50,7 @@ fn terrain_only(battle: &Battle, unit: &Unit, vision: Option<&VisionState>) -> b
             || battle
                 .units()
                 .binary_search_by_key(&unit.id, |u| u.id)
-                .is_ok_and(|i| battle.cloak_detected_by(SIDE_PLAYER, i)))
+                .is_ok_and(|i| battle.cloak_detected_by(battle.human_side(), i)))
 }
 
 impl BattleSession {
@@ -68,14 +68,14 @@ impl BattleSession {
         } else {
             (
                 mask.flash_until <= battle.tick_count()
-                    && !battle.disguise_detected_by(SIDE_PLAYER, id),
+                    && !battle.disguise_detected_by(battle.human_side(), id),
                 255,
             )
         };
         Some(if wear {
             InfantryUniform {
                 type_id: borrowed,
-                side: mask.as_side.unwrap_or(side),
+                side: mask.as_side.map(|s| self.view_side(s)).unwrap_or(side),
                 house: mask.as_house,
                 opacity,
             }
@@ -104,17 +104,18 @@ impl BattleSession {
             .mirage_disguises
             .get(state.as_type.checked_sub(1)? as usize)?
             .as_str();
-        if unit.side == SIDE_PLAYER {
+        if unit.side == battle.human_side() {
             return Some(owner_form(
                 terrain,
                 battle.tick_count().wrapping_sub(state.acquired_at),
             ));
         }
-        (state.flash_until <= battle.tick_count() && !battle.disguise_detected_by(SIDE_PLAYER, id))
-            .then_some(Camouflage {
-                terrain: Some(terrain),
-                opacity: 255,
-            })
+        (state.flash_until <= battle.tick_count()
+            && !battle.disguise_detected_by(battle.human_side(), id))
+        .then_some(Camouflage {
+            terrain: Some(terrain),
+            opacity: 255,
+        })
     }
 
     /// Do not publish owner, live id, hit points, facing, animation or weapon data.

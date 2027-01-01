@@ -251,7 +251,28 @@ impl Catalog {
         cat
     }
 
-    fn restore_map(&mut self, saved: &SkirmishMap, profile: &str) {
+    /// Resolve the actual advertised map, including maps outside the current
+    /// offline mode. A missing local map must never show a different preview.
+    pub(super) fn select_lan_map(&mut self, name: &str, capacity: usize) {
+        self.leave_campaign_browse();
+        self.mode = self
+            .skirmish
+            .iter()
+            .find(|entry| entry.name.eq_ignore_ascii_case(name))
+            .and_then(|entry| {
+                self.modes
+                    .iter()
+                    .position(|m| mode_matches(&entry.modes, &m.filter))
+            })
+            .unwrap_or_default();
+        self.committed_mode = self.mode;
+        self.rebuild_filter();
+        if !self.apply_name(name, true) {
+            self.committed_players = capacity;
+        }
+    }
+
+    pub(super) fn restore_map(&mut self, saved: &SkirmishMap, profile: &str) {
         // Only accept a saved pick from the current skirmish catalog. An
         // imported map may be gone or the profile may now use another pack.
         self.mode = saved.mode;
@@ -612,7 +633,11 @@ impl Catalog {
         }
         self.commit_pick();
         self.committed_mode = self.mode.min(self.modes.len().saturating_sub(1));
-        if generated::parse(&cfg.map).is_some() || self.committed_players > CLASSIC_MAX_SEATS {
+        // A network room keeps its human rows and existing AI choices.
+        // The host can explicitly fill all remaining slots with Co-op vs AI.
+        if cfg.setup.lan_humans == 0
+            && (generated::parse(&cfg.map).is_some() || self.committed_players > CLASSIC_MAX_SEATS)
+        {
             cfg.setup.populate_generated(self.committed_players);
         }
         normalize_setup(cfg, self.committed_players);
@@ -1257,7 +1282,7 @@ pub(super) fn normalize_setup(cfg: &mut Config, players: usize) {
     }
     let mut used = vec![false; n + 1];
     for (i, seat) in cfg.setup.rows[..n].iter_mut().enumerate() {
-        let active = i == 0 || seat.cpu > 0;
+        let active = i == 0 || seat.cpu > 0 || super::setup::human(cfg.setup.lan_humans, i);
         if !active {
             continue;
         }

@@ -44,6 +44,7 @@ use super::live::LiveBattle;
 #[cfg(test)]
 use crate::rules::within_build_reach as rects_within;
 
+#[cfg(test)]
 const SIDE_PLAYER: u8 = 0;
 const SIDE_NEUTRAL: u8 = 3;
 const KIND_INFANTRY: u8 = 0;
@@ -587,7 +588,7 @@ impl Factory {
         let owned_changed = scan.owned_changed;
         let proc_changed = scan.proc_alt != self.proc_alt;
         let producers_changed = scan.producers != self.producers;
-        let next_power = self.finalize_power(scan.power, b.grid_drained(SIDE_PLAYER));
+        let next_power = self.finalize_power(scan.power, b.grid_drained(b.human_side()));
         let power_changed = next_power != self.power;
         let air_changed = scan.air_slots != self.air_slots;
         let primary_changed = scan.primary.primary != self.primary.primary
@@ -644,7 +645,7 @@ impl Factory {
         self.progressive = rules.build_rate.is_some();
         self.sync_pads(b, rules, meta);
         let scan = self.scan_world(b, rules, meta);
-        self.power = self.finalize_power(scan.power, b.grid_drained(SIDE_PLAYER));
+        self.power = self.finalize_power(scan.power, b.grid_drained(b.human_side()));
         self.producers = scan.producers;
         self.proc_alt = scan.proc_alt;
         self.air_slots = scan.air_slots;
@@ -1005,7 +1006,7 @@ impl Factory {
             .find(|u| u.id == id)
             .copied()
             .ok_or("invalid_target")?;
-        if unit.side != SIDE_PLAYER || unit.hp <= 0 || unit.kind != KIND_BUILDING {
+        if unit.side != b.human_side() || unit.hp <= 0 || unit.kind != KIND_BUILDING {
             return Err("invalid_target");
         }
         let type_id = meta
@@ -1087,7 +1088,8 @@ impl Factory {
         match outcome {
             Ok(()) => {
                 if let Some(techno) = rules.get(&type_id) {
-                    live.battle.score_production(SIDE_PLAYER, techno.kind);
+                    live.battle
+                        .score_production(live.battle.human_side(), techno.kind);
                     delivered(techno);
                 }
                 *self.lifetime_built.entry(type_id).or_insert(0) += 1;
@@ -1128,7 +1130,7 @@ impl Factory {
                 return Err("cannot_place");
             };
             self.pads.occupy(pad, dock, 0);
-            match spawn_named_exact_side(live, type_id, (x, y), SIDE_PLAYER) {
+            match spawn_named_exact_side(live, type_id, (x, y), live.battle.human_side()) {
                 Ok(id) => {
                     self.pads.occupy(pad, dock, id);
                     live.battle.dock_new_aircraft(id, pad);
@@ -1151,7 +1153,7 @@ impl Factory {
             match spawn_via_war_factory(
                 live,
                 techno,
-                SIDE_PLAYER,
+                live.battle.human_side(),
                 self.primary.get(catalog::P_WAR),
                 Some(&self.rallies),
             ) {
@@ -1166,7 +1168,8 @@ impl Factory {
                     let (fx, fy, producer) =
                         find_factory_anchor(live.battle, live.meta, rules, techno, &self.primary)
                             .ok_or("cannot_place")?;
-                    let id = release_near(live, type_id, (fx, fy, producer), SIDE_PLAYER)?;
+                    let id =
+                        release_near(live, type_id, (fx, fy, producer), live.battle.human_side())?;
                     if let Some((rx, ry)) = self.rallies.get(producer) {
                         live.battle.move_to(&[id], rx, ry);
                     }
@@ -1182,7 +1185,7 @@ impl Factory {
                 live,
                 techno,
                 producer,
-                SIDE_PLAYER,
+                live.battle.human_side(),
                 RecruitOrders::Rally(Some(&self.rallies)),
                 &mut self.doorway_births,
             )?;
@@ -1199,11 +1202,13 @@ impl Factory {
                 Some(&self.rallies),
                 techno,
             )
-            .ok_or_else(|| naval::launch_refusal(live.battle, live.meta, rules, SIDE_PLAYER))?;
+            .ok_or_else(|| {
+                naval::launch_refusal(live.battle, live.meta, rules, live.battle.human_side())
+            })?;
             let id = launch_vessel(
                 live,
                 techno,
-                SIDE_PLAYER,
+                live.battle.human_side(),
                 (fx, fy, producer),
                 self.rallies.assigned(producer),
                 self.rallies.get(producer),
@@ -1455,7 +1460,7 @@ impl Factory {
 
         if !self.limit_watch.is_empty() {
             for unit in b.units() {
-                if unit.side != SIDE_PLAYER || unit.hp <= 0 {
+                if unit.side != b.human_side() || unit.hp <= 0 {
                     continue;
                 }
                 let Some(tid) = meta.get(&unit.id).and_then(|m| m.type_id.as_deref()) else {
@@ -1694,7 +1699,7 @@ impl Factory {
             .filter(|_| !air_queue.paused)
             .and_then(|job| rules.get(&job.type_id));
         for (ui, unit) in b.units().iter().enumerate() {
-            if unit.side != SIDE_PLAYER || unit.hp <= 0 {
+            if unit.side != b.human_side() || unit.hp <= 0 {
                 continue;
             }
             let Some(info) = meta.get(&unit.id) else {
@@ -1911,7 +1916,7 @@ impl<'a> FreeCredit<'a> {
     fn country(&self, b: &Battle, owner: &Unit) -> Option<&str> {
         match self {
             Self::Sides { abilities, .. } => abilities.unit_country(b, owner.id, owner.side),
-            Self::Player(country) if owner.side == SIDE_PLAYER => *country,
+            Self::Player(country) if owner.side == b.human_side() => *country,
             Self::Ai { side, country, .. } if owner.side == *side => *country,
             _ => None,
         }
@@ -1921,8 +1926,7 @@ impl<'a> FreeCredit<'a> {
         if amount == 0 || owner_side == SIDE_NEUTRAL {
             return;
         }
-        if owner_side == SIDE_PLAYER {
-            b.grant(amount);
+        if b.grant_human(owner_side, amount) {
             return;
         }
         let balance = match self {
@@ -2192,6 +2196,9 @@ impl super::BattleSession {
 
     pub fn set_ally_build(&mut self, enabled: bool) {
         self.factory.set_ally_build(enabled);
+        for human in self.humans.values_mut() {
+            human.factory.set_ally_build(enabled);
+        }
     }
 
     /// Whether ally-build placement anchors are enabled.
@@ -2264,10 +2271,11 @@ fn commit_place(
     // The queue paid once for the origin. Fillers do not allocate unit IDs,
     // activate building traits, or draw additional credits.
     if let Some(wall) = rules.wall_material(techno) {
-        if !live.battle.build_wall(wall, SIDE_PLAYER, x, y) {
+        if !live.battle.build_wall(wall, live.battle.human_side(), x, y) {
             return Err("cannot_place");
         }
-        live.battle.score_production(SIDE_PLAYER, techno.kind);
+        live.battle
+            .score_production(live.battle.human_side(), techno.kind);
         return Ok(None);
     }
     if !advance_next_id(live.battle, live.meta, live.next_id) {
@@ -2277,7 +2285,7 @@ fn commit_place(
     let hp = techno.strength.max(1);
     let unit = Unit {
         id,
-        side: SIDE_PLAYER,
+        side: live.battle.human_side(),
         x,
         y,
         hp,
@@ -2309,7 +2317,8 @@ fn commit_place(
     let _ = configure_techno(live.battle, id, techno);
     promote_if_veteran(live.battle, rules, techno, id, veteran_types);
     super::construction::Placement::Player.begin(live.battle, id, rules, techno);
-    live.battle.score_production(SIDE_PLAYER, techno.kind);
+    live.battle
+        .score_production(live.battle.human_side(), techno.kind);
     *live.next_id = live.next_id.saturating_add(1);
     Ok(Some(id))
 }
@@ -2360,7 +2369,7 @@ fn launch_vessel(
     let destination = assigned
         .or_else(|| automatic.and_then(|point| live.battle.shipyard_departure(berth, point)));
     if let Some((x, y)) = destination {
-        if side == SIDE_PLAYER {
+        if side == live.battle.human_side() {
             live.battle.move_to(&[id], x, y);
         } else {
             live.battle.ai_move_for(side, &[id], x, y);

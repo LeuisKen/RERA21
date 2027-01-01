@@ -198,6 +198,8 @@ impl SeatDisplay {
 
 /// Interactive skirmish seat / option panel (left 632 px).
 pub struct Panel {
+    pub(super) room: Option<crate::lan::Room>,
+    english_room: bool,
     pub(super) local_name: String,
     pub flags: [Option<Image>; 11],
     pub check_on: Option<Image>,
@@ -235,6 +237,8 @@ impl Panel {
         let rules = profile_rules(lib).unwrap_or_default();
         let base_dialog = rules.section(DIALOG).map(<[_]>::to_vec);
         Self {
+            room: None,
+            english_room: false,
             local_name: lib.local_player_name().to_owned(),
             roster: Default::default(),
             seats: SeatDisplay::new(&rules, csf),
@@ -249,6 +253,31 @@ impl Panel {
             open: None,
             drag: None,
             name: None,
+        }
+    }
+
+    pub(super) fn sync_room(
+        &mut self,
+        overlay: &[(String, String)],
+        reset: bool,
+        room: &crate::lan::Room,
+        english: bool,
+    ) {
+        self.dialog = dialog_rules(self.base_dialog.as_deref(), overlay);
+        self.english_room = english;
+        self.roster
+            .sync_room(reset, room.local, room.setup.lan_humans);
+    }
+
+    fn host(&self) -> bool {
+        self.room.as_ref().is_none_or(|room| room.local == 0)
+    }
+
+    fn can_edit(&self, row: usize) -> bool {
+        let Some(room) = &self.room else { return true };
+        match room.players.iter().find(|p| p.row == row) {
+            Some(player) => room.local == row && (row == 0 || !player.ready),
+            None => room.local == 0,
         }
     }
 
@@ -290,18 +319,34 @@ impl Panel {
     /// Paint headers, seats, flags, checkboxes, and sliders into an 800×600 canvas.
     pub fn draw(&mut self, c: &mut Canvas, cfg: &Config, players: usize, hover: (i32, i32)) {
         let n = seat_count(players).min(cfg.setup.rows.len());
-        for &(x, title) in HEADERS {
+        let english = self.room.is_some() && self.english_room;
+        for (index, &(x, title)) in HEADERS.iter().enumerate() {
+            let title = if english {
+                ["Player", "Country", "Color", "Start", "Team"][index]
+            } else {
+                title
+            };
             super::font::label(c, title, x, HEADER_Y, 80, HEADER_SIZE, false, YELLOW);
         }
 
         if n > COMPACT_ROWS {
             self.roster.preview_colors(&cfg.setup, n);
-            self.roster.draw(c, &cfg.setup.rows[..n], hover);
+            if self.room.is_some() {
+                self.roster.draw_pages(c, n, hover, english);
+            } else {
+                self.roster.draw(c, &cfg.setup.rows[..n], hover);
+            }
         }
         for row in self.roster.visible(n) {
             let seat = cfg.setup.rows[row];
             let y = row_y(row);
-            let active = seat_active(row, seat);
+            let active = cfg.setup.occupied(row);
+            let player = self
+                .room
+                .as_ref()
+                .and_then(|r| r.players.iter().find(|p| p.row == row));
+            let editable = self.can_edit(row);
+            let hover = if editable { hover } else { (-1, -1) };
             draw_cell_border(c, COL_PLAYER.0, y, COL_PLAYER.1 - COL_PLAYER.0 + 1, ROW_H);
             draw_cell_border(c, COL_FLAG.0, y, COL_FLAG.1 - COL_FLAG.0 + 1, ROW_H);
             draw_cell_border(
@@ -315,7 +360,36 @@ impl Panel {
             draw_cell_border(c, COL_START.0, y, COL_START.1 - COL_START.0 + 1, ROW_H);
             draw_cell_border(c, COL_TEAM.0, y, COL_TEAM.1 - COL_TEAM.0 + 1, ROW_H);
 
-            if row == 0
+            if let Some(player) = player {
+                let (badge, color) = match (player.row, player.ready) {
+                    (0, _) => (if english { "Host" } else { "房主" }, YELLOW),
+                    (_, true) => (
+                        if english { "Ready" } else { "已准备" },
+                        [113, 250, 126, 255],
+                    ),
+                    _ => (if english { "Wait" } else { "等待" }, super::dialogs::TRACK),
+                };
+                if self.room.as_ref().is_some_and(|r| r.local == row) {
+                    c.rect(
+                        COL_PLAYER.0 + 1,
+                        y + 1,
+                        COL_PLAYER.1 - COL_PLAYER.0 - 1,
+                        ROW_H - 2,
+                        [113, 16, 13, 255],
+                    );
+                }
+                super::font::label(
+                    c,
+                    &player.name,
+                    COL_PLAYER.0 + 4,
+                    y + 5,
+                    101,
+                    TEXT_SIZE,
+                    false,
+                    YELLOW,
+                );
+                super::font::label(c, badge, COL_PLAYER.0 + 105, y + 6, 48, 12, true, color);
+            } else if row == 0
                 && let Some(name) = &self.name
             {
                 name.draw(c);
@@ -323,7 +397,7 @@ impl Panel {
                 let player_text = if row == 0 {
                     self.local_name.as_str()
                 } else {
-                    CPU_LABELS[seat.cpu.min(3) as usize]
+                    self.cpu_label(seat.cpu.min(3) as usize)
                 };
                 fill_if_hot(c, COL_PLAYER, y, hover, self.open_is(row, Field::Cpu));
                 super::font::label(
@@ -335,16 +409,6 @@ impl Panel {
                     TEXT_SIZE,
                     false,
                     YELLOW,
-                );
-            }
-            if row > 0 {
-                blit_arrow_btn(
-                    c,
-                    self.arrow.as_ref(),
-                    self.arrow_press.as_ref(),
-                    COL_PLAYER.1 - ARROW_BTN_W + 1,
-                    y + (ROW_H - ARROW_BTN_H) / 2,
-                    self.open_is(row, Field::Cpu),
                 );
             }
 
@@ -372,14 +436,6 @@ impl Panel {
                     false,
                     YELLOW,
                 );
-                blit_arrow_btn(
-                    c,
-                    self.arrow.as_ref(),
-                    self.arrow_press.as_ref(),
-                    COL_COUNTRY.1 - ARROW_BTN_W + 1,
-                    y + (ROW_H - ARROW_BTN_H) / 2,
-                    self.open_is(row, Field::Country),
-                );
             }
 
             if active {
@@ -400,14 +456,6 @@ impl Panel {
                     c.rect(COL_COLOR.0 + 14, y + 10, 12, 13, VALUE_BG);
                     super::font::label(c, "?", COL_COLOR.0 + 14, y + 10, 12, 12, true, YELLOW);
                 }
-                blit_arrow_btn(
-                    c,
-                    self.arrow.as_ref(),
-                    self.arrow_press.as_ref(),
-                    COL_COLOR.1 - ARROW_BTN_W + 1,
-                    y + (ROW_H - ARROW_BTN_H) / 2,
-                    self.open_is(row, Field::Color),
-                );
             }
 
             if active {
@@ -422,14 +470,6 @@ impl Panel {
                     if seat.start >= 100 { 10 } else { TEXT_SIZE },
                     true,
                     YELLOW,
-                );
-                blit_arrow_btn(
-                    c,
-                    self.arrow.as_ref(),
-                    self.arrow_press.as_ref(),
-                    COL_START.1 - ARROW_BTN_W + 1,
-                    y + (ROW_H - ARROW_BTN_H) / 2,
-                    self.open_is(row, Field::Start),
                 );
             }
 
@@ -446,14 +486,31 @@ impl Panel {
                     true,
                     YELLOW,
                 );
-                blit_arrow_btn(
-                    c,
-                    self.arrow.as_ref(),
-                    self.arrow_press.as_ref(),
-                    COL_TEAM.1 - ARROW_BTN_W + 1,
-                    y + (ROW_H - ARROW_BTN_H) / 2,
-                    self.open_is(row, Field::Team),
-                );
+            }
+            if editable {
+                for field in [
+                    Field::Cpu,
+                    Field::Country,
+                    Field::Color,
+                    Field::Start,
+                    Field::Team,
+                ] {
+                    let show = if field == Field::Cpu {
+                        row > 0 && player.is_none()
+                    } else {
+                        active
+                    };
+                    if show {
+                        blit_arrow_btn(
+                            c,
+                            self.arrow.as_ref(),
+                            self.arrow_press.as_ref(),
+                            field_col(field).1 - ARROW_BTN_W + 1,
+                            y + (ROW_H - ARROW_BTN_H) / 2,
+                            self.open_is(row, field),
+                        );
+                    }
+                }
             }
         }
 
@@ -462,7 +519,17 @@ impl Panel {
             let label_w = if i == 4 { ALLY_LABEL_W } else { FLAG_LABEL_W };
             super::font::label(
                 c,
-                FLAG_LABELS[i],
+                if english {
+                    [
+                        "Short Game",
+                        "MCV Redeploy",
+                        "Crates",
+                        "Superweapons",
+                        "Build off Allies",
+                    ][i]
+                } else {
+                    FLAG_LABELS[i]
+                },
                 cx + CHECK_SIZE + 6,
                 cy + 1,
                 label_w,
@@ -476,7 +543,11 @@ impl Panel {
             let track_y = cy - SLIDER_H / 2;
             super::font::label(
                 c,
-                SLIDER_LABELS[i],
+                if english {
+                    ["Game Speed", "Credits", "Unit Count"][i]
+                } else {
+                    SLIDER_LABELS[i]
+                },
                 SLIDER_LABEL_X,
                 track_y + 4,
                 SLIDER_LABEL_W,
@@ -513,7 +584,9 @@ impl Panel {
                 c.rect(gx - 5, cy - 6, 10, 12, YELLOW);
                 c.outline(gx - 5, cy - 6, 10, 12, BORDER);
             }
-            let label = if i == 0 {
+            let label = if english && i == 0 && value == super::MAX_SPEED {
+                "Max".to_owned()
+            } else if i == 0 {
                 crate::config::speed_label(value)
             } else {
                 value.to_string()
@@ -622,7 +695,7 @@ impl Panel {
             return true;
         }
 
-        if self.roster.visible(n).start == 0 && contains((x, y), NAME_RECT) {
+        if self.room.is_none() && self.roster.visible(n).start == 0 && contains((x, y), NAME_RECT) {
             if let Some(name) = &mut self.name {
                 name.click(x);
             } else {
@@ -633,8 +706,11 @@ impl Panel {
             return true;
         }
 
+        if !self.host() && y >= DROP_FLOOR {
+            return true;
+        }
         for (i, &(cx, cy)) in CHECK_POS.iter().enumerate() {
-            if hit(x, y, cx, cy, CHECK_SIZE, CHECK_SIZE) {
+            if self.host() && hit(x, y, cx, cy, CHECK_SIZE, CHECK_SIZE) {
                 cfg.setup.flags[i] = !cfg.setup.flags[i];
                 return true;
             }
@@ -642,7 +718,7 @@ impl Panel {
 
         for (i, &cy) in SLIDER_YS.iter().enumerate() {
             let track_y = cy - SLIDER_H / 2;
-            if hit(x, y, SLIDER_X0, track_y, SLIDER_TRACK_W, SLIDER_H) {
+            if self.host() && hit(x, y, SLIDER_X0, track_y, SLIDER_TRACK_W, SLIDER_H) {
                 let kind = match i {
                     0 => SliderKind::Speed,
                     1 => SliderKind::Credits,
@@ -657,9 +733,13 @@ impl Panel {
         for row in self.roster.visible(n) {
             let seat = cfg.setup.rows[row];
             let ry = row_y(row);
-            let active = seat_active(row, seat);
+            if !self.can_edit(row) {
+                continue;
+            }
+            let is_human = human(cfg.setup.lan_humans, row);
+            let active = cfg.setup.occupied(row);
 
-            if row > 0 && hit_col(x, y, COL_PLAYER, ry) {
+            if row > 0 && !is_human && hit_col(x, y, COL_PLAYER, ry) {
                 self.open = Some(OpenDrop {
                     row,
                     field: Field::Cpu,
@@ -701,6 +781,14 @@ impl Panel {
         x < PANEL_RIGHT
     }
 
+    fn cpu_label(&self, index: usize) -> &'static str {
+        if self.room.is_some() && self.english_room {
+            ["Open", "Easy AI", "Medium AI", "Hard AI"][index]
+        } else {
+            CPU_LABELS[index]
+        }
+    }
+
     fn open_is(&self, row: usize, field: Field) -> bool {
         self.open == Some(OpenDrop { row, field })
     }
@@ -731,7 +819,7 @@ impl Panel {
                 Field::Cpu => {
                     super::font::label(
                         c,
-                        CPU_LABELS[i],
+                        self.cpu_label(i),
                         x0 + 4,
                         iy + 2,
                         w - 8,
@@ -784,6 +872,10 @@ fn row_y(row: usize) -> i32 {
     ROW0_Y + (row % COMPACT_ROWS) as i32 * ROW_H
 }
 
+pub(super) fn human(mask: u32, row: usize) -> bool {
+    row < u32::BITS as usize && mask & (1 << row) != 0
+}
+
 fn seat_active(row: usize, seat: Seat) -> bool {
     row == 0 || seat.cpu > 0
 }
@@ -816,7 +908,7 @@ impl OpenDrop {
                 let mut taken = [false; COLOR_ORDER.len()];
                 for (i, &seat) in cfg.setup.rows[..seats].iter().enumerate() {
                     if i != self.row
-                        && seat_active(i, seat)
+                        && cfg.setup.occupied(i)
                         && let Some(entry) = taken.get_mut(seat.color as usize)
                     {
                         *entry = true;
@@ -1101,6 +1193,9 @@ fn assign_start(cfg: &mut Config, row: usize, start: u8, n: usize) {
     if start > 0
         && let Some(other) = find_start_owner(cfg, start, row, n)
     {
+        if cfg.setup.lan_humans != 0 {
+            return;
+        }
         let prev = cfg.setup.rows[row].start;
         cfg.setup.rows[other].start = prev;
     }
@@ -1112,7 +1207,7 @@ fn find_start_owner(cfg: &Config, start: u8, except: usize, n: usize) -> Option<
         if i == except {
             continue;
         }
-        if seat_active(i, seat) && seat.start == start {
+        if cfg.setup.occupied(i) && seat.start == start {
             return Some(i);
         }
     }

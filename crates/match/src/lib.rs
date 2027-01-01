@@ -6,7 +6,10 @@ use serde_json::{Value, json, value::RawValue};
 
 pub mod battle;
 pub mod clock;
+pub mod lan_order;
 pub mod mission;
+#[cfg(feature = "parallel-diagnostics")]
+pub mod parallel_replay;
 pub mod rules;
 
 // Session bindings / feedback / field hosts live under `battle`

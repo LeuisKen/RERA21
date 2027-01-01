@@ -175,7 +175,36 @@ pub(super) fn mount_side(lib: &mut Library, faction: u8) -> Result<(), String> {
 
 /// Scenario / session load (includes campaign initial facings; skirmish empty).
 pub(super) fn load_scenario(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, String> {
-    scenario::load(lib, cfg)
+    let mut scene = scenario::load(lib, cfg)?;
+    if cfg.setup.lan_humans != 0 {
+        let setup = &mut cfg.setup;
+        let local = setup.lan_local;
+        if local >= setup.rows.len()
+            || !scene
+                .session
+                .set_local_human(crate::config::Setup::side_for_row(local))
+        {
+            return Err("Missing local LAN house".into());
+        }
+        scene.state = scene
+            .session
+            .dispatch(rera21_match::battle::Request::State {});
+        // Only the presentation roster is projected. Resolve palette conflicts
+        // in canonical order before swapping the two visible house labels.
+        let colors = setup.resolved_colors();
+        for (i, s) in setup.rows.iter_mut().enumerate() {
+            if let Some(c) = colors[crate::config::Setup::side_for_row(i) as usize] {
+                s.color = c;
+            }
+        }
+        setup.rows.swap(0, local);
+        if local < setup.lan_names.len() {
+            setup.lan_names.swap(0, local);
+        }
+        cfg.faction = crate::config::faction_for_country(setup.rows[0].country);
+        mount_side(lib, cfg.faction)?;
+    }
+    Ok(scene)
 }
 
 /// Map decor overlays.

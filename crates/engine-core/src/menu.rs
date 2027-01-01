@@ -10,6 +10,7 @@ pub(crate) mod gallery;
 use crate::audio::Settings;
 use crate::game::saves::SaveInfo;
 use dialogs::{Channel, Pick, SHELL_BARS, SHELL_LIST, ShellAssets, Slots, Storage};
+mod lan;
 pub(crate) mod loading;
 mod maps;
 mod movie;
@@ -116,6 +117,7 @@ impl NavAnim {
 }
 
 pub(crate) enum MenuAction {
+    Lan(crate::lan::Action),
     GameData,
     Mods,
     SavePlayerName(String),
@@ -131,8 +133,7 @@ pub(crate) enum MenuAction {
 pub struct Menu {
     pub quit: bool,
     page: &'static str,
-    /// Feature name shown on the temporary unsupported notice page.
-    notice: &'static str,
+    lan: lan::Lobby,
     skin: Skin,
     movie: Movie,
     briefing: Option<movie::Clip>,
@@ -199,7 +200,7 @@ impl Menu {
         Self {
             quit: false,
             page: "main",
-            notice: "",
+            lan: lan::Lobby::new(&maps),
             skin: Skin::new(lib),
             movie: Movie::new(lib),
             briefing: None,
@@ -237,7 +238,9 @@ impl Menu {
     }
 
     pub(crate) fn player_name_area(&self) -> Option<dialogs::Rect> {
-        let area = if self.page == "maps" {
+        let area = if self.page == "lan" {
+            self.lan.area(&self.panel)
+        } else if self.page == "maps" {
             self.maps.field_area()
         } else {
             self.panel.name.as_ref().map(|_| setup::NAME_RECT)
@@ -253,7 +256,11 @@ impl Menu {
     }
 
     pub(crate) fn input_player_name(&mut self, text: &str) {
-        if self.page == "maps" {
+        if self.page == "lan" {
+            if let Some(field) = self.lan.editor(&mut self.panel) {
+                field.insert(text);
+            }
+        } else if self.page == "maps" {
             self.maps.input_text(text);
         } else if let Some(name) = &mut self.panel.name {
             name.insert(text);
@@ -417,7 +424,7 @@ impl Menu {
         if show_body {
             match self.page {
                 // Gallery reuses the main-menu backdrop movie; clip/credits stop it first.
-                "main" | "single" | "gallery" => {
+                "main" | "single" | "multiplayer" | "gallery" => {
                     let capture = cfg.offscreen && self.capture_time.is_some();
                     if self.nav.show_labels {
                         self.movie.draw(&mut self.logic, now, capture);
@@ -425,8 +432,15 @@ impl Menu {
                         self.movie.draw_current(&mut self.logic);
                     }
                 }
+                "lan" => {
+                    self.lan
+                        .draw(&mut self.logic, &self.control_art, &self.panel, logic_hover)
+                }
                 "setup" => {
-                    let players = self.maps.players(false).max(2);
+                    let players = self.setup_players();
+                    if let Some(room) = &self.panel.room {
+                        self.lan.draw_room(&mut self.logic, room);
+                    }
                     self.panel.draw(&mut self.logic, cfg, players, logic_hover);
                 }
                 "campaign" => {
@@ -456,6 +470,8 @@ impl Menu {
             &self.gallery,
             self.saves.can_run(),
             &self.maps,
+            &self.lan,
+            self.panel.room.as_ref(),
         );
         if self.page == "campaign" && self.campaigns.levels {
             rows[0].1 = "選擇陣營";
@@ -466,7 +482,9 @@ impl Menu {
             {
                 text.to_owned()
             } else {
-                hover_hint(self.page, logic_hover, cfg, &rows, &self.maps)
+                self.lan
+                    .hint(self.page, logic_hover, self.panel.room.as_ref())
+                    .unwrap_or_else(|| hover_hint(self.page, logic_hover, cfg, &rows, &self.maps))
             }
         } else {
             String::new()
@@ -477,6 +495,9 @@ impl Menu {
             &mut self.logic,
             self.page,
             match self.page {
+                "multiplayer" => self.lan.t("联机", "Multiplayer"),
+                "lan" => self.lan.t("局域网联机", "LAN"),
+                "setup" if self.panel.room.is_some() => self.lan.t("联机房间", "LAN Game"),
                 "load" => self
                     .maps
                     .caption("gui:loadmissionmenu", page_title(self.page)),
@@ -530,10 +551,6 @@ impl Menu {
                 SHELL_LIST,
                 [self.control_art.up.as_ref(), self.control_art.down.as_ref()],
             );
-        }
-
-        if self.page == "notice" && show_body {
-            draw_notice_body(&mut self.logic, self.notice);
         }
 
         // Gallery list: main backdrop + rail only (no left status / filename table).
@@ -599,6 +616,9 @@ impl Menu {
             return false;
         }
 
+        if self.page == "lan" {
+            self.lan_pointer(action, (lx, ly), cfg);
+        }
         if self.page == "campaign" {
             let now = self.ui_now_ms();
             let pick = self
@@ -697,13 +717,13 @@ impl Menu {
                     self.maps.list.motion((lx, ly));
                 }
                 if self.page == "setup" && !self.press_rail && !in_rail(lx, ly) {
-                    let players = self.maps.players(false).max(2);
+                    let players = self.setup_players();
                     let _ = self.panel.pointer("move", lx, ly, cfg, players);
                 }
                 false
             }
             "down" => {
-                if !dialogs::contains((lx, ly), setup::NAME_RECT) {
+                if self.page != "lan" && !dialogs::contains((lx, ly), setup::NAME_RECT) {
                     self.commit_player_name();
                 }
                 if in_rail(lx, ly) {
@@ -715,7 +735,7 @@ impl Menu {
                     self.press_rail = false;
                     self.press_row = None;
                     if self.page == "setup" {
-                        let players = self.maps.players(false).max(2);
+                        let players = self.setup_players();
                         self.setup_press = Some((cfg.setup.clone(), cfg.speed));
                         let _ = self.panel.pointer("down", lx, ly, cfg, players);
                     } else if self.page == "maps" {
@@ -733,13 +753,17 @@ impl Menu {
                         start = self.activate_row(down_row, cfg, lib, display);
                     }
                 } else if self.page == "setup" {
-                    let players = self.maps.players(false).max(2);
+                    let players = self.setup_players();
                     let _ = self.panel.pointer("up", lx, ly, cfg, players);
                     // Save a completed edit once, even after a long slider drag.
                     if let Some((setup, speed)) = self.setup_press.take()
                         && (setup != cfg.setup || speed != cfg.speed)
                     {
-                        self.remember_skirmish(cfg);
+                        if self.panel.room.is_some() {
+                            self.configure_room(cfg);
+                        } else {
+                            self.remember_skirmish(cfg);
+                        }
                     }
                 } else if self.page == "maps" {
                     self.maps.list.release((lx, ly));
@@ -755,7 +779,7 @@ impl Menu {
                 self.press_rail = false;
                 self.panel.name = None;
                 if self.page == "setup" && !in_rail(lx, ly) {
-                    let players = self.maps.players(false).max(2);
+                    let players = self.setup_players();
                     let _ = self.panel.pointer("right", lx, ly, cfg, players);
                 }
                 false
@@ -771,7 +795,11 @@ impl Menu {
 
     pub(crate) fn map_wheel(&mut self, lines: f32) -> bool {
         if self.page == "setup" && !self.transitioning() && !self.nav.load_ready {
-            return self.panel.wheel(lines, self.maps.players(false));
+            return self.panel.wheel(lines, self.setup_players());
+        }
+        if self.page == "lan" && !self.transitioning() {
+            self.lan.scroll(lines);
+            return true;
         }
         if self.page != "maps" {
             return false;
@@ -813,6 +841,10 @@ impl Menu {
         if self.transitioning() || self.nav.load_ready {
             return false;
         }
+        if self.page == "lan" {
+            self.lan_key(key, cfg);
+            return false;
+        }
         if self.page == "maps" && self.maps.field_key(key) {
             return false;
         }
@@ -837,7 +869,7 @@ impl Menu {
             }
             return false;
         }
-        if self.page == "setup" && self.panel.roster_key(key, self.maps.players(false)) {
+        if self.page == "setup" && self.panel.roster_key(key, self.setup_players()) {
             return false;
         }
         if self.page == "campaign" && matches!(key, "ArrowLeft" | "ArrowRight") {
@@ -892,6 +924,8 @@ impl Menu {
             &self.gallery,
             self.saves.can_run(),
             &self.maps,
+            &self.lan,
+            self.panel.room.as_ref(),
         )
         .into_iter()
         .any(|(r, _, enabled)| r == row && enabled)
@@ -913,8 +947,10 @@ impl Menu {
                     self.set_page("single");
                     false
                 }
-                1 => self.show_unsupported("網際網路對戰暫不支援"),
-                2 => self.show_unsupported("區域網路對戰暫不支援"),
+                1 => {
+                    self.set_page("multiplayer");
+                    false
+                }
                 3 => {
                     self.gallery.refresh(lib);
                     self.set_page("gallery");
@@ -970,25 +1006,24 @@ impl Menu {
                 }
                 false
             }
-            "notice" => match row {
-                8 => {
-                    self.notice = "";
-                    self.set_page("main");
-                    false
-                }
-                _ => false,
-            },
+            "multiplayer" | "lan" => {
+                self.lan_row(row, cfg);
+                false
+            }
             "setup" => match row {
-                1 => self.try_start(cfg, false),
+                1 => self.confirm_page(cfg),
                 2 => {
                     self.panel.close();
                     self.maps.open(cfg, false);
                     self.set_page("maps");
                     false
                 }
+                3 => {
+                    self.lan_action(crate::lan::Action::Coop);
+                    false
+                }
                 8 => {
-                    self.panel.close();
-                    self.set_page("single");
+                    self.navigate_back(cfg);
                     false
                 }
                 _ => false,
@@ -1107,6 +1142,10 @@ impl Menu {
     }
 
     fn confirm_map(&mut self, cfg: &mut Config) {
+        if self.panel.room.is_some() {
+            self.confirm_room_map(cfg);
+            return;
+        }
         let committed = self.maps.commit(cfg);
         self.enter_setup(cfg);
         if committed {
@@ -1141,6 +1180,19 @@ impl Menu {
                 self.request_load();
                 false
             }
+            "multiplayer" => {
+                self.lan_row(0, cfg);
+                false
+            }
+            "setup" if self.panel.room.is_some() => {
+                if self.panel.open.take().is_none()
+                    && self.setup_press.is_none()
+                    && self.row_enabled(1, cfg)
+                {
+                    self.confirm_room();
+                }
+                false
+            }
             "setup" => self.try_start(cfg, false),
             "maps" => {
                 self.confirm_map(cfg);
@@ -1158,7 +1210,7 @@ impl Menu {
                 self.enter_setup(cfg);
                 false
             }
-            "options" | "notice" | "gallery" => {
+            "options" | "gallery" => {
                 self.gallery.abort();
                 self.set_page("main");
                 false
@@ -1167,13 +1219,13 @@ impl Menu {
         }
     }
 
-    fn navigate_back(&mut self, _cfg: &mut Config) {
+    fn navigate_back(&mut self, cfg: &mut Config) {
         match self.page {
-            "single" | "options" | "notice" | "gallery" => {
-                self.notice = "";
+            "single" | "options" | "multiplayer" | "gallery" => {
                 self.gallery.abort();
                 self.set_page("main");
             }
+            "setup" if self.panel.room.is_some() => self.leave_room(cfg),
             "setup" => {
                 self.panel.close();
                 self.set_page("single");
@@ -1259,8 +1311,9 @@ impl Menu {
     }
 
     fn apply_page(&mut self, page: &'static str) {
-        let was_movie = self.page == "main" || self.page == "single" || self.page == "gallery";
-        let now_movie = page == "main" || page == "single" || page == "gallery";
+        let movie_page = |p: &str| matches!(p, "main" | "single" | "multiplayer" | "gallery");
+        let was_movie = movie_page(self.page);
+        let now_movie = movie_page(page);
         if was_movie && !now_movie {
             self.movie.stop();
         }
@@ -1271,12 +1324,6 @@ impl Menu {
         self.page = page;
         self.press_row = None;
         self.press_rail = false;
-    }
-
-    fn show_unsupported(&mut self, message: &'static str) -> bool {
-        self.notice = message;
-        self.set_page("notice");
-        false
     }
 
     fn try_start(&mut self, cfg: &mut Config, campaign: bool) -> bool {
@@ -1311,6 +1358,7 @@ impl Menu {
     }
 
     pub(crate) fn cancel_press(&mut self) {
+        self.lan.cancel_press();
         self.setup_press = None;
         self.display_page.cancel_press();
         self.maps.list.cancel();
@@ -1382,6 +1430,7 @@ impl Menu {
         if self.nav.phase == NavPhase::Idle && !self.nav.load_ready {
             return RailNav {
                 elapsed_ms,
+                lan_room: self.panel.room.is_some(),
                 show_labels: self.nav.show_labels,
                 show_title: self.nav.show_labels,
                 sdtp_open: preview_open,
@@ -1492,7 +1541,6 @@ fn page_title(page: &str) -> &'static str {
         "display" => "顯示設定",
         "load" => "載入任務",
         "gallery" => "動畫及製作人員",
-        "notice" => "暫不支援",
         _ => "",
     }
 }
@@ -1503,13 +1551,19 @@ fn rail_rows<'a>(
     gallery: &Gallery,
     has_saves: bool,
     maps: &'a Catalog,
+    lan: &lan::Lobby,
+    room: Option<&crate::lan::Room>,
 ) -> Vec<(usize, &'a str, bool)> {
+    if page == "setup"
+        && let Some(room) = room
+    {
+        return lan.room_rows(room);
+    }
     match page {
         "main" => vec![
             (0, "單人遊戲", true),
-            // Visible normal buttons; click opens an honest unsupported notice.
-            (1, "網際網路", true),
-            (2, "網路", true),
+            #[cfg(not(target_arch = "wasm32"))]
+            (1, lan.t("联机", "Multiplayer"), true),
             (3, "動畫及製作人員", true),
             (4, "選項", true),
             (5, "遊戲資源", true),
@@ -1526,6 +1580,7 @@ fn rail_rows<'a>(
             (2, "遭遇戰", true),
             (8, "主選單", true),
         ],
+        "multiplayer" | "lan" => lan.rows(page, !maps.name(false).is_empty()),
         "setup" => vec![
             (1, "開始遊戲", true),
             (2, "自訂戰役", true),
@@ -1572,7 +1627,6 @@ fn rail_rows<'a>(
         ],
         "display" => vec![(0, "套用", true), (1, "重設縮放", true), (8, "取消", true)],
         "gallery" => gallery.rail_rows(),
-        "notice" => vec![(8, "上一頁", true)],
         _ => Vec::new(),
     }
 }
@@ -1605,8 +1659,6 @@ fn hover_hint(
             display_page::hint(hover).into()
         } else if page == "load" && dialogs::contains(hover, SHELL_LIST) {
             maps.caption("stt:loadlist", "列出可供載入的遊戲。").into()
-        } else if page == "notice" {
-            "此功能暫不支援，可返回主選單".into()
         } else if page == "gallery" {
             "選擇可播放的動畫，或返回主選單".into()
         } else {
@@ -1627,8 +1679,6 @@ fn hover_hint(
     }
     match (page, row) {
         ("main", 0) => "進入單人遊戲選單".into(),
-        ("main", 1) => "網際網路對戰暫不支援".into(),
-        ("main", 2) => "區域網路對戰暫不支援".into(),
         ("main", 3) => "播放預告、片頭或滾動名單".into(),
         ("main", 4) => "調整顯示、遊戲速度、音量與遭遇戰輔助".into(),
         ("main", 5) => "選擇、匯入及管理本機遊戲資源".into(),
@@ -1674,7 +1724,6 @@ fn hover_hint(
         ("gallery", 1) => "播放片頭動畫".into(),
         ("gallery", 2) => "滾動播放製作人員名單".into(),
         ("gallery", 8) => "返回主選單".into(),
-        ("notice", 8) => "返回主選單".into(),
         _ => (*label).into(),
     }
 }
@@ -1703,25 +1752,6 @@ fn draw_nameplate(c: &mut Canvas, mode_title: &str, map_name: &str) {
         plate_w,
         15,
         true,
-        YELLOW,
-    );
-}
-
-fn draw_notice_body(c: &mut Canvas, message: &str) {
-    let text = if message.is_empty() {
-        "此功能暫不支援"
-    } else {
-        message
-    };
-    font::label(c, text, 40, 140, 560, 22, false, YELLOW);
-    font::label(
-        c,
-        "尚未提供聯機或該內容，請返回主選單。",
-        40,
-        180,
-        560,
-        15,
-        false,
         YELLOW,
     );
 }

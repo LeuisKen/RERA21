@@ -1779,7 +1779,7 @@ impl Hud {
     }
 
     fn defeat_message(&self, side: u8) -> String {
-        use rera21_profiles::seats::{COMPACT_ROWS, row_for_side};
+        use rera21_profiles::seats::COMPACT_ROWS;
         let large = self
             .seat_colors
             .iter()
@@ -1791,9 +1791,9 @@ impl Hud {
         // Disambiguate them with their lobby slot, including in small games.
         let multiple_ai = self.seat_colors.iter().skip(1).flatten().nth(1).is_some();
         if (large || (side != 0 && multiple_ai))
-            && let Some(row) = row_for_side(side)
+            && let Some(number) = self.lobby_seat_number(side)
         {
-            template.replacen("%s", &format!("#{:03} {name}", row + 1), 1)
+            template.replacen("%s", &format!("#{number:03} {name}"), 1)
         } else {
             template.replacen("%s", name, 1)
         }

@@ -1129,7 +1129,7 @@ fn network_roster(n: usize, humans: usize) -> serde_json::Value {
 }
 
 #[test]
-fn online_limit_counts_ai_and_preserves_remote_control_and_sync() {
+fn online_human_rows_are_bounded_independently_of_computers() {
     use rera21_profiles::seats::ONLINE_INITIAL_SEATS as MAX;
     for humans in [1, 2, MAX] {
         let mut peer = BattleSession::new();
@@ -1147,8 +1147,14 @@ fn online_limit_counts_ai_and_preserves_remote_control_and_sync() {
             assert!(host.sync_stamp().is_some());
             assert_eq!(host.sync_stamp(), peer.sync_stamp());
         }
+        // One more AI is legal. Changing that same row to a human is not.
+        let mut extra = network_roster(MAX + 1, humans);
+        assert!(matches!(
+            handle(&mut host, &extra),
+            BattleResponse::State { .. }
+        ));
         let before = host.sync_stamp();
-        let extra = network_roster(MAX + 1, humans);
+        extra["skirmishSeats"][MAX]["cpu"] = json!(0);
         assert_eq!(
             handle(&mut host, &extra),
             BattleResponse::error("invalid_request")
@@ -1365,5 +1371,390 @@ fn opening_refunds_credit_the_actual_accounts_once_and_validate_seats() {
             ));
             assert_eq!(session.sync_stamp(), before);
         }
+    }
+}
+
+#[cfg(test)]
+mod humans {
+    use super::*;
+    use crate::battle::Request;
+
+    fn room() -> serde_json::Value {
+        let mut start = dual_cpu_start(
+            json!([
+                {"side":0, "team":0, "cpu":0},
+                {"side":1, "team":0, "cpu":0},
+                {"side":4, "team":0, "cpu":0}
+            ]),
+            10000,
+        );
+        start["online"] = json!(true);
+        start["shroud"] = json!(true);
+        start["playerCountry"] = json!("Americans");
+        start["skirmishCountries"] = json!([[0, "Americans"], [1, "Americans"], [4, "Russians"]]);
+        start["rules"]["Countries"] = json!([["0", "Americans"], ["1", "Russians"]]);
+        start["rules"]["Americans"] = json!([["Side", "GDI"]]);
+        start["rules"]["Russians"] = json!([["Side", "Nod"]]);
+        start["units"].as_array_mut().unwrap().extend([
+            json!({"id":15,"side":1,"kind":0,"x":5,"y":7,"hp":100}),
+            json!({"id":25,"side":4,"kind":0,"x":20,"y":10,"hp":100}),
+        ]);
+        start["types"]["15"] = json!("GI");
+        start["types"]["25"] = json!("E2");
+        start
+    }
+
+    fn open(body: &serde_json::Value, local: u8) -> BattleSession {
+        let mut session = BattleSession::new();
+        if let BattleResponse::Error { error } = handle(&mut session, body) {
+            panic!("opening: {error}");
+        }
+        assert!(session.set_local_human(local));
+        session
+    }
+
+    fn command(peers: &mut [BattleSession], side: u8, order: serde_json::Value) {
+        for peer in peers.iter_mut() {
+            if let BattleResponse::Error { error } =
+                peer.dispatch_human(side, serde_json::from_value(order.clone()).unwrap())
+            {
+                panic!("{side} command {order}: {error}");
+            }
+            assert_eq!(peer.actor(), peer.local_side());
+        }
+        assert!(
+            peers
+                .iter()
+                .all(|p| p.sync_stamp() == peers[0].sync_stamp())
+        );
+    }
+
+    fn advance(peers: &mut [BattleSession], ticks: u32) {
+        for tick in 0..ticks {
+            for peer in peers.iter_mut() {
+                assert!(matches!(step(peer, 1), BattleResponse::State { .. }));
+            }
+            for peer in &peers[1..] {
+                assert_eq!(peers[0].sync_stamp(), peer.sync_stamp(), "tick {tick}");
+            }
+        }
+    }
+
+    #[test]
+    fn perspectives_share_a_world_without_sharing_authority_or_fog() {
+        let start = room();
+        let mut peers = [open(&start, 0), open(&start, 1), open(&start, 4)];
+        for peer in &mut peers {
+            let own = match peer.local_side() {
+                0 => 1,
+                1 => 10,
+                _ => 20,
+            };
+            let BattleResponse::State { units, .. } = peer.saved_state() else {
+                panic!()
+            };
+            assert!(units.iter().any(|u| u.id == own && u.player_commands()));
+            let distant = if own == 1 { 20 } else { 1 };
+            assert!(!units.iter().any(|u| u.id == distant));
+            assert!(!peer.set_local_human(3));
+            let stamp = peer.sync_stamp();
+            for bad in [
+                Request::Move {
+                    ids: vec![2],
+                    x: 10,
+                    y: 12,
+                },
+                Request::Attack {
+                    ids: vec![15],
+                    target: 2,
+                },
+                Request::Sell { id: 10 },
+                Request::Step {
+                    ticks: 1,
+                    selected: vec![],
+                },
+            ] {
+                assert!(matches!(
+                    peer.dispatch_human(4, bad),
+                    BattleResponse::Error { .. }
+                ));
+            }
+            assert_eq!(stamp, peer.sync_stamp());
+        }
+        command(&mut peers, 4, json!({"op":"move","ids":[25],"x":18,"y":14}));
+        command(&mut peers, 0, json!({"op":"move","ids":[3],"x":8,"y":22}));
+        command(&mut peers, 1, json!({"op":"attack","ids":[15],"target":2}));
+        advance(&mut peers, 100);
+        for peer in &peers {
+            let world = peer.battle.as_ref().unwrap();
+            assert!(
+                world
+                    .units()
+                    .iter()
+                    .any(|u| u.id == 25 && (u.x, u.y) != (20, 10) && u.side == 4)
+            );
+            assert!(
+                world
+                    .units()
+                    .iter()
+                    .any(|u| u.id == 3 && (u.x, u.y) != (4, 20) && u.side == 0)
+            );
+            assert!(world.units().iter().all(|u| u.id != 2 || u.hp < 100));
+        }
+    }
+
+    #[test]
+    fn independent_wallets_countries_fifos_and_remote_victory() {
+        let start = room();
+        let mut peers = [open(&start, 0), open(&start, 1), open(&start, 4)];
+        let player_credits = |peer: &BattleSession| peer.battle.as_ref().unwrap().credits();
+        command(&mut peers, 4, json!({"op":"build","typeId":"NAPOWR"}));
+        assert_eq!(player_credits(&peers[0]), 10000);
+        assert_eq!(player_credits(&peers[1]), 10000);
+        assert_eq!(player_credits(&peers[2]), 9400);
+        command(&mut peers, 1, json!({"op":"build","typeId":"GAPOWR"}));
+        command(&mut peers, 0, json!({"op":"build","typeId":"GAPOWR"}));
+        command(&mut peers, 0, json!({"op":"cancelBuild","typeId":"GAPOWR"}));
+        command(&mut peers, 4, json!({"op":"build","typeId":"E2"}));
+        command(&mut peers, 1, json!({"op":"build","typeId":"E1"}));
+        assert_eq!(player_credits(&peers[0]), 10000);
+        assert_eq!(player_credits(&peers[1]), 9000);
+        assert_eq!(player_credits(&peers[2]), 9300);
+        advance(&mut peers, 300);
+        command(
+            &mut peers,
+            4,
+            json!({"op":"place","x":22,"y":8,"typeId":"NAPOWR"}),
+        );
+        for peer in &mut peers {
+            let world = peer.battle.as_ref().unwrap();
+            for (side, kind) in [(1, "E1"), (4, "E2"), (4, "NAPOWR")] {
+                assert!(
+                    world.units().iter().any(|u| u.side == side
+                        && u.id > 25
+                        && peer.unit_meta[&u.id].type_id.as_deref() == Some(kind)),
+                    "missing {kind}"
+                );
+            }
+            assert!(peer.resign_human(0));
+            assert!(peer.battle.as_ref().unwrap().winner().is_none());
+            assert!(peer.resign_human(1));
+            let BattleResponse::State { winner, .. } = peer.saved_state() else {
+                panic!()
+            };
+            assert_eq!(winner, Some(u8::from(peer.local_side() != 4)));
+        }
+        assert_eq!(peers[0].sync_stamp(), peers[2].sync_stamp());
+    }
+
+    #[test]
+    fn remote_plan_keeps_authority_across_waypoints_and_deserialization() {
+        let start = room();
+        let mut peers = [open(&start, 0), open(&start, 4)];
+        let orders: Vec<_> = [(20, 14), (23, 15)]
+            .into_iter()
+            .map(|(x, y)| {
+                super::super::PlannedOrder::from_request(Request::Move {
+                    ids: vec![25],
+                    x,
+                    y,
+                })
+                .unwrap()
+            })
+            .collect();
+        let bytes = serde_json::to_vec(&orders).unwrap();
+        for peer in &mut peers {
+            assert!(!peer.commit_human_plan(0, orders.clone()));
+            assert!(peer.commit_human_plan(4, serde_json::from_slice(&bytes).unwrap()));
+            assert_eq!(peer.battle.as_ref().unwrap().unit_order_depth(25), 1);
+        }
+        let mut ids = vec![3, 25, 15];
+        peers[1].retain_ground_movers(&mut ids);
+        assert_eq!(ids, [25]);
+        assert!(peers[1].placement_cell_clear(22, 8, false));
+        assert!(peers[1].placement_adjacent(22, 8, 2, 2, 1));
+        assert!(!peers[0].placement_cell_clear(22, 8, false));
+        assert!(!peers[0].placement_adjacent(22, 8, 2, 2, 1));
+        advance(&mut peers, 260);
+        let world = peers[0].battle.as_ref().unwrap();
+        let actor = world.units().iter().find(|u| u.id == 25).unwrap();
+        assert_eq!((actor.x, actor.y), (23, 15));
+        assert_eq!(world.unit_order_depth(25), 0);
+    }
+
+    #[test]
+    fn remote_mobile_base_unlocks_its_own_construction_and_miner_income() {
+        let mut start = room();
+        start["rules"]["VehicleTypes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(["4", "SMCV"]));
+        start["rules"]["SMCV"] = json!([
+            ["Strength", "1000"],
+            ["DeploysInto", "NACNST"],
+            ["Sight", "7"],
+            ["Speed", "4"],
+            ["Owner", "Russians"]
+        ]);
+        start["rules"]["HARV"] = json!([
+            ["Strength", "1000"],
+            ["Harvester", "yes"],
+            ["Sight", "4"],
+            ["Speed", "5"],
+            ["Storage", "1"],
+            ["Dock", "NAREFN"]
+        ]);
+        start["units"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|u| u["side"] != 4);
+        start["units"].as_array_mut().unwrap().extend([
+            json!({"id":20,"side":4,"kind":1,"x":20,"y":7,"hp":1000}),
+            json!({"id":22,"side":4,"kind":2,"x":23,"y":4,"hp":1000}),
+            json!({"id":26,"side":4,"kind":1,"x":27,"y":6,"hp":1000}),
+        ]);
+        start["types"]["20"] = json!("SMCV");
+        start["types"]["26"] = json!("HARV");
+        start["guarding"] = json!([26]);
+        let mut peers = [open(&start, 0), open(&start, 4)];
+        for peer in &mut peers {
+            assert!(peer.set_map_resources(&[[27, 6, 1, 37]], &[]));
+        }
+        assert!(peers[1].can_deploy_mcv(20));
+        assert!(!peers[0].can_deploy_mcv(20));
+        command(&mut peers, 4, json!({"op":"deploy","id":20}));
+        command(
+            &mut peers,
+            4,
+            json!({"op":"gather","ids":[26],"x":27,"y":6}),
+        );
+        advance(&mut peers, 350);
+        for peer in &peers {
+            assert_eq!(peer.unit_meta[&20].type_id.as_deref(), Some("NACNST"));
+            let world = peer.battle.as_ref().unwrap();
+            assert_eq!(world.human_credits(0), Some(10000));
+            assert_eq!(world.human_credits(4), Some(10037));
+        }
+        command(&mut peers, 4, json!({"op":"build","typeId":"NAPOWR"}));
+    }
+
+    #[test]
+    fn refinery_drains_conserve_credits_with_human_and_computer_payers() {
+        use rera21_sim::battle::{CombatDamage, StatusBind};
+        for (attacker, target, human_after, cpu_after) in [(15, 22, 30, 0), (25, 12, 0, 30)] {
+            let mut start = room();
+            start["skirmishSeats"][2]["cpu"] = json!(1);
+            start["startingCredits"] = json!(15);
+            let mut peers = [open(&start, 0), open(&start, 1)];
+            for peer in &mut peers {
+                let world = peer.battle.as_mut().unwrap();
+                world.set_combat_damage(CombatDamage {
+                    drain_money_amount: 50,
+                    drain_money_frame_delay: 1,
+                    ..Default::default()
+                });
+                world.configure_status(
+                    target,
+                    StatusBind {
+                        drainable: true,
+                        ..Default::default()
+                    },
+                );
+                world.configure_drain_target(target, true, false);
+                assert!(world.drain_attach(attacker, target, 32));
+            }
+            advance(&mut peers, 3);
+            for peer in &peers {
+                let world = peer.battle.as_ref().unwrap();
+                assert_eq!(world.human_credits(0), Some(15));
+                assert_eq!(world.human_credits(1), Some(human_after));
+                assert_eq!(peer.opponents[0].credits(), cpu_after);
+            }
+        }
+    }
+
+    #[test]
+    fn selling_a_foreign_building_is_audible_only_to_its_owner() {
+        let start = room();
+        let mut peers = [open(&start, 0), open(&start, 1), open(&start, 4)];
+        command(&mut peers, 4, json!({"op":"sell","id":21}));
+        for peer in &mut peers {
+            let cues: Vec<_> = peer.drain_sale_cues().collect();
+            assert_eq!(cues.len(), if peer.local_side() == 4 { 2 } else { 0 });
+        }
+        advance(&mut peers, 2);
+    }
+
+    #[test]
+    fn cheers_use_live_infantry_and_per_side_cooldowns() {
+        let start = room();
+        let mut peers = [open(&start, 0), open(&start, 1), open(&start, 4)];
+        for peer in &mut peers {
+            assert!(peer.cheer_human(4));
+            assert_eq!(peer.cheer_age(25), Some(0));
+            assert_eq!(peer.cheer_age(15), None);
+            assert!(!peer.cheer_human(4));
+            assert!(peer.cheer_human(1));
+            assert_eq!(peer.cheer_age(15), Some(0));
+            assert!(peer.drop_player(4));
+            assert_eq!(peer.actor(), peer.local_side());
+            assert!(!peer.cheer_human(4));
+        }
+        advance(&mut peers, 2);
+    }
+
+    #[test]
+    fn locked_allies_receive_a_departing_players_actual_balance() {
+        let mut start = room();
+        start["skirmishSeats"][1]["team"] = json!(1);
+        start["skirmishSeats"][2]["team"] = json!(1);
+        let mut peers = [open(&start, 0), open(&start, 1), open(&start, 4)];
+        command(&mut peers, 1, json!({"op":"build","typeId":"GAPOWR"}));
+        for peer in &mut peers {
+            peer.settlement.set_mp_dialog(true, false);
+            assert!(peer.resign_human(1));
+            let world = peer.battle.as_ref().unwrap();
+            assert_eq!(world.human_credits(0), Some(10000));
+            assert_eq!(world.human_credits(1), Some(0));
+            assert_eq!(world.human_credits(4), Some(19200));
+            assert!(!peer.resign_human(1));
+        }
+        advance(&mut peers, 2);
+    }
+
+    #[test]
+    fn twelve_humans_and_148_computers_share_a_full_map() {
+        use rera21_profiles::seats::{
+            ONLINE_INITIAL_SEATS as HUMANS, SOLO_MAX_SEATS as TOTAL, side_for_row,
+        };
+        let mut body = network_roster(TOTAL, HUMANS);
+        body["width"] = json!(112);
+        body["height"] = json!(70);
+        body["shroud"] = json!(true);
+        body["simulationSeed"] = json!(741);
+        for (index, unit) in body["units"].as_array_mut().unwrap().iter_mut().enumerate() {
+            unit["x"] = json!(index % 16 * 7 + 2);
+            unit["y"] = json!(index / 16 * 7 + 2);
+        }
+        for (row, seat) in body["skirmishSeats"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            seat["team"] = json!(if row < HUMANS { 1 } else { 2 });
+        }
+        let last = side_for_row(HUMANS - 1).unwrap();
+        let mut peers = [open(&body, 0), open(&body, last)];
+        for peer in &mut peers {
+            assert_eq!(peer.opponents.len(), TOTAL - HUMANS);
+            assert_eq!(peer.humans.len() + 1, HUMANS);
+            assert!(!peer.set_local_human(side_for_row(HUMANS).unwrap()));
+            assert!(!peer.set_local_human(side_for_row(TOTAL - 1).unwrap()));
+        }
+        command(&mut peers, last, json!({"op":"build","typeId":"GAPOWR"}));
+        advance(&mut peers, 16);
+        assert_eq!(peers[0].battle.as_ref().unwrap().credits(), 4000);
+        assert_eq!(peers[1].battle.as_ref().unwrap().credits(), 3200);
     }
 }

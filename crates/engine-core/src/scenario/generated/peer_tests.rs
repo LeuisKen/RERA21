@@ -100,10 +100,12 @@ fn replay(mut socket: Wire) {
             };
             send(&mut socket, &contrast);
 
+            // Two players and ten computers, with random countries and colors.
+            cfg.setup.lan_humans = 0b11;
+            cfg.setup.rows[1].cpu = 0;
             let loaded = scenario::load_with_roster(&mut lib, &mut cfg, |req| {
+                assert!(req.online);
                 assert_eq!(req.skirmish_seats.len(), ONLINE_INITIAL_SEATS);
-                req.online = true;
-                req.skirmish_seats[1].cpu = 0;
                 assert_eq!(req.skirmish_seats.iter().filter(|s| s.cpu == 0).count(), 2);
             })
             .unwrap();
