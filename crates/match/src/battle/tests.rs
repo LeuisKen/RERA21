@@ -3,6 +3,7 @@ mod crushing;
 mod recycle;
 mod site_blast;
 mod tank_bunker;
+mod turret_spin;
 
 use super::*;
 use rera21_sim::battle::NavalProfile;
@@ -1755,6 +1756,7 @@ fn verses_missing_default_full_and_explicit_zero_kept() {
         can_be_occupied: false,
         construction_yard: false,
         turret: None,
+        turret_spins: false,
         turret_rotate_sound: false,
         pips_draw_for_all: false,
         body_turn: None,
@@ -1857,6 +1859,7 @@ fn sample_techno(
         can_be_occupied: false,
         construction_yard: false,
         turret: None,
+        turret_spins: false,
         turret_rotate_sound: false,
         pips_draw_for_all: false,
         body_turn: None,

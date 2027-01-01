@@ -9955,6 +9955,7 @@ fn configure_techno(battle: &mut Battle, id: u32, techno: &Techno) -> bool {
         if !battle.configure_turret(id, step32, guided, omni) {
             return false;
         }
+        battle.configure_turret_spin(id, techno.turret_spins);
         if techno.turret_rotate_sound {
             battle.track_turret_motion(id);
         }
