@@ -309,8 +309,10 @@ impl Art {
         let dark = shadow(theme);
         let mut wheel = wheel(theme, radius);
         let mut knob = knob(theme, radius);
-        let mut grip = handle(theme, false);
-        attenuate(&mut grip, transparency);
+        let mut grips = [handle(theme, false), handle(theme, true)];
+        for grip in &mut grips {
+            attenuate(grip, transparency);
+        }
         attenuate(&mut wheel, transparency);
         attenuate(&mut knob, transparency);
         Self {
@@ -327,7 +329,7 @@ impl Art {
             }),
             wheel,
             knob,
-            handle: [grip, handle(theme, true)],
+            handle: grips,
             cap: [cap(diameter, theme, false), cap(diameter, theme, true)],
             marks,
         }
@@ -375,7 +377,14 @@ impl Art {
         }
     }
 
-    pub(super) fn key(&self, c: &mut Canvas, id: u8, (x, y): (i32, i32), pressed: bool) {
+    pub(super) fn key(
+        &self,
+        c: &mut Canvas,
+        id: u8,
+        (x, y): (i32, i32),
+        pressed: bool,
+        opacity: u8,
+    ) {
         let half = self.diameter / 2;
         let i = match id {
             FLOAT => 14,
@@ -383,12 +392,20 @@ impl Art {
             TEAM_FIRST..=TEAM_LAST => TEAM_FIRST,
             id => id - (TEAM_LAST - TEAM_FIRST),
         };
-        c.blit(&self.cap[pressed as usize], x - half, y - half);
+        c.blit_faded(
+            &self.cap[pressed as usize],
+            x - half,
+            y - half,
+            [4096; 3],
+            opacity,
+        );
         if let Some(glyph) = self.marks.get(i as usize) {
-            c.blit(
+            c.blit_faded(
                 glyph,
                 x - glyph.w as i32 / 2,
                 y - self.diameter * 36 / 96 + i32::from(pressed) * 2,
+                [4096; 3],
+                opacity,
             );
         }
     }

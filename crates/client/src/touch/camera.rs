@@ -4,6 +4,8 @@ use super::{Action, Phase, Point, SLOP, Single, Zone};
 
 const PAIR_TAP_MS: u64 = 280;
 const MIN_SPAN: f64 = 20.;
+// Use a change in separation, not a ratio that amplifies close contacts.
+const CARD_STEP: f64 = 3. * SLOP as f64;
 
 struct Finger {
     id: u64,
@@ -28,6 +30,7 @@ pub(super) struct Pair {
     since: u64,
     anchor: Point,
     span: f64,
+    production: bool,
     moved: bool,
     pub(super) can_tap: bool,
     dirty: bool,
@@ -47,10 +50,15 @@ impl Pair {
             since: first.since,
             anchor,
             span,
+            production: first.zone == Zone::Production,
             moved: false,
             can_tap,
             dirty: false,
         }
+    }
+
+    pub(super) fn production(&self) -> bool {
+        self.production
     }
 
     pub(super) fn owns(&self, id: u64) -> bool {
@@ -109,6 +117,17 @@ impl Pair {
             return;
         }
         let (center, span) = measure(self.fingers[0].pos, self.fingers[1].pos);
+        if self.production {
+            // Keep both fingers captured after a step, even outside the grid.
+            // A relayout under either finger must not issue a second action.
+            if !self.moved && (span - self.span).abs() >= CARD_STEP {
+                self.moved = true;
+                emit(Action::ResizeCards {
+                    enlarge: span > self.span,
+                });
+            }
+            return;
+        }
         // A pinch can start with nearly coincident contacts, or cross
         // through them. Bound the ratio without waiting for both spans.
         let can_zoom = self.span.max(span) >= MIN_SPAN;

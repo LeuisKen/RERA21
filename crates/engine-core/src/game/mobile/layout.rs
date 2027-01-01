@@ -1,7 +1,8 @@
 //! Hit targets and control geometry share one layout in logical canvas coordinates.
 use super::{
-    CANCEL, CLOSE, CYCLE, DOCK, EDIT, EDIT_OFFSET, EVENT, FLOAT, FORCE, HOME, LESS_TRANSPARENT,
-    MENU, MORE_TRANSPARENT, MOVE_ATTACK, Prefs, RESET, SETTINGS, STICK, TEAM_FIRST,
+    CANCEL, CLOSE, COMBAT, CYCLE, DOCK, EDIT, EDIT_OFFSET, EVENT, FLOAT, FORCE, HOME,
+    LESS_TRANSPARENT, MENU, MORE_TRANSPARENT, MOVE_ATTACK, Prefs, RESET, SETTINGS, STICK,
+    TEAM_FIRST,
 };
 use crate::canvas::Canvas;
 use rera21_client::touch::Zone;
@@ -47,14 +48,50 @@ pub(super) struct Key {
 }
 
 #[derive(Clone, Copy)]
+struct FloatingBar {
+    right: i32,
+    columns: i32,
+    step: i32,
+}
+
+impl FloatingBar {
+    // Keep the toggle exactly under the stick. As the group nears the
+    // fixed controls, wrap columns to its left in the user's shortcut order.
+    fn place(self, keys: &mut [Key], x: i32, top: i32) {
+        let step = self.step;
+        let room = (self.right - x - (step + 1) / 2) / step;
+        let toggle = (self.columns - 1 - room).max(0);
+        let mut shortcut = 0;
+        for key in keys {
+            let index = if key.id == FLOAT {
+                toggle
+            } else if (TEAM_FIRST..=COMBAT).contains(&key.id) {
+                let index = shortcut + i32::from(shortcut >= toggle);
+                shortcut += 1;
+                index
+            } else {
+                continue;
+            };
+            key.rect = Rect {
+                x: x - step / 2 + (index % self.columns - toggle) * step,
+                y: top + index / self.columns * step,
+                w: step,
+                h: step,
+            };
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Layout {
     pub(super) bottom: Rect,
     pub(super) dock: Rect,
     pub(super) key_size: i32,
     pub(super) stick: Option<((i32, i32), i32)>,
-    // Bounds of the stick center after reserving its handle and modifiers.
+    // Bounds of the stick center after reserving the whole movable group.
     travel: Rect,
     handle_dx: i32,
+    floating: Option<FloatingBar>,
     pub(super) keys: [Key; MAX_SHORTCUTS + 8],
     pub(super) count: usize,
     pub(super) panel: Option<Rect>,
@@ -64,8 +101,16 @@ pub(super) struct Layout {
 
 pub(super) const STICK_RADIUS: i32 = 104;
 const HANDLE_RADIUS: i32 = 40;
+// Leave clearance below both the wheel and the lower-right Cancel target.
+const FLOAT_OFFSET: i32 = 156;
 
 impl Layout {
+    pub(super) fn follows_stick(&self, id: u8) -> bool {
+        self.stick.is_some()
+            && (id <= CANCEL
+                || self.floating.is_some() && (id == FLOAT || (TEAM_FIRST..=COMBAT).contains(&id)))
+    }
+
     pub(super) fn handle(&self) -> Option<(i32, i32)> {
         let ((x, y), r) = self.stick?;
         Some((x - self.handle_dx, y - (r - 8)))
@@ -85,6 +130,9 @@ impl Layout {
             }
         }
         *center = next;
+        if let Some(bar) = self.floating {
+            bar.place(&mut self.keys[..self.count], next.0, next.1 + FLOAT_OFFSET);
+        }
     }
 
     pub(super) fn stick_position(&self) -> Option<[u16; 2]> {
@@ -121,6 +169,7 @@ impl Layout {
             stick: None,
             travel: Rect::default(),
             handle_dx: 0,
+            floating: None,
             keys: [Key::default(); MAX_SHORTCUTS + 8],
             count: 0,
             panel: None,
@@ -135,7 +184,6 @@ impl Layout {
         // system insets separately from the edge-to-edge battlefield.
         let side = prefs.dock == 1;
         let floating = prefs.dock == 2;
-        let count = if floating && !expanded { 0 } else { count };
         let n = count as i32;
         if side || floating {
             layout.bottom.y = HEIGHT;
@@ -143,10 +191,11 @@ impl Layout {
         }
         // Keep the upper thumb controls inside the unobstructed edge. The
         // bottom row can use the full span below the cutout.
-        let mut stick_left = if prefs.stick { left } else { 0 };
+        let mut stick_left = if prefs.stick || floating { left } else { 0 };
         let mut stick_base = layout.bottom.y;
         let mut row_pitch = 104;
         let nav_width = if sidebar == 0 { 102 } else { 0 };
+        let float_floor = HEIGHT - bottom - 2;
         let (step, columns, sx, sy) = if side {
             // Mode and setup travel with the shortcuts, including an empty list.
             let total = n + 2;
@@ -176,9 +225,43 @@ impl Layout {
                 left + 8 + pitch / 2,
                 top + corner + pitch / 2,
             )
+        } else if floating {
+            // Size for the open bar even while closed, so toggling it never
+            // changes the saved stick coordinates or the toggle hit target.
+            // Two columns hold setup and mode. One extra pitch lets the
+            // toggle slide continuously between grid positions.
+            let width = end - left - 8;
+            let total = n + 1;
+            let capacity = (width / 88 - 3).max(3);
+            let rows = (total + capacity - 1) / capacity;
+            let columns = (total + rows - 1) / rows;
+            let height = float_floor - top - if prefs.stick { 480 } else { 280 };
+            let step = (width / (columns + 3)).min(height / rows).clamp(1, 104);
+            let bar = FloatingBar {
+                right: end - 8 - 2 * step,
+                columns,
+                step,
+            };
+            layout.floating = Some(bar);
+            layout.key_size = (step - 8).max(1);
+            stick_base = float_floor - rows * step;
+            layout.add(FLOAT, Rect::default());
+            if expanded {
+                for &id in &prefs.shortcuts[..count] {
+                    layout.add(id, Rect::default());
+                }
+            }
+            if !prefs.stick {
+                bar.place(
+                    &mut layout.keys[..layout.count],
+                    left + step / 2,
+                    stick_base,
+                );
+            }
+            (step, columns, 0, 0)
         } else {
             let corner = if left > 0 || right > 0 { 30 } else { 0 };
-            let gap = corner + if floating { 164 } else { 36 };
+            let gap = corner + 36;
             // Do not reserve two phantom columns up front: SETTINGS/CYCLE are
             // already paid for by `(columns + 2)` in the step formula. The old
             // `- 2` forced extra rows on narrow landscape spans and shoved the
@@ -193,7 +276,7 @@ impl Layout {
             let mut step = ((span - gap) / (columns + 2)).clamp(48, 124);
             // HOME sits at stick_base-218; stick modifiers need ~425px of headroom.
             let min_stick_base = top + if prefs.stick { 425 } else { 280 };
-            let x = corner + if floating { 146 } else { 24 };
+            let x = corner + 24;
             if n > 0 {
                 while rows > 1 && floor - 108 - (rows - 1) * 104 < min_stick_base && max_cols < n {
                     max_cols += 1;
@@ -217,17 +300,14 @@ impl Layout {
             }
             layout.key_size = (step - 8).clamp(1, 96);
             let y = floor - 54 - (rows - 1).max(0) * row_pitch;
-            if !floating && rows > 1 {
+            if rows > 1 {
                 layout.bottom.y -= (rows - 1) * row_pitch;
                 layout.bottom.h += (rows - 1) * row_pitch;
                 stick_base = layout.bottom.y;
             }
-            if floating {
-                stick_base = y - 54;
-                layout.add(FLOAT, Rect::centered((corner + 82, floor - 54), 112, 104));
-            }
             (step, columns.max(1), x + step / 2, y)
         };
+        let count = if floating { 0 } else { count };
         for (i, &id) in prefs.shortcuts[..count].iter().enumerate() {
             let (col, row) = (i as i32 % columns, i as i32 / columns);
             let h = if side { step } else { row_pitch.max(72) };
@@ -245,14 +325,16 @@ impl Layout {
         }
         if !side {
             let pitch = step.min(118);
+            let h = if floating { pitch } else { 104 };
+            let y = if floating {
+                float_floor - (h + 1) / 2
+            } else {
+                floor - 54
+            };
             for (i, id) in [SETTINGS, CYCLE].into_iter().enumerate() {
                 layout.add(
                     id,
-                    Rect::centered(
-                        (end - 8 - pitch / 2 - pitch * i as i32, floor - 54),
-                        pitch,
-                        104,
-                    ),
+                    Rect::centered((end - 8 - pitch / 2 - pitch * i as i32, y), pitch, h),
                 );
             }
         }
@@ -267,6 +349,11 @@ impl Layout {
         let scale = |v: i32, s: i32| (v * s + 128) / 256;
 
         if sidebar == 0 {
+            let nav_base = if floating {
+                float_floor - step
+            } else {
+                stick_base
+            };
             for (i, id) in [HOME, EVENT].into_iter().enumerate() {
                 let w = scale(98, sx_scale).max(72);
                 let h = scale(124, sy_scale).max(72);
@@ -275,7 +362,7 @@ impl Layout {
                     Rect::centered(
                         (
                             end - scale(53, sx_scale).max(36),
-                            stick_base - scale(218, sy_scale) + i as i32 * scale(132, sy_scale),
+                            nav_base - scale(218, sy_scale) + i as i32 * scale(132, sy_scale),
                         ),
                         w,
                         h,
@@ -303,7 +390,14 @@ impl Layout {
             let min_x = stick_left + layout.handle_dx + HANDLE_RADIUS;
             let min_y = top + scale(178, sy_scale) + size / 2;
             let right = end - nav_width - scale(154, sx_scale) - (size + 1) / 2;
-            let bottom = stick_base - scale(89, sy_scale) - (size + 1) / 2;
+            let (right, bottom) = if let Some(bar) = layout.floating {
+                (
+                    right.min(bar.right - (step + 1) / 2),
+                    stick_base - FLOAT_OFFSET,
+                )
+            } else {
+                (right, stick_base - scale(89, sy_scale) - (size + 1) / 2)
+            };
             layout.travel = Rect {
                 x: min_x,
                 y: min_y,
@@ -316,6 +410,8 @@ impl Layout {
                     min_x + coord(u, layout.travel.w),
                     min_y + coord(v, layout.travel.h),
                 ));
+            } else if floating {
+                layout.move_stick((x, y));
             }
         } else {
             // Derive all three hit boxes from one integer pitch so their
@@ -472,7 +568,7 @@ mod tests {
 
     fn assert_disjoint_and_safe(layout: &Layout, width: i32, sidebar: i32, safe: [i32; 4]) {
         let [left, top, right, bottom] = safe;
-        let (left, bottom) = if layout.panel.is_some() {
+        let (left, bottom) = if layout.panel.is_some() || layout.floating.is_some() {
             (left, bottom)
         } else {
             (0, 0)
@@ -655,6 +751,73 @@ mod tests {
                         p.stick_position = l.stick_position();
                         let restored = Layout::new(width, sidebar, safe, &p, false, false, true);
                         assert_eq!(restored.stick, l.stick);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dragging_the_stick_moves_the_floating_bar_but_not_the_fixed_keys() {
+        let mut p = prefs(true, 2, 8);
+        let layout = |prefs: &Prefs, open| {
+            Layout::new(2076, 0, [132, 0, 132, 48], prefs, false, false, open)
+        };
+        let before = layout(&p, true);
+        let mut moved = before;
+        let ((x, y), _) = before.stick.unwrap();
+        moved.move_stick((x + 250, y - 120));
+        for key in &before.keys[..before.count] {
+            let (u, v) = key.rect.center();
+            let target = match key.id {
+                SETTINGS | CYCLE | HOME | EVENT => (u, v),
+                _ => (u + 250, v - 120),
+            };
+            assert_eq!(
+                moved.hit(target.0, target.1),
+                before.hit(u, v),
+                "key {}",
+                key.id
+            );
+        }
+        p.stick_position = moved.stick_position();
+        let closed = layout(&p, false);
+        assert_eq!(closed.stick, moved.stick);
+        for key in &moved.keys[..moved.count] {
+            let (u, v) = key.rect.center();
+            if (TEAM_FIRST..=COMBAT).contains(&key.id) {
+                assert_eq!(closed.hit(u, v), None);
+            } else {
+                assert_eq!(closed.hit(u, v), moved.hit(u, v));
+            }
+        }
+    }
+
+    #[test]
+    fn floating_toggle_stays_below_the_stick_while_shortcuts_wrap_at_the_edges() {
+        for (width, sidebar, safe) in [
+            (1280, 640, [240, 30, 240, 80]),
+            (1280, 0, [152, 40, 152, 55]),
+            (2076, 532, [132, 0, 132, 48]),
+        ] {
+            for count in [0, 1, 8, 16] {
+                let p = prefs(true, 2, count);
+                let mut l = Layout::new(width, sidebar, safe, &p, false, false, true);
+                for x in (0..=width).step_by(31) {
+                    l.move_stick((x, HEIGHT));
+                    assert_disjoint_and_safe(&l, width, sidebar, safe);
+                    let ((cx, cy), radius) = l.stick.unwrap();
+                    let toggle = l.keys[..l.count]
+                        .iter()
+                        .find(|k| k.id == FLOAT)
+                        .unwrap()
+                        .rect;
+                    assert_eq!(toggle.center().0, cx);
+                    assert!(toggle.y > cy + radius);
+                    for key in &l.keys[..l.count] {
+                        if (TEAM_FIRST..=COMBAT).contains(&key.id) {
+                            assert!(key.rect.y >= toggle.y);
+                        }
                     }
                 }
             }

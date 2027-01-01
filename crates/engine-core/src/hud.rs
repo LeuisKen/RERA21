@@ -167,13 +167,21 @@ pub(crate) enum BattleAlert {
 /// The sidebar uses logical canvas pixels. The radar frame represents
 /// world pixels and can change independently when the player zooms.
 struct Viewport {
+    field_left: i32,
     sidebar_x: i32,
     field: (i32, i32),
+}
+
+impl Viewport {
+    fn notice_width(&self) -> i32 {
+        self.sidebar_x - self.field_left
+    }
 }
 
 impl Default for Viewport {
     fn default() -> Self {
         Self {
+            field_left: 0,
             sidebar_x: BATTLE_W,
             field: (BATTLE_W, crate::game::BAR_Y0),
         }
@@ -202,6 +210,7 @@ pub struct Hud {
     pub return_to_menu: bool,
     pub(crate) active_tab: u8,
     page_offset: usize,
+    row_inset: RowInset,
     tabs: tabs::Tabs,
     assets: Option<HudAssets>,
     hits: Vec<HitRegion>,
@@ -464,14 +473,19 @@ impl Hud {
         }
     }
 
-    pub(crate) fn set_viewport(&mut self, width: i32, field: (i32, i32)) {
+    pub(crate) fn set_viewport(&mut self, left: i32, width: i32, field: (i32, i32)) {
+        let old_width = self.viewport.notice_width();
         self.viewport.field = field;
-        let width = width.max(1);
+        self.viewport.field_left = left;
+        let width = width.max(left + 1);
         let dx = width - self.viewport.sidebar_x;
+        self.viewport.sidebar_x = width;
+        if self.viewport.notice_width() < old_width {
+            self.rewrap_notices();
+        }
         if dx == 0 {
             return;
         }
-        self.viewport.sidebar_x = width;
         // Mouse events can arrive before the next draw. Move the retained
         // control rectangles and the origins used for tab changes together.
         for hit in &mut self.hits {
@@ -877,6 +891,8 @@ impl Hud {
             size,
             tab: self.active_tab,
             page: self.page_offset,
+            inset: self.row_inset,
+            total: 0,
         };
         self.layout_catalog(
             Some((c, lib)),
@@ -1018,12 +1034,60 @@ impl Hud {
         radar_change
     }
 
-    pub(crate) fn scroll_sidebar(&mut self, up: bool) {
-        if up {
-            self.page_offset = self.page_offset.saturating_sub(CAMEO_COLUMNS);
-        } else {
-            self.page_offset = self.page_offset.saturating_add(CAMEO_COLUMNS);
+    // Drag only within the actual strip. The page buttons may have aligned the
+    // final row past the natural bottom. Allow a smooth return from there.
+    pub(crate) fn scroll_cards(&mut self, delta: i32) {
+        let (Some(grid), Some(g)) = (
+            self.catalog_grid,
+            self.touch.as_ref().and_then(|s| s.layout),
+        ) else {
+            return;
+        };
+        if grid.tab != self.active_tab || grid.slots == 0 {
+            return;
         }
+        let height = grid.size.1 as usize;
+        let limit = (grid.total.div_ceil(g.columns) * height).saturating_sub(g.grid.h as usize);
+        let current = self.page_offset / g.columns * height + self.row_inset.pixels as usize;
+        let next = current
+            .saturating_add_signed(delta as isize)
+            .min(limit.max(current));
+        self.page_offset = next / height * g.columns;
+        self.row_inset = RowInset {
+            pixels: (next % height) as i32,
+            height: grid.size.1,
+        };
+    }
+
+    pub(crate) fn scroll_wheel(&mut self, lines: f32) {
+        if let Some(grid) = self.catalog_grid
+            && self.touch.is_some()
+        {
+            self.scroll_cards((-lines * grid.size.1 as f32).round() as i32);
+        } else {
+            self.scroll_sidebar(lines > 0.);
+        }
+    }
+
+    fn reset_catalog_scroll(&mut self) {
+        self.page_offset = 0;
+        self.row_inset.pixels = 0;
+    }
+
+    pub(crate) fn scroll_sidebar(&mut self, up: bool) {
+        let columns = self
+            .touch
+            .as_ref()
+            .and_then(|s| s.layout)
+            .map_or(CAMEO_COLUMNS, |g| g.columns);
+        // From a partial row, Up reveals the current row and Down advances
+        // to the next one. A button press never skips a row.
+        if !up {
+            self.page_offset = self.page_offset.saturating_add(columns);
+        } else if self.row_inset.pixels == 0 {
+            self.page_offset = self.page_offset.saturating_sub(columns);
+        }
+        self.row_inset.pixels = 0;
     }
 
     pub(crate) fn begin_control(&mut self, x: i32, y: i32, locked: bool) -> Option<PressedControl> {
@@ -1271,7 +1335,7 @@ impl Hud {
             }
             Command::Tab(tab) if self.active_tab != tab => {
                 self.active_tab = tab;
-                self.page_offset = 0;
+                self.reset_catalog_scroll();
             }
             Command::SidebarUp | Command::SidebarDown => {
                 self.scroll_sidebar(cmd == Command::SidebarUp)
@@ -1970,7 +2034,7 @@ impl Hud {
         });
         if open != self.active_tab {
             self.active_tab = open;
-            self.page_offset = 0;
+            self.reset_catalog_scroll();
         }
 
         let mut ready = tabs::Marks::default();
@@ -2187,7 +2251,10 @@ impl Hud {
         let Some(grid) = self.catalog_grid else {
             return;
         };
-        if self.menu || (grid.tab, grid.page) == (self.active_tab, self.page_offset) {
+        if self.menu
+            || (grid.tab, grid.page, grid.inset)
+                == (self.active_tab, self.page_offset, self.row_inset)
+        {
             return;
         }
         let BattleResponse::State {
@@ -2282,19 +2349,33 @@ impl Hud {
             )
         };
         let total = support_items.len() + items.len();
-        self.page_offset = clamp_cameo_page_offset(self.page_offset, total, slots, CAMEO_COLUMNS);
+        let mobile = self.touch.as_ref().and_then(|s| s.layout);
+        let columns = mobile.map_or(CAMEO_COLUMNS, |g| g.columns);
+        // Reflow from the row containing the previous first item when zoom changes.
+        self.page_offset = clamp_cameo_page_offset(self.page_offset, total, slots, columns);
+        let last = cameo::cameo_page_max_offset(total, slots, columns);
+        self.row_inset = if mobile.is_some() && self.page_offset < last {
+            self.row_inset.resized(height)
+        } else {
+            RowInset::default()
+        };
         self.catalog_grid = Some(CatalogGrid {
             tab,
             page: self.page_offset,
+            inset: self.row_inset,
+            total,
             ..grid
         });
-        let mobile = self.touch.as_ref().and_then(|s| s.layout);
-        // Keep a stable pair of extra hit slots for a partial row. Their
-        // contents can change on a tab switch before the next draw.
-        let clip = mobile.map(|g| g.pages[0].y);
-        let has_tail = slots > 0
-            && clip.is_some_and(|end| origin_y + height * ((slots / CAMEO_COLUMNS) as i32) < end);
-        let visible_slots = slots + usize::from(has_tail) * CAMEO_COLUMNS;
+        // A partial first row can expose one more row at the bottom. Reserve
+        // stable hit indices so a drag between paints cannot overwrite the footer.
+        let clip = origin_y..mobile.map_or(i32::MAX, |g| g.pages[0].y);
+        let reserved_slots = if let Some(g) = mobile
+            && slots > 0
+        {
+            (g.grid.h as usize + height as usize - 1).div_ceil(height as usize) * columns
+        } else {
+            slots
+        };
         let (dx, dy) = if mobile.is_some() {
             (width, height)
         } else {
@@ -2303,25 +2384,38 @@ impl Hud {
                 height + CAMEO_ROW_GAP,
             )
         };
-        for slot in 0..visible_slots {
-            let col = (slot % CAMEO_COLUMNS) as i32;
-            let row = (slot / CAMEO_COLUMNS) as i32;
+        for slot in 0..reserved_slots {
+            let col = (slot % columns) as i32;
+            let row = (slot / columns) as i32;
             let x = origin_x + dx * col;
-            let y = origin_y + dy * row;
+            let y = origin_y + dy * row - self.row_inset.pixels;
             let cell = CameoSlot {
                 x,
                 y,
                 w: width,
-                h: clip.map_or(height, |end| height.min(end - y)),
+                h: height,
                 side: self.side,
             };
+            let top = y.max(clip.start);
+            let visible = CameoSlot {
+                y: top,
+                h: ((y + height).min(clip.end) - top).max(0),
+                ..cell
+            };
+            if visible.h == 0 {
+                self.set_slot(
+                    first + slot,
+                    region(x, top, width, 0, HitKind::Consume, "", ""),
+                );
+                continue;
+            }
             let index = self.page_offset + slot;
             if index < support_items.len() {
                 let key = self.support_order[index];
                 let item = &support_items[key];
-                let hit = self.support_hit(cell, key, item);
+                let hit = self.support_hit(visible, key, item);
                 if let Some((c, lib)) = paint.as_mut() {
-                    self.paint_card(c, cell, height, &hit.kind, |hud, c, tile| {
+                    self.paint_card(c, cell, clip.clone(), &hit.kind, |hud, c, tile| {
                         hud.blit_cameo_or_label(
                             c, lib, &item.icon, false, tile.x, tile.y, tile.w, tile.h,
                         );
@@ -2336,7 +2430,7 @@ impl Hud {
             let Some(item) = items.get(index - support_items.len()) else {
                 self.set_slot(
                     first + slot,
-                    region(x, y, cell.w, cell.h, HitKind::Consume, "", ""),
+                    region(x, top, width, visible.h, HitKind::Consume, "", ""),
                 );
                 continue;
             };
@@ -2355,7 +2449,7 @@ impl Hud {
                 enabled: item.enabled,
             };
             if let Some((c, lib)) = paint.as_mut() {
-                self.paint_card(c, cell, height, &kind, |hud, c, tile| {
+                self.paint_card(c, cell, clip.clone(), &kind, |hud, c, tile| {
                     let CameoSlot {
                         x, y, w: cw, h: ch, ..
                     } = tile;
@@ -2403,9 +2497,9 @@ impl Hud {
                 first + slot,
                 HitRegion {
                     x,
-                    y,
+                    y: top,
                     w: width,
-                    h: cell.h,
+                    h: visible.h,
                     kind,
                     type_id,
                     title,
@@ -2416,8 +2510,10 @@ impl Hud {
 
         // The two controls immediately follow the slots in both the painted
         // and input-only layouts. Use this tab's actual strip, including support.
-        let last = cameo::cameo_page_max_offset(total, slots, CAMEO_COLUMNS);
-        let pages = [self.page_offset < last, self.page_offset > 0];
+        let pages = [
+            self.page_offset < last,
+            self.page_offset > 0 || self.row_inset.pixels != 0,
+        ];
         if let (Some(g), Some((c, _))) = (mobile, paint.as_mut()) {
             self.draw_touch_pages(c, &g, pages);
         }
@@ -2465,7 +2561,7 @@ impl Hud {
                     &format!("{title}\n({disabled})"),
                 )
             };
-            self.set_slot(first + visible_slots + i, hit);
+            self.set_slot(first + reserved_slots + i, hit);
             x += w;
         }
     }
@@ -2650,7 +2746,7 @@ impl Hud {
                     && self.tabs.has_items(tab)
                 {
                     self.active_tab = tab;
-                    self.page_offset = 0;
+                    self.reset_catalog_scroll();
                 }
             } else if cue.kind == CUE_ICON_FLASH {
                 if let Some((type_id, until)) =
@@ -2761,6 +2857,24 @@ fn fit_cameo(img: &Image) -> Image {
     out
 }
 
+/// Portion of the first row scrolled past the top edge, in canvas pixels.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct RowInset {
+    pixels: i32,
+    height: i32,
+}
+
+impl RowInset {
+    fn resized(self, height: i32) -> Self {
+        let pixels = if self.pixels == 0 || self.height == height {
+            self.pixels
+        } else {
+            ((self.pixels * height + self.height / 2) / self.height).clamp(1, height - 1)
+        };
+        Self { pixels, height }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct CatalogGrid {
     first: usize,
@@ -2770,6 +2884,8 @@ struct CatalogGrid {
     size: (i32, i32),
     tab: u8,
     page: usize,
+    inset: RowInset,
+    total: usize,
 }
 
 #[derive(Clone, Copy)]

@@ -162,7 +162,7 @@ impl Hud {
         Self::push_text(
             &mut self.notices,
             self.assets.as_ref(),
-            self.viewport.sidebar_x,
+            self.viewport.notice_width(),
             &text,
             [r, g, b],
             expires,
@@ -218,7 +218,7 @@ impl Hud {
         Self::push_text(
             &mut self.notices,
             assets,
-            self.viewport.sidebar_x,
+            self.viewport.notice_width(),
             line,
             ink,
             expires,
@@ -235,7 +235,7 @@ impl Hud {
         Self::push_text(
             &mut self.notices,
             assets,
-            self.viewport.sidebar_x,
+            self.viewport.notice_width(),
             text,
             ink,
             at + PLAN_LIFETIME,
@@ -278,7 +278,7 @@ impl Hud {
             Self::push_text(
                 &mut self.notices,
                 self.assets.as_ref(),
-                self.viewport.sidebar_x,
+                self.viewport.notice_width(),
                 text,
                 ink,
                 now + delay,
@@ -288,6 +288,19 @@ impl Hud {
     }
 
     pub(super) fn push_text(
+        notices: &mut Vec<Notice>,
+        assets: Option<&super::HudAssets>,
+        field_width: i32,
+        text: &str,
+        ink: [u8; 3],
+        expires: Instant,
+        reveal: Reveal,
+    ) {
+        Self::append_lines(notices, assets, field_width, text, ink, expires, reveal);
+        notices.drain(..notices.len().saturating_sub(ROWS));
+    }
+
+    fn append_lines(
         notices: &mut Vec<Notice>,
         assets: Option<&super::HudAssets>,
         field_width: i32,
@@ -325,7 +338,44 @@ impl Hud {
             }
             notices.push(n);
         }
-        notices.drain(..notices.len().saturating_sub(ROWS));
+    }
+
+    /// A live message may have started before the player docked the shortcuts.
+    /// Rewrap only overflowing rows, without restarting typing or the timeout.
+    pub(super) fn rewrap_notices(&mut self) {
+        let width = self.viewport.notice_width();
+        let fits = |n: &Notice| n.width <= width - 4 || n.height == 0;
+        if self.notices.iter().all(fits) {
+            return;
+        }
+        let mut lines = Vec::with_capacity(ROWS);
+        for row in self.notices.drain(..) {
+            if fits(&row) {
+                lines.push(row);
+                continue;
+            }
+            let typed = row.cursor < row.glyphs + HIGHLIGHT;
+            let start = lines.len();
+            Self::append_lines(
+                &mut lines,
+                self.assets.as_ref(),
+                width,
+                &row.text,
+                row.color,
+                row.expires,
+                if typed {
+                    Reveal::Typed
+                } else {
+                    Reveal::Immediate
+                },
+            );
+            if typed && let Some(first) = lines.get_mut(start) {
+                first.cursor = row.cursor.min(first.glyphs + HIGHLIGHT);
+                first.advanced_at = row.advanced_at;
+            }
+        }
+        lines.drain(..lines.len().saturating_sub(ROWS));
+        self.notices = lines;
     }
 
     /// Number of active typing rows requesting a cue on this paint.
@@ -350,25 +400,32 @@ impl Hud {
             return;
         }
         let face = self.assets.as_ref().and_then(|a| a.game_font.as_ref());
+        let x = self.viewport.field_left + 3;
         let mut y = 0;
         for notice in &self.notices {
             if notice.height > 0 {
-                canvas.rect(2, y, notice.width + 2, notice.height, [0, 0, 0, 255]);
+                canvas.rect(
+                    x - 1,
+                    y,
+                    (notice.width + 2).min(self.viewport.notice_width() - 2),
+                    notice.height,
+                    [0, 0, 0, 255],
+                );
             }
             if let Some(face) = face.filter(|f| {
                 f.width(&notice.text)
-                    .is_some_and(|w| w <= self.viewport.sidebar_x - 3)
+                    .is_some_and(|w| w <= self.viewport.notice_width() - 3)
             }) {
-                face.colored_line(canvas, &notice.text, 3, y, |i| notice.ink(i));
+                face.colored_line(canvas, &notice.text, x, y, |i| notice.ink(i));
                 y += notice.height.max(face.height() + 1);
             } else {
                 let size = if notice.height > 0 { SIZE } else { 15 };
                 font::typed_line(
                     canvas,
                     &notice.text,
-                    3,
+                    x,
                     y,
-                    self.viewport.sidebar_x - 3,
+                    self.viewport.notice_width() - 3,
                     size,
                     notice.cursor,
                     notice.color,
@@ -382,6 +439,50 @@ impl Hud {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn docking_during_a_transmission_moves_live_text_without_restarting_it() {
+        let mut hud = Hud::default();
+        let now = Instant::now();
+        hud.set_capture_time(now);
+        let expires = now + LIFETIME;
+        let text = "Mobile".repeat(10);
+        Hud::push_text(
+            &mut hud.notices,
+            None,
+            hud.viewport.notice_width(),
+            &text,
+            [255; 3],
+            expires,
+            Reveal::Typed,
+        );
+        assert_eq!(hud.notices.len(), 1);
+        hud.advance_notices();
+        let right = hud.viewport.sidebar_x;
+        let left = right - 200;
+        hud.set_viewport(left, right, (100, 480));
+        assert!(hud.notices.len() > 1);
+        assert_eq!(hud.notices[0].cursor, 1);
+        assert_eq!(hud.notices[0].advanced_at, Some(now));
+        assert!(
+            hud.notices
+                .iter()
+                .all(|row| row.expires == expires && row.width < 200)
+        );
+        let mut c = Canvas::new();
+        let background = [130, 50, 90, 255];
+        c.clear(background);
+        hud.draw_notices(&mut c);
+        let pixels = crate::canvas::as_pixels(&c.pixels);
+        assert_ne!(pixels[(left + 2) as usize], background);
+        for row in pixels.chunks_exact(c.w) {
+            assert!(row[..left as usize].iter().all(|p| *p == background));
+            assert!(row[right as usize..].iter().all(|p| *p == background));
+        }
+        hud.set_viewport(0, right, (right, 960));
+        hud.draw_notices(&mut c);
+        assert_ne!(crate::canvas::as_pixels(&c.pixels)[2], background);
+    }
 
     #[test]
     fn repeated_paints_do_not_retype_and_the_trailing_highlight_settles_silently() {

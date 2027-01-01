@@ -1,6 +1,7 @@
 //! Modal battlefield panels. Input and drawing use the same rail and control rectangles.
 mod files;
 mod keyboard;
+mod layout;
 mod sound;
 use super::*;
 use crate::audio::Settings;
@@ -8,6 +9,7 @@ use crate::commands::{Chord, Command};
 use crate::config::{Config, Setup};
 use crate::menu::dialogs::{Channel, GAME_BARS, List, Pick, Slots, Storage};
 use crate::menu::{self, font};
+use layout::Layout;
 use rera21_match::battle::BattleSession;
 use rera21_profiles::seats::COMPACT_ROWS;
 
@@ -118,9 +120,6 @@ impl Rail {
             button,
         }
     }
-    fn contains(self, point: (i32, i32)) -> bool {
-        point_in_box(point, (RAIL_X, self.top, 125, 25))
-    }
 }
 
 const RESUME: Rail = Rail::row(
@@ -193,13 +192,12 @@ struct Graphics {
     arrow: Option<Image>,
     up: Option<Image>,
 }
-// Keep the sheet edges and faction insignia. The field is wider than the
-// compact dialog. Fit the visible pixels just once per extended match.
-fn panel_background(image: Image, extended: bool) -> Image {
+// Fit the visible sheet once, retaining the borders and faction insignia.
+fn panel_background(image: Image, extended: bool, layout: Layout) -> Image {
     use crate::canvas::{as_pixels, as_pixels_mut};
-    let w = BATTLE_W as usize;
-    let h = crate::game::BAR_Y0 as usize;
-    if !extended {
+    let (_, _, width, height) = layout.body();
+    let (w, h) = (width as usize, height as usize);
+    if !extended && layout != Layout::TOUCH {
         return image;
     }
     let Some((x0, y0, x1, y1)) = opaque_bounds(&image) else {
@@ -221,7 +219,7 @@ fn panel_background(image: Image, extended: bool) -> Image {
 }
 
 impl Graphics {
-    fn load(lib: &Library, side: u8, extended: bool) -> Self {
+    fn load(lib: &Library, side: u8, extended: bool, layout: Layout) -> Self {
         let background = |img, pal| load_shp_art(lib, img, load_pal(lib, pal).as_ref());
         let back = if side == 2 {
             background("bkgdlgy.shp", "uibkgdy.pal")
@@ -232,7 +230,7 @@ impl Graphics {
             background: back
                 .or_else(|| background("bkgdlg.shp", "uibkgd.pal"))
                 .and_then(|art| art.frames.into_iter().next())
-                .map(|img| panel_background(img, extended)),
+                .map(|img| panel_background(img, extended, layout)),
             buttons: background("sidebttn.shp", "sidebar.pal"),
             button: background("mnbttn.shp", "mainbttn.pal"),
             arrow: menu::load_pcx(lib, "dnarrowr.pcx"),
@@ -268,6 +266,7 @@ struct Roster {
     highlight: Option<u8>,
 }
 pub(super) struct Panel {
+    layout: Layout,
     pub(super) page: PanelPage,
     pressed: Option<Button>,
     keyboard: keyboard::Keys,
@@ -289,6 +288,7 @@ pub(super) struct Panel {
 impl Default for Panel {
     fn default() -> Self {
         Self {
+            layout: Layout::default(),
             page: PanelPage::Options,
             pressed: None,
             keyboard: Default::default(),
@@ -461,7 +461,7 @@ impl Panel {
         }
         self.rail()
             .iter()
-            .find(|row| row.contains(xy))
+            .find(|row| point_in_box(xy, self.layout.rail(**row)))
             .and_then(|r| self.active(*r))
     }
     // The button stays at rest on hover. Its help string belongs on the message strip.
@@ -701,7 +701,20 @@ impl Hud {
     pub(crate) fn panel_scroll_rate(&self) -> usize {
         6usize.saturating_sub(self.panel.scroll as usize)
     }
+    pub(crate) fn panel_inset(&self) -> (i32, i32) {
+        (self.panel.layout.left, self.panel.layout.top)
+    }
     pub(crate) fn show_panel(&mut self, page: PanelPage) {
+        // Hold the same coordinate system through nested pages and captured drags.
+        let layout = if self.touch.is_some() {
+            Layout::TOUCH
+        } else {
+            Layout::default()
+        };
+        if layout != self.panel.layout {
+            self.panel.layout = layout;
+            self.panel.art = None;
+        }
         self.menu = true;
         self.paused = true;
         self.panel.page = page;
@@ -757,6 +770,7 @@ impl Hud {
         if !self.menu {
             return PanelCommand::None;
         }
+        let (x, y) = self.panel.layout.point((x, y));
         if matches!(action, "move" | "up") {
             let p = &mut self.panel;
             match p.pressed {
@@ -991,9 +1005,11 @@ impl Hud {
         self.ensure_assets(lib);
         let side = self.side;
         let extended = self.panel.numbered();
+        let layout = self.panel.layout;
+        let hover = layout.point(hover);
         self.panel
             .art
-            .get_or_insert_with(|| Box::new(Graphics::load(lib, side, extended)));
+            .get_or_insert_with(|| Box::new(Graphics::load(lib, side, extended, layout)));
         if matches!(self.panel.prompt, Some(files::Prompt::Delete)) {
             self.panel
                 .art
@@ -1004,32 +1020,43 @@ impl Hud {
         }
         let gfx = self.panel.art.as_ref().unwrap();
         c.labels.cover(0, 0, CANVAS_W, CANVAS_H, c.w as i32);
-        c.rect(0, 0, BATTLE_W, crate::game::BAR_Y0, [0, 0, 0, 255]);
-        c.rect(SIDEBAR_X, 0, SIDEBAR_W, CANVAS_H, [0, 0, 0, 255]);
+        let (left, top, width, height) = layout.body();
+        let sidebar = left + width;
+        c.rect(left, top, width, height, [0, 0, 0, 255]);
+        c.rect(sidebar, top, SIDEBAR_W, CANVAS_H - 2 * top, [0, 0, 0, 255]);
         if let Some(img) = gfx.background.as_ref() {
-            c.blit(img, 0, 0);
+            c.blit(img, left, top);
         }
         let radar = if side == 2 && self.sheet("radary.shp").is_some() {
             "radary.shp"
         } else {
             "radar.shp"
         };
-        let mut y = 0;
+        let mut y = top;
         for name in ["credits.shp", "top.shp", radar, "side1.shp"] {
-            self.blit_sheet(c, name, 0, SIDEBAR_X, y);
+            self.blit_sheet(c, name, 0, sidebar, y);
             y += self.art_h(name, 0);
         }
-        let end = CANVAS_H - self.art_h("side3.shp", 0);
+        let end = CANVAS_H - top - self.art_h("side3.shp", 0);
         let h = self.art_h("side2b.shp", 0);
+        let start = y;
         while h > 0 && y + h <= end {
-            self.blit_sheet(c, "side2b.shp", 0, SIDEBAR_X, y);
+            self.blit_sheet(c, "side2b.shp", 0, sidebar, y);
             y += h;
         }
-        self.blit_sheet(c, "side3.shp", 0, SIDEBAR_X, y);
-        self.blit_sheet(c, "addon.shp", 0, SIDEBAR_X, y + self.art_h("side3.shp", 0));
+        // The shorter touch rail may end partway through a tile. Overlap
+        // the last repeat so the end cap stays below the return button.
+        if layout == Layout::TOUCH && y < end && end - h >= start && h > 0 {
+            self.blit_sheet(c, "side2b.shp", 0, sidebar, end - h);
+            y = end;
+        }
+        self.blit_sheet(c, "side3.shp", 0, sidebar, y);
+        self.blit_sheet(c, "addon.shp", 0, sidebar, y + self.art_h("side3.shp", 0));
         for item in self.panel.rail() {
             let enabled = self.panel.active(*item).is_some();
-            let hot = self.panel.prompt.is_none() && enabled && item.contains(hover);
+            let rect = layout.rail(*item);
+            let (x, y, w, _) = rect;
+            let hot = self.panel.prompt.is_none() && enabled && point_in_box(hover, rect);
             let pressed = hot && self.panel.pressed == item.button;
             let frame = usize::from(pressed);
             if let Some(img) = gfx
@@ -1037,22 +1064,31 @@ impl Hud {
                 .as_ref()
                 .and_then(|art| art.frames.get(frame).or_else(|| art.frames.first()))
             {
-                c.blit(img, RAIL_X, item.top);
+                c.blit(img, x, y);
             }
             let color = if enabled { INK } else { DISABLED };
             font::label(
                 c,
                 self.panel_text(item.key, item.label),
-                RAIL_X + 1,
-                item.top + 5 + i32::from(pressed),
-                123,
+                x + 1,
+                y + 5 + i32::from(pressed),
+                w - 2,
                 15,
                 true,
                 color,
             );
         }
         if let Some(key) = self.panel.hint(hover) {
-            font::label(c, self.panel_text(key, ""), 10, 939, 835, 15, false, INK);
+            font::label(
+                c,
+                self.panel_text(key, ""),
+                left + 10,
+                939 - top,
+                835.min(width - 62),
+                15,
+                false,
+                INK,
+            );
         }
         match self.panel.page {
             PanelPage::Options => {}
@@ -1062,9 +1098,9 @@ impl Hud {
             PanelPage::Abort => font::label(
                 c,
                 self.panel_text("gui:askabortmission", "Abort mission?"),
-                116,
+                left + 116,
                 451,
-                880,
+                width - 232,
                 16,
                 true,
                 INK,
@@ -1153,6 +1189,7 @@ impl Hud {
         if let Some(prompt) = &self.panel.prompt {
             prompt.draw(c, self, gfx, hover)
         }
+        layout.present(c);
     }
 }
 
@@ -1171,6 +1208,41 @@ mod tests {
         let mut speed = 6;
         h.panel_pointer("down", x, y, &mut speed);
         h.panel_pointer("up", x, y, &mut speed)
+    }
+
+    #[test]
+    fn touch_panel_uses_shell_scale_for_hits_and_keeps_slider_capture() {
+        let mut h = Hud::default();
+        h.set_touch_panel(Some(Default::default()));
+        h.show_panel(PanelPage::Options);
+        let layout = h.panel.layout;
+        let (x, y, w, height) = layout.screen_rect(layout.rail(OPTIONS[0]));
+        assert_eq!((w, height), (200, 40));
+        assert_eq!(tap(&mut h, RAIL_X + 5, RAIL_START + 5), PanelCommand::None);
+        assert_eq!(tap(&mut h, x - 1, y), PanelCommand::None);
+        assert_eq!(tap(&mut h, x + w, y), PanelCommand::None);
+        assert_eq!(tap(&mut h, x, y), PanelCommand::Click);
+        assert_eq!(h.panel.page, PanelPage::Controls);
+        let (sx, sy, _, _) = layout.screen_rect(FIELDS[0].0);
+        let mut speed = 6;
+        h.panel_pointer("down", sx, sy, &mut speed);
+        assert_eq!(speed, 0);
+        h.panel_pointer("move", x, y, &mut speed);
+        assert_eq!(speed, SLIDER_MAX_SPEED);
+        h.panel_pointer("up", x, y, &mut speed);
+        assert_eq!(h.panel.page, PanelPage::Controls);
+
+        let (bx, by, w, height) = layout.screen_rect(layout.rail(RESUME));
+        assert!(bx + w <= CANVAS_W && by + height <= CANVAS_H);
+        assert_eq!(tap(&mut h, bx, by), PanelCommand::Click);
+        assert_eq!(
+            tap(&mut h, bx + w - 1, by + height - 1),
+            PanelCommand::Resume
+        );
+        h.dismiss_panel();
+        h.set_touch_panel(None);
+        h.show_panel(PanelPage::Options);
+        assert_eq!(tap(&mut h, RAIL_X + 5, RAIL_START + 5), PanelCommand::Click);
     }
 
     fn roster(numbers: impl Iterator<Item = u8>) -> Hud {
@@ -1196,8 +1268,11 @@ mod tests {
         source[6] = [2; 4];
         source[9] = [3; 4];
         source[10] = [4; 4];
-        assert_eq!(panel_background(sheet.clone(), false), sheet);
-        let fitted = panel_background(sheet, true);
+        assert_eq!(
+            panel_background(sheet.clone(), false, Layout::default()),
+            sheet
+        );
+        let fitted = panel_background(sheet, true, Layout::default());
         assert_eq!(fitted.w, BATTLE_W as usize);
         assert_eq!(fitted.h, crate::game::BAR_Y0 as usize);
         let pixels = crate::canvas::as_pixels(&fitted.pixels);

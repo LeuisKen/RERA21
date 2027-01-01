@@ -2638,6 +2638,14 @@ impl Battle {
         if self.is_walking_infantry(i) {
             self.agents[i].scan.visit = self.tick.saturating_add(1);
         }
+        // A parked craft waits for its next guard visit, and a craft that
+        // turns in place does not fly. An attack ends both, like a move.
+        if self.agents[i].motion.jet != 0
+            && matches!(order, Order::Attack { .. } | Order::AttackGround { .. })
+        {
+            self.accept_move_facing(i);
+            self.agents[i].motion.parked_guard = false;
+        }
         let agent = &mut self.agents[i];
         if agent.wing_slots != 0
             && agent.order != order

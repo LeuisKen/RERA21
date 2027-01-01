@@ -147,14 +147,44 @@ fn navigation_always_leaves_room_for_pages_and_a_full_row() {
         [0, 240, 0, 240],
     ] {
         for folded in [true, false] {
-            let g = geom(folded, safe);
-            let (slots, first) = g.cards(g.power(8));
-            assert!(slots >= CAMEO_COLUMNS);
-            assert!(first.h >= CAMEO_FALLBACK_H);
-            assert!(first.y + first.h * rows(slots) as i32 <= g.pages[0].y);
-            for button in g.nav {
-                assert!(button.y >= g.grid.y && button.y + button.h <= g.pages[0].y);
-                assert!(!overlaps(button, g.pages[1]));
+            for columns in 1..=3 {
+                let g = Geometry::new(panel(folded, safe).with_columns(columns));
+                let (slots, first) = g.cards(g.power(8));
+                assert!(slots >= g.columns);
+                assert!(first.h >= CAMEO_FALLBACK_H);
+                assert!(first.y + first.h * (slots / g.columns) as i32 <= g.pages[0].y);
+                for button in g.nav {
+                    assert!(button.y >= g.grid.y && button.y + button.h <= g.pages[0].y);
+                    assert!(!overlaps(button, g.pages[1]));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn production_zoom_scales_only_the_cards_and_fits_complete_rows() {
+    for folded in [false, true] {
+        let base = panel(folded, SAFE);
+        let original = Geometry::new(base);
+        assert_eq!(original, Geometry::new(base.with_columns(2)));
+        for columns in 1..=3 {
+            let g = Geometry::new(base.with_columns(columns));
+            assert_eq!(g.columns, usize::from(columns));
+            assert_eq!(g.body, original.body);
+            assert_eq!(g.radar, original.radar);
+            assert_eq!(g.grid, original.grid);
+            assert_eq!(g.pages, original.pages);
+            assert_eq!(g.nav, original.nav);
+            for power_width in [6, 8, 12, 24] {
+                let power = g.power(power_width);
+                let (slots, first) = g.cards(power);
+                let left = power.x + 2 * power.w;
+                let count = i32::from(columns);
+                assert!((left..left + count).contains(&first.x));
+                assert_eq!(first.x + first.w * count, g.nav[0].x);
+                assert_eq!(first.h, (first.w * 48 + 30) / 60);
+                assert_eq!(slots, (g.grid.h / first.h) as usize * g.columns);
             }
         }
     }
@@ -191,18 +221,28 @@ fn expanded_cards_cover_every_pixel_and_leave_adjacent_cells_intact() {
             px[y * card.w + x] = [x as u8, y as u8, 0, 255];
         }
     }
-    for shown in [1, 23, 71, h] {
+    for clip in [
+        1..2,
+        1..24,
+        1..72,
+        1..h + 1,
+        h..h + 1,
+        44..83,
+        0..1,
+        h + 1..h + 2,
+    ] {
         c.clear([0; 4]);
         expand_card(
             &card,
             &mut c,
-            Rect::new(1, 1, w as i32, shown as i32),
-            h as i32,
+            Rect::new(1, 1, w as i32, h as i32),
+            clip.start as i32..clip.end as i32,
         );
         let px = as_pixels(&c.pixels);
         for y in 0..h + 2 {
             for x in 0..w + 2 {
-                let expected = if (1..=w).contains(&x) && (1..=shown).contains(&y) {
+                let expected = if (1..=w).contains(&x) && (1..=h).contains(&y) && clip.contains(&y)
+                {
                     [
                         (((2 * x - 1) * 60 - 1) / (2 * w)) as u8,
                         (((2 * y - 1) * 48 - 1) / (2 * h)) as u8,
@@ -213,6 +253,51 @@ fn expanded_cards_cover_every_pixel_and_leave_adjacent_cells_intact() {
                     [0; 4]
                 };
                 assert_eq!(px[y * c.w + x], expected, "at x={x} y={y}");
+            }
+        }
+    }
+}
+
+#[test]
+fn badges_move_with_the_scrolled_card_and_never_cover_tabs_or_page_buttons() {
+    use super::{CameoSlot, HitKind, Hud};
+    let mut hud = Hud::default();
+    hud.set_touch_panel(Some(panel(false, [0; 4])));
+    hud.touch.as_mut().unwrap().layout = Some(geom(false, [0; 4]));
+    let kind = HitKind::Build {
+        ready: true,
+        paused: false,
+        is_head: true,
+        queued: true,
+        quantity: 12,
+        enabled: true,
+    };
+    let mut c = Canvas::new();
+    c.resize(145, 116);
+    let mut paint = |y, clip| {
+        c.clear([0; 4]);
+        let cell = CameoSlot {
+            x: 0,
+            y,
+            w: 145,
+            h: 116,
+            side: 0,
+        };
+        hud.paint_card(&mut c, cell, clip, &kind, |_, card, _| card.clear([255; 4]));
+        c.pixels.clone()
+    };
+    let full = paint(0, 0..116);
+    assert!(full.iter().any(|&v| v != 255));
+    let stride = 145 * 4;
+    for shift in [-65, -13, 0, 17, 65] {
+        let cropped = paint(shift, 8..104);
+        for y in 0..116 {
+            let source = y - shift;
+            let line = &cropped[y as usize * stride..][..stride];
+            if (8..104).contains(&y) && (0..116).contains(&source) {
+                assert_eq!(line, &full[source as usize * stride..][..stride]);
+            } else {
+                assert!(line.iter().all(|&v| v == 0));
             }
         }
     }

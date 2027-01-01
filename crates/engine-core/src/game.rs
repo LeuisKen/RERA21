@@ -775,7 +775,7 @@ impl Game {
         } else if self.hud.menu {
             self.hud.panel_wheel(up);
         } else if !self.hud.paused && !self.mission_locked() {
-            self.hud.scroll_sidebar(up);
+            self.hud.scroll_wheel(lines);
         }
     }
 
@@ -3195,7 +3195,7 @@ impl Game {
         if self.hud.menu {
             c.clear([0, 0, 0, 255]);
             if let Some(bar) = self.bar.as_ref() {
-                bar.draw_message_strip(c);
+                bar.draw_message_strip(c, self.hud.panel_inset());
             }
             self.hud.draw_panel(
                 c,
@@ -3378,9 +3378,9 @@ impl Game {
             crate::menu::font::label_wrap(
                 c,
                 msg,
+                self.viewport.field.left + 16,
                 16,
-                16,
-                self.viewport.field.width - 32,
+                self.viewport.field.width - self.viewport.field.left - 32,
                 BATTLE_H - 48,
                 14,
                 [255, 160, 96, 255],

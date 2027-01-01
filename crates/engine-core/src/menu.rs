@@ -29,14 +29,14 @@ use crate::library::Library;
 use crate::settings::Skirmish;
 use gallery::Gallery;
 use maps::Catalog;
-pub(crate) use movie::Clip as MovieClip;
 use movie::Movie;
+pub(crate) use movie::{Clip as MovieClip, chinese_ui as movie_chinese_ui};
 use setup::Panel;
 use skin::{BTN_ROWS, RailNav, Skin};
 use web_time::Instant;
 
-const LOGIC_W: i32 = 800;
-const LOGIC_H: i32 = 600;
+pub(crate) const LOGIC_W: i32 = 800;
+pub(crate) const LOGIC_H: i32 = 600;
 const PHYS_W: i32 = 1280;
 const PHYS_H: i32 = 960;
 
@@ -141,6 +141,7 @@ pub struct Menu {
     lan: lan::Lobby,
     skin: Skin,
     movie: Movie,
+    movie_zh: bool,
     briefing: Option<movie::Clip>,
     briefing_pending: bool,
     panel: Panel,
@@ -200,6 +201,7 @@ impl Menu {
     /// Build skin, movie, setup panel, gallery, and map catalog from `lib` / `cfg`.
     pub fn new(lib: &Library, cfg: &Config) -> Self {
         let csf = load_csf(lib, &cfg.profile);
+        let movie_zh = movie::chinese_ui(|key| csf.get(key).map_or("", String::as_str));
         let panel = Panel::with_csf(lib, &csf);
         let maps = Catalog::with_csf(lib, cfg, csf);
         Self {
@@ -208,6 +210,7 @@ impl Menu {
             lan: lan::Lobby::new(&maps),
             skin: Skin::new(lib),
             movie: Movie::new(lib),
+            movie_zh,
             briefing: None,
             briefing_pending: false,
             panel,
@@ -394,7 +397,7 @@ impl Menu {
         let now = self.ui_now_ms();
         if let Some(clip) = self.briefing.as_mut() {
             c.clear([0, 0, 0, 255]);
-            if !clip.draw(c, now) {
+            if !clip.draw(c, now, self.movie_zh) {
                 self.briefing = None;
                 self.nav.load_ready = true;
             }
@@ -405,7 +408,7 @@ impl Menu {
             for px in as_pixels_mut(&mut c.pixels) {
                 px.copy_from_slice(&[0, 0, 0, 255]);
             }
-            let _ = self.gallery.draw(c, self.ui_now_ms());
+            let _ = self.gallery.draw(c, self.ui_now_ms(), self.movie_zh);
             return;
         }
 
@@ -1982,7 +1985,7 @@ fn sync_faction_from_setup(cfg: &mut Config) {
     };
 }
 
-fn to_logic(x: i32, y: i32) -> (i32, i32) {
+pub(crate) fn to_logic(x: i32, y: i32) -> (i32, i32) {
     ((x * 5) / 8, (y * 5) / 8)
 }
 
@@ -2002,6 +2005,27 @@ fn rail_row_at(x: i32, y: i32) -> Option<usize> {
 fn clear_logic(c: &mut Canvas) {
     for px in as_pixels_mut(&mut c.pixels) {
         px.copy_from_slice(&[0, 0, 0, 255]);
+    }
+}
+
+/// Expand a centred shell-sized dialog in place. Read from both outside
+/// edges towards the centre so an output row never destroys a future input.
+/// Only one logical scanline is needed, even when source and destination overlap.
+pub(crate) fn expand_centered_logic(c: &mut Canvas) {
+    let (w, h) = (PHYS_W as usize, PHYS_H as usize);
+    if (c.w, c.h) != (w, h) {
+        return;
+    }
+    let left = (w - LOGIC_W as usize) / 2;
+    let top = (h - LOGIC_H as usize) / 2;
+    let pixels = as_pixels_mut(&mut c.pixels);
+    let mut row = [[0; 4]; LOGIC_W as usize];
+    for y in (0..h / 2).chain((h / 2..h).rev()) {
+        let start = (top + y * LOGIC_H as usize / h) * w + left;
+        row.copy_from_slice(&pixels[start..start + LOGIC_W as usize]);
+        for (x, pixel) in pixels[y * w..(y + 1) * w].iter_mut().enumerate() {
+            *pixel = row[x * LOGIC_W as usize / w];
+        }
     }
 }
 

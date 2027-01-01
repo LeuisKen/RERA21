@@ -2261,7 +2261,7 @@ fn touch_mixed_cards_and_clock_keep_hits_inside_the_grid_across_folds() {
     for folded in [false, true, false] {
         let panel = touch::Panel::new(CANVAS_W, false, folded);
         let field = CANVAS_W - panel.reserve();
-        hud.set_viewport(field, (field, CANVAS_H));
+        hud.set_viewport(0, field, (field, CANVAS_H));
         hud.set_touch_panel(Some(panel));
         hud.draw(&mut c, &lib, &empty, &input, 4, &land, (0, 0));
         let g = hud.touch.as_ref().unwrap().layout.unwrap();
@@ -3173,7 +3173,7 @@ fn touch_tabs_emit_one_sound_per_enabled_tap() {
     let mut input = Input::default();
     let panel = touch::Panel::new(CANVAS_W, false, false);
     let field = CANVAS_W - panel.reserve();
-    hud.set_viewport(field, (field, CANVAS_H));
+    hud.set_viewport(0, field, (field, CANVAS_H));
     hud.set_touch_panel(Some(panel));
     let state = state_with(
         0,
@@ -4444,12 +4444,12 @@ fn widened_sidebar_repositions_existing_hits_before_the_next_draw() {
     let x = OPTIONS_CONTRACT_X;
     let y = OPTIONS_CONTRACT_Y;
     assert_eq!(hud.hit_at(x, y).unwrap().kind, HitKind::Options);
-    hud.set_viewport(BATTLE_W + dx, (1539, 928));
+    hud.set_viewport(0, BATTLE_W + dx, (1539, 928));
     assert!(hud.hit_at(x, y).is_none());
     assert_eq!(hud.hit_at(x + dx, y).unwrap().kind, HitKind::Options);
-    hud.set_viewport(BATTLE_W + dx, (770, 464));
+    hud.set_viewport(0, BATTLE_W + dx, (770, 464));
     assert_eq!(hud.hit_at(x + dx, y).unwrap().kind, HitKind::Options);
-    hud.set_viewport(BATTLE_W, (BATTLE_W, crate::game::BAR_Y0));
+    hud.set_viewport(0, BATTLE_W, (BATTLE_W, crate::game::BAR_Y0));
     assert_eq!(hud.hit_at(x, y).unwrap().kind, HitKind::Options);
 }
 
@@ -4535,17 +4535,18 @@ fn touch_tail_uses_only_visible_pixels_and_can_scroll_fully_into_view() {
     let (root, lib) = test_lib();
     let land = empty_land(&lib);
     let mut c = Canvas::new();
-    for folded in [false, true] {
+    let total = 31;
+    let catalog = (0..total)
+        .map(|i| structures_card(&format!("ITEM{i:02}")))
+        .collect();
+    let state = state_with(1000, 0, catalog);
+    for (columns, folded) in (1..=3).flat_map(|n| [(n, false), (n, true)]) {
         let mut hud = Hud::default();
-        let panel = touch::Panel::new(CANVAS_W, false, folded);
+        let panel = touch::Panel::new(CANVAS_W, false, folded).with_columns(columns);
         let field = CANVAS_W - panel.reserve();
-        hud.set_viewport(field, (field, CANVAS_H));
+        hud.set_viewport(0, field, (field, CANVAS_H));
         hud.set_touch_panel(Some(panel));
         let mut input = Input::default();
-        let catalog = (0..21)
-            .map(|i| structures_card(&format!("ITEM{i:02}")))
-            .collect();
-        let state = state_with(1000, 0, catalog);
         hud.draw(&mut c, &lib, &state, &input, 4, &land, (0, 0));
         let grid = hud.catalog_grid.unwrap();
         let page = hud.touch.as_ref().unwrap().layout.unwrap().pages[0];
@@ -4557,6 +4558,8 @@ fn touch_tail_uses_only_visible_pixels_and_can_scroll_fully_into_view() {
         let x = preview.x + preview.w / 2;
         let right = preview.x + preview.w - 1;
         let y = page.y - 1;
+        assert!(hud.touch_grid((x, y)));
+        assert!(!hud.touch_grid((x, page.y)));
         assert_eq!(hud.hit_at(x, y).unwrap().type_id, name);
         assert!(matches!(
             hud.hit_at(x, y + 1).unwrap().kind,
@@ -4568,16 +4571,20 @@ fn touch_tail_uses_only_visible_pixels_and_can_scroll_fully_into_view() {
         assert_eq!(sample_rgba(&c, right, y), hud.control_ink());
         assert_eq!(sample_rgba(&c, x, y), hud.control_ink());
         assert_eq!(sample_rgba(&c, x, y + 1), footer);
-        hud.page_offset = CAMEO_COLUMNS;
+        hud.click(x, page.y, &state, &mut input, &mut 4, &land, &mut (0, 0));
         hud.sync_catalog_input(&state);
+        assert_eq!(hud.page_offset, usize::from(columns));
         let full = find_build_hit(&hud, &name);
         assert_eq!(full.h, grid.size.1);
         assert!(full.y + full.h <= page.y);
+        hud.scroll_sidebar(true);
+        hud.sync_catalog_input(&state);
+        assert_eq!(hud.page_offset, 0);
         hud.page_offset = usize::MAX;
         hud.sync_catalog_input(&state);
         assert_eq!(
             hud.page_offset,
-            cameo_page_max_offset(21, grid.slots, CAMEO_COLUMNS)
+            cameo_page_max_offset(total, grid.slots, usize::from(columns))
         );
         assert!(matches!(
             hud.hit_at(x, y + 1).unwrap().kind,
@@ -4592,13 +4599,193 @@ fn touch_tail_uses_only_visible_pixels_and_can_scroll_fully_into_view() {
 }
 
 #[test]
+fn touch_scroll_clips_both_edges_and_only_pages_snap_to_rows() {
+    let (root, lib) = test_lib();
+    let land = empty_land(&lib);
+    let mut c = Canvas::new();
+    let mut input = Input::default();
+    let state = state_with(
+        1000,
+        0,
+        (0..43)
+            .map(|i| structures_card(&format!("U{i:02}")))
+            .collect(),
+    );
+    for (columns, folded) in (1..=3).flat_map(|n| [(n, false), (n, true)]) {
+        let mut hud = Hud::default();
+        let panel = touch::Panel::new(CANVAS_W, false, folded).with_columns(columns);
+        let field = CANVAS_W - panel.reserve();
+        hud.set_viewport(0, field, (field, CANVAS_H));
+        hud.set_touch_panel(Some(panel));
+        hud.draw(&mut c, &lib, &state, &input, 4, &land, (0, 0));
+        let grid = hud.catalog_grid.unwrap();
+        let (x, top) = grid.origin;
+        let height = grid.size.1;
+        let buttons = hud.touch.as_ref().unwrap().layout.unwrap().pages;
+        let end = buttons[0].y;
+        let step = usize::from(columns);
+        let first = hud.hits[grid.first].type_id.clone();
+        let second = hud.hits[grid.first + step].type_id.clone();
+        let count = hud.hits.len();
+        // The next tap may arrive before another paint.
+        hud.scroll_cards(height - 1);
+        hud.sync_catalog_input(&state);
+        assert_eq!(hud.hits.len(), count);
+        assert_eq!(hud.hit_at(x, top).unwrap().type_id, first);
+        assert_eq!(hud.hit_at(x, top + 1).unwrap().type_id, second);
+        assert_eq!(find_build_hit(&hud, &first).h, 1);
+        assert!(!matches!(
+            hud.hit_at(x, top - 1).unwrap().kind,
+            HitKind::Build { .. }
+        ));
+        assert!(matches!(
+            hud.hit_at(x, end - 1).unwrap().kind,
+            HitKind::Build { .. }
+        ));
+        assert!(matches!(
+            hud.hit_at(x, end).unwrap().kind,
+            HitKind::PageDown
+        ));
+        hud.scroll_cards(2);
+        hud.draw(&mut c, &lib, &state, &input, 4, &land, (0, 0));
+        assert_eq!(hud.page_offset, step);
+        assert_eq!(find_build_hit(&hud, &second).h, height - 1);
+        let press = |hud: &mut Hud, input: &mut Input, i: usize| {
+            let b = buttons[i];
+            hud.click(b.x + 1, b.y + 1, &state, input, &mut 4, &land, &mut (0, 0));
+            hud.sync_catalog_input(&state);
+        };
+        press(&mut hud, &mut input, 1);
+        assert_eq!(hud.page_offset, step);
+        assert_eq!(find_build_hit(&hud, &second).h, height);
+        hud.scroll_cards(-1);
+        hud.sync_catalog_input(&state);
+        press(&mut hud, &mut input, 0);
+        assert_eq!(hud.page_offset, step);
+        assert_eq!(find_build_hit(&hud, &second).h, height);
+        hud.scroll_cards(i32::MAX);
+        hud.sync_catalog_input(&state);
+        let last = hud.hit_at(x, end - 1).unwrap();
+        assert_eq!(last.y + last.h, end);
+        assert_eq!(last.h, height);
+        assert!(matches!(last.kind, HitKind::Build { .. }));
+        hud.scroll_cards(-1);
+        hud.sync_catalog_input(&state);
+        assert_eq!(hud.hit_at(x, end - 1).unwrap().h, height - 1);
+        hud.scroll_cards(i32::MIN);
+        hud.sync_catalog_input(&state);
+        assert_eq!(find_build_hit(&hud, &first).h, height);
+        assert_eq!(hud.hits.len(), count);
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn touch_scroll_preserves_partial_row_across_zoom_and_resets_on_tab_change() {
+    let (root, lib) = test_lib();
+    let land = empty_land(&lib);
+    let mut hud = Hud::default();
+    let mut c = Canvas::new();
+    let mut input = Input::default();
+    let catalog = (0..43)
+        .map(|i| structures_card(&format!("U{i:02}")))
+        .chain([vehicle_card("TRUCK", true)])
+        .collect();
+    let state = state_with(1000, 0, catalog);
+    let panel = touch::Panel::new(CANVAS_W, false, false);
+    let field = CANVAS_W - panel.reserve();
+    hud.set_viewport(0, field, (field, CANVAS_H));
+    hud.set_touch_panel(Some(panel));
+    hud.draw(&mut c, &lib, &state, &input, 4, &land, (0, 0));
+    hud.scroll_wheel(-0.5);
+    for columns in [2, 1, 3] {
+        hud.set_touch_panel(Some(panel.with_columns(columns)));
+        hud.draw(&mut c, &lib, &state, &input, 4, &land, (0, 0));
+        let grid = hud.catalog_grid.unwrap();
+        assert!((2 * hud.hits[grid.first].h - grid.size.1).abs() <= 3);
+    }
+    hud.sidebar_command(crate::commands::Command::Tab(TAB_VEHICLE), &mut input);
+    hud.sync_catalog_input(&state);
+    let grid = hud.catalog_grid.unwrap();
+    assert_eq!(find_build_hit(&hud, "TRUCK").h, grid.size.1);
+    hud.scroll_cards(40);
+    assert_eq!(hud.row_inset.pixels, 0);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn touch_zoom_keeps_the_first_unit_visible_and_rebinds_support_hits() {
+    let (root, lib) = test_lib();
+    let land = empty_land(&lib);
+    let mut c = Canvas::new();
+    let mut input = Input::default();
+    let mut hud = Hud {
+        active_tab: TAB_VEHICLE,
+        tabs: tabs::Tabs::showing(TAB_VEHICLE),
+        page_offset: 5,
+        ..Hud::default()
+    };
+    let panel = touch::Panel::new(CANVAS_W, false, false);
+    let field = CANVAS_W - panel.reserve();
+    hud.set_viewport(0, field, (field, CANVAS_H));
+    let catalog = (0..25)
+        .map(|i| vehicle_card(&format!("V{i:02}"), true))
+        .chain([Card {
+            tab: TAB_DEFENSE,
+            ..structures_card("FORT")
+        }])
+        .collect();
+    let mut state = state_with(1000, 0, catalog);
+    if let BattleResponse::State { support, .. } = &mut state {
+        *support = Some(Box::new([support_view("Drop", "DROP", 0, 10, true, false)]));
+    }
+    let mut previous = None;
+    for (columns, expected) in [(1, 5), (3, 3), (2, 2)] {
+        hud.set_touch_panel(Some(panel.with_columns(columns)));
+        hud.draw(&mut c, &lib, &state, &input, 4, &land, (0, 0));
+        let grid = hud.catalog_grid.unwrap();
+        let (x, y) = grid.origin;
+        assert_eq!(hud.page_offset, expected);
+        if let Some(name) = previous.as_deref() {
+            assert_eq!(find_build_hit(&hud, name).y, y);
+        }
+        previous = Some(hud.hits[grid.first].type_id.clone());
+        assert!(!hud.touch_grid((x - 1, y)));
+        assert!(!hud.touch_grid((x, y - 1)));
+        assert!(!hud.touch_grid((x + grid.size.0 * i32::from(columns), y)));
+        for column in 0..columns {
+            let left = x + grid.size.0 * i32::from(column);
+            let right = left + grid.size.0 - 1;
+            assert!(hud.touch_grid((left, y)) && hud.touch_grid((right, y)));
+            let hit = &hud.hits[grid.first + usize::from(column)];
+            assert_eq!(hit.type_id, hud.hit_at(right, y).unwrap().type_id);
+        }
+        // A tab change before the next frame reuses the same painted cells.
+        hud.sidebar_command(crate::commands::Command::Tab(TAB_DEFENSE), &mut input);
+        hud.sync_catalog_input(&state);
+        let support = support_hit_for(&hud, "Drop");
+        assert_eq!((support.x, support.y), (x, y));
+        let fort = find_build_hit(&hud, "FORT");
+        let next = if columns == 1 {
+            (x, y + grid.size.1)
+        } else {
+            (x + grid.size.0, y)
+        };
+        assert_eq!((fort.x, fort.y), next);
+        hud.sidebar_command(crate::commands::Command::Tab(TAB_VEHICLE), &mut input);
+        hud.page_offset = expected;
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn touch_paging_follows_catalog_limits_and_restores_the_previous_plate() {
     let (root, lib) = test_lib();
     let land = empty_land(&lib);
     let mut hud = Hud::default();
     let panel = touch::Panel::new(CANVAS_W, false, false);
     let field = CANVAS_W - panel.reserve();
-    hud.set_viewport(field, (field, CANVAS_H));
+    hud.set_viewport(0, field, (field, CANVAS_H));
     hud.set_touch_panel(Some(panel));
     let mut c = Canvas::new();
     let input = Input::default();

@@ -384,6 +384,22 @@ impl Labels {
         self.text.clear();
         self.ops.clear();
     }
+    // Keep native text and its occlusion masks on the same grid as the artwork.
+    pub(crate) fn rebase(&mut self, left: i32, top: i32, width: i32) {
+        for op in &mut self.ops {
+            if let Op::Line {
+                bottom: Some(edge), ..
+            } = op
+            {
+                *edge -= top;
+            }
+            let (Op::Line { x, y, grid, .. } | Op::Cover { x, y, grid, .. }) = op;
+            *x -= left;
+            *y -= top;
+            *grid = width;
+        }
+    }
+
     fn intersects(&self, x: i32, y: i32, w: i32, h: i32, grid: i32) -> bool {
         self.ops.iter().any(|op| {
             let Op::Line {

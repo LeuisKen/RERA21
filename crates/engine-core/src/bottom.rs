@@ -82,8 +82,8 @@ impl Bar {
 
     /// The message plate does not repeat across a wider display. Its two
     /// command-strip end caps close together at the sidebar edge.
-    pub(crate) fn draw_message_strip(&self, c: &mut Canvas) {
-        self.draw_chrome(c, StripState::Disabled, false);
+    pub(crate) fn draw_message_strip(&self, c: &mut Canvas, inset: (i32, i32)) {
+        self.draw_chrome(c, StripState::Disabled, false, inset);
     }
 
     pub(crate) fn disable(&mut self) {
@@ -113,10 +113,17 @@ impl Bar {
         BAR_X0 + if width > 0 { span % width } else { 0 }
     }
 
-    fn draw_chrome(&self, c: &mut Canvas, state: StripState, pressed: bool) {
+    fn draw_chrome(
+        &self,
+        c: &mut Canvas,
+        state: StripState,
+        pressed: bool,
+        (left, top): (i32, i32),
+    ) {
         // Pause panels keep the classic canvas even when the live battlefield
         // is wider. Do not replace the active hit-test width when drawing one.
-        let edge = self.right_edge(c.field_width());
+        let edge = self.right_edge(c.field_width() - left);
+        let y = BAR_Y0 - top;
         let expanded = state == StripState::Expanded;
         let frame = if state == StripState::Disabled {
             2
@@ -128,17 +135,17 @@ impl Bar {
             self.draw_track(c, edge);
         }
         if let Some(img) = &self.spacer {
-            c.blit(img, BAR_X0, BAR_Y0);
+            c.blit(img, BAR_X0 + left, y);
         }
         let x = self.thumb_x(expanded, edge);
         if let Some(img) = self.caps.get(frame).or_else(|| self.caps.first()) {
-            c.blit(img, x, BAR_Y0);
+            c.blit(img, x, y);
         }
         if expanded {
             self.draw_track(c, edge);
         }
         if let Some(img) = &self.rendcap {
-            c.blit(img, edge, BAR_Y0);
+            c.blit(img, edge, y);
         }
     }
 
@@ -160,7 +167,7 @@ impl Bar {
 
     pub(crate) fn draw_commands(&self, c: &mut Canvas, held: (i32, i32), planning: bool) {
         let thumb = self.on_thumb(held);
-        self.draw_chrome(c, self.state, thumb);
+        self.draw_chrome(c, self.state, thumb, (0, 0));
         if self.state != StripState::Expanded {
             return;
         }

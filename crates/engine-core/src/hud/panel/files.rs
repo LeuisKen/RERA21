@@ -242,6 +242,10 @@ impl Hud {
             && self.panel.prompt.is_none()
             && self.panel.page == PanelPage::Files(Storage::Save)
     }
+    pub(crate) fn save_edit_area(&self) -> Option<Rect> {
+        self.editing_save()
+            .then(|| self.panel.layout.screen_rect(EDIT))
+    }
     pub(crate) fn input_name(&mut self, value: &str) {
         if self.editing_save() {
             self.panel.files.insert(value)
@@ -334,6 +338,30 @@ mod tests {
         let mut speed = 6;
         h.panel_pointer("down", x, y, &mut speed);
         h.panel_pointer("up", x, y, &mut speed)
+    }
+
+    #[test]
+    fn touch_save_editor_and_modal_use_the_displayed_bounds() {
+        let mut h = Hud::default();
+        h.set_touch_panel(Some(Default::default()));
+        h.show_panel(PanelPage::Options);
+        h.load_slots(Vec::new());
+        tap(&mut h, 1145, 464);
+        let (x, y, w, height) = h.save_edit_area().unwrap();
+        let layout = h.panel.layout;
+        assert_eq!(layout.point((x, y)), (EDIT.0, EDIT.1));
+        assert!(point_in_box(
+            layout.point((x + w - 1, y + height - 1)),
+            EDIT
+        ));
+        assert!(!point_in_box(layout.point((x + w, y)), EDIT));
+        h.saved_ok();
+        assert!(h.save_edit_area().is_none());
+        assert_eq!(tap(&mut h, 1145, 889), PanelCommand::None);
+        assert!(h.panel.prompt.is_some());
+        let (x, y, _, _) = layout.screen_rect(OK);
+        tap(&mut h, x, y);
+        assert!(h.panel.prompt.is_none());
     }
 
     #[test]

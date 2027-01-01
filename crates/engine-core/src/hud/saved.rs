@@ -50,6 +50,7 @@ impl Hud {
     pub(crate) fn restore_sidebar(&mut self, saved: SavedSidebar, now: Instant) {
         self.active_tab = saved.tab;
         self.page_offset = saved.offset;
+        self.row_inset = Default::default();
         self.tabs = saved.tabs;
         self.cameo_strips = saved.strips;
         (self.power_meter, self.radar_cover) = saved.indicators.restore(now);

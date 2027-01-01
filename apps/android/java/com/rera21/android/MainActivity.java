@@ -94,40 +94,26 @@ public final class MainActivity extends NativeActivity {
         return (int) Math.ceil(960.0 * px / height);
     }
 
-    @SuppressWarnings("deprecation")
     private void updateInsets(View view, WindowInsets insets) {
         int height = view.getHeight();
         if (insets == null || height <= 0) return;
-        int left, top, right, bottom;
+        // Only physical cutouts reserve HUD space. Transient bars and swipe
+        // gestures overlay the game without moving controls or their hit areas.
         if (Build.VERSION.SDK_INT >= 30) {
-            android.graphics.Insets edges = insets.getInsets(WindowInsets.Type.systemBars()
-                    | WindowInsets.Type.mandatorySystemGestures() | WindowInsets.Type.displayCutout());
-            left = edges.left;
-            top = edges.top;
-            right = edges.right;
-            bottom = edges.bottom;
-        } else {
-            left = insets.getSystemWindowInsetLeft();
-            top = insets.getSystemWindowInsetTop();
-            right = insets.getSystemWindowInsetRight();
-            bottom = insets.getSystemWindowInsetBottom();
-            if (Build.VERSION.SDK_INT >= 29) {
-                android.graphics.Insets edges = insets.getMandatorySystemGestureInsets();
-                left = Math.max(left, edges.left);
-                top = Math.max(top, edges.top);
-                right = Math.max(right, edges.right);
-                bottom = Math.max(bottom, edges.bottom);
-            }
+            android.graphics.Insets edges = insets.getInsets(WindowInsets.Type.displayCutout());
+            nativeInsets(logical(edges.left, height), logical(edges.top, height),
+                    logical(edges.right, height), logical(edges.bottom, height));
+            return;
         }
         DisplayCutout cutout = insets.getDisplayCutout();
-        if (cutout != null) {
-            left = Math.max(left, cutout.getSafeInsetLeft());
-            top = Math.max(top, cutout.getSafeInsetTop());
-            right = Math.max(right, cutout.getSafeInsetRight());
-            bottom = Math.max(bottom, cutout.getSafeInsetBottom());
+        if (cutout == null) {
+            nativeInsets(0, 0, 0, 0);
+            return;
         }
-        nativeInsets(logical(left, height), logical(top, height),
-                logical(right, height), logical(bottom, height));
+        nativeInsets(logical(cutout.getSafeInsetLeft(), height),
+                logical(cutout.getSafeInsetTop(), height),
+                logical(cutout.getSafeInsetRight(), height),
+                logical(cutout.getSafeInsetBottom(), height));
     }
 
     @SuppressWarnings("deprecation")
