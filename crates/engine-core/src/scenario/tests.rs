@@ -476,7 +476,11 @@ fn map_warhead_reload_resets_only_omitted_armor_multipliers() {
         .unwrap(),
     );
     let map = ini_to_sections(
-        &Ini::parse(b"[beam]\nBright=yes\n[Field]\nverses=50%\n[Other]\nBright=yes\n").unwrap(),
+        &Ini::parse(
+            b"[Beam]\nBright=yes\n[BLAST]\nBright=yes\n\
+              [Field]\nverses=50%\n[Other]\nBright=yes\n",
+        )
+        .unwrap(),
     );
     let rules = apply_map_rules_overlay(base, &map);
     let field = |id, key| section_field(Some(&rules), id, key);
@@ -489,6 +493,50 @@ fn map_warhead_reload_resets_only_omitted_armor_multipliers() {
     assert_eq!(field("Blast", "Verses"), Some("10%"));
     assert_eq!(field("Field", "Verses"), Some("50%"));
     assert_eq!(field("Other", "Verses"), Some("20%"));
+}
+
+/// Damage to a tank in 60 steps next to a hostile sniper. The names of the
+/// soldier and of the warhead of its rifle differ only in case.
+fn tank_loss_near_a_sniper(map: &str) -> i32 {
+    use rera21_match::battle::{BattleResponse, BattleSession};
+    use serde_json::json;
+    let sections = |text: &str| ini_to_sections(&Ini::parse(text.as_bytes()).unwrap());
+    let base = sections(
+        "[InfantryTypes]\n0=SNIPER\n[VehicleTypes]\n0=TANK\n[Warheads]\n0=Sniper\n\
+         [TANK]\nStrength=1000\nArmor=heavy\nSight=5\n\
+         [SNIPER]\nStrength=100\nSight=9\nPrimary=Rifle\n\
+         [Rifle]\nDamage=100\nROF=20\nRange=8\nWarhead=Sniper\nProjectile=Hidden\n\
+         [Hidden]\nInviso=yes\n\
+         [Sniper]\nVerses=100%,100%,100%,1%,1%,1%,1%,1%,1%,1%,100%\n",
+    );
+    let rules = apply_map_rules_overlay(base, &sections(map));
+    let request = json!({
+        "op": "start", "profileId": "yuri", "width": 20, "height": 20, "blocked": [],
+        "campaign": true, "rules": rules, "types": {"1": "TANK", "2": "SNIPER"},
+        "units": [
+            {"id": 1, "side": 0, "kind": 1, "x": 10, "y": 10, "hp": 240},
+            {"id": 2, "side": 1, "kind": 0, "x": 13, "y": 10, "hp": 100},
+        ],
+    });
+    let strength = |state: &BattleResponse| match state {
+        BattleResponse::State { units, .. } => units.iter().find(|u| u.id == 1).unwrap().hp,
+        other => panic!("{other:?}"),
+    };
+    let mut session = BattleSession::new();
+    let mut state = session.handle(&serde_json::to_vec(&request).unwrap());
+    let start = strength(&state);
+    for _ in 0..60 {
+        state = session.handle(br#"{"op":"step","ticks":1}"#);
+    }
+    start - strength(&state)
+}
+
+#[test]
+fn a_map_section_for_a_soldier_keeps_the_warhead_with_the_same_letters() {
+    assert_eq!(tank_loss_near_a_sniper(""), 0);
+    assert_eq!(tank_loss_near_a_sniper("[SNIPER]\nTechLevel=4\n"), 0);
+    let reset = tank_loss_near_a_sniper("[Sniper]\nBright=yes\n");
+    assert!(reset >= 200, "{reset}");
 }
 
 #[test]

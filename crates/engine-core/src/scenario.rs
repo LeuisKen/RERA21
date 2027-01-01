@@ -1503,11 +1503,15 @@ fn apply_map_rules_overlay(base: Sections, map: &Sections) -> Sections {
         .and_then(|id| out.get(id))
         .map(|entries| type_names_from_entries(entries))
         .unwrap_or_default();
-    let warheads = base_index
+    // Names that differ only in case share one section here, such as a soldier
+    // and the warhead of its rifle. Only the spelling tells which one a map means.
+    let warheads: HashSet<String> = base_index
         .get("warheads")
         .and_then(|id| out.get(id))
-        .map(|entries| type_names_from_entries(entries))
-        .unwrap_or_default();
+        .into_iter()
+        .flatten()
+        .map(|(_, name)| name.trim().to_owned())
+        .collect();
     let mut new_type_ids: HashSet<String> = HashSet::new();
     // Keep map-only definitions through the section filter below. Unresolved
     // references in the stock rules have no building data to import.
@@ -1574,7 +1578,7 @@ fn apply_map_rules_overlay(base: Sections, map: &Sections) -> Sections {
             }
             // Reloading a warhead starts its armor multipliers at full
             // strength. Flags still inherit, as do wholly absent sections.
-            if warheads.contains(&lower)
+            if warheads.contains(map_key)
                 && !map_entries
                     .iter()
                     .any(|(k, _)| k.eq_ignore_ascii_case("Verses"))
