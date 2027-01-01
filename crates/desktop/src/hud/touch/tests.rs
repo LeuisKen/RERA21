@@ -35,7 +35,7 @@ fn map_fold_adds_rows_and_keeps_paging_position() {
         assert!(open.radar.is_some());
         assert!(folded.radar.is_none());
         assert_eq!(folded.pages, open.pages);
-        assert_eq!(folded.pages[0].y, CANVAS_H - safe[3] - 64);
+        assert_eq!(folded.pages[0].y, CANVAS_H - 64);
         assert!(folded.grid.y < open.grid.y);
         assert!(folded.grid.h > open.grid.h);
         assert!(rows(folded.slots(CH)) > rows(open.slots(CH)));
@@ -60,7 +60,7 @@ fn radar_fold_handle_and_card_grid_respect_landscape_safe_areas() {
     let folded = geom(true, SAFE);
     let right = WIDTH - SAFE[2];
     let top = SAFE[1];
-    let bottom = CANVAS_H - SAFE[3];
+    let bottom = CANVAS_H;
 
     for g in [open, folded] {
         assert_eq!(g.body.x + g.body.w, WIDTH);

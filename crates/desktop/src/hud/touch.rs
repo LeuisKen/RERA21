@@ -88,7 +88,7 @@ impl Geometry {
         let x = p.width - p.reserve();
         let w = p.reserve() - p.safe[2];
         let y = p.safe[1];
-        let bottom = super::CANVAS_H - p.safe[3];
+        let bottom = super::CANVAS_H;
         let body = Rect::new(x, 0, p.reserve(), bottom);
         // Reserve a complete production row before assigning space to the radar.
         let room = bottom - y;

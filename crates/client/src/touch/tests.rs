@@ -427,3 +427,79 @@ fn sidebar_reflow_cancels_pending_card_without_losing_field_input() {
     }
     r.expect(&[Tap((60, 60), None)]);
 }
+
+#[test]
+fn held_cancel_emits_one_secondary_press_per_card_in_either_release_order() {
+    let mut r = Replay::default();
+    let key = Modifier(CANCEL);
+    r.event(1, Start, A, key, 0);
+    r.event(2, Start, B, Zone::Scroll, 10);
+    r.event(2, End, B, Zone::Scroll, 20);
+    r.expect(&[Right(B)]);
+    r.event(3, Start, B, Zone::Scroll, 30);
+    r.frame(600);
+    r.expect(&[]);
+    r.event(1, End, A, key, 610);
+    r.event(3, End, B, Zone::Scroll, 620);
+    r.expect(&[Right(B)]);
+}
+
+#[test]
+fn cancel_chord_cannot_activate_a_card_after_a_scroll_or_interruption() {
+    let key = Modifier(CANCEL);
+    let mut r = Replay::default();
+    r.event(1, Start, A, key, 0);
+    r.event(2, Start, B, Zone::Scroll, 1);
+    r.event(2, Move, (500, 180), Zone::Scroll, 2);
+    r.event(2, End, (500, 180), Zone::Scroll, 3);
+    r.expect(&[Action::Scroll(-1.)]);
+    r.event(3, Start, B, Zone::Scroll, 5);
+    r.input.cancel_sidebar();
+    r.event(3, End, B, Zone::Scroll, 10);
+    r.event(4, Start, B, Zone::Scroll, 15);
+    r.event(1, Cancel, A, key, 16);
+    r.event(4, End, B, Zone::Scroll, 19);
+    r.expect(&[Abort]);
+}
+
+#[test]
+fn cancelling_an_existing_preview_or_card_contact_eats_the_old_release() {
+    let key = Modifier(CANCEL);
+    for target in [Aim, Zone::Scroll] {
+        for cancel_first in [true, false] {
+            let mut r = Replay::default();
+            r.event(1, Start, A, target, 0);
+            if target == Aim {
+                r.event(1, Move, B, target, 5);
+                r.expect(&[Preview(A), Preview(B)]);
+            }
+            r.event(2, Start, B, key, 10);
+            r.expect(&[Abort]);
+            assert!(r.input.held(CANCEL));
+            if cancel_first {
+                r.event(2, End, B, key, 20);
+                r.event(1, End, A, target, 30);
+            } else {
+                r.event(1, End, A, target, 20);
+                r.event(2, End, B, key, 30);
+            }
+            r.expect(&[Button(CANCEL, false)]);
+        }
+    }
+}
+
+#[test]
+fn reflow_drops_only_a_moved_or_hidden_stick() {
+    for region in [None, Some((B, 90)), Some((A, 70))] {
+        let mut r = Replay::default();
+        r.event(1, Start, (360, 260), Zone::Stick(A, 90), 0);
+        r.event(2, Start, B, Field, 1);
+        r.input.retain_stick(Some((A, 90)));
+        assert!(r.input.stick().0 > 0.);
+        r.input.retain_stick(region);
+        r.event(1, Move, (374, 260), Field, 12);
+        assert_eq!(r.input.stick(), (0., 0.));
+        r.event(2, End, B, Field, 30);
+        r.expect(&[Tap(B, None)]);
+    }
+}

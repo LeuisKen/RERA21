@@ -13,9 +13,11 @@ const FOOT: i32 = BATTLE_H - BAR_Y0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Field {
+    /// Logical x coordinate of the right sidebar, including any left dock.
     pub(super) width: i32,
+    pub(super) left: i32,
+    pub(super) height: i32,
     reserve: i32,
-    margins: [i32; 4],
     raster: Point,
 }
 
@@ -24,7 +26,8 @@ impl Default for Field {
         Self {
             width: BATTLE_W,
             reserve: SIDE,
-            margins: [0; 4],
+            left: 0,
+            height: BAR_Y0,
             raster: (BATTLE_W, BAR_Y0),
         }
     }
@@ -51,8 +54,9 @@ impl Field {
         } else {
             BATTLE_W + SIDE
         };
-        let (reserve, margins) = controls.map_or((SIDE, [0; 4]), |c| c.geometry(full));
+        let (reserve, (left, bottom)) = controls.map_or((SIDE, (0, FOOT)), |c| c.geometry(full));
         let width = full - reserve;
+        let height = BATTLE_H - bottom;
         let ratio = choice
             .resolution
             .map_or(1., |(_, h)| f64::from(h) / f64::from(BATTLE_H))
@@ -64,13 +68,18 @@ impl Field {
         Self {
             width,
             reserve,
-            margins,
-            raster: (pixels(width), pixels(BAR_Y0)),
+            left,
+            height,
+            raster: (pixels(width - left), pixels(height)),
         }
     }
 
+    fn size(self) -> Point {
+        (self.width - self.left, self.height)
+    }
+
     pub(super) fn contains(self, (x, y): Point) -> bool {
-        (0..self.width).contains(&x) && (0..BAR_Y0).contains(&y)
+        (self.left..self.width).contains(&x) && (0..self.height).contains(&y)
     }
 
     pub(super) fn in_raster(self, p: Point) -> bool {
@@ -86,8 +95,8 @@ impl Field {
             ((d as u64 * span as u64 + count as u64 / 2) / count as u64) as u32
         };
         (
-            convert(a.0.abs_diff(b.0), self.width, self.raster.0),
-            convert(a.1.abs_diff(b.1), BAR_Y0, self.raster.1),
+            convert(a.0.abs_diff(b.0), self.size().0, self.raster.0),
+            convert(a.1.abs_diff(b.1), self.height, self.raster.1),
         )
     }
 
@@ -99,7 +108,7 @@ impl Field {
     }
 
     pub(super) fn point(self, at: Point) -> Point {
-        Self::project(at, (self.width, BAR_Y0), self.raster)
+        Self::project((at.0 - self.left, at.1), self.size(), self.raster)
     }
 
     pub(super) fn hover(self, at: Option<Point>) -> Point {
@@ -110,7 +119,8 @@ impl Field {
     /// Script coordinates use the same space as pointer events, including
     /// when the camera raster and the HUD have different scales.
     pub(super) fn screen(self, at: Point) -> Point {
-        Self::project(at, self.raster, (self.width, BAR_Y0))
+        let (x, y) = Self::project(at, self.raster, self.size());
+        (x + self.left, y)
     }
 
     pub(super) fn camera(self, cam: Point) -> Point {
@@ -121,25 +131,9 @@ impl Field {
     }
 
     pub(super) fn limits(self, land: &Terrain) -> (Point, Point) {
-        // The camera centre is expressed in the full raster. Clamp the
-        // unobstructed region instead, so edge cells remain reachable.
-        let (size, offset) = self.visible_region();
-        let (lo, hi) = land.camera_limits(size);
-        let center = |(x, y)| field_centered_camera((x + offset.0, y + offset.1));
-        (center(lo), center(hi))
-    }
-
-    fn visible_region(self) -> (Point, Point) {
-        let axis = |start: i32, end: i32, logical: i32, raster: i32| {
-            let scale = |v: i32| (v.min(logical / 2) * raster + logical / 2) / logical;
-            let left = scale(start);
-            let size = (raster - left - scale(end)).max(1);
-            (size, raster / 2 - left - size / 2)
-        };
-        let [left, top, right, bottom] = self.margins;
-        let x = axis(left, right, self.width, self.raster.0);
-        let y = axis(top, bottom, BAR_Y0, self.raster.1);
-        ((x.0, y.0), (x.1, y.1))
+        // Rendering, picking and the radar all use exactly this same rectangle.
+        let (lo, hi) = land.camera_limits(self.raster);
+        (field_centered_camera(lo), field_centered_camera(hi))
     }
 
     fn anchor_to(
@@ -218,11 +212,15 @@ fn tap(i: usize, n: usize, out: usize) -> Tap {
 
 impl Viewport {
     pub(super) fn report(&self) -> serde_json::Value {
-        serde_json::json!({"zoom": self.zoom.unwrap_or(1.), "field":self.field.raster,"screen":[self.field.width,BAR_Y0]})
+        serde_json::json!({"zoom": self.zoom.unwrap_or(1.), "field":self.field.raster,"screen":self.field.size()})
     }
     pub(super) fn buffer(&mut self) -> Option<Canvas> {
         let (w, h) = self.field.raster;
-        if self.field.reserve == SIDE && (w, h) == (self.field.width, BAR_Y0) {
+        if self.field.reserve == SIDE
+            && self.field.left == 0
+            && self.field.height == BAR_Y0
+            && (w, h) == self.field.size()
+        {
             return None;
         }
         let mut c = self.scratch.take().unwrap_or_default();
@@ -240,7 +238,8 @@ impl Viewport {
             &c,
             out,
             (w as usize, h as usize),
-            (self.field.width as usize, BAR_Y0 as usize),
+            (self.field.size().0 as usize, self.field.height as usize),
+            self.field.left as usize,
             &mut self.columns,
         );
         self.scratch = Some(c);
@@ -252,6 +251,7 @@ fn scale_field(
     out: &mut Canvas,
     (w, h): (usize, usize),
     (width, height): (usize, usize),
+    left: usize,
     columns: &mut Vec<Tap>,
 ) {
     if (w, h) == (width, height) {
@@ -261,7 +261,7 @@ fn scale_field(
             .zip(out.pixels.chunks_exact_mut(out.w * 4))
             .take(h)
         {
-            dest[..w * 4].copy_from_slice(&source[..w * 4]);
+            dest[left * 4..][..w * 4].copy_from_slice(&source[..w * 4]);
         }
         return;
     }
@@ -280,7 +280,7 @@ fn scale_field(
                 .0
                 .iter()
                 .zip(b[..w].as_chunks::<2>().0);
-            for (pixel, ([nw, ne], [sw, se])) in dst.iter_mut().zip(pairs) {
+            for (pixel, ([nw, ne], [sw, se])) in dst[left..].iter_mut().zip(pairs) {
                 // Four eight-bit channels need ten bits per sum. Red and
                 // blue are sixteen bits apart, so they can share one add
                 // without carrying into one another. Green is independent.
@@ -308,7 +308,7 @@ fn scale_field(
         let sy = tap(y, h, height);
         let a = &base[sy.a * c.w..][..w];
         let b = &base[sy.b * c.w..][..w];
-        for (dst, sx) in line.iter_mut().zip(columns.as_slice()) {
+        for (dst, sx) in line[left..].iter_mut().zip(columns.as_slice()) {
             if sx.a == sx.b && sy.a == sy.b {
                 *dst = a[sx.a];
                 continue;
@@ -470,18 +470,59 @@ impl Game {
 mod tests {
     use super::*;
     #[test]
-    fn controls_leave_edge_targets_reachable_across_zoom_levels() {
-        for zoom in [0.5, 1.0, 2.0] {
-            let field = Field::layout((1920, 960), DisplayChoice::default(), zoom);
-            assert_eq!(field.visible_region(), (field.raster, (0, 0)));
-            let narrow = Field {
-                margins: [360, 0, 100, 80],
-                ..field
-            };
-            let (size, offset) = narrow.visible_region();
-            let px = |v: f64| (v / zoom) as i32;
-            assert_eq!(size, (field.raster.0 - px(460.), field.raster.1 - px(80.)));
-            assert_eq!(offset, (-px(130.), px(40.)));
+    fn touch_pan_limits_reach_exactly_the_visible_map_edges() {
+        use super::super::{mobile::Controls, screen_to_world};
+        let land = crate::terrain::test_terrain_with_map(112, 126, [8, 10, 93, 99], vec![]);
+        let ((xmin, ymin), (xmax, ymax)) = land.camera_limits((1, 1));
+        for dock in 0..=2 {
+            for hidden in [true, false] {
+                let mut controls = Controls::for_test(dock, hidden);
+                for zoom in [0.5, 0.75, 1., 1.25, 2., 4.] {
+                    let f = Field::with_controls(
+                        (2081, 960),
+                        DisplayChoice::default(),
+                        zoom,
+                        Some(&mut controls),
+                    );
+                    assert_eq!(f.width == 2081, hidden);
+                    assert_eq!(f.left > 0, dock == 1);
+                    assert_eq!(f.height == BATTLE_H, dock != 0);
+                    let (w, h) = f.raster;
+                    let limits = f.limits(&land);
+                    let low = clamp_cam(limits, (i32::MIN, i32::MIN));
+                    let high = clamp_cam(limits, (i32::MAX, i32::MAX));
+                    assert_eq!(screen_to_world(f.camera(low), 0, 0), (xmin, ymin));
+                    assert_eq!(screen_to_world(f.camera(high), w - 1, h - 1), (xmax, ymax));
+                    for p in [(f.left, 0), (f.width - 1, f.height - 1)] {
+                        assert!(f.contains(p));
+                        assert_eq!(f.zone(p.0, p.1, false), super::super::PressOrigin::Field);
+                        let raster = f.point(p);
+                        assert!(f.in_raster(raster));
+                        assert_eq!(f.point(f.screen(raster)), raster);
+                    }
+                    assert!(!f.contains((f.left - 1, 0)));
+                    assert!(!f.contains((f.left, f.height)));
+                    assert!(!f.contains((f.width, 0)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn field_copy_respects_the_left_dock_at_every_scale() {
+        let mut src = Canvas::new();
+        let mut dst = Canvas::new();
+        dst.resize(16, 10);
+        for (w, h) in [(8, 10), (16, 20), (7, 6)] {
+            src.resize(w + 1, h + 1);
+            src.clear([25, 61, 129, 255]);
+            dst.clear([0; 4]);
+            scale_field(&src, &mut dst, (w, h), (8, 10), 3, &mut Vec::new());
+            for row in as_pixels(&dst.pixels).chunks_exact(dst.w) {
+                assert_eq!(&row[..3], &[[0; 4]; 3]);
+                assert_eq!(&row[3..11], &[[25, 61, 129, 255]; 8]);
+                assert_eq!(&row[11..], &[[0; 4]; 5]);
+            }
         }
     }
 
@@ -561,7 +602,7 @@ mod tests {
                     }
                     let sentinel = [7, 9, 19, 33];
                     dst.clear(sentinel);
-                    scale_field(&src, &mut dst, (w, h), (width, height), &mut columns);
+                    scale_field(&src, &mut dst, (w, h), (width, height), 0, &mut columns);
                     assert_eq!(columns.is_empty(), (dw, dh) == (0, 0));
                     let source = as_pixels(&src.pixels);
                     for (i, pixel) in as_pixels(&dst.pixels).iter().enumerate() {

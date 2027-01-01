@@ -22,8 +22,19 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         func logical(_ value: CGFloat) -> Int32 {
             Int32((max(0, value) * 960 / height).rounded(.up))
         }
+        // Landscape safe areas are symmetric, but the sensor housing is on
+        // only one edge. Locate the physical top of the screen after rotation.
+        let fixed = scene.screen.fixedCoordinateSpace
+        let sensor = reference.convert(
+            CGPoint(x: fixed.bounds.midX, y: fixed.bounds.minY), from: fixed
+        )
+        let onLeft = sensor.x < reference.bounds.midX
+        // The production panel reaches both right corners even when the
+        // cutout is on the left. Keep its outer keys inside the rounded edge.
+        let right = onLeft ? insets.right / 2 : insets.right
         rera21_ios_update_touch_insets(
-            logical(insets.left), logical(insets.top), logical(insets.right), logical(insets.bottom)
+            onLeft ? logical(insets.left) : 0, logical(insets.top),
+            logical(right), logical(insets.bottom)
         )
     }
 

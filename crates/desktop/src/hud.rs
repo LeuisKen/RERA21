@@ -180,6 +180,13 @@ impl Default for Viewport {
     }
 }
 
+/// A sidebar press that starts local targeting without issuing an order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TargetPrompt {
+    Placement,
+    Support,
+}
+
 /// Right-side HUD with pause / menu overlays and production controls.
 #[derive(Default)]
 pub struct Hud {
@@ -235,7 +242,7 @@ pub struct Hud {
     radar_events: RadarEventState,
     /// Support list keys cached only when the live list identity changes.
     support_keys: Vec<String>,
-    target_prompt: bool,
+    target_prompt: Option<TargetPrompt>,
     tactical_timers: clocks::Panel,
     support_order: Vec<usize>,
     /// Retained production strip order per sidebar tab (survivors keep seats).
@@ -983,8 +990,10 @@ impl Hud {
             ),
             Mode::Sell => c.text("SELL", self.viewport.sidebar_x / 2 - 24, 8, 14, COLOR_GOLD),
             Mode::Place(id) => {
-                let label = format!("PLACE {id}");
-                c.text(&label, 16, 8, 12, COLOR_GOLD);
+                if mobile.is_none() {
+                    let label = format!("PLACE {id}");
+                    c.text(&label, 16, 8, 12, COLOR_GOLD);
+                }
             }
             Mode::AttackMove => c.text(
                 "ATTACK MOVE",
@@ -1029,8 +1038,8 @@ impl Hud {
             })
     }
 
-    pub(crate) fn take_target_prompt(&mut self) -> bool {
-        std::mem::take(&mut self.target_prompt)
+    pub(crate) fn take_target_prompt(&mut self) -> Option<TargetPrompt> {
+        self.target_prompt.take()
     }
 
     pub(crate) fn take_queue_rejection(
@@ -1309,6 +1318,7 @@ impl Hud {
                 let ready = overlay.is_head && overlay.head.is_some_and(|h| h.ready);
                 if ready {
                     Self::begin_placement(input, type_id);
+                    self.target_prompt = Some(TargetPrompt::Placement);
                     return None;
                 }
                 // Start / resume leaves placement (ready card re-enters Place later).
@@ -1346,7 +1356,7 @@ impl Hud {
                 if !(item.ready && !item.paused && item.remaining == 0) {
                     return None;
                 }
-                self.target_prompt = true;
+                self.target_prompt = Some(TargetPrompt::Support);
                 input.mode = Mode::Support(item.key.clone());
                 None
             }

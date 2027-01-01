@@ -1,7 +1,7 @@
 //! Vector marks on a 44-unit square. Coverage is sampled once per size.
 use super::super::{
-    CANCEL, COMBAT, DEPLOY, EVENT, FLOAT, FORCE, GUARD, HOME, MOVE_ATTACK, PLAN, SAME, SETTINGS,
-    SIDEBAR, STOP, TEAM_FIRST,
+    CANCEL, COMBAT, CYCLE, DEPLOY, EVENT, FLOAT, FORCE, GUARD, HOME, MOVE_ATTACK, PLAN, SAME,
+    SETTINGS, STOP, TEAM_FIRST,
 };
 use super::{Color, TouchTheme, image, mix};
 use crate::canvas::Image;
@@ -98,9 +98,10 @@ impl Pen {
                     || mirror.line((14., 4.), (4., 14.), 3.4)
                     || mirror.disc((15., 15.), 2.5)
             }
-            SIDEBAR => {
-                quad.stroke(&[(17., 0.), (17., 14.), (0., 14.)], 3.)
-                    || ((6.0..14.0).contains(&x) && y.abs() < 12.)
+            CYCLE => {
+                let edge = if y < 0. { self } else { Self { x: -x, y: -y } };
+                self.ring((0., 0.), 14., 3.) && y.abs() > 4.
+                    || edge.stroke(&[(6., -7.), (15., -3.), (17., -13.)], 3.)
             }
             SETTINGS => {
                 let (u, v) = (

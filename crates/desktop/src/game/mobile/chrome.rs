@@ -5,8 +5,8 @@ use super::layout::{Key, Layout, MAX_SHORTCUTS, Rect};
 // Constants are also visible to metal/glyph through this module.
 
 use super::{
-    CANCEL, CLOSE, COMBAT, DEPLOY, DOCK, EDIT, EDIT_OFFSET, EVENT, FLOAT, FORCE, GUARD, HOME,
-    MOVE_ATTACK, PLAN, Prefs, SAME, SETTINGS, SIDEBAR, STICK, STOP, TEAM_FIRST, TEAM_LAST,
+    CANCEL, CLOSE, COMBAT, CYCLE, DEPLOY, DOCK, EDIT, EDIT_OFFSET, EVENT, FLOAT, FORCE, GUARD,
+    HOME, MOVE_ATTACK, PLAN, Prefs, SAME, SETTINGS, STICK, STOP, TEAM_FIRST, TEAM_LAST,
 };
 use crate::{canvas::Canvas, hud::TouchTheme, menu::font::label};
 use metal::{Art, Color};
@@ -68,7 +68,7 @@ fn caption(id: u8, zh: bool) -> &'static str {
         "Stop",
         "Plan",
         "Combat",
-        "Panel",
+        "Left",
         "Setup",
         "Base",
         "Event",
@@ -113,6 +113,7 @@ impl Chrome {
         prefs: &Prefs,
         touch: &Touch,
         active: Option<u8>,
+        placing: bool,
         theme: TouchTheme,
         zh: bool,
     ) {
@@ -121,13 +122,16 @@ impl Chrome {
             Some(a) if a.theme == theme && a.diameter == layout.key_size => a,
             _ => self.art.insert(Art::new(theme, layout.key_size)),
         };
-        art.rail(c, r, layout.safe_bottom);
+        if r.h != 0 {
+            art.rail(c, r);
+        }
+        if layout.dock.w > 0 {
+            c.rect(0, 0, layout.dock.w, layout.dock.h, theme.base);
+            art.panel(c, layout.dock, false);
+        }
         if let Some(panel) = layout.panel {
             draw_settings(c, art, panel, layout, prefs, touch, zh);
             return;
-        }
-        if layout.dock.w > 0 {
-            art.panel(c, layout.dock, false);
         }
         if let Some(((x, y), _)) = layout.stick {
             c.blit(&art.wheel, x - 104, y - 104);
@@ -150,7 +154,15 @@ impl Chrome {
                     layout.key_size - 6,
                     size,
                 ),
-                if id == FLOAT {
+                if id == CYCLE {
+                    match (prefs.next_dock(), zh) {
+                        (2, true) => "悬浮",
+                        (2, false) => "Float",
+                        (0, true) => "底部",
+                        (0, false) => "Bottom",
+                        _ => caption(id, zh),
+                    }
+                } else if id == FLOAT {
                     match (layout.expanded, zh) {
                         (true, true) => "收起",
                         (true, false) => "Hide",
@@ -164,39 +176,36 @@ impl Chrome {
                 caption_ink(theme, down),
             );
         }
-        if let Some((_, text)) = [
-            (
-                MOVE_ATTACK,
-                if zh {
-                    "点击目的地，沿途攻击"
-                } else {
-                    "Tap a destination to attack on the way"
-                },
-            ),
-            (
-                FORCE,
-                if zh {
-                    "点击目标，强制攻击"
-                } else {
-                    "Tap a target to force fire"
-                },
-            ),
-            (
-                CANCEL,
-                if zh {
-                    "取消当前指令"
-                } else {
-                    "Cancel the current order"
-                },
-            ),
-        ]
-        .into_iter()
-        .find(|(id, _)| touch.held(*id) || active == Some(*id))
-        {
-            let center = (r.w / 2, 76);
-            let msg = Rect::centered(center, if zh { 420 } else { 660 }, 78);
+        let held = |id| touch.held(id) || active == Some(id);
+        let hint = if touch.held(CANCEL) {
+            Some((
+                "另一只手点击则取消对应内容",
+                "Tap with your other hand to cancel that item",
+            ))
+        } else if placing {
+            Some((
+                "战场上按住松手摆放建筑，按住拖动变换位置",
+                "Hold and drag to position the building. Release to place.",
+            ))
+        } else if held(MOVE_ATTACK) {
+            Some((
+                "点击目的地，沿途攻击",
+                "Tap a destination to attack on the way",
+            ))
+        } else if held(FORCE) {
+            Some(("点击目标，强制攻击", "Tap a target to force fire"))
+        } else {
+            None
+        };
+        if let Some((cn, en)) = hint {
+            let text = if zh { cn } else { en };
+            let available = r.w - layout.dock.w;
+            let natural = crate::menu::font::line_width(text, 30).max(1);
+            let width = (natural + 60).min(available - 24);
+            let size = (30 * (width - 44) / natural).clamp(12, 30);
+            let msg = Rect::centered((layout.dock.w + available / 2, 76), width, 74);
             art.panel(c, msg, false);
-            title(c, msg, text, 30, caption_ink(theme, false));
+            title(c, msg, text, size, caption_ink(theme, false));
         }
     }
 }

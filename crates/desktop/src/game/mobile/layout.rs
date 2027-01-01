@@ -1,7 +1,7 @@
 //! Hit targets and control geometry share one layout in logical canvas coordinates.
 use super::{
-    CANCEL, CLOSE, DOCK, EDIT, EDIT_OFFSET, EVENT, FLOAT, FORCE, HOME, MENU, MOVE_ATTACK, Prefs,
-    RESET, SETTINGS, SIDEBAR, STICK, TEAM_FIRST,
+    CANCEL, CLOSE, CYCLE, DOCK, EDIT, EDIT_OFFSET, EVENT, FLOAT, FORCE, HOME, MENU, MOVE_ATTACK,
+    Prefs, RESET, SETTINGS, STICK, TEAM_FIRST,
 };
 use crate::canvas::Canvas;
 use rera21_client::touch::Zone;
@@ -49,7 +49,6 @@ pub(super) struct Key {
 #[derive(Clone, Copy)]
 pub(super) struct Layout {
     pub(super) bottom: Rect,
-    pub(super) safe_bottom: i32,
     pub(super) dock: Rect,
     pub(super) key_size: i32,
     pub(super) stick: Option<((i32, i32), i32)>,
@@ -72,16 +71,15 @@ impl Layout {
     ) -> Self {
         let [left, top, right, bottom] = safe;
         let end = width - sidebar.max(right);
-        let span = end - left;
+        let span = end;
         let count = prefs.count.min(MAX_SHORTCUTS);
-        let floor = HEIGHT - bottom;
+        let floor = HEIGHT;
         let mut layout = Self {
-            safe_bottom: bottom,
             bottom: Rect {
                 x: 0,
                 y: floor - 108,
                 w: width - sidebar,
-                h: 108 + bottom,
+                h: 108,
             },
             dock: Rect::default(),
             key_size: 96,
@@ -93,49 +91,58 @@ impl Layout {
             expanded,
         };
         if settings || editing {
-            return layout.with_overlay(width, left, top, right, floor, editing);
+            return layout.with_overlay(width, left, top, right, HEIGHT - bottom, editing);
         }
 
-        // Keep the viewport controls in the same corner in all three layouts.
+        // Only an opaque dock reserves space. The settings overlay uses the
+        // system insets separately from the edge-to-edge battlefield.
         let side = prefs.dock == 1;
         let floating = prefs.dock == 2;
         let count = if floating && !expanded { 0 } else { count };
         let n = count as i32;
-        let mut stick_left = left;
+        if side || floating {
+            layout.bottom.y = HEIGHT;
+            layout.bottom.h = 0;
+        }
+        // Keep the upper thumb controls inside the unobstructed edge. The
+        // bottom row can use the full span below the cutout.
+        let mut stick_left = if prefs.stick { (left - 38).max(0) } else { 0 };
         let mut stick_base = layout.bottom.y;
         let mut row_pitch = 104;
+        let nav_width = if sidebar == 0 { 102 } else { 0 };
         let (step, columns, sx, sy) = if side {
-            let columns = (n + 7) / 8;
-            // Even a two-column dock must leave both thumb clusters clear.
-            // Never inflate past the horizontal budget: clamp(72, …) on a short
-            // span was eating HOME/EVENT and overlapping the stick modifiers.
-            let budget = (span - 16 - 356 - 102).max(0);
-            let vertical = ((layout.bottom.y - top - 16) / 8).clamp(1, 100);
-            let horizontal = if columns > 0 {
-                (budget / columns).max(1)
-            } else {
-                100
+            // Mode and setup travel with the shortcuts, including an empty list.
+            let total = n + 2;
+            let columns = (total + 9) / 10;
+            let rows = (total + columns - 1) / columns;
+            let corner = if right > 0 && left == 0 { 54 } else { 8 };
+            let pitch = ((floor - top - 2 * corner) / rows)
+                .min(100)
+                .min(((span - left - 16 - 356 - nav_width) / columns).max(72));
+            layout.key_size = pitch - 4;
+            layout.dock = Rect {
+                x: 0,
+                y: 0,
+                w: left + columns * pitch + 16,
+                h: HEIGHT,
             };
-            let step = vertical.min(horizontal);
-            layout.key_size = (step - 4).max(1);
-            if columns > 0 {
-                layout.dock = Rect {
-                    x: 0,
-                    y: 0,
-                    w: left + columns * step + 16,
-                    h: layout.bottom.y,
-                };
-                stick_left = layout.dock.w;
+            stick_left = layout.dock.w;
+            for (i, id) in [SETTINGS, CYCLE].into_iter().enumerate() {
+                let slot = rows * columns - 1 - i as i32;
+                let x = left + 8 + pitch / 2 + (slot % columns) * pitch;
+                let y = floor - corner - pitch / 2 - (i as i32 / columns) * pitch;
+                layout.add(id, Rect::centered((x, y), pitch, pitch));
             }
             (
-                step,
-                columns.max(1),
-                left + 8 + step / 2,
-                top + 8 + step / 2,
+                pitch,
+                columns,
+                left + 8 + pitch / 2,
+                top + corner + pitch / 2,
             )
         } else {
-            let gap = if floating { 164 } else { 36 };
-            // Do not reserve two phantom columns up front: SETTINGS/SIDEBAR are
+            let corner = if left > 0 || right > 0 { 30 } else { 0 };
+            let gap = corner + if floating { 164 } else { 36 };
+            // Do not reserve two phantom columns up front: SETTINGS/CYCLE are
             // already paid for by `(columns + 2)` in the step formula. The old
             // `- 2` forced extra rows on narrow landscape spans and shoved the
             // stick / HOME cluster above the safe top.
@@ -149,7 +156,7 @@ impl Layout {
             let mut step = ((span - gap) / (columns + 2)).clamp(48, 124);
             // HOME sits at stick_base-218; stick modifiers need ~425px of headroom.
             let min_stick_base = top + if prefs.stick { 425 } else { 280 };
-            let x = if floating { left + 146 } else { left + 24 };
+            let x = corner + if floating { 146 } else { 24 };
             if n > 0 {
                 while rows > 1 && floor - 108 - (rows - 1) * 104 < min_stick_base && max_cols < n {
                     max_cols += 1;
@@ -173,16 +180,14 @@ impl Layout {
             }
             layout.key_size = (step - 8).clamp(1, 96);
             let y = floor - 54 - (rows - 1).max(0) * row_pitch;
-            if rows > 1 {
+            if !floating && rows > 1 {
                 layout.bottom.y -= (rows - 1) * row_pitch;
                 layout.bottom.h += (rows - 1) * row_pitch;
                 stick_base = layout.bottom.y;
             }
             if floating {
-                layout.bottom.y = (HEIGHT - 32).min(floor);
-                layout.bottom.h = HEIGHT - layout.bottom.y;
                 stick_base = y - 54;
-                layout.add(FLOAT, Rect::centered((left + 82, floor - 54), 112, 104));
+                layout.add(FLOAT, Rect::centered((corner + 82, floor - 54), 112, 104));
             }
             (step, columns.max(1), x + step / 2, y)
         };
@@ -201,22 +206,23 @@ impl Layout {
                 ),
             );
         }
-        let pitch = step.min(118);
-        for (i, id) in [SETTINGS, SIDEBAR].into_iter().enumerate() {
-            layout.add(
-                id,
-                Rect::centered(
-                    (end - 8 - pitch / 2 - pitch * i as i32, floor - 54),
-                    pitch,
-                    104,
-                ),
-            );
+        if !side {
+            let pitch = step.min(118);
+            for (i, id) in [SETTINGS, CYCLE].into_iter().enumerate() {
+                layout.add(
+                    id,
+                    Rect::centered(
+                        (end - 8 - pitch / 2 - pitch * i as i32, floor - 54),
+                        pitch,
+                        104,
+                    ),
+                );
+            }
         }
-
         // Scale the left thumb cluster and HOME/EVENT when the remaining span is
         // shorter than the designed 356 + 102 footprint.
         let remain = (end - stick_left).max(1);
-        let thumb = (remain - 102).max(120);
+        let thumb = (remain - nav_width).max(120);
         let sx_scale = ((thumb * 256) / 356).clamp(1, 256);
         let vert_room = (stick_base - top).max(1);
         let sy_design = if prefs.stick { 425 } else { 280 };
@@ -256,15 +262,16 @@ impl Layout {
                 layout.add(id, Rect::centered((cx, cy), size, size));
             }
         } else {
-            let row_scale = ((thumb * 256) / 352).clamp(1, 256);
+            // Derive all three hit boxes from one integer pitch so their
+            // edges remain adjacent even when the available width is odd.
+            let w = ((thumb - 16) / 3).clamp(72, 112);
             for id in MOVE_ATTACK..=CANCEL {
-                let w = scale(112, row_scale).max(72);
                 let h = scale(126, sy_scale).max(72);
                 layout.add(
                     id,
                     Rect::centered(
                         (
-                            stick_left + scale(72 + i32::from(id) * 112, row_scale),
+                            stick_left + 16 + w / 2 + i32::from(id) * w,
                             stick_base - scale(74, sy_scale),
                         ),
                         w,
@@ -343,28 +350,6 @@ impl Layout {
         self
     }
 
-    /// The camera can move far enough to uncover terrain behind the controls.
-    pub(super) fn field_margins(&self, safe: [i32; 4]) -> [i32; 4] {
-        let mut left = safe[0];
-        let mut right = 0;
-        let mut bottom = self.bottom.y;
-        for key in &self.keys[..self.count] {
-            let r = key.rect;
-            match key.id {
-                MOVE_ATTACK..=CANCEL => left = left.max(r.x + r.w),
-                HOME | EVENT => right = right.max(self.bottom.w - r.x),
-                SETTINGS | SIDEBAR => bottom = bottom.min(r.y),
-                _ => {}
-            }
-        }
-        [
-            left,
-            safe[1],
-            right,
-            super::super::BAR_Y0.saturating_sub(bottom).max(0),
-        ]
-    }
-
     fn add(&mut self, id: u8, rect: Rect) {
         self.keys[self.count] = Key { id, rect };
         self.count += 1;
@@ -412,6 +397,11 @@ mod tests {
 
     fn assert_disjoint_and_safe(layout: &Layout, width: i32, sidebar: i32, safe: [i32; 4]) {
         let [left, top, right, bottom] = safe;
+        let (left, bottom) = if layout.panel.is_some() {
+            (left, bottom)
+        } else {
+            (0, 0)
+        };
         let end = width - sidebar.max(right);
         for (i, key) in layout.keys[..layout.count].iter().enumerate() {
             let r = key.rect;
@@ -480,8 +470,51 @@ mod tests {
                         );
                         assert_eq!(layout.stick.is_some(), stick);
                         assert_disjoint_and_safe(&layout, width, sidebar, safe);
-                        assert!(layout.hit(14, HEIGHT - 1).is_some());
+                        assert_eq!(layout.bottom.h > 0, dock == 0);
+                        assert_eq!(layout.dock.w > 0, dock == 1);
+                        assert_eq!(layout.bottom.y + layout.bottom.h, HEIGHT);
+                        if dock != 0 {
+                            assert_eq!(layout.hit(width / 2, HEIGHT - 1), None);
+                        }
+                        if dock == 1 {
+                            assert!(
+                                layout.keys[..layout.count]
+                                    .iter()
+                                    .filter(|k| k.id == CYCLE || k.id == SETTINGS)
+                                    .all(|k| k.rect.x + k.rect.w <= layout.dock.w)
+                            );
+                        }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn landscape_rotation_protects_the_sensor_edge_without_a_bottom_gutter() {
+        for safe @ [left, _, right, _] in [[152, 0, 76, 48], [0, 0, 152, 48]] {
+            for dock in 0..=2 {
+                for sidebar in [0, 400 + right] {
+                    let layout = Layout::new(
+                        2076,
+                        sidebar,
+                        safe,
+                        &prefs(true, dock, 8),
+                        false,
+                        false,
+                        true,
+                    );
+                    assert_disjoint_and_safe(&layout, 2076, sidebar, safe);
+                    assert_eq!(layout.bottom.h, if dock == 0 { 108 } else { 0 });
+                    assert_eq!(layout.bottom.y + layout.bottom.h, HEIGHT);
+                    for k in &layout.keys[..layout.count] {
+                        let r = k.rect;
+                        if r.y < 640 && r.y + r.h > 320 {
+                            assert!(r.x >= left && r.x + r.w <= 2076 - right);
+                        }
+                    }
+                    let ((x, _), radius) = layout.stick.unwrap();
+                    assert!(x - radius >= left);
                 }
             }
         }

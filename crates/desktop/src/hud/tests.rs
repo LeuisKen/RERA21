@@ -832,10 +832,24 @@ fn build_ready_enters_place_mode() {
     let req = hud.click(x, y, &state, &mut input, &mut speed, &land, &mut cam);
     assert!(req.is_none());
     assert_eq!(input.mode, Mode::Place("GAPOWR".into()));
+    assert_eq!(hud.take_target_prompt(), Some(TargetPrompt::Placement));
+    assert_eq!(hud.take_target_prompt(), None);
 
     // Esc / right-click cancel leaves Place.
     input.cancel();
     assert_eq!(input.mode, Mode::Normal);
+
+    // Picking up again is a new press, even without a repaint.
+    let req = hud.click(x, y, &state, &mut input, &mut speed, &land, &mut cam);
+    assert!(req.is_none());
+    assert_eq!(hud.take_target_prompt(), Some(TargetPrompt::Placement));
+    input.cancel();
+
+    // A cached ready icon must not double the click of a fresh build order.
+    let state = state_with(5000, 0, vec![structures_card("GAPOWR")]);
+    let req = hud.click(x, y, &state, &mut input, &mut speed, &land, &mut cam);
+    assert!(matches!(req, Some(Request::Build { .. })));
+    assert_eq!(hud.take_target_prompt(), None);
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -1864,6 +1878,7 @@ fn ready_right_click_cancels_and_leaves_place() {
     ));
     assert_eq!(input.mode, Mode::Normal);
     assert_eq!(input.selected, vec![7]);
+    assert_eq!(hud.take_target_prompt(), None);
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -2701,13 +2716,13 @@ fn support_ready_hit_arms_mode_unready_and_paused_block() {
         charging.x, charging.y, &state, &mut input, &mut speed, &land, &mut cam,
     );
     assert_eq!(input.mode, Mode::Normal, "charging must not arm");
-    assert!(!hud.take_target_prompt());
+    assert_eq!(hud.take_target_prompt(), None);
 
     let _ = hud.click(
         paused.x, paused.y, &state, &mut input, &mut speed, &land, &mut cam,
     );
     assert_eq!(input.mode, Mode::Normal, "paused must not arm");
-    assert!(!hud.take_target_prompt());
+    assert_eq!(hud.take_target_prompt(), None);
 
     let _ = hud.click(
         ready.x, ready.y, &state, &mut input, &mut speed, &land, &mut cam,
@@ -2718,8 +2733,8 @@ fn support_ready_hit_arms_mode_unready_and_paused_block() {
         "ready hit arms with live key"
     );
 
-    assert!(hud.take_target_prompt());
-    assert!(!hud.take_target_prompt());
+    assert_eq!(hud.take_target_prompt(), Some(TargetPrompt::Support));
+    assert_eq!(hud.take_target_prompt(), None);
     // Same-screen second ready power keeps its own key (no name guess).
     if let BattleResponse::State { support, .. } = &mut state {
         *support = Some(

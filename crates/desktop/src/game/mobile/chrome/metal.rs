@@ -210,37 +210,10 @@ fn strip(theme: TouchTheme) -> Image {
     })
 }
 
-// Dark horizontal vanes behind a slotted steel guard. Repeating only
-// the recessed texture keeps the safe area independent of the dock height.
-fn grille(theme: TouchTheme) -> Image {
-    let dark = shadow(theme);
-    image(256, 24, |x, y| {
-        let row = y % 8;
-        let col = x % 64;
-        let bias = theme.texture(x, y);
-        let light = match col {
-            0 | 1 => 0.04,
-            2 => 0.36,
-            3..=6 => 0.23,
-            7 => 0.09,
-            _ => match row {
-                0 | 1 => 0.02,
-                2 => 0.09,
-                3 => 0.29,
-                4 => 0.23,
-                5 => 0.16,
-                _ => 0.08,
-            },
-        };
-        mix(dark, theme.metal, light + bias)
-    })
-}
-
 pub(super) struct Art {
     pub theme: TouchTheme,
     pub diameter: i32,
     bar: Image,
-    grille: Image,
     bolt: Image,
     pub wheel: Image,
     pub knob: Image,
@@ -265,7 +238,6 @@ impl Art {
             theme,
             diameter,
             bar: strip(theme),
-            grille: grille(theme),
             bolt: disc(20, theme, move |x, y, t, b, g| {
                 if t > 0.81 || t < 0.64 && (x + y).abs() < 0.19 {
                     dark
@@ -280,40 +252,28 @@ impl Art {
         }
     }
 
-    pub(super) fn rail(&self, c: &mut Canvas, rect: Rect, safe_bottom: i32) {
+    pub(super) fn rail(&self, c: &mut Canvas, rect: Rect) {
         rect.cover(c);
         let (width, stride) = (c.w.min(rect.w.max(0) as usize) * 4, c.w * 4);
         let bottom = rect.y + rect.h;
-        let vent = safe_bottom.clamp(0, rect.h);
-        let footer = bottom - vent;
         let dark = shadow(self.theme);
-        if vent > 0 {
-            c.labels.cover(0, footer, c.w as i32, vent, c.w as i32);
-        }
+        let tile = &self.bar;
         for y in rect.y.max(0)..bottom.min(c.h as i32) {
-            let (tile, row) = if y >= footer && y < bottom - 3 {
-                (&self.grille, (y - footer) as usize % self.grille.h)
+            let offset = y - rect.y;
+            let row = if bottom - y <= 14 {
+                108 - (bottom - y)
+            } else if offset < 14 {
+                offset
             } else {
-                let offset = y - rect.y;
-                let end = if y >= footer { bottom } else { footer };
-                let line = if end - y <= 14 {
-                    108 - (end - y)
-                } else if offset < 14 {
-                    offset
-                } else {
-                    14 + (offset - 14) % 80
-                };
-                (&self.bar, line as usize)
-            };
+                14 + (offset - 14) % 80
+            } as usize;
             let src = &tile.pixels[row * tile.w * 4..][..tile.w * 4];
-            // The guard runs under both the field and the sidebar.
-            let bytes = if y >= footer { stride } else { width };
-            let line = &mut c.pixels[y as usize * stride..][..bytes];
+            let line = &mut c.pixels[y as usize * stride..][..width];
             for span in line.chunks_mut(src.len()) {
                 span.copy_from_slice(&src[..span.len()]);
             }
         }
-        if footer - rect.y >= 108 {
+        if rect.h >= 108 {
             let cy = rect.y + 54;
             c.rect(0, cy - 50, 22, 100, dark);
             c.outline(1, cy - 48, 20, 96, self.theme.metal);

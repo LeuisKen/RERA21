@@ -10,13 +10,12 @@ use crate::hud::touch::{Button, Panel};
 use crate::settings;
 use chrome::Chrome;
 use layout::Layout;
-use rera21_client::touch::{Action, Phase, Point, Touch, Zone};
+use rera21_client::touch::{Action, CANCEL, Phase, Point, Touch, Zone};
 use serde::{Deserialize, Serialize};
 use web_time::Instant;
 
 const MOVE_ATTACK: u8 = 0;
 const FORCE: u8 = 1;
-const CANCEL: u8 = 2;
 const TEAM_FIRST: u8 = 3;
 const TEAM_LAST: u8 = 12;
 const SAME: u8 = 13;
@@ -25,7 +24,7 @@ const GUARD: u8 = 15;
 const STOP: u8 = 16;
 const PLAN: u8 = 17;
 const COMBAT: u8 = 18;
-const SIDEBAR: u8 = 19;
+const CYCLE: u8 = 19;
 const SETTINGS: u8 = 20;
 const HOME: u8 = 21;
 const EVENT: u8 = 22;
@@ -38,6 +37,7 @@ const CLOSE: u8 = 28;
 const FLOAT: u8 = 29;
 const EDIT_OFFSET: u8 = 30;
 const MAP: u8 = EDIT_OFFSET + COMBAT + 1;
+const FOLD: u8 = MAP + 1;
 
 #[cfg(not(target_arch = "wasm32"))]
 const PREF_FILE: &str = "touch-controls.json";
@@ -74,6 +74,9 @@ impl Default for Prefs {
 }
 
 impl Prefs {
+    fn next_dock(&self) -> u8 {
+        (self.dock + 1) % 3
+    }
     fn valid(&self) -> bool {
         self.count <= self.shortcuts.len()
             && self.dock < 3
@@ -142,7 +145,6 @@ pub(super) struct Controls {
     pub(super) panel: Panel,
     overlay: Overlay,
     layout: Layout,
-    margins: [i32; 4],
     start: Instant,
     last: Instant,
     carry: (f32, f32),
@@ -156,6 +158,16 @@ impl Default for Controls {
     }
 }
 impl Controls {
+    #[cfg(test)]
+    pub(super) fn for_test(dock: u8, collapsed: bool) -> Self {
+        let mut c = Self::new(Prefs {
+            dock,
+            ..Prefs::default()
+        });
+        c.overlay.collapsed = collapsed;
+        c
+    }
+
     fn new(prefs: Prefs) -> Self {
         let panel = Panel::new(crate::present::CONTENT_WIDTH as i32, false, false);
         let now = Instant::now();
@@ -166,7 +178,6 @@ impl Controls {
             prefs,
             panel,
             overlay: Overlay::default(),
-            margins: layout.field_margins(panel.safe),
             layout,
             start: now,
             last: now,
@@ -200,26 +211,24 @@ impl Controls {
 
     fn refresh(&mut self) {
         self.layout = self.panel.layout(&self.prefs, &self.overlay);
-        // Keep the same world centre at the map edge when the field grows.
-        // Only the drawing width changes, not the camera's travel limits.
-        let open = Panel::new(self.panel.width(), false, false);
-        let field_layout = if self.overlay.settings || self.panel.reserve() == 0 {
-            open.layout(
+        self.touch.retain_stick(self.layout.stick);
+        if self.overlay.settings {
+            // The settings sheet covers the controls without resizing the field.
+            let base = self.panel.layout(
                 &self.prefs,
                 &Overlay {
                     expanded: self.overlay.expanded,
                     ..Default::default()
                 },
-            )
-        } else {
-            self.layout
-        };
-        self.margins = field_layout.field_margins(open.safe);
-        let extra = open.reserve() - self.panel.reserve();
-        self.margins[0] += extra / 2;
-        self.margins[2] += extra - extra / 2;
+            );
+            self.layout.dock = base.dock;
+            self.layout.bottom = base.bottom;
+        }
     }
-    pub(super) fn geometry(&mut self, width: i32) -> (i32, [i32; 4]) {
+
+    /// Reserve the sidebar, left dock and bottom rail. Individual buttons and
+    /// the joystick float over the field and never extend camera travel.
+    pub(super) fn geometry(&mut self, width: i32) -> (i32, Point) {
         let next = Panel::new(
             width,
             self.overlay.collapsed && !self.transmission,
@@ -229,14 +238,17 @@ impl Controls {
             self.panel = next;
             self.refresh();
         }
-        (next.reserve(), self.margins)
+        (next.reserve(), (self.layout.dock.w, self.layout.bottom.h))
     }
     fn time(&self) -> u64 {
         self.start.elapsed().as_millis() as u64
     }
+    pub(super) fn disarm(&mut self) {
+        self.overlay.armed = None;
+    }
     fn clear(&mut self) {
         self.touch.reset();
-        self.overlay.armed = None;
+        self.disarm();
         self.carry = (0., 0.);
     }
 }
@@ -276,12 +288,12 @@ impl Game {
             return hit;
         }
         if m.panel.reopen(raw) {
-            return Zone::Button(SIDEBAR);
+            return Zone::Button(FOLD);
         }
         if raw.0 >= self.viewport.field.width {
             if let Some(button) = self.hud.touch_button(raw) {
                 return Zone::Button(match button {
-                    Button::Fold => SIDEBAR,
+                    Button::Fold => FOLD,
                     Button::Map => MAP,
                     Button::Home => HOME,
                     Button::Event => EVENT,
@@ -334,6 +346,8 @@ impl Game {
         let mut touch = std::mem::take(&mut m.touch);
         touch.handle(id, phase, pos, zone, m.time(), |a| self.touch_action(a));
         if let Some(m) = self.mobile.as_mut() {
+            // An action may have reflowed the controls while Touch was borrowed.
+            touch.retain_stick(m.layout.stick);
             m.touch = touch;
         }
     }
@@ -518,7 +532,7 @@ impl Game {
         let previous = overlay.armed.take();
         match id {
             FLOAT => overlay.expanded = !overlay.expanded,
-            SIDEBAR if !self.hud.transmitting() => overlay.collapsed = !overlay.collapsed,
+            FOLD if !self.hud.transmitting() => overlay.collapsed = !overlay.collapsed,
             MAP if !self.hud.transmitting() => overlay.map_folded = !overlay.map_folded,
             SETTINGS => overlay.settings = true,
             CLOSE => {
@@ -535,7 +549,10 @@ impl Game {
             EDIT => overlay.editing = !overlay.editing,
             RESET => m.prefs = Prefs::default(),
             STICK => m.prefs.stick = !m.prefs.stick,
-            DOCK => m.prefs.dock = (m.prefs.dock + 1) % 3,
+            CYCLE | DOCK => {
+                m.prefs.dock = m.prefs.next_dock();
+                overlay.expanded = false;
+            }
             key if overlay.editing && key >= EDIT_OFFSET => m.prefs.toggle(key - EDIT_OFFSET),
             _ if locked => return,
             CANCEL => {
@@ -594,8 +611,16 @@ impl Game {
             }
         }
         let active = m.overlay.armed.or(self.plan.active.then_some(PLAN));
-        m.chrome
-            .draw(c, &m.layout, &m.prefs, &m.touch, active, theme, zh);
+        m.chrome.draw(
+            c,
+            &m.layout,
+            &m.prefs,
+            &m.touch,
+            active,
+            matches!(self.input.mode, Mode::Place(_)),
+            theme,
+            zh,
+        );
     }
 }
 
@@ -632,7 +657,7 @@ mod tests {
     }
 
     #[test]
-    fn hidden_panel_temporarily_opens_for_video_and_keeps_camera_bounds() {
+    fn hidden_panel_gives_the_world_its_full_width_until_video_opens() {
         let mut c = Controls::new(Prefs::default());
         let width = 2080;
         let (sidebar, open) = c.geometry(width);
@@ -641,7 +666,8 @@ mod tests {
         c.overlay.map_folded = true;
         let hidden = c.geometry(width);
         assert_eq!(hidden.0, 0);
-        assert_eq!(hidden.1[0] + hidden.1[2], open[0] + open[2] + sidebar);
+        assert_eq!(hidden.1, open);
+        assert_eq!(open.0, 0);
         c.set_transmission(true);
         assert_eq!(c.geometry(width), (sidebar, open));
         c.set_transmission(false);

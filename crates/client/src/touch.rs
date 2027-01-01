@@ -70,6 +70,8 @@ const SLOP: u32 = 14;
 const SCROLL_ROW: i32 = 56;
 const HOLD_MS: u64 = 500;
 const FORCE: u8 = 1;
+/// This modifier also provides the secondary action on production cards.
+pub const CANCEL: u8 = 2;
 
 #[derive(Default)]
 pub struct Touch {
@@ -127,6 +129,16 @@ impl Touch {
     pub fn cancel_sidebar(&mut self) {
         if matches!(&self.gesture, Gesture::Single(s) if s.zone.radar() || s.zone == Zone::Scroll) {
             self.gesture = Gesture::Idle;
+        }
+    }
+
+    /// A new dock or rotation can move the stick under a different finger.
+    /// Drop the old stick contact without interrupting independent gestures.
+    pub fn retain_stick(&mut self, region: Option<(Point, i32)>) {
+        if let Some(s) = &self.stick
+            && region != Some((s.center, s.radius as i32))
+        {
+            self.stick = None;
         }
     }
 
@@ -267,6 +279,17 @@ impl Touch {
                 }
             }
             Zone::Button(code) | Zone::Modifier(code) => {
+                // A second finger can withdraw a pending placement. Release of
+                // the original finger must not place it, even if Cancel lifts first.
+                if zone == Zone::Modifier(CANCEL)
+                    && self.key.is_none()
+                    && matches!(&self.gesture, Gesture::Single(s)
+                        if matches!(s.mode, Mode::Aim) ||
+                           (s.zone == Zone::Scroll && matches!(s.mode, Mode::Pending)))
+                {
+                    self.gesture = Gesture::Idle;
+                    emit(Action::Abort);
+                }
                 if self.key.is_none() && matches!(self.gesture, Gesture::Idle) {
                     self.key = Some(Key {
                         id,
@@ -284,7 +307,8 @@ impl Touch {
                     // Latch a chord on contact, so releasing the modifier
                     // before the target finger cannot change the order.
                     let modifier = if let Some(key) = &mut self.key {
-                        if !matches!(key.hit, Zone::Modifier(_)) || !key.inside || !zone.world() {
+                        let accepts = zone.world() || (key.code == CANCEL && zone == Zone::Scroll);
+                        if !matches!(key.hit, Zone::Modifier(_)) || !key.inside || !accepts {
                             return;
                         }
                         key.chord = true;
@@ -370,6 +394,7 @@ impl Single {
                 self.mode = Mode::Radar;
                 emit(Action::Radar(self.pos));
             }
+            Zone::Scroll if self.modifier == Some(CANCEL) => {}
             Zone::Scroll | Zone::Ui => {
                 self.mode = Mode::Consumed;
                 emit(Action::Right(self.start));
@@ -392,6 +417,7 @@ impl Single {
             self.mode = match self.zone {
                 Zone::RadarAction => Mode::Radar,
                 Zone::Scroll | Zone::Ui if dy >= dx => Mode::Scroll(self.start.1),
+                Zone::Field if self.modifier == Some(CANCEL) => Mode::Consumed,
                 Zone::Ui | Zone::Field => {
                     emit(Action::DragStart(self.start));
                     Mode::Drag
@@ -417,6 +443,10 @@ impl Single {
     fn end(&mut self, hit: Zone, now: u64, emit: &mut impl FnMut(Action)) {
         match self.mode {
             Mode::Pending if self.zone == hit => {
+                if hit == Zone::Scroll && self.modifier == Some(CANCEL) {
+                    emit(Action::Right(self.start));
+                    return;
+                }
                 self.hold(now, emit);
                 if matches!(self.mode, Mode::Pending) {
                     let force =

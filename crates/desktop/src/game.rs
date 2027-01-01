@@ -67,7 +67,7 @@ pub(crate) const BAR_Y0: i32 = 928;
 enum PressOrigin {
     Field,
     Hud,
-    /// Battlefield bottom command strip (`0..1112`, `928..960`).
+    /// Docked command controls outside the tactical field.
     Bar,
 }
 
@@ -2133,8 +2133,11 @@ impl Game {
                 &mut self.cam,
             )
         };
-        if self.hud.take_target_prompt() {
-            self.audio.eva("eva_selecttarget");
+        if let Some(prompt) = self.hud.take_target_prompt() {
+            if let Some(controls) = self.mobile.as_mut() {
+                controls.disarm();
+            }
+            self.audio.target_prompt(prompt);
         }
         if self.hud.take_queue_rejection(self.session.as_deref()) {
             // Rejected clicks have no build request or acceptance receipt.
@@ -3478,7 +3481,7 @@ impl Field {
     fn zone(&self, x: i32, y: i32, menu: bool) -> PressOrigin {
         if menu || x >= self.width {
             PressOrigin::Hud
-        } else if (BAR_Y0..BATTLE_H).contains(&y) {
+        } else if (self.height..BATTLE_H).contains(&y) || (0..self.left).contains(&x) {
             PressOrigin::Bar
         } else {
             PressOrigin::Field
