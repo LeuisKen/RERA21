@@ -2057,6 +2057,41 @@ fn neutral_shelter_with_health(hp: i32) -> (BattleSession, BattleResponse) {
 }
 
 #[test]
+fn enemy_depot_keeps_tank_and_engineer_actions_in_the_same_order() {
+    for profile in ["ra2", "yuri"] {
+        let mut body = shelter_body(400);
+        body["profileId"] = profile.into();
+        body["rules"]["CIVH"] = serde_json::json!([
+            ["Strength", "400"],
+            ["UnitRepair", "yes"],
+            ["NumberImpassableRows", "1"],
+            ["Capturable", "yes"]
+        ]);
+        body["units"][1]["side"] = 0.into();
+        body["units"][2]["side"] = 1.into();
+        let mut session = BattleSession::new();
+        let state = session.handle(&serde_json::to_vec(&body).unwrap());
+        let BattleResponse::State { units, .. } = &state else {
+            panic!("{state:?}")
+        };
+        let depot = units.iter().find(|u| u.id == 3).unwrap();
+        let mut input = Input {
+            selected: vec![4],
+            ..Default::default()
+        };
+        assert!(matches!(
+            input.target_action(depot, &session, None),
+            TargetAction::Command(Request::Capture { id: 4, target: 3 })
+        ));
+        input.selected.push(2);
+        assert!(matches!(
+            input.target_action(depot, &session, None),
+            TargetAction::Group(_)
+        ));
+    }
+}
+
+#[test]
 fn airstrike_pointer_preserves_attack_and_force_fire_requests() {
     use crate::cursor::Icon;
     use rera21_match::battle::OrderTarget;

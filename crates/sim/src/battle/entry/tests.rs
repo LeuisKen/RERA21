@@ -2,6 +2,8 @@ use super::*;
 use crate::battle::{FacilityCue, Quarters, Unit, default_hp};
 use alloc::vec;
 
+mod depot_owners;
+
 fn u(id: u32, side: u8, kind: u8, x: i32, y: i32) -> Unit {
     Unit {
         id,

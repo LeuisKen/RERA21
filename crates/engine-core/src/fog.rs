@@ -317,6 +317,17 @@ impl Fog {
         &self.rows
     }
 
+    /// A quick click can refer to the displayed camera while the next
+    /// presentation has already moved the mask. Sample the same world point.
+    pub(crate) fn obscures_pick(&self, camera: (i32, i32), point: (i32, i32)) -> bool {
+        let Some(cam) = self.cam else { return false };
+        let x = point.0 + (camera.0 - cam.0);
+        let y = point.1 + (camera.1 - cam.1);
+        (0..self.raster.width).contains(&x)
+            && (0..self.raster.height).contains(&y)
+            && self.opaque_at(x, y)
+    }
+
     /// Prevent a displaced sample from carrying unseen terrain across the shroud.
     pub(crate) fn opaque_at(&self, x: i32, y: i32) -> bool {
         debug_assert!((0..self.raster.width).contains(&x) && (0..self.raster.height).contains(&y));

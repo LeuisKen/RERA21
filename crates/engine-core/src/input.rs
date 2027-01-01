@@ -697,7 +697,20 @@ impl Input {
             {
                 return TargetAction::Rescue;
             }
-            if ids.len() > 1
+            // A repair invitation takes precedence over a group's attack
+            // cursor. On refusal, even a single driver acts on its own treaties.
+            let depot = t.kind == KIND_BASE && session.is_service_depot(t.id);
+            let depot_order = if depot {
+                session.contextual_order(ids, t.id)
+            } else {
+                None
+            };
+            if (ids.len() == 1 || matches!(depot_order, Some(Request::EnterFacility { .. })))
+                && let Some(order) = depot_order
+            {
+                return TargetAction::Command(order);
+            }
+            if (depot || ids.len() > 1)
                 && (t.kind == KIND_BASE || civilian || self.is_hostile(t.side))
                 && let Some(action) = session.group_pointer(ids, t.id)
             {
@@ -716,7 +729,12 @@ impl Input {
                     Occupy | Capture | Infiltrate => Icon::Enter,
                 });
             }
-            if let Some(order) = session.contextual_order(ids, t.id) {
+            let order = if depot {
+                depot_order
+            } else {
+                session.contextual_order(ids, t.id)
+            };
+            if let Some(order) = order {
                 return TargetAction::Command(order);
             }
             if t.kind == KIND_BASE && session.armory_refused(ids, t.id) {

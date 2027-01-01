@@ -305,6 +305,10 @@ impl Opponent {
         ))
     }
 
+    pub(super) fn balance_mut(&mut self) -> &mut u32 {
+        &mut self.credits
+    }
+
     /// Local AI credit ledger (never the player bank).
     pub(super) fn credits(&self) -> u32 {
         self.credits

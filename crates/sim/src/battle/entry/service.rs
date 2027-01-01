@@ -2,8 +2,8 @@
 //! body, ground occupancy and damage throughout the contact.
 use super::{Battle, BuildingUse, KIND_BASE, KIND_TANK, Order, SIDE_PLAYER};
 use crate::battle::{
-    AirfieldSlot, FacilityCue, MOBILITY_AMPHIBIOUS, SyncStamp, Unit, abilities::AbilityPulse,
-    barracks::exit_ring,
+    AirfieldSlot, DebitRepair, FacilityCue, MOBILITY_AMPHIBIOUS, RepairAccount, SyncStamp, Unit,
+    abilities::AbilityPulse, barracks::exit_ring,
 };
 
 #[derive(Clone, Copy)]
@@ -33,6 +33,12 @@ impl Battle {
             }
             state.word(pending.unit);
             state.word(pending.building);
+            state.word(u32::from(pending.side));
+            state.word(u32::from(pending.player));
+            state.word(u32::from(
+                self.service_arm(pending.building)
+                    .is_some_and(|(active, _)| active),
+            ));
             match pending.next_service {
                 None => state.word(0),
                 Some(Visit::RepairAt { site, due }) => {
@@ -173,15 +179,37 @@ impl Battle {
             .is_some_and(|row| row.dock.impassable_rows.is_some())
     }
 
-    pub(super) fn service_owner(&self, ti: usize, side: u8) -> bool {
-        let owner = self.units[ti].side;
-        owner == side || self.allied(owner, side)
+    pub fn set_owner_only_depots(&mut self, enabled: bool) {
+        self.entries.owner_only_depots = enabled;
     }
 
-    pub(super) fn service_vehicle(&self, ui: usize, ti: usize) -> bool {
+    fn depot_accepts_owner(&self, ti: usize, ui: usize) -> bool {
+        if self.entries.owner_only_depots {
+            self.same_owner(ti, ui)
+        } else if self.campaign {
+            self.declared_ally(ti, ui)
+        } else {
+            self.orders_allied(self.units[ti].side, self.units[ui].side)
+        }
+    }
+
+    fn compatible_hull(&self, ui: usize, ti: usize) -> bool {
         self.units[ui].kind == KIND_TANK
             && (self.agents[ui].mobility == MOBILITY_AMPHIBIOUS
                 || self.agents[ui].naval.naval == self.agents[ti].naval.naval)
+    }
+
+    pub(super) fn service_vehicle(&self, ui: usize, ti: usize) -> bool {
+        self.compatible_hull(ui, ti) && self.depot_accepts_owner(ti, ui)
+    }
+
+    /// A friendly depot that refuses the vehicle is still a movement target.
+    pub(in crate::battle) fn approach_refused_depot(&self, ui: usize, ti: usize) -> bool {
+        self.compatible_hull(ui, ti)
+            && self.facility_structure_ok(ti, BuildingUse::Service)
+            && !self.depot_accepts_owner(ti, ui)
+            && self.declared_ally(ui, ti)
+            && !self.entry_pending_unit(self.units[ui].id)
     }
 
     pub(in crate::battle) fn service_pad(&self, ti: usize) -> (i32, i32) {
@@ -237,15 +265,32 @@ impl Battle {
 
     /// Ground and air contacts buy the same full step, even when the
     /// remaining damage is smaller than that step.
-    fn pay_for_service(&mut self, ui: usize, ti: usize) -> Option<i32> {
+    fn pay_for_service(
+        &mut self,
+        ui: usize,
+        ti: usize,
+        debit: &mut DebitRepair<'_>,
+    ) -> Option<i32> {
         let dock = self.abilities.rows[ti].dock;
         let heal = i32::from(dock.step.max(1));
         let purchase = self.abilities.rows[ui].veteran.cost;
         let share = purchase / (self.unit_max_hp(ui) / heal).max(1) as u32;
         let cost = (u64::from(share) * u64::from(dock.percent_1000) / 1000).max(1) as u32;
         let side = self.units[ui].side;
-        ((side != SIDE_PLAYER && !self.remote_human(side)) || self.spend_human(side, cost))
-            .then_some(heal)
+        let paid = if self.campaign {
+            match self.controlling_house(ui) {
+                Some(slot) if Some(slot) != self.viewer_house(SIDE_PLAYER) => {
+                    debit(RepairAccount::CampaignHouse(slot), cost)
+                }
+                None if side != SIDE_PLAYER => false,
+                _ => self.spend_repair(SIDE_PLAYER, cost),
+            }
+        } else if side == SIDE_PLAYER || self.remote_human(side) {
+            self.spend_repair(side, cost)
+        } else {
+            debit(RepairAccount::ComputerSeat(side), cost)
+        };
+        paid.then_some(heal)
     }
 
     fn push_service_cue(&mut self, pad: Unit, finished: bool) {
@@ -359,7 +404,13 @@ impl Battle {
             .min_by_key(|&(a, b)| (a - unit.x).pow(2) + (b - unit.y).pow(2))
     }
 
-    pub(super) fn tick_service(&mut self, ui: usize, ti: usize, index: usize) {
+    pub(super) fn tick_service(
+        &mut self,
+        ui: usize,
+        ti: usize,
+        index: usize,
+        debit: &mut DebitRepair<'_>,
+    ) {
         let visit = self.entries.pending[index].next_service;
         let (site, due) = match visit {
             Some(Visit::Depart(_)) => return,
@@ -429,7 +480,14 @@ impl Battle {
             return;
         }
         let active = matches!(self.abilities.rows[ti].dock.arm, Some((true, _)));
-        let (paid, due) = self.service_step(ui, ti, active);
+        // A one-way invitation gets a vehicle onto the pad. The vehicle
+        // must also accept the facility before starting a paid repair.
+        let (paid, due) = if self.campaign && !self.declared_ally(ui, ti) {
+            let retry = self.abilities.rows[ti].dock.first_visit.max(1);
+            (false, self.tick.saturating_add(retry))
+        } else {
+            self.service_step(ui, ti, active, debit)
+        };
         if paid != active {
             self.abilities.rows[ti].dock.arm = Some((paid, self.tick));
         }
@@ -447,9 +505,10 @@ impl Battle {
         ui: usize,
         ti: usize,
         active: bool,
+        debit: &mut DebitRepair<'_>,
     ) -> (bool, u32) {
         let dock = self.abilities.rows[ti].dock;
-        let Some(heal) = self.pay_for_service(ui, ti) else {
+        let Some(heal) = self.pay_for_service(ui, ti, debit) else {
             return (false, self.tick.saturating_add(dock.first_visit.max(1)));
         };
         let mut interval = u32::from(dock.period) + 1;

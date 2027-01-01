@@ -707,6 +707,7 @@ fn draw_units<'a>(
     let mut terrain = terrain.into_iter().peekable();
     let mut walls = std::mem::take(&mut decks.scenery);
     let mut hover = HoverPick::new(input, c.field_size());
+    hover.point = hover.point.filter(|&pt| !fog.obscures_pick(cam, pt));
     if let (Some((x, y)), Some(session)) = (hover.point, session) {
         let (wx, wy) = crate::game::screen_to_world(cam, x, y);
         hover.surface = land.pointer_cell(wx, wy, session);
