@@ -19,6 +19,9 @@ impl Harness {
         self.time += Duration::from_millis(80);
         g.set_capture_time(self.time);
         let _ = g.frame(80., &mut self.canvas);
+        // The next client may overwrite the shared surface. Publish the
+        // current view now, just as the desktop does after presentation.
+        g.presented();
     }
     fn capture(&mut self, g: &mut Game, name: &str) {
         self.frame(g);
