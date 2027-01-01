@@ -1499,7 +1499,10 @@ fn movie_skip_hint_on_gallery_and_briefing_accepts_clicks_away_from_hint() {
         assert!(rest.iter().all(|&v| v == 255));
     };
 
+    assert!(!click_rail(&mut menu, &mut cfg, &lib, 0));
+    assert_eq!(menu.page(), "single");
     assert!(!click_rail(&mut menu, &mut cfg, &lib, 3));
+    assert_eq!(menu.page(), "gallery");
     assert!(!click_rail(&mut menu, &mut cfg, &lib, 1));
     assert!(menu.gallery.playing());
     check_frame(&mut menu, &cfg);
