@@ -5,7 +5,7 @@ use super::{
     catalog::{Catalog, Id, ini, tokens, value},
 };
 use crate::{
-    hud::{BattleAlert, Hud},
+    hud::{BattleAlert, Hud, TargetPrompt},
     library::Library,
     terrain::Terrain,
 };
@@ -825,6 +825,13 @@ impl Audio {
                 0
             };
             self.play_track(n);
+        }
+    }
+
+    pub(crate) fn target_prompt(&self, prompt: TargetPrompt) {
+        match prompt {
+            TargetPrompt::Placement => self.general("guibuildsound"),
+            TargetPrompt::Support => self.eva("eva_selecttarget"),
         }
     }
 

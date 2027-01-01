@@ -13,6 +13,10 @@ mod radar;
 mod radar_events;
 mod saved;
 mod tabs;
+mod theme;
+use theme::TouchStyle;
+pub(crate) use theme::TouchTheme;
+pub(crate) mod touch;
 mod transmission;
 pub(crate) use saved::SavedSidebar;
 
@@ -52,7 +56,7 @@ use crate::terrain::Terrain;
 const CANVAS_W: i32 = 1280;
 const CANVAS_H: i32 = 960;
 const BATTLE_W: i32 = 1112;
-const SIDEBAR_W: i32 = 168;
+pub(crate) const SIDEBAR_W: i32 = 168;
 const SIDEBAR_X: i32 = BATTLE_W;
 
 /// Contract probe points for the top chrome pair (allied layout).
@@ -176,9 +180,18 @@ impl Default for Viewport {
     }
 }
 
+/// A sidebar press that starts local targeting without issuing an order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TargetPrompt {
+    Placement,
+    Support,
+}
+
 /// Right-side HUD with pause / menu overlays and production controls.
 #[derive(Default)]
 pub struct Hud {
+    touch: Option<Box<touch::Sidebar>>,
+    touch_style: std::cell::OnceCell<Box<TouchStyle>>,
     viewport: Viewport,
     pub paused: bool,
     pub menu: bool,
@@ -229,7 +242,7 @@ pub struct Hud {
     radar_events: RadarEventState,
     /// Support list keys cached only when the live list identity changes.
     support_keys: Vec<String>,
-    target_prompt: bool,
+    target_prompt: Option<TargetPrompt>,
     tactical_timers: clocks::Panel,
     support_order: Vec<usize>,
     /// Retained production strip order per sidebar tab (survivors keep seats).
@@ -406,11 +419,11 @@ impl ShpArt {
 struct HudAssets {
     game_font: Option<counter::GameFont>,
     cameo_pal: Option<Palette>,
-    missing_cameo: std::cell::OnceCell<Option<Image>>,
+    missing_cameo: std::cell::OnceCell<Option<CameoImage>>,
     unavailable: Option<Image>,
     sheets: HashMap<String, ShpArt>,
     // Each variant is loaded at first use, including negative lookups.
-    cameos: [HashMap<String, Option<Image>>; 2],
+    cameos: CameoCache,
     cameo_size: Option<(i32, i32)>,
     art_ini: Ini,
     rules_ini: Ini,
@@ -426,9 +439,32 @@ struct HudAssets {
 }
 
 impl Hud {
+    // A resource stack can change while the faction stays the same.
+    fn invalidate_touch_style(&mut self) {
+        self.touch_style.take();
+        if let Some(sidebar) = self.touch.as_mut() {
+            sidebar.reset_skin();
+        }
+    }
+
+    pub(crate) fn touch_theme(&self) -> (TouchTheme, bool) {
+        let style = self
+            .touch_style
+            .get_or_init(|| Box::new(TouchStyle::load(self)));
+        (style.theme, style.zh)
+    }
+
+    fn radar_sheet(&self) -> &'static str {
+        if self.side == 2 && self.sheet("radary.shp").is_some() {
+            "radary.shp"
+        } else {
+            "radar.shp"
+        }
+    }
+
     pub(crate) fn set_viewport(&mut self, width: i32, field: (i32, i32)) {
         self.viewport.field = field;
-        let width = width.max(BATTLE_W);
+        let width = width.max(1);
         let dx = width - self.viewport.sidebar_x;
         if dx == 0 {
             return;
@@ -459,6 +495,7 @@ impl Hud {
             self.radar_cover = RadarCover::default();
             self.power_meter = PowerMeter::default();
             self.side = side;
+            self.invalidate_touch_style();
             if let Some(numbers) = self.assets.as_mut().and_then(|a| a.game_font.as_mut()) {
                 numbers.tint(sidebar_ink(side));
             }
@@ -559,19 +596,15 @@ impl Hud {
         };
 
         // Side is fixed at startup via `set_side`; never re-guess from live units.
-        self.radar_events.animate(land.radar(), *tick);
         self.sync_tabs(state, owners.map(|(session, _)| session));
         self.apply_mission_cues(mission, *tick);
+        self.radar_events.animate(land.radar(), *tick);
 
         let sx = self.viewport.sidebar_x;
         let credits_h = self.art_h("credits.shp", CREDITS_FALLBACK_H);
         let top_h = self.art_h("top.shp", 32);
         let now = self.ui_now();
-        let radar_name = if self.side == 2 && self.sheet("radary.shp").is_some() {
-            "radary.shp"
-        } else {
-            "radar.shp"
-        };
+        let radar_name = self.radar_sheet();
         let radar_h = self.art_h(radar_name, 110);
         let side1_h = self.art_h("side1.shp", 48);
         let side2_h = self.art_h("side2.shp", 50).max(1);
@@ -583,9 +616,6 @@ impl Hud {
         let repeater_count = ((CANVAS_H - first_repeater_y - side3_h) / side2_h).max(0) as usize;
         let sidebar_end_y = first_repeater_y + side2_h * repeater_count as i32;
         let power_column_h = (sidebar_end_y - first_repeater_y).max(0);
-
-        self.blit_sheet(c, "credits.shp", 0, sx, 0);
-        self.blit_sheet(c, "top.shp", 0, sx, credits_h);
 
         let mission_offline = mission.as_ref().is_some_and(|m| m.radar_offline);
         let empty_rules = Ini::default();
@@ -603,26 +633,52 @@ impl Hud {
             .radar_cover
             .update(available, frames, now)
             .then_some(available);
-        let radar_live = self.radar_cover.live();
-        self.blit_sheet(c, radar_name, self.radar_cover.frame, sx, radar_y);
-
-        self.blit_sheet(c, "side1.shp", 0, sx, sidebar_start_y);
-        for i in 0..repeater_count {
-            let y = first_repeater_y + side2_h * i as i32;
-            self.blit_sheet(c, "side2b.shp", 0, sx, y);
-            self.blit_sheet(c, "side2.shp", 0, sx, y);
-        }
-        self.blit_sheet(c, "side3.shp", 0, sx, sidebar_end_y);
-        self.blit_sheet(c, "addon.shp", 0, sx, sidebar_end_y + side3_h);
-
         let shown = owners.map_or(*credits, |(session, _)| session.displayed_credits());
-        self.draw_credits_clock(c, credits_h, shown, readout);
+        let mobile = self.draw_touch_base(c, input, shown, readout, *tick);
+        if sx >= c.w as i32 {
+            self.draw_tactical_timers(c, owners, mission.as_deref());
+            self.clear_hover_tip_state();
+            return radar_change;
+        }
+        let radar_live = self.radar_cover.live();
+        if mobile.is_none() {
+            self.blit_sheet(c, "credits.shp", 0, sx, 0);
+            self.blit_sheet(c, "top.shp", 0, sx, credits_h);
+            self.blit_sheet(c, radar_name, self.radar_cover.frame, sx, radar_y);
 
-        let film = film_window(sx, radar_y, self.art_w(radar_name, SIDEBAR_W), radar_h);
-        let transmitting = self.draw_transmission(c, lib, film, now);
-        let window = (sx + RADAR_WINDOW.0, radar_y + RADAR_WINDOW.1);
-        self.radar_events.animate(land.radar(), *tick);
-        if radar_live && !transmitting {
+            self.blit_sheet(c, "side1.shp", 0, sx, sidebar_start_y);
+            for i in 0..repeater_count {
+                let y = first_repeater_y + side2_h * i as i32;
+                self.blit_sheet(c, "side2b.shp", 0, sx, y);
+                self.blit_sheet(c, "side2.shp", 0, sx, y);
+            }
+            self.blit_sheet(c, "side3.shp", 0, sx, sidebar_end_y);
+            self.blit_sheet(c, "addon.shp", 0, sx, sidebar_end_y + side3_h);
+
+            self.draw_credits_clock(c, credits_h, shown, readout);
+        }
+
+        let visible = mobile.is_none_or(|g| g.radar.is_some());
+        let film = mobile.and_then(|g| g.radar).map_or_else(
+            || film_window(sx, radar_y, self.art_w(radar_name, SIDEBAR_W), radar_h),
+            |r| r.tuple(),
+        );
+        let transmitting = visible && self.draw_transmission(c, lib, film, now);
+        let window = mobile
+            .and_then(|g| g.radar)
+            .map_or((sx + RADAR_WINDOW.0, radar_y + RADAR_WINDOW.1), |r| {
+                (r.x, r.y)
+            });
+        if visible && radar_live && !transmitting {
+            if mobile.is_some() {
+                c.rect(
+                    window.0,
+                    window.1,
+                    crate::terrain::radar::WINDOW.0,
+                    crate::terrain::radar::WINDOW.1,
+                    [4, 8, 11, 255],
+                );
+            }
             let assets = self.assets.as_ref();
             let rules = assets.map_or(&empty_rules, |a| &a.rules_ini);
             let vision = vision.as_ref().map(|v| VisionSnap {
@@ -641,7 +697,7 @@ impl Hud {
                 cam,
                 field: self.viewport.field,
                 rules,
-                trim: sidebar_ink(self.side),
+                trim: self.control_ink(),
             };
             let (seats, palette, local) =
                 (&self.seat_colors, &self.seat_palette, self.campaign_ink);
@@ -651,6 +707,10 @@ impl Hud {
                     3 => civilian,
                     _ => radar::seat_rgba(side, seats, palette, local),
                 });
+            if mobile.is_some_and(|g| g.radar_scale() == 2) {
+                let (w, h) = crate::terrain::radar::WINDOW;
+                touch::double(c, window.0, window.1, w, h);
+            }
         }
         let (ppx, ppy) = side_power_pos(self.side);
         let column = (sx + ppx, first_repeater_y, power_column_h + ppy);
@@ -658,18 +718,34 @@ impl Hud {
             || power.output.saturating_add(power.drain),
             |(session, _)| session.rated_power(),
         );
-        self.draw_power_column(c, column, power, rated, input.hover, now);
-        if radar_live && !transmitting {
+        let touch_cards = if let Some(g) = mobile {
+            let meter = g.power(self.art_w("powerp.shp", 8));
+            self.draw_power_column(
+                c,
+                (meter.x, meter.y, meter.h),
+                power,
+                rated,
+                input.hover,
+                now,
+            );
+            touch::double(c, meter.x, meter.y, meter.w, meter.h);
+            Some(g.cards(meter))
+        } else {
+            self.draw_power_column(c, column, power, rated, input.hover, now);
+            None
+        };
+        if visible && radar_live && !transmitting {
+            let scale = mobile.map_or(1, |g| g.radar_scale());
             self.push_hit(region(
                 window.0,
                 window.1,
-                crate::terrain::radar::WINDOW.0,
-                crate::terrain::radar::WINDOW.1,
+                crate::terrain::radar::WINDOW.0 * scale,
+                crate::terrain::radar::WINDOW.1 * scale,
                 HitKind::Radar,
                 "",
                 "",
             ));
-        } else {
+        } else if visible {
             self.push_hit(region(
                 film.0,
                 film.1,
@@ -681,112 +757,122 @@ impl Hud {
             ));
         }
 
-        let (dip_x, dip_y) = side_diplo_pos(self.side);
-        let diplo_x = sx + dip_x;
-        let diplo_y = credits_h + dip_y;
-        let diplo_w = self.art_w("diplobtn.shp", DIPLO_FALLBACK_W).max(1);
-        let diplo_h = self.art_h("diplobtn.shp", DIPLO_FALLBACK_H).max(1);
-        let opt_x = diplo_x + diplo_w;
-        let opt_w = self.art_w("optbtn.shp", OPT_FALLBACK_W).max(1);
-        let opt_h = self.art_h("optbtn.shp", OPT_FALLBACK_H).max(1);
-        let top_band_y = credits_h;
-        let top_band_h = top_h.max(1);
-        // Opaque SHP bounds clipped to the top strip — dead chrome must not claim briefing/options.
-        let menu_box = clip_hit_to_band(
-            visible_sheet_hit(
-                self.sheet("diplobtn.shp"),
-                0,
-                diplo_x,
-                diplo_y,
-                diplo_w,
-                diplo_h,
-            ),
-            sx,
-            top_band_y,
-            SIDEBAR_W,
-            top_band_h,
-        );
-        let pause_box = clip_hit_to_band(
-            visible_sheet_hit(self.sheet("optbtn.shp"), 0, opt_x, diplo_y, opt_w, opt_h),
-            sx,
-            top_band_y,
-            SIDEBAR_W,
-            top_band_h,
-        );
-        self.blit_sheet(c, "diplobtn.shp", 0, diplo_x, diplo_y);
-        self.blit_sheet(c, "optbtn.shp", 0, opt_x, diplo_y);
-        if menu_box.2 > 0 && menu_box.3 > 0 {
-            self.push_hit(region(
-                menu_box.0,
-                menu_box.1,
-                menu_box.2,
-                menu_box.3,
-                HitKind::Briefing,
-                "",
-                self.briefing_tip(),
-            ));
-        }
-        if pause_box.2 > 0 && pause_box.3 > 0 {
-            self.push_hit(region(
-                pause_box.0,
-                pause_box.1,
-                pause_box.2,
-                pause_box.3,
-                HitKind::Options,
-                "",
-                self.panel_text("tip:optionsbutton", "选项"),
-            ));
-        }
-
-        let (rx, ry) = side_repair_pos(self.side);
-        let repair_x = sx + rx;
-        let repair_y = sidebar_start_y + ry;
-        let repair_frame = usize::from(matches!(input.mode, Mode::Repair));
-        self.blit_sheet(c, "repair.shp", repair_frame, repair_x, repair_y);
-        let repair_w = self.art_w("repair.shp", 30).max(1);
-        let repair_h = self.art_h("repair.shp", 24).max(1);
-        let sell_x = repair_x + repair_w;
-        let sell_frame = usize::from(matches!(input.mode, Mode::Sell));
-        self.blit_sheet(c, "sell.shp", sell_frame, sell_x, repair_y);
-        let sell_w = self.art_w("sell.shp", 30).max(1);
-
         let support_list = support.as_ref().map(|s| s.as_ref()).unwrap_or(&[]);
         self.sync_support_cache(support_list);
+        let repair = if let Some(g) = mobile {
+            self.touch_controls(g);
+            None
+        } else {
+            let (dip_x, dip_y) = side_diplo_pos(self.side);
+            let diplo_x = sx + dip_x;
+            let diplo_y = credits_h + dip_y;
+            let diplo_w = self.art_w("diplobtn.shp", DIPLO_FALLBACK_W).max(1);
+            let diplo_h = self.art_h("diplobtn.shp", DIPLO_FALLBACK_H).max(1);
+            let opt_x = diplo_x + diplo_w;
+            let opt_w = self.art_w("optbtn.shp", OPT_FALLBACK_W).max(1);
+            let opt_h = self.art_h("optbtn.shp", OPT_FALLBACK_H).max(1);
+            let top_band_y = credits_h;
+            let top_band_h = top_h.max(1);
+            // Opaque SHP bounds clipped to the top strip — dead chrome must not claim briefing/options.
+            let menu_box = clip_hit_to_band(
+                visible_sheet_hit(
+                    self.sheet("diplobtn.shp"),
+                    0,
+                    diplo_x,
+                    diplo_y,
+                    diplo_w,
+                    diplo_h,
+                ),
+                sx,
+                top_band_y,
+                SIDEBAR_W,
+                top_band_h,
+            );
+            let pause_box = clip_hit_to_band(
+                visible_sheet_hit(self.sheet("optbtn.shp"), 0, opt_x, diplo_y, opt_w, opt_h),
+                sx,
+                top_band_y,
+                SIDEBAR_W,
+                top_band_h,
+            );
+            self.blit_sheet(c, "diplobtn.shp", 0, diplo_x, diplo_y);
+            self.blit_sheet(c, "optbtn.shp", 0, opt_x, diplo_y);
+            if menu_box.2 > 0 && menu_box.3 > 0 {
+                self.push_hit(region(
+                    menu_box.0,
+                    menu_box.1,
+                    menu_box.2,
+                    menu_box.3,
+                    HitKind::Briefing,
+                    "",
+                    self.briefing_tip(),
+                ));
+            }
+            if pause_box.2 > 0 && pause_box.3 > 0 {
+                self.push_hit(region(
+                    pause_box.0,
+                    pause_box.1,
+                    pause_box.2,
+                    pause_box.3,
+                    HitKind::Options,
+                    "",
+                    self.panel_text("tip:optionsbutton", "选项"),
+                ));
+            }
 
-        let tab_names = ["tab00.shp", "tab01.shp", "tab02.shp", "tab03.shp"];
-        let (tx0, ty0) = side_tab_pos(self.side);
-        let tab_spacing = i32::from(self.side == 0);
-        let tab0_h = self.art_h("tab00.shp", 22);
-        let mut tab_x = sx + tx0;
-        let tab_y = first_repeater_y - tab0_h + ty0;
-        for i in 0..4u8 {
-            let name = tab_names[i as usize];
-            let frame = self.tabs.frame(i, self.active_tab, *tick);
-            self.blit_sheet(c, name, frame, tab_x, tab_y);
-            let tw = self.art_w(name, 36);
-            let th = self.art_h(name, 22);
-            let (kind, title) = if self.tabs.has_items(i) {
-                (HitKind::Tab(i), Cow::Borrowed(self.tab_title(i)))
-            } else {
-                let disabled = self.panel_text("tip:disabled", "不可用");
-                let title = format!("{}\n({disabled})", self.tab_title(i));
-                (HitKind::Consume, Cow::Owned(title))
-            };
-            let hit = region(tab_x, tab_y, tw, th, kind, "", &title);
-            self.push_hit(hit);
-            tab_x += tw + tab_spacing;
-        }
+            let (rx, ry) = side_repair_pos(self.side);
+            let repair_x = sx + rx;
+            let repair_y = sidebar_start_y + ry;
+            let repair_frame = usize::from(matches!(input.mode, Mode::Repair));
+            self.blit_sheet(c, "repair.shp", repair_frame, repair_x, repair_y);
+            let repair_w = self.art_w("repair.shp", 30).max(1);
+            let repair_h = self.art_h("repair.shp", 24).max(1);
+            let sell_x = repair_x + repair_w;
+            let sell_frame = usize::from(matches!(input.mode, Mode::Sell));
+            self.blit_sheet(c, "sell.shp", sell_frame, sell_x, repair_y);
+            let sell_w = self.art_w("sell.shp", 30).max(1);
 
-        let slots = 2 * repeater_count;
-        let card_ox = sx + SIDEBAR_CARD_X;
-        let card_oy = first_repeater_y + SIDEBAR_CARD_Y;
-        let (cw, ch) = self.cameo_cell_size();
+            let tab_names = ["tab00.shp", "tab01.shp", "tab02.shp", "tab03.shp"];
+            let (tx0, ty0) = side_tab_pos(self.side);
+            let tab_spacing = i32::from(self.side == 0);
+            let tab0_h = self.art_h("tab00.shp", 22);
+            let mut tab_x = sx + tx0;
+            let tab_y = first_repeater_y - tab0_h + ty0;
+            for i in 0..4u8 {
+                let name = tab_names[i as usize];
+                let frame = self.tabs.frame(i, self.active_tab, *tick);
+                self.blit_sheet(c, name, frame, tab_x, tab_y);
+                let tw = self.art_w(name, 36);
+                let th = self.art_h(name, 22);
+                let (kind, title) = if self.tabs.has_items(i) {
+                    (HitKind::Tab(i), Cow::Borrowed(self.tab_title(i)))
+                } else {
+                    let disabled = self.panel_text("tip:disabled", "不可用");
+                    let title = format!("{}\n({disabled})", self.tab_title(i));
+                    (HitKind::Consume, Cow::Owned(title))
+                };
+                let hit = region(tab_x, tab_y, tw, th, kind, "", &title);
+                self.push_hit(hit);
+                tab_x += tw + tab_spacing;
+            }
+
+            Some((repair_x, repair_y, repair_w, repair_h, sell_x, sell_w))
+        };
+        let (slots, origin, size) = if let Some((slots, first)) = touch_cards {
+            (slots, (first.x, first.y), (first.w, first.h))
+        } else {
+            (
+                CAMEO_COLUMNS * repeater_count,
+                (sx + SIDEBAR_CARD_X, first_repeater_y + SIDEBAR_CARD_Y),
+                self.cameo_cell_size(),
+            )
+        };
         let grid = CatalogGrid {
             first: self.hits.len(),
             slots,
             scroll_y: sidebar_end_y + PAGE_BUTTON_Y,
-            origin: (card_ox, card_oy),
-            size: (cw, ch),
+            origin,
+            size,
             tab: self.active_tab,
             page: self.page_offset,
         };
@@ -801,30 +887,31 @@ impl Hud {
             owners.map(|(session, _)| session),
         );
 
-        // After slots so repair/sell win over overlapping empty cameo hits.
-        self.push_hit(region(
-            repair_x,
-            repair_y,
-            repair_w,
-            repair_h,
-            HitKind::Repair,
-            "",
-            self.panel_text("txt_repair_mode", "Repair Mode"),
-        ));
-        self.push_hit(region(
-            sell_x,
-            repair_y,
-            sell_w,
-            repair_h,
-            HitKind::Sell,
-            "",
-            self.panel_text("txt_sell_mode", "Sell Mode"),
-        ));
-
+        if let Some((repair_x, repair_y, repair_w, repair_h, sell_x, sell_w)) = repair {
+            // After slots so repair/sell win over overlapping empty cameo hits.
+            self.push_hit(region(
+                repair_x,
+                repair_y,
+                repair_w,
+                repair_h,
+                HitKind::Repair,
+                "",
+                self.panel_text("txt_repair_mode", "Repair Mode"),
+            ));
+            self.push_hit(region(
+                sell_x,
+                repair_y,
+                sell_w,
+                repair_h,
+                HitKind::Sell,
+                "",
+                self.panel_text("txt_sell_mode", "Sell Mode"),
+            ));
+        }
         self.push_hit(HitRegion {
             x: sx,
             y: 0,
-            w: SIDEBAR_W,
+            w: mobile.map_or(SIDEBAR_W, |g| g.body.w),
             h: CANVAS_H,
             kind: HitKind::Consume,
             type_id: String::new(),
@@ -843,13 +930,13 @@ impl Hud {
             return radar_change;
         }
 
-        // Only cameos get a hover rim, above the clock and below the badges.
+        // Draw the rim after mobile card expansion so all four edges remain visible.
         let tip_geom = self
             .hit_at(input.hover.0, input.hover.1)
             .filter(|h| input.drag.is_none() && !h.catch_all && !h.title.is_empty())
             .map(|h| {
                 if matches!(h.kind, HitKind::Build { .. } | HitKind::Support { .. }) {
-                    c.outline(h.x, h.y, h.w, h.h, sidebar_ink(self.side));
+                    c.outline(h.x, h.y, h.w, h.h, self.control_ink());
                 }
                 (h.x, h.y, h.w, h.h)
             });
@@ -912,8 +999,10 @@ impl Hud {
             ),
             Mode::Sell => c.text("SELL", self.viewport.sidebar_x / 2 - 24, 8, 14, COLOR_GOLD),
             Mode::Place(id) => {
-                let label = format!("PLACE {id}");
-                c.text(&label, 16, 8, 12, COLOR_GOLD);
+                if mobile.is_none() {
+                    let label = format!("PLACE {id}");
+                    c.text(&label, 16, 8, 12, COLOR_GOLD);
+                }
             }
             Mode::AttackMove => c.text(
                 "ATTACK MOVE",
@@ -958,8 +1047,8 @@ impl Hud {
             })
     }
 
-    pub(crate) fn take_target_prompt(&mut self) -> bool {
-        std::mem::take(&mut self.target_prompt)
+    pub(crate) fn take_target_prompt(&mut self) -> Option<TargetPrompt> {
+        self.target_prompt.take()
     }
 
     pub(crate) fn take_queue_rejection(
@@ -1238,6 +1327,7 @@ impl Hud {
                 let ready = overlay.is_head && overlay.head.is_some_and(|h| h.ready);
                 if ready {
                     Self::begin_placement(input, type_id);
+                    self.target_prompt = Some(TargetPrompt::Placement);
                     return None;
                 }
                 // Start / resume leaves placement (ready card re-enters Place later).
@@ -1275,7 +1365,7 @@ impl Hud {
                 if !(item.ready && !item.paused && item.remaining == 0) {
                     return None;
                 }
-                self.target_prompt = true;
+                self.target_prompt = Some(TargetPrompt::Support);
                 input.mode = Mode::Support(item.key.clone());
                 None
             }
@@ -1451,10 +1541,8 @@ impl Hud {
                 } else {
                     "敵方"
                 };
-                let country = crate::menu::COUNTRY_NAMES
-                    .get(usize::from(seat.country))
-                    .copied()
-                    .unwrap_or("???");
+                let country =
+                    crate::menu::country_name(&a.rules_ini, &a.csf, usize::from(seat.country));
                 write!(self.tip, "\n{}  #{:03}  {}", relation, seat.number, country).unwrap();
                 if seat.team != 0 {
                     write!(self.tip, "  第 {} 隊", seat.team).unwrap();
@@ -1618,6 +1706,7 @@ impl Hud {
     }
 
     pub(crate) fn load_assets(&mut self, lib: &Library, rules_ini: Ini) {
+        self.invalidate_touch_style();
         self.notices.clear();
         self.transmission = transmission::Queue::default();
         self.mission_revision = None;
@@ -1754,39 +1843,47 @@ impl Hud {
     }
 
     fn draw_build_badges(&self, c: &mut Canvas) {
-        let (ready_word, hold_word) = self.cameo_status_labels();
-        let font = self.assets.as_ref().and_then(|a| a.game_font.as_ref());
+        // Mobile badges are already part of the scaled card under the hover rim.
+        if self.touch.as_ref().and_then(|s| s.layout).is_some() {
+            return;
+        }
         for hit in &self.hits {
-            let (ready, paused, count) = match hit.kind {
-                HitKind::Build {
-                    ready,
-                    paused,
-                    quantity,
-                    is_head,
-                    ..
-                } => (
-                    ready,
-                    paused,
-                    show_cameo_quantity(quantity, is_head).then_some(quantity),
-                ),
-                HitKind::Support { ready, paused, .. } => (ready, paused, None),
-                _ => continue,
+            let slot = CameoSlot {
+                x: hit.x,
+                y: hit.y,
+                w: hit.w,
+                h: hit.h,
+                side: self.side,
             };
-            let status = if ready {
-                Some(ready_word)
-            } else {
-                paused.then_some(hold_word)
-            };
-            if status.is_some() || count.is_some() {
-                let slot = CameoSlot {
-                    x: hit.x,
-                    y: hit.y,
-                    w: hit.w,
-                    h: hit.h,
-                    side: self.side,
-                };
-                slot.badges(c, status, count, font);
-            }
+            self.draw_card_badge(c, slot, &hit.kind);
+        }
+    }
+
+    fn draw_card_badge(&self, c: &mut Canvas, slot: CameoSlot, kind: &HitKind) {
+        let (ready, paused, count) = match *kind {
+            HitKind::Build {
+                ready,
+                paused,
+                quantity,
+                is_head,
+                ..
+            } => (
+                ready,
+                paused,
+                show_cameo_quantity(quantity, is_head).then_some(quantity),
+            ),
+            HitKind::Support { ready, paused, .. } => (ready, paused, None),
+            _ => return,
+        };
+        let (ready_word, hold_word) = self.cameo_status_labels();
+        let status = if ready {
+            Some(ready_word)
+        } else {
+            paused.then_some(hold_word)
+        };
+        if status.is_some() || count.is_some() {
+            let font = self.assets.as_ref().and_then(|a| a.game_font.as_ref());
+            slot.badges(c, status, count, font);
         }
     }
 
@@ -2132,7 +2229,7 @@ impl Hud {
             first,
             slots,
             origin: (origin_x, origin_y),
-            size: (cw, ch),
+            size: (width, height),
             ..
         } = grid;
         let support_items: &[SupportView] = if self.active_tab == TAB_DEFENSE {
@@ -2181,33 +2278,56 @@ impl Hud {
             page: self.page_offset,
             ..grid
         });
-        for slot in 0..slots {
+        let mobile = self.touch.as_ref().and_then(|s| s.layout);
+        // Keep a stable pair of extra hit slots for a partial row. Their
+        // contents can change on a tab switch before the next draw.
+        let clip = mobile.map(|g| g.pages[0].y);
+        let has_tail = slots > 0
+            && clip.is_some_and(|end| origin_y + height * ((slots / CAMEO_COLUMNS) as i32) < end);
+        let visible_slots = slots + usize::from(has_tail) * CAMEO_COLUMNS;
+        let (dx, dy) = if mobile.is_some() {
+            (width, height)
+        } else {
+            (
+                width + CAMEO_COLUMN_GAP + i32::from(self.side != 0),
+                height + CAMEO_ROW_GAP,
+            )
+        };
+        for slot in 0..visible_slots {
             let col = (slot % CAMEO_COLUMNS) as i32;
             let row = (slot / CAMEO_COLUMNS) as i32;
-            let x = origin_x + (CAMEO_COLUMN_GAP + i32::from(self.side != 0) + cw) * col;
-            let y = origin_y + (CAMEO_ROW_GAP + ch) * row;
+            let x = origin_x + dx * col;
+            let y = origin_y + dy * row;
             let cell = CameoSlot {
                 x,
                 y,
-                w: cw,
-                h: ch,
+                w: width,
+                h: clip.map_or(height, |end| height.min(end - y)),
                 side: self.side,
             };
             let index = self.page_offset + slot;
             if index < support_items.len() {
                 let key = self.support_order[index];
                 let item = &support_items[key];
+                let hit = self.support_hit(cell, key, item);
                 if let Some((c, lib)) = paint.as_mut() {
-                    self.blit_cameo_or_label(c, lib, &item.icon, false, x, y, cw, ch);
-                    if !item.ready {
-                        self.blit_cameo_clock(c, x, y, item.remaining, item.total);
-                    }
+                    self.paint_card(c, cell, height, &hit.kind, |hud, c, tile| {
+                        hud.blit_cameo_or_label(
+                            c, lib, &item.icon, false, tile.x, tile.y, tile.w, tile.h,
+                        );
+                        if !item.ready {
+                            hud.blit_cameo_clock(c, tile.x, tile.y, item.remaining, item.total);
+                        }
+                    });
                 }
-                self.set_slot(first + slot, self.support_hit(cell, key, item));
+                self.set_slot(first + slot, hit);
                 continue;
             }
             let Some(item) = items.get(index - support_items.len()) else {
-                self.set_slot(first + slot, region(x, y, cw, ch, HitKind::Consume, "", ""));
+                self.set_slot(
+                    first + slot,
+                    region(x, y, cell.w, cell.h, HitKind::Consume, "", ""),
+                );
                 continue;
             };
             let type_id = item.type_id.clone();
@@ -2216,28 +2336,41 @@ impl Hud {
             let paused = overlay.paused;
             let queued_count = overlay.queued_count;
             let ready = overlay.head.is_some_and(|h| h.ready);
+            let kind = HitKind::Build {
+                ready,
+                paused,
+                is_head,
+                queued: queued_count > 0,
+                quantity: queued_count,
+                enabled: item.enabled,
+            };
             if let Some((c, lib)) = paint.as_mut() {
-                let alternate = session.is_some_and(|s| s.veteran_cameo(&type_id));
-                self.blit_cameo_or_label(c, lib, &type_id, alternate, x, y, cw, ch);
-                if icon_flash_active(&mut self.icon_flashes, &type_id, tick) {
-                    let flash = if tick & 4 == 0 {
-                        [255, 240, 160, 110]
-                    } else {
-                        [255, 240, 160, 30]
-                    };
-                    c.rect(x, y, cw, ch, flash);
-                }
-                // The linked factory owns this slot until placement or delivery.
-                // Disabled neighbours use the original mask, never the ready item.
-                if !is_head
-                    && !item.enabled
-                    && let Some(mask) = self.assets.as_ref().and_then(|a| a.unavailable.as_ref())
-                {
-                    c.blit(mask, x, y);
-                }
-                if let Some(h) = overlay.head.filter(|h| !h.ready) {
-                    self.blit_cameo_clock(c, x, y, h.remaining, h.total);
-                }
+                self.paint_card(c, cell, height, &kind, |hud, c, tile| {
+                    let CameoSlot {
+                        x, y, w: cw, h: ch, ..
+                    } = tile;
+                    let alternate = session.is_some_and(|s| s.veteran_cameo(&type_id));
+                    hud.blit_cameo_or_label(c, lib, &type_id, alternate, x, y, cw, ch);
+                    if icon_flash_active(&mut hud.icon_flashes, &type_id, tick) {
+                        let flash = if tick & 4 == 0 {
+                            [255, 240, 160, 110]
+                        } else {
+                            [255, 240, 160, 30]
+                        };
+                        c.rect(x, y, cw, ch, flash);
+                    }
+                    // The linked factory owns this slot until placement or delivery.
+                    // Disabled neighbours use the original mask, never the ready item.
+                    if !is_head
+                        && !item.enabled
+                        && let Some(mask) = hud.assets.as_ref().and_then(|a| a.unavailable.as_ref())
+                    {
+                        c.blit(mask, x, y);
+                    }
+                    if let Some(h) = overlay.head.filter(|h| !h.ready) {
+                        hud.blit_cameo_clock(c, x, y, h.remaining, h.total);
+                    }
+                });
             }
             // Tip uses tech unlock, not queue-busy `enabled` (busy unlocked must not say 未解锁).
             let title = {
@@ -2261,16 +2394,9 @@ impl Hud {
                 HitRegion {
                     x,
                     y,
-                    w: cw,
-                    h: ch,
-                    kind: HitKind::Build {
-                        ready,
-                        paused,
-                        is_head,
-                        queued: queued_count > 0,
-                        quantity: queued_count,
-                        enabled: item.enabled,
-                    },
+                    w: width,
+                    h: cell.h,
+                    kind,
                     type_id,
                     title,
                     catch_all: false,
@@ -2281,20 +2407,24 @@ impl Hud {
         // The two controls immediately follow the slots in both the painted
         // and input-only layouts. Use this tab's actual strip, including support.
         let last = cameo::cameo_page_max_offset(total, slots, CAMEO_COLUMNS);
+        let pages = [self.page_offset < last, self.page_offset > 0];
+        if let (Some(g), Some((c, _))) = (mobile, paint.as_mut()) {
+            self.draw_touch_pages(c, &g, pages);
+        }
         let mut x = self.viewport.sidebar_x + PAGE_BUTTON_X;
         let y = grid.scroll_y;
         for (i, (name, kind, enabled, key, fallback)) in [
             (
                 "r-dn.shp",
                 HitKind::PageDown,
-                self.page_offset < last,
+                pages[0],
                 "tip:scrolldown",
                 "Down Scroll Arrow",
             ),
             (
                 "r-up.shp",
                 HitKind::PageUp,
-                self.page_offset > 0,
+                pages[1],
                 "tip:scrollup",
                 "Up Scroll Arrow",
             ),
@@ -2302,18 +2432,21 @@ impl Hud {
         .into_iter()
         .enumerate()
         {
-            if let Some((c, _)) = paint.as_mut() {
-                self.blit_sheet(c, name, if enabled { 0 } else { 2 }, x, y);
-            }
-            let w = self.art_w(name, 24);
-            let h = self.art_h(name, 18);
+            let (x0, y, w, h) = if let Some(g) = mobile {
+                g.pages[i].tuple()
+            } else {
+                if let Some((c, _)) = paint.as_mut() {
+                    self.blit_sheet(c, name, if enabled { 0 } else { 2 }, x, y);
+                }
+                (x, y, self.art_w(name, 24), self.art_h(name, 18))
+            };
             let title = self.panel_text(key, fallback);
             let hit = if enabled {
-                region(x, y, w, h, kind, "", title)
+                region(x0, y, w, h, kind, "", title)
             } else {
                 let disabled = self.panel_text("tip:disabled", "不可用");
                 region(
-                    x,
+                    x0,
                     y,
                     w,
                     h,
@@ -2322,7 +2455,7 @@ impl Hud {
                     &format!("{title}\n({disabled})"),
                 )
             };
-            self.set_slot(first + slots + i, hit);
+            self.set_slot(first + visible_slots + i, hit);
             x += w;
         }
     }
@@ -2359,21 +2492,30 @@ impl Hud {
     }
 
     /// Blit cached `gclock2.shp` progress frame (0.5 α baked at load). No solid rect fallback.
-    fn blit_cameo_clock(&self, c: &mut Canvas, x: i32, y: i32, remaining: u32, total: u32) {
+    fn blit_cameo_clock(&mut self, c: &mut Canvas, x: i32, y: i32, remaining: u32, total: u32) {
         if total == 0 {
             return;
         }
-        let Some(art) = self.sheet("gclock2.shp") else {
+        let Some(assets) = self.assets.as_mut() else {
             return;
         };
-        if art.frames.is_empty() {
+        let Some(art) = assets.sheets.get("gclock2.shp") else {
             return;
-        }
+        };
         let frame = cameo_clock_frame(remaining, total, art.frames.len());
         if frame == 0 {
             return;
         }
         if let Some(img) = art.frames.get(frame) {
+            let img = if self.touch.is_some() && !is_cell_sized(img) {
+                assets
+                    .cameos
+                    .touch_clocks
+                    .entry(frame)
+                    .or_insert_with(|| fit_cameo(img))
+            } else {
+                img
+            };
             c.blit(img, x, y);
         }
     }
@@ -2393,7 +2535,7 @@ impl Hud {
         let key = type_id.trim();
         if let Some(assets) = self.assets.as_mut().filter(|_| !key.is_empty()) {
             for variant in (0..=usize::from(alternate)).rev() {
-                let cache = &mut assets.cameos[variant];
+                let cache = &mut assets.cameos.variants[variant];
                 let image = if let Some(slot) = cache.get(key) {
                     slot
                 } else {
@@ -2409,23 +2551,25 @@ impl Hud {
                             .or_else(|| guess_cameo_shp(key))
                     };
                     let decoded = name
-                        .and_then(|file| load_shp_art(lib, &file, assets.cameo_pal.as_ref()))
-                        .and_then(|sheet| sheet.frames.into_iter().next());
+                        .and_then(|file| CameoImage::load(lib, &file, assets.cameo_pal.as_ref()));
                     cache.entry(key.to_owned()).or_insert(decoded)
                 };
                 if let Some(img) = image {
-                    assets
-                        .cameo_size
-                        .get_or_insert((img.w as i32, img.h as i32));
+                    let img = img.for_layout(self.touch.is_some());
+                    if self.touch.is_none() {
+                        assets
+                            .cameo_size
+                            .get_or_insert((img.w as i32, img.h as i32));
+                    }
                     c.blit(img, x, y);
                     return;
                 }
             }
-            if let Some(img) = assets.missing_cameo.get_or_init(|| {
-                load_shp_art(lib, "xxicon.shp", assets.cameo_pal.as_ref())
-                    .and_then(|sheet| sheet.frames.into_iter().next())
-            }) {
-                c.blit(img, x, y);
+            if let Some(img) = assets
+                .missing_cameo
+                .get_or_init(|| CameoImage::load(lib, "xxicon.shp", assets.cameo_pal.as_ref()))
+            {
+                c.blit(img.for_layout(self.touch.is_some()), x, y);
                 return;
             }
         }
@@ -2437,7 +2581,9 @@ impl Hud {
         let hit = self
             .hit_at(x, y)
             .filter(|hit| matches!(hit.kind, HitKind::Radar))?;
-        self.radar_screen.spot(land, (x - hit.x, y - hit.y))
+        let scale = (hit.w / crate::terrain::radar::WINDOW.0).max(1);
+        self.radar_screen
+            .spot(land, ((x - hit.x) / scale, (y - hit.y) / scale))
     }
 
     /// Blink one of the player's units on the small map.
@@ -2544,6 +2690,65 @@ fn sidebar_ink(side: u8) -> [u8; 4] {
     } else {
         [255, 255, 0, 255]
     }
+}
+
+#[derive(Default)]
+struct CameoCache {
+    variants: [HashMap<String, Option<CameoImage>>; 2],
+    touch_clocks: HashMap<usize, Image>,
+}
+
+struct CameoImage {
+    original: Image,
+    touch: std::cell::OnceCell<Box<Image>>,
+}
+
+impl CameoImage {
+    fn load(lib: &Library, file: &str, pal: Option<&Palette>) -> Option<Self> {
+        let sheet = load_shp_art(lib, file, pal)?;
+        Some(Self {
+            original: sheet.frames.into_iter().next()?,
+            touch: Default::default(),
+        })
+    }
+
+    fn for_layout(&self, mobile: bool) -> &Image {
+        if !mobile || is_cell_sized(&self.original) {
+            return &self.original;
+        }
+        self.touch
+            .get_or_init(|| Box::new(fit_cameo(&self.original)))
+    }
+}
+
+fn is_cell_sized(img: &Image) -> bool {
+    img.w == CAMEO_FALLBACK_W as usize && img.h == CAMEO_FALLBACK_H as usize
+}
+
+/// Keep the complete sprite centred at its original aspect ratio. Sample from
+/// pixel centres to preserve the source palette and any transparent margins.
+fn fit_cameo(img: &Image) -> Image {
+    let (w, h) = (CAMEO_FALLBACK_W as usize, CAMEO_FALLBACK_H as usize);
+    let mut out = Image::new(w, h, Vec::new());
+    if img.w == 0 || img.h == 0 {
+        return out;
+    }
+    let (dw, dh) = if img.w * h >= img.h * w {
+        (w, ((img.h * w + img.w / 2) / img.w).max(1))
+    } else {
+        (((img.w * h + img.h / 2) / img.h).max(1), h)
+    };
+    let (left, top) = ((w - dw) / 2, (h - dh) / 2);
+    for y in 0..dh {
+        let sy = (2 * y + 1) * img.h / (2 * dh);
+        for x in 0..dw {
+            let sx = (2 * x + 1) * img.w / (2 * dw);
+            let src = 4 * (sy * img.w + sx);
+            let dst = 4 * ((top + y) * w + left + x);
+            out.pixels[dst..dst + 4].copy_from_slice(&img.pixels[src..src + 4]);
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy)]

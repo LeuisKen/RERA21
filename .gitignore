@@ -9,3 +9,6 @@
 
 /.github/reports/
 /.github/screenshots/
+/ios/RERA21.xcodeproj/
+/ios/Libs/
+/ios/build/

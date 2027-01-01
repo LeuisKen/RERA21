@@ -10,6 +10,9 @@ pub(super) struct Queue {
 }
 
 impl Queue {
+    pub(super) fn busy(&self) -> bool {
+        self.active.is_some() || !self.slots.is_empty()
+    }
     pub(super) fn push(&mut self, slot: usize) {
         self.slots.push_back(slot);
     }
@@ -36,7 +39,7 @@ impl Hud {
         rect: (i32, i32, i32, i32),
         now: Instant,
     ) -> bool {
-        if self.transmission.active.is_none() && self.transmission.slots.is_empty() {
+        if !self.transmission.busy() {
             return false;
         }
         let Some(assets) = self.assets.as_ref() else {

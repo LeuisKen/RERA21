@@ -706,6 +706,9 @@ fn mounted_contact_production_and_interface_sounds_reach_the_silent_mixer() {
             music_enabled: false,
             out: output::Output::new(mixer, None, Some(dir.path())),
         };
+        // Isolate the ready-building click in the first half-second of PCM.
+        audio.target_prompt(TargetPrompt::Placement);
+        audio.advance(500.);
         let land = crate::terrain::test_terrain_with_map(4, 4, [0, 0, 4, 4], vec![(3, 3, 0, 0)]);
         let mut hud = Hud::default();
         let mut event = CombatVisual {
@@ -774,6 +777,7 @@ fn mounted_contact_production_and_interface_sounds_reach_the_silent_mixer() {
             "CloningVatsCreate",
             "NukeSiren",
             "MenuScold",
+            "MenuClick",
         ] {
             assert_eq!(count(cue), 1, "{profile} {cue} {log}");
         }
@@ -792,12 +796,10 @@ fn mounted_contact_production_and_interface_sounds_reach_the_silent_mixer() {
         );
         assert_eq!(count("BeaconPlaced"), 0);
         assert_eq!(count("EVA_UnitLost"), 0);
-        assert!(
-            fs::read(dir.path().join("mix.s16le"))
-                .unwrap()
-                .iter()
-                .any(|&v| v != 0)
-        );
+        let pcm = fs::read(dir.path().join("mix.s16le")).unwrap();
+        let (click, rest) = pcm.split_at(44100 / 2 * 4);
+        assert!(click.iter().any(|&v| v != 0), "{profile} placement click");
+        assert!(rest.iter().any(|&v| v != 0));
     }
 }
 

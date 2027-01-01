@@ -3,6 +3,7 @@ import init, { Client } from './client.js';
 import { mountFiles } from './resources.mjs';
 
 let unlockHandled = false;
+const touchPhase = { start: 0, move: 1, end: 2, cancel: 3 };
 let module, game, context, active = true, sound = false, failed = false;
 globalThis.logFault = text => { throw Error(text); };
 globalThis.audioSamples = (samples, rate) => {
@@ -11,7 +12,14 @@ globalThis.audioSamples = (samples, rate) => {
   postMessage({ pcm, rate }, [pcm.buffer]);
 };
 
-async function boot({ files, font, surface, profile, direct }) {
+async function boot({ files, font, surface, profile, direct, controls }) {
+  // Workers cannot access localStorage. Keep the session copy even if the
+  // host rejects the write, including when switching back from a mouse.
+  globalThis.touchSettings = () => controls;
+  globalThis.storeTouchSettings = json => {
+    controls = json;
+    postMessage({ controls });
+  };
   await mountFiles(files, font);
   module = await init();
   game = new Client(profile, direct);
@@ -51,6 +59,10 @@ self.onmessage = async ({ data: m }) => {
     else if (m.sound !== undefined) sound = m.sound;
     else if (!game) return;
     else if (m.frame) frame();
+    else if (m.contact) {
+      const [id, phase, x, y] = m.contact;
+      game.contact(id, touchPhase[phase], x, y);
+    } else if (m.mouse) game.use_mouse();
     else if (m.pointer) game.pointer(...m.pointer);
     else if (m.wheel) game.wheel(...m.wheel);
     else if (m.key) game.key(...m.key);

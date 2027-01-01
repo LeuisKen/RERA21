@@ -72,6 +72,7 @@ struct FieldPress {
     origin: (i32, i32),
     icon: crate::cursor::Icon,
     dragging: bool,
+    selection_only: bool,
 }
 
 impl FieldPress {
@@ -279,8 +280,17 @@ impl Input {
             origin: (x, y),
             icon,
             dragging: false,
+            selection_only: false,
         });
         self.drag = None;
+    }
+
+    /// A dedicated box-select gesture must never become an order on empty terrain.
+    pub(crate) fn commit_marquee(&mut self) {
+        if let Some(press) = &mut self.press {
+            press.dragging = true;
+            press.selection_only = true;
+        }
     }
 
     pub(crate) fn held_icon(&self) -> Option<crate::cursor::Icon> {
@@ -464,7 +474,7 @@ impl Input {
         let end = self.field.clip((x, y));
         let drag = press.filter(|p| self.mode == Mode::Normal && p.is_drag(x, y, self.field));
         if let Some(press) = &drag
-            && (self.box_select(press.origin, end, shift, &world) || shift)
+            && (self.box_select(press.origin, end, shift, &world) || shift || press.selection_only)
         {
             if !self.selected.is_empty() {
                 self.inspected = None;
@@ -632,13 +642,7 @@ impl Input {
     }
 
     pub(crate) fn command(&mut self, cmd: Command, state: &BattleResponse) -> Option<Request> {
-        let BattleResponse::State {
-            units,
-            cargo,
-            deployed,
-            ..
-        } = state
-        else {
+        let BattleResponse::State { units, cargo, .. } = state else {
             return None;
         };
         self.prune_selection(units, cargo.as_deref());
@@ -664,9 +668,7 @@ impl Input {
             Command::ScatterObject if !self.selected.is_empty() => Some(Request::Scatter {
                 ids: self.selected.clone(),
             }),
-            Command::DeployObject => {
-                self.issue_deploy_or_unload(units, cargo.as_deref(), deployed.as_deref())
-            }
+            Command::DeployObject => self.issue_deploy_or_unload(cargo.as_deref()),
             Command::AttackMove => {
                 if self.selection_has_mobile(units) {
                     self.mode = Mode::AttackMove;
@@ -789,7 +791,7 @@ impl Input {
                         TargetAction::Blocked(crate::cursor::Icon::NoDeploy)
                     };
                 }
-                if is_mcv(t) {
+                if session.is_mobile_base(t.id) {
                     return if session.can_deploy_mcv(t.id) {
                         TargetAction::Command(Request::Deploy { id: t.id })
                     } else {
@@ -1082,7 +1084,7 @@ impl Input {
                             return None;
                         }
                         TargetAction::Select(_) => {
-                            return self.click_select(t, false, world.cargo, world.deployed);
+                            return self.click_select(t, false, world);
                         }
                         TargetAction::Ground | TargetAction::Beside => {
                             return self.ground_order(cell, false, world);
@@ -1095,14 +1097,12 @@ impl Input {
                     return None;
                 }
                 if !shift && self.selected.contains(&t.id) {
-                    if let Some(req) =
-                        self.try_double_select_special(t, world.cargo, world.deployed)
-                    {
+                    if let Some(req) = self.try_double_select_special(t, world) {
                         return Some(req);
                     }
                     return self.ground_order(cell, attack_move, world);
                 }
-                return self.click_select(t, shift, world.cargo, world.deployed);
+                return self.click_select(t, shift, world);
             }
             if self.is_skirmish_ally(t.side) {
                 return None;
@@ -1162,8 +1162,7 @@ impl Input {
     fn try_double_select_special(
         &mut self,
         unit: &UnitDto,
-        cargo: Option<&[CargoDto]>,
-        deployed: Option<&[u32]>,
+        world: &WorldView<'_>,
     ) -> Option<Request> {
         if self.selected.len() != 1
             || self.selected[0] != unit.id
@@ -1171,11 +1170,11 @@ impl Input {
         {
             return None;
         }
-        if carrier_has_cargo(cargo, unit.id) {
+        if carrier_has_cargo(world.cargo, unit.id) {
             self.last_select = None;
             return Some(Request::Unload { id: unit.id });
         }
-        if is_mcv(unit) || is_brace_capable(unit, deployed) {
+        if world.can_deploy_base(unit) || is_brace_capable(unit, world.deployed) {
             self.last_select = None;
             return Some(Request::Deploy { id: unit.id });
         }
@@ -1186,14 +1185,13 @@ impl Input {
         &mut self,
         unit: &UnitDto,
         shift: bool,
-        cargo: Option<&[CargoDto]>,
-        deployed: Option<&[u32]>,
+        world: &WorldView<'_>,
     ) -> Option<Request> {
-        if unit_is_passenger(cargo, unit.id) || unit.sortie || unit.hp <= 0 {
+        if unit_is_passenger(world.cargo, unit.id) || unit.sortie || unit.hp <= 0 {
             return None;
         }
         // Double-select sole MCV / deployable → deploy or unload.
-        if !shift && let Some(req) = self.try_double_select_special(unit, cargo, deployed) {
+        if !shift && let Some(req) = self.try_double_select_special(unit, world) {
             return Some(req);
         }
 
@@ -1412,12 +1410,7 @@ impl Input {
         }
     }
 
-    fn issue_deploy_or_unload(
-        &mut self,
-        units: &[UnitDto],
-        cargo: Option<&[CargoDto]>,
-        deployed: Option<&[u32]>,
-    ) -> Option<Request> {
+    fn issue_deploy_or_unload(&self, cargo: Option<&[CargoDto]>) -> Option<Request> {
         if self.selected.is_empty() {
             return None;
         }
@@ -1426,11 +1419,6 @@ impl Input {
             let id = self.selected[0];
             if carrier_has_cargo(cargo, id) {
                 return Some(Request::Unload { id });
-            }
-            if let Some(unit) = units.iter().find(|u| u.id == id)
-                && (is_mcv(unit) || is_brace_capable(unit, deployed))
-            {
-                return Some(Request::Deploy { id });
             }
             return Some(Request::Deploy { id });
         }
@@ -1708,6 +1696,19 @@ struct WorldView<'a> {
 }
 
 impl<'a> WorldView<'a> {
+    fn can_deploy_base(&self, unit: &UnitDto) -> bool {
+        if let Some(session) = self.session {
+            return session.is_mobile_base(unit.id) && session.can_deploy_mcv(unit.id);
+        }
+        // A standalone snapshot has no rules to query.
+        unit.kind == KIND_VEHICLE
+            && unit.type_id.as_deref().is_some_and(|name| {
+                ["MCV", "AMCV", "SMCV", "PCV"]
+                    .iter()
+                    .any(|base| name.trim().eq_ignore_ascii_case(base))
+            })
+    }
+
     fn marquee_candidate(&self, unit: &UnitDto) -> Option<bool> {
         match self.session {
             Some(session) => session.marquee_candidate(unit.id),
@@ -1992,16 +1993,6 @@ fn small_map_gives(request: &Request) -> bool {
             | Request::Infiltrate { .. }
             | Request::Demolish { .. }
     )
-}
-
-pub(crate) fn is_mcv(unit: &UnitDto) -> bool {
-    let tid = unit
-        .type_id
-        .as_deref()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_uppercase();
-    matches!(tid.as_str(), "MCV" | "AMCV" | "SMCV" | "PCV")
 }
 
 fn is_brace_capable(unit: &UnitDto, deployed: Option<&[u32]>) -> bool {

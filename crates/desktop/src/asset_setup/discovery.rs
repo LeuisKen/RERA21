@@ -482,11 +482,12 @@ impl Page {
         let progress = Arc::new(Progress::default());
         let flag = progress.clone();
         let (tx, result) = mpsc::channel();
-        match std::thread::Builder::new()
-            .name("game-data-review".into())
-            .spawn(move || {
-                let _ = tx.send(work(&flag));
-            }) {
+        let builder = std::thread::Builder::new().name("game-data-review".into());
+        #[cfg(target_os = "ios")]
+        let builder = builder.stack_size(8 * 1024 * 1024);
+        match builder.spawn(move || {
+            let _ = tx.send(work(&flag));
+        }) {
             Ok(_) => self.transition(Discovery::Inspecting(Inspection {
                 progress,
                 result,
@@ -557,11 +558,12 @@ impl Page {
         let progress = Arc::new(scan::Progress::default());
         let flag = progress.clone();
         let (tx, result) = mpsc::channel();
-        match std::thread::Builder::new()
-            .name("game-data-scan".into())
-            .spawn(move || {
-                let _ = tx.send(search(&flag));
-            }) {
+        let builder = std::thread::Builder::new().name("game-data-scan".into());
+        #[cfg(target_os = "ios")]
+        let builder = builder.stack_size(8 * 1024 * 1024);
+        match builder.spawn(move || {
+            let _ = tx.send(search(&flag));
+        }) {
             Ok(_) => self.transition(Discovery::Searching(Worker { progress, result })),
             Err(error) => self.error(error.to_string()),
         }

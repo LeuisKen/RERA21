@@ -569,6 +569,207 @@ fn deployable_crew_pair_is_independent_of_yard_relocation() {
     assert!(!can_pack(rules.get("GACNST").unwrap(), &rules));
 }
 
+/// Standard catalog plus a modded vehicle and the 3×3 building it unfolds into.
+fn nomad_rules(base_units: &str, yard: &str) -> Sections {
+    let mut s = deploy_rules();
+    s.insert(
+        "General".into(),
+        vec![("BaseUnit".into(), base_units.into())],
+    );
+    s.get_mut("VehicleTypes")
+        .unwrap()
+        .push(("4".into(), "NOMAD".into()));
+    s.get_mut("BuildingTypes")
+        .unwrap()
+        .push(("3".into(), "OUTPOST".into()));
+    s.insert(
+        "NOMAD".into(),
+        vec![
+            ("Strength".into(), "1000".into()),
+            ("Speed".into(), "4".into()),
+            ("DeploysInto".into(), "OUTPOST".into()),
+        ],
+    );
+    s.insert(
+        "OUTPOST".into(),
+        vec![
+            ("Strength".into(), "1000".into()),
+            ("Foundation".into(), "3x3".into()),
+            ("Factory".into(), "BuildingType".into()),
+            ("ConstructionYard".into(), yard.into()),
+            ("UndeploysInto".into(), "NOMAD".into()),
+        ],
+    );
+    s
+}
+
+fn start_with_nomads() -> serde_json::Value {
+    let mut body = start_with_mcv(240);
+    body["rules"] = json!(nomad_rules("nomad", "yes"));
+    body["types"] = json!({ "1": "NOMAD", "2": "NOMAD" });
+    body
+}
+
+/// Target id and direction of the resolved pair, if any.
+fn pair_of(sections: &Sections, id: &str) -> Option<(String, bool)> {
+    let rules = Rules::new(sections);
+    resolve_pair(rules.get(id).unwrap(), &rules).map(|p| (p.target.id.clone(), p.deploying))
+}
+
+#[test]
+fn configured_base_round_trips_through_its_own_yard() {
+    let mut session = BattleSession::new();
+    assert!(!session.is_mobile_base(1), "no session");
+    let started = handle(&mut session, &start_with_nomads());
+    assert!(
+        matches!(started, BattleResponse::State { .. }),
+        "{started:?}"
+    );
+    assert!(session.is_mobile_base(1));
+    assert!(session.can_deploy_mcv(1));
+    assert!(session.has_deploy_action(&[1]));
+    // Identity ignores ownership, the order does not.
+    assert!(session.is_mobile_base(2));
+    assert!(!session.can_deploy_mcv(2));
+    assert!(!session.is_mobile_base(99));
+
+    let request = json!({"op": "deploySelected", "ids": [1]});
+    for (type_id, kind, cell) in [
+        ("OUTPOST", KIND_BUILDING, (2, 2)),
+        ("NOMAD", KIND_VEHICLE, (3, 3)),
+    ] {
+        let response = handle(&mut session, &request);
+        let BattleResponse::State { units, .. } = response else {
+            panic!("expected state, got {response:?}");
+        };
+        let unit = units.iter().find(|u| u.id == 1).unwrap();
+        assert_eq!(unit.type_id.as_deref(), Some(type_id));
+        assert_eq!((unit.kind, (unit.x, unit.y)), (kind, cell));
+        let packed = kind == KIND_VEHICLE;
+        assert_eq!(session.is_mobile_base(1), packed);
+        assert_eq!(
+            session.battle.as_ref().unwrap().structure_size(1),
+            (!packed).then_some((3, 3))
+        );
+        assert_eq!(
+            session.building_ground(1),
+            (!packed).then_some(crate::battle::BuildingGround::Relocate)
+        );
+    }
+}
+
+#[test]
+fn configured_yard_obeys_the_redeploy_option() {
+    let mut body = start_with_nomads();
+    body["mcvRedeploys"] = json!(false);
+    let mut session = BattleSession::new();
+    handle(&mut session, &body);
+    assert!(session.is_mobile_base(1));
+    let deployed = handle(&mut session, &json!({"op": "deploy", "id": 1}));
+    assert!(
+        matches!(deployed, BattleResponse::State { .. }),
+        "{deployed:?}"
+    );
+    assert!(!session.has_deploy_action(&[1]));
+    assert_eq!(session.building_ground(1), None);
+    let before = handle(&mut session, &json!({"op": "state"}));
+    assert_eq!(
+        handle(&mut session, &json!({"op": "deploy", "id": 1})),
+        BattleResponse::error("invalid_request")
+    );
+    assert_eq!(handle(&mut session, &json!({"op": "state"})), before);
+}
+
+#[test]
+fn configured_pair_needs_a_base_unit_and_a_construction_yard() {
+    for (base_units, yard, valid) in [
+        ("SMCV, nomad", "yes", true),
+        ("SMCV", "yes", false),
+        ("", "yes", false),
+        ("NOMAD", "no", false),
+    ] {
+        let s = nomad_rules(base_units, yard);
+        assert_eq!(
+            pair_of(&s, "NOMAD"),
+            valid.then(|| ("OUTPOST".into(), true)),
+            "expand {base_units:?} {yard}"
+        );
+        assert_eq!(
+            pair_of(&s, "OUTPOST"),
+            valid.then(|| ("NOMAD".into(), false)),
+            "pack {base_units:?} {yard}"
+        );
+    }
+
+    // Aircraft share the vehicle kind but are never bases.
+    let mut s = nomad_rules("NOMAD", "yes");
+    s.get_mut("VehicleTypes")
+        .unwrap()
+        .retain(|(_, id)| id != "NOMAD");
+    s.insert("AircraftTypes".into(), vec![("0".into(), "NOMAD".into())]);
+    assert_eq!(pair_of(&s, "NOMAD"), None);
+    assert_eq!(pair_of(&s, "OUTPOST"), None);
+}
+
+#[test]
+fn stray_opposite_link_does_not_hide_the_configured_pair() {
+    let mut s = nomad_rules("NOMAD", "yes");
+    s.get_mut("NOMAD")
+        .unwrap()
+        .push(("UndeploysInto".into(), "HTK".into()));
+    s.get_mut("OUTPOST")
+        .unwrap()
+        .push(("DeploysInto".into(), "HTK".into()));
+    assert_eq!(pair_of(&s, "NOMAD"), Some(("OUTPOST".into(), true)));
+    assert_eq!(pair_of(&s, "OUTPOST"), Some(("NOMAD".into(), false)));
+}
+
+#[test]
+fn replacing_base_units_keeps_standard_pairs_and_custom_factories() {
+    let s = nomad_rules("NOMAD", "yes");
+    for (mobile, yard) in [("AMCV", "GACNST"), ("SMCV", "NACNST"), ("PCV", "YACNST")] {
+        assert_eq!(pair_of(&s, mobile), Some((yard.into(), true)));
+        assert_eq!(pair_of(&s, yard), Some((mobile.into(), false)));
+    }
+
+    // War factories stay a standard MCV target, not one for every BaseUnit.
+    let mut s = one_way_weap_rules();
+    s.insert("General".into(), vec![("BaseUnit".into(), "NOMAD".into())]);
+    s.get_mut("VehicleTypes")
+        .unwrap()
+        .push(("3".into(), "NOMAD".into()));
+    s.insert(
+        "NOMAD".into(),
+        vec![
+            ("Strength".into(), "1000".into()),
+            ("DeploysInto".into(), "GAWEAP".into()),
+        ],
+    );
+    assert_eq!(pair_of(&s, "AMCV"), Some(("GAWEAP".into(), true)));
+    assert_eq!(pair_of(&s, "GAWEAP"), Some(("SMCV".into(), false)));
+    assert_eq!(pair_of(&s, "NOMAD"), None);
+}
+
+#[test]
+fn resource_crew_listed_as_base_unit_keeps_its_own_pair() {
+    let mut body = start_with_nomads();
+    for id in ["NOMAD", "OUTPOST"] {
+        body["rules"][id]
+            .as_array_mut()
+            .unwrap()
+            .extend([json!(["Enslaves", "DIGGER"]), json!(["SlavesNumber", "5"])]);
+    }
+    let mut session = BattleSession::new();
+    let started = handle(&mut session, &body);
+    assert!(
+        matches!(started, BattleResponse::State { .. }),
+        "{started:?}"
+    );
+    assert!(!session.is_mobile_base(1));
+    assert!(session.miner_morph(1).is_some());
+    assert!(session.has_deploy_action(&[1]));
+}
+
 #[test]
 fn deploy_amcv_succeeds_and_round_trips() {
     let mut session = BattleSession::new();

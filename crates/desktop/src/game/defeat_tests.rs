@@ -169,7 +169,12 @@ fn play(case: &str, dir: &Path) {
     })
     .unwrap();
     let decor = startup::load_decor(&game.lib, &game.cfg, &scene);
-    game.deliver_parts(startup::assemble(&game.lib, &game.cfg, scene, decor));
+    game.deliver_parts(startup::assemble(
+        &game.lib,
+        &game.cfg,
+        Box::new(scene),
+        Box::new(decor),
+    ));
     game.cam = clamp_cam(
         game.cam_lim,
         crate::hud::camera_over(game.land.as_ref().unwrap(), focus),

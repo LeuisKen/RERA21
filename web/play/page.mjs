@@ -1,4 +1,4 @@
-import { attachInput } from './input.mjs';
+import { attachInput, readControls, saveControls } from './input.mjs';
 
 const $ = selector => document.querySelector(selector);
 let canvas = $('canvas');
@@ -111,6 +111,7 @@ function start(files, font) {
   worker.onerror = e => stop(e.message || '无法启动游戏线程');
   worker.onmessage = ({ data: m }) => {
     if (m.error) return stop(m.error);
+    if (m.controls !== undefined) saveControls(m.controls);
     if (m.ready) {
       document.title = [m.label, $('#' + profile).textContent, 'Web'].join(' · ');
       $('small').textContent = m.label.replace(/^RERA21 /, '') || 'Web';
@@ -135,7 +136,9 @@ function start(files, font) {
       requestAnimationFrame(paint);
     }
   };
-  worker.postMessage({ boot: true, files, font, surface, profile, direct }, surface ? [surface] : []);
+  worker.postMessage({
+    boot: true, files, font, surface, profile, direct, controls: readControls()
+  }, surface ? [surface] : []);
 }
 
 form.onsubmit = e => {

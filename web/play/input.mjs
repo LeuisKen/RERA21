@@ -1,6 +1,22 @@
 import { createLock } from './lock.mjs';
 
 const modifierFlags = event => Number(event.shiftKey) | (event.ctrlKey << 1) | (event.altKey << 2);
+const controlsKey = 'rera21.touch.v1';
+// The client validates the schema and bindings. Bound the opaque payload
+// before sending it to the worker, even if site storage was modified.
+const bounded = value => typeof value === 'string' && value.length > 0 && value.length <= 4096;
+
+export function readControls() {
+  try {
+    const json = localStorage.getItem(controlsKey);
+    if (bounded(json)) return json;
+  } catch {}
+}
+
+export function saveControls(json) {
+  if (!bounded(json)) return;
+  try { localStorage.setItem(controlsKey, json); } catch {}
+}
 
 // Pointer Lock supplies movement deltas, but button events still carry the
 // stationary OS position. Never feed that position to the game under lock.
@@ -14,7 +30,8 @@ export function mousePacket(canvas, action, event, relative) {
 }
 
 export function attachInput(canvas, button, send) {
-  let held = null, active = !document.hidden, unlocking = false;
+  let held = null, active = !document.hidden, unlocking = false, usingTouch = false;
+  const fingers = new Set();
   const stop = new AbortController();
   const options = { signal: stop.signal };
   const leave = () => {
@@ -55,9 +72,40 @@ export function attachInput(canvas, button, send) {
   };
 
   const pointer = (action, e) => {
-    if (active && !unlocking) send({ pointer: mousePacket(canvas, action, e, lock.locked) });
+    if (!active || unlocking || e.sourceCapabilities?.firesTouchEvents) return;
+    if (usingTouch && e.pointerType === 'mouse') {
+      usingTouch = false;
+      send({ mouse: true });
+    }
+    send({ pointer: mousePacket(canvas, action, e, lock.locked) });
   };
+  // Touch contacts carry their own identity and never activate Pointer Lock.
+  // Suppress compatibility mouse events by cancelling the touch pointerdown.
+  function contact(e, phase) {
+    e.preventDefault();
+    if (phase === 'start') {
+      if (lock.locked || unlocking || held !== null) return;
+      if (!active && !document.hidden && document.hasFocus()) focus(true);
+      if (!active) return;
+      // Withdraw an outstanding mouse request before a late lock grant.
+      lock.blur();
+      canvas.focus({ preventScroll: true });
+      canvas.setPointerCapture(e.pointerId);
+      usingTouch = true;
+      fingers.add(e.pointerId);
+    } else if (!fingers.has(e.pointerId)) {
+      return;
+    }
+    const rect = canvas.getBoundingClientRect();
+    const x = (e.clientX - rect.left) * canvas.width / rect.width;
+    const y = (e.clientY - rect.top) * canvas.height / rect.height;
+    if (!(x >= 0 && x < canvas.width && y >= 0 && y < canvas.height)) phase = 'cancel';
+    if (phase === 'cancel' || phase === 'end') fingers.delete(e.pointerId);
+    send({ contact: [e.pointerId, phase, x, y] });
+  }
   canvas.addEventListener('pointerdown', e => {
+    if (e.pointerType === 'touch') return contact(e, 'start');
+    if (fingers.size || e.sourceCapabilities?.firesTouchEvents) return;
     if (unlocking || held !== null || !e.isPrimary || ![0, 2].includes(e.button)) return;
     if (!active && !document.hidden && document.hasFocus()) focus(true);
     if (!active) return;
@@ -72,11 +120,14 @@ export function attachInput(canvas, button, send) {
     }
   }, options);
   function endPress(e) {
+    if (e.pointerType === 'touch') return contact(e, 'end');
     if (!e.isPrimary || held?.id !== e.pointerId) return;
     pointer(held.button === 2 ? 'rightup' : 'up', e);
     held = null;
   }
   canvas.addEventListener('pointermove', e => {
+    if (e.pointerType === 'touch') return contact(e, 'move');
+    if (fingers.size) return;
     if (!e.isPrimary || (held && held.id !== e.pointerId)) return;
     // For a chorded mouse the first button release arrives as pointermove.
     // The game tracks only the button that started the current gesture.
@@ -89,9 +140,15 @@ export function attachInput(canvas, button, send) {
     if (lock.locked) pointer('move', e);
   }, options);
   canvas.addEventListener('pointerup', endPress, options);
-  canvas.addEventListener('pointercancel', e => { if (held?.id === e.pointerId) leave(); }, options);
+  canvas.addEventListener('pointercancel', e => {
+    if (e.pointerType === 'touch') return contact(e, 'cancel');
+    if (held?.id === e.pointerId) leave();
+  }, options);
+  canvas.addEventListener('lostpointercapture', e => {
+    if (fingers.has(e.pointerId)) contact(e, 'cancel');
+  }, options);
   canvas.addEventListener('pointerleave', e => {
-    if (!e.isPrimary) return;
+    if (!e.isPrimary || e.pointerType === 'touch' || fingers.size) return;
     if (!lock.locked && document.pointerLockElement !== canvas && held === null) leave();
   }, options);
   canvas.addEventListener('contextmenu', e => e.preventDefault(), options);
@@ -123,6 +180,7 @@ export function attachInput(canvas, button, send) {
     if (!active) return;
     lock.blur();
     held = null;
+    fingers.clear();
     canvas.classList.remove('playing');
     send({ reset: true });
   }, options);
@@ -141,6 +199,7 @@ export function attachInput(canvas, button, send) {
       lock.sync(false);
       lock.blur();
       held = null;
+      fingers.clear();
       unlocking = false;
       canvas.classList.remove('playing');
     }

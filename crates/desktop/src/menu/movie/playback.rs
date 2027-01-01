@@ -15,8 +15,10 @@ impl Playback {
     pub(super) fn new(mut pictures: Pictures) -> Result<Self, String> {
         let (tx, rx) = mpsc::sync_channel(FRAME_QUEUE);
         let (recycle, pool) = mpsc::sync_channel(FRAME_QUEUE + 1);
-        let worker = thread::Builder::new()
-            .name("movie".into())
+        let builder = thread::Builder::new().name("movie".into());
+        #[cfg(target_os = "ios")]
+        let builder = builder.stack_size(8 * 1024 * 1024);
+        let worker = builder
             .spawn(move || {
                 while let Some(picture) = pictures.next(pool.try_recv().ok())? {
                     if tx.send(picture).is_err() {

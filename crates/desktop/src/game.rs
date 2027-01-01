@@ -6,6 +6,7 @@ mod debrief;
 #[cfg(test)]
 mod defeat_tests;
 mod hotkeys;
+mod mobile;
 mod pace;
 mod panels;
 mod plan;
@@ -61,12 +62,12 @@ const MAX_STEP_BATCH: u32 = 8;
 use crate::config::MAX_SPEED;
 pub(crate) const BAR_Y0: i32 = 928;
 
-/// Where the active left-button gesture began (blocks cross-HUD misfires).
+/// Where the active left-button gesture began.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PressOrigin {
     Field,
     Hud,
-    /// Battlefield bottom command strip (`0..1112`, `928..960`).
+    /// Docked command controls outside the tactical field.
     Bar,
 }
 
@@ -96,8 +97,9 @@ impl RadarPower<'_> {
 pub struct Game {
     pub(crate) display: crate::display::DisplayState,
     viewport: viewport::Viewport,
+    mobile: Option<Box<mobile::Controls>>,
     pub quit: bool,
-    pub(crate) asset_page: Option<Page>,
+    pub(crate) asset_page: Option<Box<Page>>,
     audio: crate::audio::Audio,
     intro_pending: bool,
     bindings: crate::commands::Bindings,
@@ -119,20 +121,20 @@ pub struct Game {
     cfg: Config,
     lib: Library,
     /// The active shell must remain absent during battle (including error routing).
-    menu: Option<Menu>,
+    menu: Option<Box<Menu>>,
     /// Only a locally launched skirmish can return to the same mounted setup.
     parked_lobby: Option<Box<Menu>>,
     /// `None` until the first pointer event — avoids edge-pan from the (0,0) default.
     hover: Option<(i32, i32)>,
     message: Option<String>,
-    session: Option<BattleSession>,
-    land: Option<Terrain>,
+    session: Option<Box<BattleSession>>,
+    land: Option<Box<Terrain>>,
     ground: crate::terrain::GroundFrame,
     state: Option<BattleResponse>,
     step_selection: Vec<u32>,
-    art: Option<Art>,
+    art: Option<Box<Art>>,
     /// Map overlays / terrain objects; cleared on leave / reopen.
-    decor: Option<Decor>,
+    decor: Option<Box<Decor>>,
     /// Viewport shroud; reset with `Default` on leave / reopen.
     fog: Fog,
     input: Input,
@@ -168,7 +170,7 @@ pub struct Game {
     /// `paused` snapshot taken when the in-battle menu opens; restored on leave.
     pause_held: bool,
     /// Menu→battle staged load; absent for `--direct` and after delivery.
-    startup: Option<Startup>,
+    startup: Option<Box<Startup>>,
     /// Selected-unit Move/Attack overlays; cleared on leave / reopen.
     target_lines: TargetLines,
     /// Action 127 chrono screen overlay; released on leave / reopen / idle.
@@ -308,25 +310,35 @@ impl Game {
     }
 
     /// Open assets; `--direct` starts a battle immediately or fails clearly.
+    #[cfg(any(test, target_arch = "wasm32"))]
     pub fn new(cfg: Config) -> Result<Self, String> {
+        Self::new_boxed(cfg).map(|game| *game)
+    }
+
+    /// Open assets directly on the heap so large fields never sit on the 1 MB iOS stack.
+    pub fn new_boxed(cfg: Config) -> Result<Box<Self>, String> {
         let profile = crate::library::ProfileId::parse(&cfg.profile).ok_or("Unknown profile")?;
         let interactive = cfg.interactive();
         let (lib, page) = if cfg.manage_mods {
-            (Library::empty(profile), Some(Page::new_mods(&cfg, None)))
+            (
+                Library::empty(profile),
+                Some(Box::new(Page::new_mods(&cfg, None))),
+            )
         } else if cfg.roots.is_empty() && !cfg.direct {
             (
                 Library::empty(profile),
-                Some(Page::startup(profile, interactive)),
+                Some(Box::new(Page::startup(profile, interactive))),
             )
         } else {
             match crate::mod_session::mount(&cfg) {
                 Ok(lib) => (lib, None),
-                Err(e) if interactive && !cfg.direct && cfg.mod_id.is_some() => {
-                    (Library::empty(profile), Some(Page::new_mods(&cfg, Some(e))))
-                }
+                Err(e) if interactive && !cfg.direct && cfg.mod_id.is_some() => (
+                    Library::empty(profile),
+                    Some(Box::new(Page::new_mods(&cfg, Some(e)))),
+                ),
                 Err(e) if interactive && !cfg.direct => (
                     Library::empty(profile),
-                    Some(Page::new(profile, &[], true, Some(e))),
+                    Some(Box::new(Page::new(profile, &[], true, Some(e)))),
                 ),
                 Err(e) => return Err(e),
             }
@@ -337,8 +349,8 @@ impl Game {
     fn with_library(
         cfg: Config,
         mut lib: Library,
-        asset_page: Option<Page>,
-    ) -> Result<Self, String> {
+        asset_page: Option<Box<Page>>,
+    ) -> Result<Box<Self>, String> {
         let audio = crate::audio::Audio::open(
             &mut lib,
             &cfg.profile,
@@ -349,13 +361,14 @@ impl Game {
         let menu = if direct || asset_page.is_some() {
             None
         } else {
-            Some(Menu::new(&lib, &cfg))
+            Some(Box::new(Menu::new(&lib, &cfg)))
         };
         let mut clock = LocalPace::default();
         clock.set_local_speed(cfg.local_speed());
-        let mut game = Self {
+        let mut game = Box::new(Self {
             display: crate::display::DisplayState::load(),
             viewport: viewport::Viewport::default(),
+            mobile: cfg!(any(target_os = "ios", target_os = "android")).then(Box::default),
             quit: false,
             asset_page,
             intro_pending: menu.is_some(),
@@ -420,7 +433,7 @@ impl Game {
             lobby_faction: None,
             lobby_seed: None,
             lobby_before_load: None,
-        };
+        });
         if game.direct {
             game.begin_battle()
                 .map_err(|e| format!("direct start failed: {e}"))?;
@@ -440,14 +453,18 @@ impl Game {
         }
     }
 
-    fn replace_game(&mut self, mut next: Self) {
+    fn replace_game(&mut self, mut next: Box<Self>) {
         std::mem::swap(&mut self.display, &mut next.display);
-        *self = next;
+        if self.mobile.is_some() {
+            self.cancel_contacts();
+            next.mobile = self.mobile.take();
+        }
+        *self = *next;
     }
 
     fn manage_assets(&mut self) {
         let profile = crate::library::ProfileId::parse(&self.cfg.profile).expect("loaded profile");
-        let page = Page::new_assets(&self.cfg, None);
+        let page = Box::new(Page::new_assets(&self.cfg, None));
         // Release all mounted data, movie readers and playback before allowing removal.
         self.replace_game(
             Self::with_library(self.cfg.clone(), Library::empty(profile), Some(page))
@@ -457,7 +474,7 @@ impl Game {
 
     fn manage_mods(&mut self, error: Option<String>) {
         let profile = self.lib.profile();
-        let page = Page::new_mods(&self.cfg, error);
+        let page = Box::new(Page::new_mods(&self.cfg, error));
         self.replace_game(
             Self::with_library(self.cfg.clone(), Library::empty(profile), Some(page))
                 .expect("the MOD library is a menu screen"),
@@ -489,7 +506,7 @@ impl Game {
             }
             Outcome::Return => {
                 cfg.manage_mods = false;
-                match Self::new(cfg) {
+                match Self::new_boxed(cfg) {
                     Ok(game) => self.replace_game(game),
                     Err(error) => self.manage_mods(Some(error)),
                 }
@@ -765,6 +782,7 @@ impl Game {
     /// every frame so a command cannot repeat one pose and skip the next.
     #[must_use]
     pub(crate) fn frame(&mut self, dt_ms: f64, c: &mut Canvas) -> Option<BattleFrame> {
+        self.touch_frame();
         if let Some(page) = &mut self.asset_page {
             if let Some(outcome) = page.frame(c) {
                 self.asset_outcome(outcome);
@@ -1060,14 +1078,14 @@ impl Game {
             battle_credits
         };
         let transitioning = self.intro_pending
-            || self.menu.as_ref().is_some_and(Menu::transitioning)
+            || self.menu.as_deref().is_some_and(Menu::transitioning)
             || self.score_transitioning();
         let loading_percent = self
             .startup
             .as_ref()
             .map(|s| s.percent)
             .or_else(|| self.saves.progress());
-        let (beams, shot_beams) = report_beam_counts(self.art.as_ref(), self.state.as_ref());
+        let (beams, shot_beams) = report_beam_counts(self.art.as_deref(), self.state.as_ref());
         let mut vehicles = Vec::new();
         let mut surfaces = Vec::new();
         let mut mounts = Vec::new();
@@ -1198,8 +1216,8 @@ impl Game {
             "orders":orders,
             "fieldAction":self.last_field_action.map(|a| (a.tick, a.kind, a.target)),
             "charges":charges,
-            "drawnEffects": self.art.as_ref().map(Art::effect_report),
-            "impactLights": self.art.as_ref().map(Art::painted_impact_lights),
+            "drawnEffects": self.art.as_deref().map(Art::effect_report),
+            "impactLights": self.art.as_deref().map(Art::painted_impact_lights),
             "cursor":format!("{:?}",self.pointer_icon),
             "hoverTarget":self.body_hit.and_then(|(_,_,hit)| hit.0),
             "pointerArt":self.pointer.is_some(),
@@ -1263,7 +1281,7 @@ impl Game {
         {
             value["missionTexts"] = serde_json::json!(m.texts);
             value["syncStamp"] =
-                serde_json::json!(self.session.as_ref().and_then(BattleSession::sync_stamp));
+                serde_json::json!(self.session.as_deref().and_then(BattleSession::sync_stamp));
             value["missionRevision"] = serde_json::json!(m.revision);
             value["difficulty"] = self.cfg.difficulty.key().into();
             value["missionTimer"] = serde_json::json!(m.timer_seconds);
@@ -1520,7 +1538,7 @@ impl Game {
         }
     }
 
-    fn deliver_parts(&mut self, parts: Parts) {
+    fn deliver_parts(&mut self, parts: Box<Parts>) {
         self.saves = saves::Saves::new(&self.lib, &self.cfg);
         let Parts {
             home,
@@ -1534,7 +1552,7 @@ impl Game {
             input,
             mut hud,
             bar,
-        } = parts;
+        } = *parts;
         hud.show_structure_announcements(&mut session);
         art.start_ore_twinkles(&self.lib, &mut session);
         session.drain_mineral_updates(|x, y, id, data| decor.apply_mineral_update(x, y, id, data));
@@ -1593,8 +1611,7 @@ impl Game {
         self.parked_lobby = self
             .menu
             .take()
-            .filter(|m| !self.cfg.campaign && m.page() == "setup")
-            .map(Box::new);
+            .filter(|m| !self.cfg.campaign && m.page() == "setup");
         self.press_origin = None;
         self.hover = None;
         self.body_hit = None;
@@ -1690,7 +1707,9 @@ impl Game {
         self.clock.reset();
         self.match_time = MatchTime::default();
         self.pending_order_tick = None;
-        self.startup = None;
+        if let Some(startup) = self.startup.take() {
+            startup.abort_into(&mut self.lib);
+        }
         self.target_lines = TargetLines::default();
         self.chrono.release();
         self.script_cam.clear();
@@ -1717,8 +1736,8 @@ impl Game {
         self.audio.shell_cues(&self.lib);
         if !self.direct {
             self.menu = Some(match self.parked_lobby.take() {
-                Some(menu) => *menu,
-                None => Menu::new(&self.lib, &self.cfg),
+                Some(menu) => menu,
+                None => Box::new(Menu::new(&self.lib, &self.cfg)),
             });
         }
         self.intro_pending = self.menu.is_some();
@@ -1726,7 +1745,9 @@ impl Game {
 
     /// A mission that follows another one loads without a menu to fall back on.
     fn abandon_load(&mut self, err: String, c: &mut Canvas) {
-        self.startup = None;
+        if let Some(startup) = self.startup.take() {
+            startup.abort_into(&mut self.lib);
+        }
         self.restore_lobby();
         self.cfg.mission_globals = 0;
         if self.menu.is_none() {
@@ -1807,7 +1828,7 @@ impl Game {
         if self.in_shell() || self.hud.menu {
             return;
         }
-        if let Some(world) = self.session.as_ref().and_then(player_home_world) {
+        if let Some(world) = self.session.as_deref().and_then(player_home_world) {
             self.center_world(world);
         }
     }
@@ -1891,6 +1912,9 @@ impl Game {
         let (dx, dy) = match self.press_origin.as_mut() {
             Some(Capture::Right(drag)) => drag.step((x, y), &self.mouse_scroll),
             Some(_) => return,
+            #[cfg(target_os = "ios")]
+            None => return,
+            #[cfg(not(target_os = "ios"))]
             None => {
                 let (limits, camera) = (self.cam_lim, self.cam);
                 self.mouse_scroll.step((x, y), dt_ms, |(dx, dy)| {
@@ -2109,10 +2133,13 @@ impl Game {
                 &mut self.cam,
             )
         };
-        if self.hud.take_target_prompt() {
-            self.audio.eva("eva_selecttarget");
+        if let Some(prompt) = self.hud.take_target_prompt() {
+            if let Some(controls) = self.mobile.as_mut() {
+                controls.disarm();
+            }
+            self.audio.target_prompt(prompt);
         }
-        if self.hud.take_queue_rejection(self.session.as_ref()) {
+        if self.hud.take_queue_rejection(self.session.as_deref()) {
             // Rejected clicks have no build request or acceptance receipt.
             self.audio.general("guibuildsound");
             self.audio.general("scoldsound");
@@ -2314,7 +2341,7 @@ impl Game {
             let revision = self.plan.revision();
             match self
                 .plan
-                .record(request, self.session.as_ref(), self.hud.ui_now())
+                .record(request, self.session.as_deref(), self.hud.ui_now())
             {
                 Ok(()) => {
                     self.plan_feedback();
@@ -2975,7 +3002,7 @@ impl Game {
             self.land.as_ref().unwrap(),
             cam,
             alpha,
-            self.session.as_ref(),
+            self.session.as_deref(),
             (&mut list.samples, Some(c.field_width())),
         );
         let poses = std::mem::take(&mut list.samples.poses);
@@ -2995,7 +3022,7 @@ impl Game {
             decor.prepare_lights(land, self.state.as_ref().unwrap());
             decor.animation_speed = self.clock.speed();
             self.ground
-                .paint(c, land, cam, decor.frame_light(self.session.as_ref()));
+                .paint(c, land, cam, decor.frame_light(self.session.as_deref()));
         });
         self.art
             .as_mut()
@@ -3014,7 +3041,7 @@ impl Game {
                 surface: &self.ground.surface,
                 decor: self.decor.as_ref().unwrap(),
                 state: self.state.as_ref().unwrap(),
-                session: self.session.as_ref(),
+                session: self.session.as_deref(),
                 input: &self.input,
                 cam,
                 poses: &poses,
@@ -3047,13 +3074,13 @@ impl Game {
                 &self.lib,
                 self.input.hover,
                 self.clock.speed(),
-                self.session.as_ref(),
+                self.session.as_deref(),
             );
             return false;
         }
         let observer = self
             .session
-            .as_ref()
+            .as_deref()
             .is_some_and(BattleSession::local_is_observer);
         let cam = self.cam;
         let speed = self.clock.speed();
@@ -3103,7 +3130,7 @@ impl Game {
                 self.target_lines.draw(
                     c,
                     DrawView {
-                        art: self.art.as_ref(),
+                        art: self.art.as_deref(),
                         land,
                         cam,
                         poses,
@@ -3145,7 +3172,9 @@ impl Game {
         scene::Profile::timed(scale, || self.viewport.finish(buffer, c));
 
         // Bottom bar above the scene, under the menu overlay drawn by Hud.
-        if let Some(bar) = self.bar.as_ref() {
+        if self.mobile.is_none()
+            && let Some(bar) = self.bar.as_ref()
+        {
             let pressed = match self.press_origin.as_ref() {
                 Some(Capture::Bar((x, y)))
                     if self
@@ -3163,7 +3192,7 @@ impl Game {
         if !self.settled_skirmish() {
             self.hud.set_radar_signal(
                 self.session
-                    .as_ref()
+                    .as_deref()
                     .and_then(BattleSession::local_radar_online),
             );
         }
@@ -3181,6 +3210,10 @@ impl Game {
         });
         let world_hover = self.input.hover;
         self.input.hover = self.battle_hover().unwrap_or((-1, -1));
+        let touch_labels = self.mobile.is_some() && !self.hud.menu && c.labels.active;
+        if touch_labels {
+            c.labels.active = false;
+        }
         let radar_change = self.hud.draw_battle(
             c,
             &self.lib,
@@ -3194,13 +3227,17 @@ impl Game {
                 .and_then(|bar| bar.tip_at(self.input.hover.0, self.input.hover.1)),
             field_target,
             SidebarReadout::for_seat(observer, self.show_clock, elapsed),
-            self.session.as_ref().zip(self.art.as_ref()),
+            self.session.as_deref().zip(self.art.as_deref()),
         );
+        if touch_labels {
+            c.labels.active = true;
+        }
         self.input.hover = world_hover;
+        self.draw_controls(c);
         if !self.hud.menu
             && let Some(rising) = self
                 .session
-                .as_mut()
+                .as_deref_mut()
                 .and_then(BattleSession::take_credit_tick)
             && !observer
         {
@@ -3444,7 +3481,7 @@ impl Field {
     fn zone(&self, x: i32, y: i32, menu: bool) -> PressOrigin {
         if menu || x >= self.width {
             PressOrigin::Hud
-        } else if (BAR_Y0..BATTLE_H).contains(&y) {
+        } else if (self.height..BATTLE_H).contains(&y) || (0..self.left).contains(&x) {
             PressOrigin::Bar
         } else {
             PressOrigin::Field

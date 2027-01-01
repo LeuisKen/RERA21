@@ -16,6 +16,8 @@ mod decor;
 mod display;
 mod fog;
 mod game;
+#[cfg(not(target_arch = "wasm32"))]
+mod host_hooks;
 mod hud;
 mod input;
 mod library;
@@ -48,10 +50,21 @@ mod pointer;
 pub use browser::Client;
 #[cfg(target_arch = "wasm32")]
 use browser::{host_audio, host_files, host_font, host_read};
+#[cfg(target_os = "ios")]
+pub use host_hooks::set_touch_insets;
+#[cfg(not(target_arch = "wasm32"))]
+pub use host_hooks::{push_picked_path, set_clipboard_reader, set_file_picker};
+#[cfg(not(target_arch = "wasm32"))]
+pub use menu::font::{FontMetrics, PlatformFont, RasterGlyph, set_platform_font};
 
 pub const BUILD_LABEL: &str = env!("RERA21_BUILD_LABEL");
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_desktop() -> Result<(), String> {
-    config::Config::parse().and_then(platform::run)
+    config::Config::parse().and_then(|cfg| platform::run(cfg, None))
+}
+
+#[cfg(target_os = "ios")]
+pub fn run_native_with_window_hook(hook: fn(usize)) -> Result<(), String> {
+    config::Config::parse().and_then(|cfg| platform::run(cfg, Some(hook)))
 }

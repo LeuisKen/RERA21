@@ -181,7 +181,7 @@ fn guided_launch_offscreen() {
     let mut first = Page::startup(ProfileId::Yuri, true);
     first.zh = true;
     assert!(matches!(first.discovery, Discovery::Prompt));
-    game.asset_page = Some(first);
+    game.asset_page = Some(Box::new(first));
     let mut capture = capture_frames(&output, "guide");
     capture(&mut game, "01-first");
     press(&mut game, 973, 860);

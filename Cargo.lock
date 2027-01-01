@@ -1985,6 +1985,7 @@ dependencies = [
  "png",
  "pollster",
  "rera21-assets",
+ "rera21-client",
  "rera21-match",
  "rera21-media",
  "rera21-profiles",
@@ -2002,6 +2003,13 @@ dependencies = [
  "wgpu",
  "winit",
  "zip",
+]
+
+[[package]]
+name = "rera21-ios"
+version = "0.0.4"
+dependencies = [
+ "rera21-desktop",
 ]
 
 [[package]]

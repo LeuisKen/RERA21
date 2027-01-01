@@ -6,7 +6,7 @@ mod storage;
 
 use super::{
     BattleResponse, BattleSession, Canvas, Config, Decor, Game, Library, LoadingScreen, MatchTime,
-    Motion, Parts, Request, Setup, startup,
+    Motion, Request, Setup, startup,
 };
 use crate::config::{max_faction_for_profile, seat_country_valid};
 use crate::scenario::LoadedScenario;
@@ -243,8 +243,8 @@ impl Drop for Pending {
 struct Restored {
     cfg: Config,
     lib: Library,
-    scenario: LoadedScenario,
-    decor: Decor,
+    scenario: Box<LoadedScenario>,
+    decor: Box<Decor>,
     body: Body,
 }
 
@@ -319,8 +319,8 @@ fn rebuild(source: Source, mut cfg: Config, progress: &Progress) -> Result<Box<R
         return Err("地图或游戏规则已改变，无法恢复此存档。".into());
     }
     update(16)?;
-    let mut scenario = startup::load_scenario(&mut lib, &mut cfg)?;
-    let mut decor = startup::load_decor(&lib, &cfg, &scenario);
+    let mut scenario = Box::new(startup::load_scenario(&mut lib, &mut cfg)?);
+    let mut decor = Box::new(startup::load_decor(&lib, &cfg, &scenario));
     update(24)?;
     let session = &mut scenario.session;
     scenario.state = journal::restore(&mut body, header.tick, session, &mut decor, |tick| {
@@ -518,17 +518,15 @@ impl Game {
             decor,
             body,
         } = restored;
-        let parts = startup::assemble(&lib, &cfg, scenario, decor);
+        let mut parts = startup::assemble(&lib, &cfg, scenario, decor);
         let ui_now = self.hud.ui_now();
         self.menu = None;
         self.lib = lib;
         self.enter_loaded_match(cfg);
         self.results = None;
-        self.deliver_parts(Parts {
-            home: None,
-            motion: body.motion,
-            ..parts
-        });
+        parts.home = None;
+        parts.motion = body.motion;
+        self.deliver_parts(parts);
         let view = body.view;
         if let Some(art) = self.art.as_mut() {
             art.attachments.restore(view.attachments);

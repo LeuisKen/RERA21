@@ -415,6 +415,7 @@ fn window_shortcuts_leave_plain_enter_to_the_active_dialog() {
     ));
 }
 
+#[cfg(not(target_os = "ios"))]
 #[test]
 fn live_window_prefers_canvas_logical_and_floors_at_800x600() {
     let full = live_window_logical(1920.0, 1200.0);
@@ -442,4 +443,13 @@ fn stationary_pointer_changes_logical_position_when_a_pause_panel_opens() {
     assert_eq!(point(960., panel), Some((640, 480)));
     assert!(point(1850., battle).is_some());
     assert_eq!(point(1850., panel), None);
+}
+
+#[test]
+fn suspended_visibility_blocks_drawing() {
+    let visibility = Visibility {
+        suspended: true,
+        ..Visibility::default()
+    };
+    assert!(!visibility.drawable());
 }
