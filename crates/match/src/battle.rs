@@ -4494,6 +4494,7 @@ impl BattleSession {
                         battle,
                         rules,
                         &self.unit_meta,
+                        self.vision.as_ref(),
                         |owner, side| {
                             if let Some((mission, slot)) = self.mission.as_ref().zip(owner) {
                                 mission.houses.ore_is_short(slot)
