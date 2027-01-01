@@ -22,6 +22,13 @@ impl Game {
     pub(super) fn resign_skirmish(&mut self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         if self.lan.active() {
+            if self
+                .session
+                .as_deref()
+                .is_none_or(BattleSession::local_human_defeated)
+            {
+                return false;
+            }
             self.lan_submit(crate::lan::Input::Resign);
             return true;
         }

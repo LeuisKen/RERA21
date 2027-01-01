@@ -11,8 +11,7 @@ mod sites;
 mod skirmish_ai;
 mod smudges;
 
-#[cfg(not(target_arch="wasm32"))]
-pub(crate) mod digest;
+mod digest;
 
 use crate::campaign;
 use crate::config::{
@@ -53,6 +52,7 @@ pub struct ClientRules {
 
 /// A started battle, and the map and rules that the client draws it with.
 pub struct LoadedScenario {
+    pub(crate) lan_digest: Option<[u8; 32]>,
     pub land: Terrain,
     pub session: BattleSession,
     /// The first response of the session.
@@ -121,6 +121,7 @@ fn load_with_roster(
         return Err("missing map name".into());
     }
 
+    let mut inputs = digest::Inputs::begin(lib, cfg)?;
     let mut rules = load_rules_sections(lib, profile)?;
     let recipe = generated::parse(map_name);
     let (map, title, map_ini) = if let Some((players, seed)) = recipe {
@@ -139,11 +140,19 @@ fn load_with_roster(
         (scene.map, Some(format!("Random · {players} · {seed}")), ini)
     } else {
         let bytes = lib.read(map_name)?;
+        if let Some(inputs) = &mut inputs {
+            inputs.authored(&bytes);
+        }
         let (map, title) = Map::parse_with_name(&bytes).map_err(|e| format!("{map_name}: {e}"))?;
         let ini = Ini::parse(&bytes).map_err(|e| format!("{map_name}: {e}"))?;
         (map, title, ini)
     };
     let map_sections = ini_to_sections(&map_ini);
+    if recipe.is_some()
+        && let Some(inputs) = &mut inputs
+    {
+        inputs.generated(&map_sections);
+    }
     let front_types = selection_front_types(&rules, &map_sections);
     rules = apply_map_rules_overlay(rules, &map_sections);
     // Resolve once before simulation, sidebar assets, audio and saves diverge.
@@ -323,6 +332,15 @@ fn load_with_roster(
         &hud_rules,
         art_ini.as_ref(),
     );
+    if let Some(inputs) = &mut inputs {
+        inputs.bindings(
+            lib,
+            &land.map.theater,
+            req.rules.as_ref().ok_or("Missing LAN rules")?,
+            art_sections.as_ref(),
+            &terrain_animations,
+        )?;
+    }
     let mineral_surface = (!ore.is_empty() || !terrain_animations.is_empty())
         .then(|| land.mineral_surface(width, height, &playable));
     let terrain = collect_terrain_bytes(&land, width, height);
@@ -351,6 +369,8 @@ fn load_with_roster(
     }
     if let (Some(art), Some(ini)) = (&art_sections, &art_ini) {
         crate::art::Art::bind_damage_fires(&mut session, lib, &hud_rules, ini);
+        let mut effects = smudges::Timings::new(lib, ini, inputs.as_deref_mut());
+        effects.damage_fires(&session);
         let animation_section = lib.profile().animation_section();
         let animations = |field: &'static str| {
             rera21_match::rules::general_animations(
@@ -360,7 +380,7 @@ fn load_with_roster(
         };
         let clouds: Vec<_> = animations("WeatherConClouds")
             .map(|name| {
-                let (count, step, _) = smudges::power_art(lib, ini, name);
+                let (count, step, _) = effects.power_art(name);
                 (count, step)
             })
             .collect();
@@ -368,19 +388,22 @@ fn load_with_roster(
         let lift = bolts
             .clone()
             .next()
-            .map_or(0, |name| smudges::power_art(lib, ini, name).2 / 2);
+            .map_or(0, |name| effects.power_art(name).2 / 2);
         let (frames, step, _) = animations("DominatorFirstAnim")
             .next()
-            .map_or((0, 0, 0), |name| smudges::power_art(lib, ini, name));
+            .map_or((0, 0, 0), |name| effects.power_art(name));
         let second = animations("DominatorSecondAnim")
             .next()
-            .map_or(0, |name| smudges::animation_ticks(lib, ini, name));
+            .map_or(0, |name| effects.ticks(name));
+        if let Some(inputs) = &mut effects.inputs {
+            inputs.lightning_lift(lift);
+        }
         session.configure_power_art(&clouds, bolts.count(), lift, (frames, step), second);
-        let intro = smudges::animation_ticks(lib, ini, "NUKEBALL");
+        let intro = effects.ticks("NUKEBALL");
         session.set_warhead_intro_ticks(if intro == 0 { 0 } else { intro + 1 });
         let takeoff = animations("NukeTakeOff")
             .next()
-            .map_or(0, |name| smudges::animation_ticks(lib, ini, name));
+            .map_or(0, |name| effects.ticks(name));
         session.configure_missile_trailers(takeoff, |image| {
             let Some(name) = ini
                 .get(image, "Trailer")
@@ -393,16 +416,20 @@ fn load_with_roster(
                 .get(image, "SpawnDelay")
                 .and_then(|s| s.trim().parse().ok())
                 .unwrap_or(3);
-            let (frames, step, _) = smudges::power_art(lib, ini, name);
+            let (frames, step, _) = effects.power_art(name);
             (delay, frames, step)
         });
-        session.configure_impact_clocks(|name| smudges::animation_clock(lib, ini, name));
-        session.configure_death_gas(|combat| gas::bind(lib, &hud_rules, ini, combat));
+        session.configure_impact_clocks(|name| effects.clock(name));
+        session.configure_death_gas(|combat| {
+            gas::profiles(&hud_rules, ini, combat, animation_section, |name| {
+                effects.ticks(name)
+            })
+        });
         // Mutations have their own replacement clock. Other named deaths
         // keep their place in the same animation order as weapon impacts.
         for code in [3, 4, 5, 6, 7, 8, 10] {
             if let Some(name) = crate::art::death_name(&hud_rules, animation_section, code) {
-                let (frames, step, _) = smudges::power_art(lib, ini, name.trim());
+                let (frames, step, _) = effects.power_art(name.trim());
                 if frames != 0 {
                     session.configure_death_sequence(
                         code,
@@ -417,13 +444,13 @@ fn load_with_roster(
                 .trim()
                 .parse::<usize>()
                 .ok()?;
-            let ticks = smudges::animation_ticks(lib, ini, name);
+            let ticks = effects.ticks(name);
             // One visit admits the animation before its first frame timer.
             (ticks > 0).then_some((slot, ticks.saturating_add(1)))
         });
         let ion_ticks = animations("IonBlast")
             .next()
-            .map_or(0, |name| smudges::animation_ticks(lib, ini, name));
+            .map_or(0, |name| effects.ticks(name));
         session.configure_mutation(mutation, ion_ticks);
         let requires_muzzle_art = cfg.profile.eq_ignore_ascii_case("yuri");
         session.configure_muzzle_clocks(|name| {
@@ -432,14 +459,14 @@ fn load_with_roster(
             if requires_muzzle_art && ini.section(name).is_none() {
                 (0, 0)
             } else {
-                smudges::animation_clock(lib, ini, name)
+                effects.clock(name)
             }
         });
         if let Some(name) = hud_rules.get(animation_section, "InfantryExplode") {
-            session.set_infantry_blast_ticks(smudges::animation_ticks(lib, ini, name));
+            session.set_infantry_blast_ticks(effects.ticks(name));
         }
         if let Some(name) = hud_rules.get(animation_section, "MoveFlash") {
-            session.set_local_move_flash_ticks(smudges::animation_ticks(lib, ini, name));
+            session.set_local_move_flash_ticks(effects.ticks(name));
         }
         let bindings = crate::art::LossArt::new(&cfg.profile, &hud_rules, ini);
         let mut durations = HashMap::new();
@@ -453,15 +480,21 @@ fn load_with_roster(
                 |name| {
                     *durations
                         .entry(name.to_ascii_uppercase())
-                        .or_insert_with(|| smudges::animation_ticks(lib, ini, name))
+                        .or_insert_with(|| effects.ticks(name))
                 },
             )
         });
         session.configure_ground_marks(smudges::configure(
-            lib, &hud_rules, art, &bindings, &land, width, height,
+            &mut effects,
+            &hud_rules,
+            art,
+            &bindings,
+            &land,
+            width,
+            height,
         ));
         let bolt_ticks = animations("WeatherConBolts")
-            .map(|name| smudges::animation_ticks(lib, ini, name))
+            .map(|name| effects.ticks(name))
             .collect();
         let explosion = animations("WeatherConBoltExplosion")
             .next()
@@ -469,13 +502,13 @@ fn load_with_roster(
         let duration = if explosion.is_empty() {
             0
         } else {
-            smudges::animation_ticks(lib, ini, explosion)
+            effects.ticks(explosion)
         };
         session.configure_lightning(bolt_ticks, explosion, duration, |rules| {
             crate::art::Art::metallic_profile(&hud_rules, ini, rules, |name| {
                 *durations
                     .entry(name.to_ascii_uppercase())
-                    .or_insert_with(|| smudges::animation_ticks(lib, ini, name))
+                    .or_insert_with(|| effects.ticks(name))
             })
         });
     }
@@ -494,6 +527,7 @@ fn load_with_roster(
         front_types,
     };
     Ok(LoadedScenario {
+        lan_digest: inputs.map(|inputs| inputs.finish()),
         land,
         session,
         state: response,

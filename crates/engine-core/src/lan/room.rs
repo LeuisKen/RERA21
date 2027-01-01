@@ -23,7 +23,7 @@ const SUBMIT: u8 = 1;
 
 #[derive(Serialize, Deserialize)]
 enum Msg {
-    Hello(u32, String, Option<String>, String),
+    Hello(u32, String, String, Option<String>, String),
     Snapshot(Box<Room>, u64),
     Ready(u64, bool),
     Edit(u64, Seat),
@@ -44,7 +44,14 @@ fn label(s: &str) -> bool {
     !s.trim().is_empty() && s.len() <= 128 && !s.chars().any(char::is_control)
 }
 fn valid_map(s: &str) -> bool {
-    label(s) && !s.contains(['/', '\\', ':']) && !s.starts_with('.')
+    label(s)
+        && !s.contains(['/', '\\', ':'])
+        && !s.starts_with('.')
+        && s.rsplit_once('.').is_some_and(|(_, ext)| {
+            ["map", "mpr", "yrm", "rmg"]
+                .iter()
+                .any(|valid| ext.eq_ignore_ascii_case(valid))
+        })
 }
 fn human_cap(total: usize) -> usize {
     total.min(ONLINE_INITIAL_SEATS)
@@ -59,6 +66,7 @@ impl Room {
             || self.setup.unit_count > 10_000
             || !valid_rows(&self.setup.rows, profile, n)
             || self.players.is_empty()
+            || self.players.windows(2).any(|p| p[0].row >= p[1].row)
             || self.players.len() > human_cap(n)
             || self.local >= human_cap(n)
             || self.address.len() > 512
@@ -227,8 +235,20 @@ impl Link {
         let Some(io) = self.io.as_mut() else {
             return Err("Offline".into());
         };
+        // Once a turn is sealed, deliver that exact frame to all survivors.
+        // Any disconnect is an input for the next turn, including send races.
+        let mut failed = Vec::new();
         for &peer in self.peers.keys() {
-            io.send(peer, bytes).map_err(err)?
+            if let Err(error) = io.send(peer, bytes) {
+                if self.phase != Phase::Playing {
+                    return Err(err(error));
+                }
+                failed.push(peer);
+            }
+        }
+        for peer in failed {
+            self.io()?.disconnect(peer);
+            self.drop_peer(peer, String::new())?;
         }
         Ok(())
     }
@@ -250,7 +270,17 @@ impl Link {
         self.browse();
         self.status(reason);
     }
-    fn refresh(&mut self, reset: bool) -> Result<()> {
+    fn refresh(&mut self, mut reset: bool) -> Result<()> {
+        // A write can race a close after poll(). Only evict the failed
+        // recipient, then publish a new revision to the remaining peers.
+        while let Some(id) = self.publish(reset)? {
+            self.io()?.disconnect(id);
+            self.drop_peer(id, String::new())?;
+            reset = true;
+        }
+        Ok(())
+    }
+    fn publish(&mut self, reset: bool) -> Result<Option<PeerId>> {
         let room = self.view.room.as_mut().ok_or("Room closed")?;
         if !room.verify(&self.profile) {
             return Err("Invalid room settings".into());
@@ -274,13 +304,17 @@ impl Link {
         for (&id, &row) in &self.peers {
             let mut snapshot = room.clone();
             snapshot.local = row;
-            io.send(
-                id,
-                &packet(Msg::Snapshot(Box::new(snapshot), self.revision)),
-            )
-            .map_err(err)?;
+            if io
+                .send(
+                    id,
+                    &packet(Msg::Snapshot(Box::new(snapshot), self.revision)),
+                )
+                .is_err()
+            {
+                return Ok(Some(id));
+            }
         }
-        Ok(())
+        Ok(None)
     }
     pub(crate) fn action(
         &mut self,
@@ -341,7 +375,11 @@ impl Link {
                     capacity,
                     address: addresses,
                 });
-                self.refresh(true)
+                if let Err(error) = self.refresh(true) {
+                    self.browse();
+                    return Err(error);
+                }
+                Ok(())
             }
             Action::Join(addr, pw) => {
                 if pw.len() > 64 {
@@ -384,11 +422,27 @@ impl Link {
                 if r.players.len() < 2 || !r.players.iter().all(|p| p.ready) {
                     return Ok(());
                 }
+                let team = r.setup.rows[0].team;
+                if team != 0
+                    && !r
+                        .setup
+                        .rows
+                        .iter()
+                        .enumerate()
+                        .any(|(i, seat)| r.setup.occupied(i) && seat.team != team)
+                {
+                    return Err("请至少设置一个对手。 / Choose an opposing team.".into());
+                }
                 let seed = r
                     .setup
                     .seed
                     .unwrap_or_else(rera21_match::battle::fresh_skirmish_seed);
-                self.broadcast(&packet(Msg::Begin(self.revision, seed)))?;
+                if let Err(error) = self.broadcast(&packet(Msg::Begin(self.revision, seed))) {
+                    // A subset of clients may already be loading. End this
+                    // session rather than reusing its revision or seed.
+                    self.browse();
+                    return Err(error);
+                }
                 self.io()?.advertise(&[]);
                 self.begin(seed);
                 Ok(())
@@ -403,17 +457,20 @@ impl Link {
         self.waiting = Some(Instant::now());
     }
     fn host_control(&mut self, id: PeerId, m: Msg) -> Result<()> {
-        if let Msg::Hello(version, profile, mod_id, name) = m {
+        if let Msg::Hello(version, build, profile, mod_id, name) = m {
             if self.active()
                 || self.peers.contains_key(&id)
                 || !label(&name)
                 || version != PROTOCOL
+                || build != crate::BUILD_LABEL
                 || profile != self.profile
                 || mod_id != self.mod_id
             {
                 let _ = self.send(
                     id,
-                    &packet(Msg::Error("Game profile, MOD or protocol mismatch".into())),
+                    &packet(Msg::Error(
+                        "Game build, profile, MOD or protocol mismatch".into(),
+                    )),
                 );
                 self.io()?.disconnect(id);
                 return Ok(());
@@ -463,6 +520,11 @@ impl Link {
                 if !self.active()
                     && rev >= self.revision
                     && r.local != 0
+                    && self
+                        .view
+                        .room
+                        .as_ref()
+                        .is_none_or(|prev| prev.local == r.local)
                     && r.verify(&self.profile) =>
             {
                 self.view.room = Some(*r);
@@ -634,6 +696,7 @@ impl Link {
                     HOST,
                     &packet(Msg::Hello(
                         PROTOCOL,
+                        crate::BUILD_LABEL.to_owned(),
                         self.profile.clone(),
                         self.mod_id.clone(),
                         self.name.clone(),
@@ -642,7 +705,11 @@ impl Link {
                 Event::Disconnected(id, why) => self.drop_peer(id, why)?,
                 Event::Message(id, b) => {
                     if let Err(e) = self.incoming(id, &b) {
-                        if !self.host || (self.active() && self.peers.contains_key(&id)) {
+                        if !self.host
+                            || (self.active()
+                                && self.peers.contains_key(&id)
+                                && !(self.playing() && b.first() == Some(&SUBMIT)))
+                        {
                             return Err(e);
                         }
                         self.io()?.disconnect(id);
@@ -656,7 +723,7 @@ impl Link {
         }
         Ok(())
     }
-    pub(crate) fn submit(&mut self, input: Input) -> Result<()> {
+    pub(crate) fn submit(&mut self, input: &Input) -> Result<()> {
         if !self.playing() {
             return Err("Waiting for players".into());
         }
@@ -708,3 +775,6 @@ impl Link {
         self.send(HOST, &b)
     }
 }
+
+#[cfg(test)]
+mod tests;

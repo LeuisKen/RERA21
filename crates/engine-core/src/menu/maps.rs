@@ -253,6 +253,7 @@ impl Catalog {
 
     /// Resolve the actual advertised map, including maps outside the current
     /// offline mode. A missing local map must never show a different preview.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(super) fn select_lan_map(&mut self, name: &str, capacity: usize) {
         self.leave_campaign_browse();
         self.mode = self

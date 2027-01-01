@@ -90,7 +90,8 @@ impl Header {
         {
             return Err("请输入有效的存档名称。".into());
         }
-        if self.profile != profile
+        if self.setup.lan_humans != 0
+            || self.profile != profile
             || self.faction > max_faction_for_profile(profile)
             || self
                 .content

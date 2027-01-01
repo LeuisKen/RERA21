@@ -114,15 +114,15 @@ impl LaunchModule for classic::ClassicRts {
         }
         let classic = self.opening.max_seats as usize;
         let map = recipe.map_or(classic, |(count, _)| count);
-        let limit = SessionKind::Online.capacity(map, map);
+        let humans = SessionKind::Online.capacity(map, map);
         let mut seen = [false; SIDE_SLOTS];
         let mut starts = [false; SOLO_MAX_SEATS + 1];
         let mut colors = [false; COLOR_COUNT];
-        if opts.seats.len() > limit {
+        if opts.seats.len() > map {
             return Err("invalid_seats");
         }
         for &[side, team, cpu, country, color, start] in &opts.seats {
-            if row_for_side(side).is_none_or(|i| i >= limit)
+            if row_for_side(side).is_none_or(|i| i >= map || (cpu == 0 && i >= humans))
                 || std::mem::replace(&mut seen[side as usize], true)
                 || team as usize > team_limit(map)
                 || cpu > 3

@@ -30,7 +30,6 @@ impl Game {
                 startup.abort_into(&mut self.lib)
             }
             self.leave_battle();
-            self.lan = Default::default();
             self.show_load_error(reason);
         }
     }
@@ -66,13 +65,13 @@ impl Game {
             self.queue_menu_load();
         }
     }
-    pub(super) fn lan_loaded(&mut self, session: &super::BattleSession) -> Result<(), String> {
-        let hash = crate::scenario::digest::digest(&mut self.lib, &self.cfg)?;
-        let stamp = session.sync_stamp().ok_or("Invalid opening")?;
+    pub(super) fn lan_loaded(&mut self, parts: &super::Parts) -> Result<(), String> {
+        let hash = parts.lan_digest.ok_or("Missing LAN scenario digest")?;
+        let stamp = parts.session.sync_stamp().ok_or("Invalid opening")?;
         self.lan.loaded(hash, stamp)
     }
     pub(super) fn lan_submit(&mut self, command: Input) {
-        if let Err(reason) = self.lan.submit(command) {
+        if let Err(reason) = self.lan.submit(&command) {
             self.message = Some(reason)
         }
     }

@@ -62,6 +62,8 @@ pub(super) enum Step {
 
 /// Everything a battle starts with (large components boxed to stay off the 1 MB iOS stack).
 pub(super) struct Parts {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub lan_digest: Option<[u8; 32]>,
     /// Waypoint that the first view of a mission is centered on.
     pub home: Option<u32>,
     pub land: Box<Terrain>,
@@ -223,6 +225,7 @@ pub(super) fn assemble(
     decor: Box<Decor>,
 ) -> Box<Parts> {
     let LoadedScenario {
+        lan_digest,
         land,
         session,
         state,
@@ -270,6 +273,7 @@ pub(super) fn assemble(
         input.set_skirmish(&cfg.setup);
     }
     Box::new(Parts {
+        lan_digest,
         home: home_waypoint(cfg.campaign, &map),
         land: Box::new(land),
         session: Box::new(session),

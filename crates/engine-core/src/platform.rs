@@ -96,6 +96,7 @@ pub fn run(
         move_submit_ms: Vec::new(),
         last_frame: Instant::now(),
         next_paint: Instant::now(),
+        next_lan: Instant::now(),
         shown_tick: 0,
         compose_elapsed: Duration::ZERO,
         sim_elapsed: Duration::ZERO,
@@ -172,6 +173,14 @@ impl Visibility {
         !self.suspended && !self.zero_sized
     }
 
+    fn can_advance(&self, lan: bool) -> bool {
+        !self.suspended && (!self.zero_sized || lan)
+    }
+
+    fn background_lan(&self, focused: bool, lan: bool) -> bool {
+        lan && !self.suspended && (!focused || !self.drawable())
+    }
+
     fn needs_frames(&self, playing: bool) -> bool {
         self.drawable() || self.host_available() && playing
     }
@@ -224,6 +233,7 @@ struct App {
     move_submit_ms: Vec<f64>,
     last_frame: Instant,
     next_paint: Instant,
+    next_lan: Instant,
     shown_tick: u32,
     compose_elapsed: Duration,
     sim_elapsed: Duration,
@@ -392,7 +402,7 @@ impl App {
         let resumed = self
             .visibility
             .update(self.surface_w, self.surface_h, measuring, now);
-        let available = self.visibility.host_available();
+        let available = self.visibility.can_advance(self.game.needs_lan_frames());
         let changed = self.game.set_host_available(available);
         if !self.game.running() {
             self.game.suspend_clock(now);
@@ -675,6 +685,30 @@ impl App {
                 self.compose_elapsed += at.elapsed();
             }
         }
+    }
+
+    /// Some desktop compositors stop sending redraws after focus loss without
+    /// reporting occlusion. Keep a separate timer that a redraw cannot reset.
+    fn background_lan(&mut self) -> ControlFlow {
+        let now = Instant::now();
+        if now >= self.next_lan {
+            let visible = self.visibility.drawable();
+            let step = self
+                .game
+                .pump_clock(now, now + PAINT_PERIOD, self.shown_tick);
+            if !visible || now.duration_since(self.last_frame) >= Duration::from_millis(100) {
+                self.game.hidden_lan_frame(&mut self.canvas);
+                self.shown_tick = self.game.tick();
+            }
+            if visible
+                && now >= self.next_paint
+                && let Some(window) = &self.window
+            {
+                window.request_redraw();
+            }
+            self.next_lan = lan_deadline(Instant::now(), step, visible || self.game.running());
+        }
+        ControlFlow::WaitUntil(self.next_lan)
     }
 
     fn render_frame(&mut self) -> Result<(), String> {
@@ -1476,7 +1510,18 @@ impl ApplicationHandler for App {
         {
             self.native_display(false);
         }
-        if self.window.is_none() || !self.visibility.needs_frames(self.game.running()) {
+        if self.window.is_none() {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
+        if self
+            .visibility
+            .background_lan(self.focused, self.game.needs_lan_frames())
+        {
+            event_loop.set_control_flow(self.background_lan());
+            return;
+        }
+        if !self.visibility.needs_frames(self.game.running()) {
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
         }
@@ -1495,6 +1540,17 @@ impl ApplicationHandler for App {
         }
         event_loop.set_control_flow(flow);
     }
+}
+
+// A late step or uncapped speed must still let the event loop sleep. Lobby
+// sockets and the 15 Hz loading gate can use a slower timer while hidden.
+fn lan_deadline(now: Instant, step: Option<Instant>, active: bool) -> Instant {
+    if !active {
+        return now + Duration::from_millis(50);
+    }
+    let latest = now + PAINT_PERIOD;
+    step.unwrap_or(latest)
+        .clamp(now + Duration::from_millis(3), latest)
 }
 
 // Local macOS measurements saw coalesced timers oversleep by up to 25%.

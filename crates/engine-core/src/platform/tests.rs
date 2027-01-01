@@ -346,6 +346,50 @@ fn hidden_battle_keeps_frames_except_while_suspended_or_zero_sized() {
 }
 
 #[test]
+fn lan_lobby_and_battle_survive_focus_loss_occlusion_and_minimize() {
+    let mut v = Visibility::default();
+    let now = Instant::now();
+    assert!(!v.background_lan(true, true));
+    // An unfocused compositor may suppress redraws without an occlusion event.
+    assert!(v.background_lan(false, true));
+    assert!(!v.background_lan(false, false));
+    v.occluded = true;
+    v.update(800, 600, false, now);
+    assert!(!v.needs_frames(false)); // no local game clock in a lobby or loading
+    assert!(v.background_lan(true, true));
+    assert!(!v.background_lan(true, false));
+    v.occluded = false;
+    v.update(0, 0, false, now);
+    assert!(!v.drawable() && !v.host_available());
+    assert!(v.background_lan(true, true) && v.can_advance(true));
+    assert!(!v.can_advance(false));
+    v.suspended = true;
+    v.update(800, 600, false, now);
+    assert!(!v.background_lan(false, true) && !v.can_advance(true));
+    v.suspended = false;
+    assert_eq!(v.update(800, 600, false, now), Some(now));
+    assert!(v.drawable() && v.can_advance(false));
+    assert!(!v.background_lan(true, true));
+}
+
+#[test]
+fn background_lan_always_sleeps_even_when_uncapped_or_behind() {
+    let now = Instant::now();
+    let late = now - Duration::from_millis(50);
+    for step in [Some(now), Some(late), None] {
+        let wake = lan_deadline(now, step, true);
+        assert!(wake > now && wake <= now + PAINT_PERIOD);
+        assert!(lan_deadline(now, step, false) > now + PAINT_PERIOD);
+    }
+    let step = now + Duration::from_millis(8);
+    assert_eq!(lan_deadline(now, Some(step), true), step);
+    assert_eq!(
+        lan_deadline(now, Some(now + PAINT_PERIOD * 2), true),
+        now + PAINT_PERIOD
+    );
+}
+
+#[test]
 fn physical_and_script_chords_preserve_modifiers() {
     use winit::keyboard::KeyCode;
     let both = ModifiersState::CONTROL | ModifiersState::SHIFT;

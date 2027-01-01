@@ -31,7 +31,12 @@ impl Input {
     pub(crate) fn pack(&self) -> Option<Vec<u8>> {
         let (key, mut bytes) = match self {
             Self::Order(r) => (COMMAND, lan_order::encode(r)?),
-            Self::Plan(p) => (PLAN, serde_json::to_vec(p).ok()?),
+            Self::Plan(p) => {
+                if p.is_empty() || p.len() > MAX_COUNT {
+                    return None;
+                }
+                (PLAN, serde_json::to_vec(p).ok()?)
+            }
             Self::Resign => (RESIGN, Vec::new()),
             Self::Cheer => (CHEER, Vec::new()),
             Self::Drop => return None,
@@ -140,4 +145,26 @@ pub(super) fn decode(mut body: &[u8], tick: u32, mask: u32) -> Option<Turn> {
         body = &body[len..];
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn turns_preserve_in_seat_order_and_reject_spoofed_departures() {
+        let mut p = Pending::default();
+        assert!(p.push(1, vec![DROP]).is_err());
+        assert!(Input::Plan(Vec::new()).pack().is_none());
+        p.push(1, Input::Cheer.pack().unwrap()).unwrap();
+        p.push(0, Input::Resign.pack().unwrap()).unwrap();
+        p.push(1, Input::Resign.pack().unwrap()).unwrap();
+        let bytes = p.seal(88);
+        assert!(decode(&bytes, 87, 3).is_none());
+        assert!(decode(&bytes, 88, 1).is_none());
+        assert!(decode(&bytes[..bytes.len() - 1], 88, 3).is_none());
+        assert!(matches!(
+            &decode(&bytes, 88, 3).unwrap()[..],
+            [(0, Input::Resign), (1, Input::Cheer), (1, Input::Resign)]
+        ));
+    }
 }

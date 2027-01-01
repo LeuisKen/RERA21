@@ -938,6 +938,37 @@ impl Game {
             && matches!(self.state, Some(BattleResponse::State { winner: None, .. }))
     }
 
+    /// A pending join and a room waiting for players need socket service
+    /// before there is a battle clock. Discovery alone has no waiting peer.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn needs_lan_frames(&self) -> bool {
+        cfg!(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows"
+        )) && (self.lan.view.busy || self.lan.view.room.is_some())
+            && !self.settled_skirmish()
+    }
+
+    /// Advance a covered desktop peer without composing menus or the world.
+    /// Loading still uses the regular staged path, including its delivery gate.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn hidden_lan_frame(&mut self, c: &mut Canvas) {
+        self.lan_frame();
+        if self.startup.is_some() {
+            c.labels.begin();
+            self.frame_loading(c);
+            self.finish_hidden_frame();
+        } else if self.lan.active() {
+            self.skip_frame_dt = false;
+            self.pending_order_tick = None;
+            self.discard_prepared_view();
+            if let Some(session) = self.session.as_mut() {
+                session.finish_feedback_frame();
+            }
+        }
+    }
+
     /// A pause, game over and system suspension can overlap. Focus and
     /// occlusion affect input or presentation, not the elapsed play time.
     fn sync_match_time(&mut self) -> u32 {
@@ -1560,6 +1591,7 @@ impl Game {
     fn deliver_parts(&mut self, parts: Box<Parts>) {
         self.saves = saves::Saves::new(&self.lib, &self.cfg);
         let Parts {
+            lan_digest: _,
             home,
             mut land,
             mut session,
@@ -1651,7 +1683,7 @@ impl Game {
                     Ok(parts) => {
                         #[cfg(not(target_arch = "wasm32"))]
                         if self.lan.active()
-                            && let Err(e) = self.lan_loaded(&parts.session)
+                            && let Err(e) = self.lan_loaded(&parts)
                         {
                             self.lan_failed(e);
                             return;
@@ -1750,7 +1782,7 @@ impl Game {
     fn leave_battle(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.lan = Default::default();
+            *self.lan = Default::default();
         }
         self.clear_battle();
         // Restore Random sentinel / fixed lobby picks before Menu rebuild.

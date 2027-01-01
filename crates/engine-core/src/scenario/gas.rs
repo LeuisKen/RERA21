@@ -1,29 +1,14 @@
 //! Resolve the animation and particle dictionaries once, before the first tick.
-use super::{Ini, Library, smudges};
+use super::Ini;
 use rera21_match::battle::{GasEmitter, GasProfile};
 use rera21_match::rules::Rules;
 
-pub(super) fn bind(
-    lib: &Library,
-    rules: &Ini,
-    art: &Ini,
-    combat: &Rules,
-) -> (Vec<GasProfile>, Vec<GasEmitter>) {
-    profiles(
-        rules,
-        art,
-        combat,
-        lib.profile().animation_section(),
-        |name| smudges::animation_ticks(lib, art, name),
-    )
-}
-
-fn profiles(
+pub(super) fn profiles(
     rules: &Ini,
     art: &Ini,
     combat: &Rules,
     animation_section: &str,
-    duration: impl Fn(&str) -> u32,
+    mut duration: impl FnMut(&str) -> u32,
 ) -> (Vec<GasProfile>, Vec<GasEmitter>) {
     let names: Vec<_> = rules
         .section("Particles")

@@ -164,7 +164,9 @@ impl Game {
             #[cfg(not(target_arch = "wasm32"))]
             MenuAction::Lan(action) => self.lan_action(action),
             #[cfg(target_arch = "wasm32")]
-            MenuAction::Lan(_) => self.show_load_error("LAN requires the desktop client.".into()),
+            MenuAction::Lan(_action) => {
+                self.show_load_error("LAN requires the desktop client.".into())
+            }
             MenuAction::GameData => self.manage_assets(),
             MenuAction::Mods => self.manage_mods(None),
             MenuAction::SaveAssists => {

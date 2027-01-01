@@ -7,6 +7,8 @@ use rera21_profiles::seats::{ONLINE_INITIAL_SEATS, RandomMap, SOLO_MAX_SEATS};
 use std::{path::PathBuf, time::Duration};
 use web_time::Instant;
 
+static ROOM_PORT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct Harness {
     canvas: Canvas,
     time: Instant,
@@ -91,8 +93,8 @@ fn opening_actor(g: &Game) -> (u32, i32, i32) {
     };
     let unit = units
         .iter()
-        .find(|u| u.side == 0 && u.kind == 1)
-        .or_else(|| units.iter().find(|u| u.side == 0))
+        .find(|u| u.side == 0 && u.kind == 1 && !g.session.as_ref().unwrap().is_mobile_base(u.id))
+        .or_else(|| units.iter().find(|u| u.side == 0 && u.kind == 0))
         .expect("local army");
     (unit.id, unit.x, unit.y)
 }
@@ -253,7 +255,18 @@ fn scenario(profile: &str, large: bool) {
         });
         assert_eq!(opening_actor(g), (id, x, y));
     }
-    advance(&mut games, profile, if large { 96 } else { 128 });
+    advance(
+        &mut games,
+        profile,
+        if large {
+            std::env::var("RERA21_LAN_TICKS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(96)
+        } else {
+            128
+        },
+    );
     for (i, g) in games.iter_mut().enumerate() {
         let now = opening_actor(g);
         eprintln!(
@@ -277,14 +290,26 @@ fn scenario(profile: &str, large: bool) {
             ai.iter().map(|s| s.trained).sum::<u32>(),
             ai.iter().filter(|s| s.first_order.is_some()).count()
         );
-        assert!(started > 0);
+        assert_eq!(started, ai.len());
         games.pop();
         advance(&mut games, profile, 8);
         assert!(games[0].session.as_ref().unwrap().skirmish_census()[count - 1].defeated);
     } else {
         for g in &mut games {
-            let id = opening_actor(g).0;
-            assert!(g.session.as_ref().unwrap().has_deploy_action(&[id]));
+            let session = g.session.as_ref().unwrap();
+            let Some(BattleResponse::State { units, .. }) = g.state.as_ref() else {
+                unreachable!()
+            };
+            let id = units
+                .iter()
+                .find(|u| u.side == 0 && session.is_mobile_base(u.id))
+                .unwrap()
+                .id;
+            assert!(
+                session.can_deploy_mcv(id),
+                "blocked base for {} {id}",
+                g.lan.local()
+            );
             g.input.selected = vec![id];
             g.key("KeyD");
         }
@@ -342,6 +367,7 @@ fn scenario(profile: &str, large: bool) {
 #[test]
 #[ignore = "requires RERA21_ASSETS, localhost port 32121 and both IP families"]
 fn lan_mounted_desktop_battle() {
+    let _port = ROOM_PORT.lock().unwrap();
     for profile in ["ra2", "yuri"] {
         scenario(profile, false)
     }
@@ -349,7 +375,163 @@ fn lan_mounted_desktop_battle() {
 #[test]
 #[ignore = "requires RERA21_ASSETS and memory for twelve complete clients"]
 fn lan_mounted_cooperative_battle() {
+    let _port = ROOM_PORT.lock().unwrap();
     for profile in ["ra2", "yuri"] {
         scenario(profile, true)
+    }
+}
+
+// This peer test runs both clients in their own process, with independent
+// clocks and different simulation executors. It uses the actual room handshake
+// and turn stream, including the password, readiness and settlement paths.
+#[test]
+#[ignore = "requires both mounted profiles and exclusive access to LAN port 32121"]
+fn lan_mounted_process_pair() {
+    let _port = ROOM_PORT.lock().unwrap();
+    const PROFILE: &str = "RERA21_TEST_LAN_PEER";
+    let peer = std::env::var(PROFILE).ok();
+    let host = peer.is_none();
+    for profile in ["ra2", "yuri"] {
+        if peer.as_ref().is_some_and(|s| s != profile) {
+            continue;
+        }
+        let mut h = Harness {
+            canvas: Canvas::new(),
+            time: Instant::now(),
+            output: std::env::var_os("RERA21_LAN_CAPTURE").map(PathBuf::from),
+        };
+        let mut g = h.open(
+            profile,
+            crate::config::default_map_for_profile(profile),
+            host,
+        );
+        let limit = std::time::Instant::now() + Duration::from_secs(60);
+        let check = || {
+            assert!(
+                std::time::Instant::now() < limit,
+                "{profile} peer timed out (host={host})"
+            )
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = if host {
+            g.key("Tab");
+            g.key("Tab");
+            g.input_text("room-甲");
+            h.rail(&mut g, 0);
+            assert!(g.lan.view.room.is_some());
+            Some(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--ignored",
+                        "--nocapture",
+                        "--exact",
+                        &format!(
+                            "{}::lan_mounted_process_pair",
+                            module_path!().split_once("::").unwrap().1
+                        ),
+                    ])
+                    .env(PROFILE, profile)
+                    .env("RERA21_SERIAL_SIM", "1")
+                    .env("RERA21_CONFIG_DIR", dir.path())
+                    .spawn()
+                    .unwrap(),
+            )
+        } else {
+            while !g.lan.view.servers.iter().any(|s| {
+                s.address
+                    .parse::<std::net::SocketAddr>()
+                    .is_ok_and(|a| a.ip().is_loopback())
+            }) {
+                check();
+                g.lan_frame();
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            h.capture(&mut g, "discovery");
+            g.input_text(if profile == "ra2" {
+                "127.0.0.1"
+            } else {
+                "[::1]"
+            });
+            g.key("Tab");
+            g.input_text("room-甲");
+            h.rail(&mut g, 1);
+            None
+        };
+        while !g
+            .lan
+            .view
+            .room
+            .as_ref()
+            .is_some_and(|r| r.players.len() == 2 && (!host || r.players[1].ready))
+        {
+            check();
+            g.lan_frame();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        h.settle(&mut g);
+        h.rail(&mut g, 1);
+        while !g.lan.playing() {
+            check();
+            h.frame(&mut g);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        h.frame(&mut g);
+        let origin = opening_actor(&g);
+        g.input.selected = vec![origin.0];
+        g.dispatch(Request::Move {
+            ids: vec![origin.0],
+            x: origin.1 + 3,
+            y: origin.2 + 3,
+        });
+        let mut resigned = false;
+        while !g.settled_skirmish() {
+            check();
+            assert!(
+                g.lan.playing(),
+                "lost {profile} session at {}: {:?}",
+                g.tick(),
+                g.message
+            );
+            let before = g.tick();
+            let _ = g.pump_clock(h.time, h.time + Duration::from_millis(16), before);
+            if !host && (32..96).contains(&before) {
+                h.time += Duration::from_millis(60);
+                g.hidden_lan_frame(&mut h.canvas);
+            } else {
+                h.frame(&mut g);
+            }
+            if (100..128).contains(&g.tick()) {
+                assert_ne!(opening_actor(&g), origin);
+            }
+            if g.tick() >= 160 && !resigned && !host {
+                assert!(g.resign_skirmish());
+                resigned = true;
+            }
+            std::thread::sleep(Duration::from_millis(if host { 2 } else { 4 }));
+        }
+        assert!(g.tick() >= 160);
+        assert!(
+            matches!(g.state,Some(BattleResponse::State{winner:Some(w),..}) if w == u8::from(!host))
+        );
+        eprintln!(
+            "{profile} host={host} final tick={} stamp={:016x}",
+            g.tick(),
+            g.session.as_ref().unwrap().sync_stamp().unwrap()
+        );
+        let result = format!(
+            "{}:{}",
+            g.tick(),
+            g.session.as_ref().unwrap().sync_stamp().unwrap()
+        );
+        if let Some(ref mut c) = child {
+            assert!(c.wait().unwrap().success());
+            assert_eq!(
+                result,
+                std::fs::read_to_string(dir.path().join("result")).unwrap()
+            );
+        } else {
+            let tmp = PathBuf::from(std::env::var_os("RERA21_CONFIG_DIR").unwrap());
+            std::fs::write(tmp.join("result"), result).unwrap();
+        }
     }
 }

@@ -62,14 +62,14 @@ pub fn encode(req: &Request) -> Option<Vec<u8>> {
         Request::Move { ids, x, y } => {
             out.push(OP_MOVE);
             put_ids(&mut out, ids)?;
-            put_i32(&mut out, *x);
-            put_i32(&mut out, *y);
+            put_i32(&mut out, *x)?;
+            put_i32(&mut out, *y)?;
         }
         Request::Gather { ids, x, y } => {
             out.push(OP_GATHER);
             put_ids(&mut out, ids)?;
-            put_i32(&mut out, *x);
-            put_i32(&mut out, *y);
+            put_i32(&mut out, *x)?;
+            put_i32(&mut out, *y)?;
         }
         Request::GroupTarget { ids, target } => {
             out.push(OP_GROUP_TARGET);
@@ -94,14 +94,14 @@ pub fn encode(req: &Request) -> Option<Vec<u8>> {
         Request::AttackGround { ids, x, y } => {
             out.push(OP_ATTACK_GROUND);
             put_ids(&mut out, ids)?;
-            put_i32(&mut out, *x);
-            put_i32(&mut out, *y);
+            put_i32(&mut out, *x)?;
+            put_i32(&mut out, *y)?;
         }
         Request::AttackTerrain { ids, x, y, force } => {
             out.push(OP_ATTACK_TERRAIN);
             put_ids(&mut out, ids)?;
-            put_i32(&mut out, *x);
-            put_i32(&mut out, *y);
+            put_i32(&mut out, *x)?;
+            put_i32(&mut out, *y)?;
             put_bool(&mut out, *force);
         }
         Request::Produce { kind } => {
@@ -120,8 +120,8 @@ pub fn encode(req: &Request) -> Option<Vec<u8>> {
         Request::AttackMove { ids, x, y } => {
             out.push(OP_ATTACK_MOVE);
             put_ids(&mut out, ids)?;
-            put_i32(&mut out, *x);
-            put_i32(&mut out, *y);
+            put_i32(&mut out, *x)?;
+            put_i32(&mut out, *y)?;
         }
         Request::Guard { ids } => {
             out.push(OP_GUARD);
@@ -130,8 +130,8 @@ pub fn encode(req: &Request) -> Option<Vec<u8>> {
         Request::GuardArea { ids, x, y } => {
             out.push(OP_GUARD_AREA);
             put_ids(&mut out, ids)?;
-            put_i32(&mut out, *x);
-            put_i32(&mut out, *y);
+            put_i32(&mut out, *x)?;
+            put_i32(&mut out, *y)?;
         }
         Request::Escort { ids, target } => {
             out.push(OP_ESCORT);
@@ -152,8 +152,8 @@ pub fn encode(req: &Request) -> Option<Vec<u8>> {
         }
         Request::Place { x, y, type_id } => {
             out.push(OP_PLACE);
-            put_i32(&mut out, *x);
-            put_i32(&mut out, *y);
+            put_i32(&mut out, *x)?;
+            put_i32(&mut out, *y)?;
             put_opt_str(&mut out, type_id.as_deref())?;
         }
         Request::Sell { id } => {
@@ -162,8 +162,8 @@ pub fn encode(req: &Request) -> Option<Vec<u8>> {
         }
         Request::SellWall { x, y } => {
             out.push(OP_SELL_WALL);
-            put_i32(&mut out, *x);
-            put_i32(&mut out, *y);
+            put_i32(&mut out, *x)?;
+            put_i32(&mut out, *y)?;
         }
         Request::CancelBuild { type_id } => {
             out.push(OP_CANCEL_BUILD);
@@ -242,8 +242,8 @@ pub fn encode(req: &Request) -> Option<Vec<u8>> {
         Request::Support { key, x, y } => {
             out.push(OP_SUPPORT);
             put_str(&mut out, key)?;
-            put_i32(&mut out, *x);
-            put_i32(&mut out, *y);
+            put_i32(&mut out, *x)?;
+            put_i32(&mut out, *y)?;
         }
         Request::ChronoShift {
             key,
@@ -252,10 +252,10 @@ pub fn encode(req: &Request) -> Option<Vec<u8>> {
         } => {
             out.push(OP_CHRONO_SHIFT);
             put_str(&mut out, key)?;
-            put_i32(&mut out, source[0]);
-            put_i32(&mut out, source[1]);
-            put_i32(&mut out, target[0]);
-            put_i32(&mut out, target[1]);
+            put_i32(&mut out, source[0])?;
+            put_i32(&mut out, source[1])?;
+            put_i32(&mut out, target[0])?;
+            put_i32(&mut out, target[1])?;
         }
     }
     Some(out)
@@ -433,8 +433,12 @@ fn put_u32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
-fn put_i32(out: &mut Vec<u8>, v: i32) {
+fn put_i32(out: &mut Vec<u8>, v: i32) -> Option<()> {
+    if v.unsigned_abs() > crate::battle::MAX_MAP_AXIS as u32 {
+        return None;
+    }
     out.extend_from_slice(&v.to_le_bytes());
+    Some(())
 }
 
 fn put_bool(out: &mut Vec<u8>, v: bool) {
@@ -728,6 +732,14 @@ mod tests {
 
     #[test]
     fn bad_packets() {
+        assert!(
+            encode(&Request::Move {
+                ids: vec![1],
+                x: i32::MIN,
+                y: 0
+            })
+            .is_none()
+        );
         assert!(decode(&[]).is_none());
         assert!(decode(&[0]).is_none());
         assert!(decode(&[255]).is_none());

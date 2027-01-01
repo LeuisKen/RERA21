@@ -347,6 +347,7 @@ impl Menu {
         self.lan_action(Action::Leave);
     }
 
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn take_solo_config(&mut self) -> Option<Config> {
         let (saved, _) = self.lan.solo.take()?;
         // A remote start can arrive mid-click. Retire the room and all input,
@@ -375,6 +376,7 @@ impl Menu {
 
     /// A server update can arrive between the two halves of a click. Do not
     /// let an old editor modify a newly occupied row or a replacement map.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn update_lan(&mut self, mut view: View, cfg: &mut Config) {
         let entering = self.panel.room.is_none();
         if let Some(room) = view.room.take() {

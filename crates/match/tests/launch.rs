@@ -218,18 +218,18 @@ fn profile_selection_is_explicit_and_strictly_versioned() {
 }
 
 #[test]
-fn online_host_validates_combined_capacity_before_handoff() {
-    use rera21_profiles::seats::{ONLINE_INITIAL_SEATS, side_for_row};
-    for count in [ONLINE_INITIAL_SEATS, ONLINE_INITIAL_SEATS + 1] {
+fn online_host_validates_human_rows_separately_from_map_capacity() {
+    use rera21_profiles::seats::{ONLINE_INITIAL_SEATS, SOLO_MAX_SEATS, side_for_row};
+    for humans in [2, ONLINE_INITIAL_SEATS, ONLINE_INITIAL_SEATS + 1] {
         let mut input = example();
         input["mode"] = json!("online");
         input["gameOpts"]["mapId"] = json!("rmg-v1-160-13.rmg");
         input["gameOpts"]["seats"] = json!(
-            (0..count)
+            (0..SOLO_MAX_SEATS)
                 .map(|i| [
                     side_for_row(i).unwrap(),
                     0,
-                    if i < 2 { 0 } else { 2 },
+                    if i < humans { 0 } else { 2 },
                     0,
                     i as u8,
                     (i + 1) as u8
@@ -237,7 +237,7 @@ fn online_host_validates_combined_capacity_before_handoff() {
                 .collect::<Vec<_>>()
         );
         let report = rera21_match::launch(&serde_json::to_vec(&input).unwrap(), true);
-        if count == ONLINE_INITIAL_SEATS {
+        if humans <= ONLINE_INITIAL_SEATS {
             assert_eq!(report.events[0]["event"], "validated");
         } else {
             assert_eq!(report.events[0]["code"], "invalid_seats");
@@ -257,7 +257,13 @@ fn online_distinguishes_start_slots_from_occupied_rows() {
             .remove(0)
     };
     assert_eq!(check(&input)["event"], "validated");
-    for (index, value) in [(0, 14), (0, 2), (0, 3), (0, 0), (5, 160), (5, 161)] {
+    // Row 12 is a valid computer but is beyond the current human slots.
+    let mut extended = input.clone();
+    extended["gameOpts"]["seats"][1][0] = json!(14);
+    assert_eq!(check(&extended)["event"], "validated");
+    extended["gameOpts"]["seats"][1][2] = json!(0);
+    assert_eq!(check(&extended)["code"], "invalid_seats");
+    for (index, value) in [(0, 162), (0, 2), (0, 3), (0, 0), (5, 160), (5, 161)] {
         let mut conflict = input.clone();
         conflict["gameOpts"]["seats"][1][index] = json!(value);
         assert_eq!(check(&conflict)["code"], "invalid_seats");

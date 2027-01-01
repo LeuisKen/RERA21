@@ -256,6 +256,7 @@ impl Panel {
         }
     }
 
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(super) fn sync_room(
         &mut self,
         overlay: &[(String, String)],

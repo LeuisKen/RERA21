@@ -1692,7 +1692,9 @@ fn lan_players_cannot_use_rows_past_the_first_twelve() {
                 setup.rows[row].cpu = cpu;
                 let err = active_skirmish_seats(&setup).unwrap_err();
                 assert!(
-                    err.contains(&format!("LAN seat {row}: players can only use the first 12")),
+                    err.contains(&format!(
+                        "LAN seat {row}: players can only use the first 12"
+                    )),
                     "{err}"
                 );
             }

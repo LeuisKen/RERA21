@@ -111,6 +111,7 @@ fn button(c: &mut Canvas, rect: Rect, name: &str, hover: (i32, i32), enabled: bo
 }
 
 impl Roster {
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(super) fn sync_room(&mut self, reset: bool, local: usize, humans: u32) {
         if reset {
             *self = Self {

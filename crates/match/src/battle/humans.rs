@@ -18,6 +18,11 @@ pub(super) struct Human {
 }
 
 impl BattleSession {
+    /// A defeated player can leave even while the other teams keep playing.
+    pub fn local_human_defeated(&self) -> bool {
+        self.settlement.defeated(self.local_side)
+    }
+
     pub(super) fn open_humans(
         &mut self,
         seats: &[SkirmishSeat],
