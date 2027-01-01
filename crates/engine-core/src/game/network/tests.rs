@@ -372,6 +372,10 @@ fn scenario(profile: &str, roster: Roster) {
         if games.iter().any(|g| !g.lan.active()) {
             break;
         }
+        if games.iter().all(|g| g.session.is_some()) {
+            // Only socket delivery remains once all maps are loaded.
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
     for g in &games {
         assert!(
@@ -492,7 +496,8 @@ fn scenario(profile: &str, roster: Roster) {
             h.capture(g, &format!("production-{i}"));
         }
         assert!(games[1].resign_skirmish());
-        for _ in 0..512 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
             for g in &mut games {
                 if !g.settled_skirmish() {
                     g.run_steps(1)
@@ -501,6 +506,15 @@ fn scenario(profile: &str, roster: Roster) {
             if games.iter().all(|g| g.settled_skirmish()) {
                 break;
             }
+            assert!(
+                Instant::now() < deadline,
+                "{profile} resignation did not settle: {:?}",
+                games
+                    .iter()
+                    .map(|g| (g.lan.local(), g.tick(), &g.message))
+                    .collect::<Vec<_>>()
+            );
+            std::thread::sleep(Duration::from_millis(1));
         }
         for (i, g) in games.iter().enumerate() {
             assert!(
