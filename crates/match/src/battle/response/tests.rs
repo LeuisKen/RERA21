@@ -47,6 +47,42 @@ fn ids(chosen: &[(u32, i32)]) -> Vec<u32> {
     chosen.iter().map(|&(id, _)| id).collect()
 }
 
+/// Conscripts at the given cells against an attacker at (66, 64), in roster order.
+fn conscripts(cells: &[(i32, i32)]) -> CallSelection {
+    let mut selection = CallSelection::new(45);
+    for (id, &(x, y)) in (1..).zip(cells) {
+        let square = ((x - 66) * 256).pow(2) + ((y - 64) * 256).pow(2);
+        let score = defense_score(square.isqrt(), 4 * 256, combat_speed_lepton(4), 5);
+        selection.consider(id, score);
+    }
+    selection
+}
+
+#[test]
+fn equal_scores_give_one_unit_several_places_in_a_mission() {
+    // Cells and answers of a run of the reference client: only three of fourteen came.
+    let cells = [
+        (96, 100),
+        (94, 98),
+        (92, 96),
+        (90, 94),
+        (88, 92),
+        (86, 90),
+        (84, 88),
+        (82, 86),
+        (80, 84),
+        (78, 82),
+        (98, 102),
+        (100, 104),
+        (76, 84),
+        (102, 106),
+    ];
+    assert_eq!(ids(conscripts(&cells).ranked()), [10, 10, 13, 13, 9, 9]);
+    // A dense group has no better candidate after the first six.
+    let group: Vec<_> = (0..14).map(|n| (84 + n % 3, 84 + n / 3)).collect();
+    assert_eq!(ids(conscripts(&group).ranked()), [1, 2, 3, 4, 5, 6]);
+}
+
 #[test]
 fn help_stops_as_soon_as_its_threat_exceeds_the_budget() {
     let chosen = [(1, 50), (2, 40), (3, 30), (4, 20)];

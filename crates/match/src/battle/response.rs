@@ -1,5 +1,6 @@
 //! How a computer house answers a hit on its base: how much help an attacker is worth, which
-//! units help best, and when the same attacker brings help again.
+//! units help best, and when the same attacker brings help again. The opponents of a skirmish
+//! and the houses of a mission share these rules.
 
 /// Used when the rules have no `ComputerBaseDefenseResponse`.
 pub(crate) const DEFAULT_RESPONSE: i32 = 3;
@@ -133,6 +134,67 @@ impl DefenseSelection {
 
     pub(crate) fn ranked(&self) -> &[(u32, i32)] {
         &self.slots[..usize::from(self.len)]
+    }
+}
+
+/// The choice of a house in a mission. It reproduces the places of the reference client, where
+/// fewer than six units can answer although more are available: the seventh candidate only sets
+/// the lowest score, and a later one takes every place with that score. A unit with several
+/// places counts several times.
+pub(crate) struct CallSelection {
+    budget: i32,
+    places: [(u32, i32); PLACES],
+    len: usize,
+    lowest: i32,
+}
+
+impl CallSelection {
+    pub(crate) fn new(budget: i32) -> Self {
+        Self {
+            budget,
+            places: [(0, 0); PLACES],
+            len: 0,
+            lowest: 0,
+        }
+    }
+
+    pub(crate) fn budget(&self) -> i32 {
+        self.budget
+    }
+
+    /// A unit that fights the attacker already covers a part of the budget.
+    pub(crate) fn engaged(&mut self, threat: i32) {
+        self.budget = self.budget.saturating_sub(threat);
+    }
+
+    pub(crate) fn consider(&mut self, id: u32, score: i32) {
+        if self.len < PLACES {
+            self.places[self.len] = (id, score);
+            self.len += 1;
+        } else if score > self.lowest {
+            let mut next = score;
+            for place in &mut self.places {
+                if place.1 == self.lowest {
+                    *place = (id, score);
+                } else {
+                    next = next.min(place.1);
+                }
+            }
+            self.lowest = next;
+        }
+    }
+
+    /// Best first. Equal scores change their order in the same way as in the reference client,
+    /// because each place draws a random number.
+    pub(crate) fn ranked(&mut self) -> &[(u32, i32)] {
+        for i in 1..self.len {
+            for j in i..self.len {
+                if self.places[i - 1].1 < self.places[j].1 {
+                    self.places.swap(i - 1, j);
+                }
+            }
+        }
+        &self.places[..self.len]
     }
 }
 

@@ -73,7 +73,9 @@ mod playable;
 mod powers;
 mod production;
 mod projectiles;
+mod relief;
 mod repair_fire;
+pub use relief::{HelpCall, HelpOffer, HelpOrder};
 mod rings;
 mod routes;
 mod scenario;
@@ -900,6 +902,8 @@ struct Agent {
     pub(super) hunting: bool,
     /// First ground search waits for the team to receive the passenger.
     landing_search: bool,
+    /// What the unit still does for a building that called for help.
+    relief: relief::Relief,
     /// A vehicle retains a firing position separately from the ordered object.
     /// Shared by area sentries, ground Hunt, directed fire and mobile repair.
     firing_goal: Option<(u16, u16)>,
@@ -1015,6 +1019,7 @@ fn idle_agent() -> Agent {
         lift: [0, 1, 1],
         waiting_harvest: false,
         sleeping: false,
+        relief: relief::Relief::None,
         hunting: false,
         landing_search: false,
         firing_goal: None,
@@ -1288,6 +1293,7 @@ pub struct Battle {
     factory_exits: Vec<factory_exit::FactoryExit>,
     /// Trainees that still hold their producer, in order of birth.
     recruits: barracks::Recruits,
+    help: relief::HelpLog,
     /// Sparse active C4 building ids (sorted). Empty → O(1) [`Battle::tick_charges`].
     charges: Vec<u32>,
     /// Fuse-expiry demolitions from the latest tick (compact reuse buffer).
@@ -1462,6 +1468,7 @@ impl Battle {
             apron_cells: BTreeMap::new(),
             factory_exits: Vec::new(),
             recruits: Vec::new(),
+            help: relief::HelpLog::default(),
             charges: Vec::new(),
             demolitions: Vec::new(),
             abilities: abilities::Abilities::default(),
@@ -2709,6 +2716,7 @@ impl Battle {
                 }
                 self.agents[i].hunting = false;
                 self.agents[i].landing_search = false;
+                self.agents[i].relief.replace();
                 self.agents[i].firing_goal = None;
                 self.agents[i].motion.track.retry = None;
                 self.agents[i].way.traffic_until = None;

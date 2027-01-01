@@ -461,6 +461,7 @@ impl Battle {
             self.clear_charge_fields(ti);
             // Living→dead via fuse; attacker is the charge planter (first wins).
             // No forged attacker when provenance is missing — Demolition still uses 0.
+            self.call_for_help(ti, attacker.unwrap_or(0));
             let before = self.units[ti].hp;
             self.units[ti].hp = 0;
             self.record_fall(ti, 0, owner, super::LossCause::Demolition);

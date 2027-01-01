@@ -908,6 +908,7 @@ impl Battle {
 
     /// Preserve only the suffix added by the host after the last simulation step.
     pub(super) fn begin_wound_tick(&mut self) {
+        self.help.begin_step();
         let p = &mut self.projectiles;
         p.wounds.drain(..p.settled_end);
         p.house_hits.drain(..p.settled_house_end);
@@ -922,6 +923,7 @@ impl Battle {
     }
 
     pub(super) fn finish_wound_tick(&mut self) {
+        self.help.finish_step();
         self.projectiles.settled_end = self.projectiles.wounds.len();
         self.projectiles.settled_house_end = self.projectiles.house_hits.len();
         self.projectiles.settled_cues = self.projectiles.damage_cues.len();
@@ -3096,6 +3098,9 @@ impl Battle {
             {
                 continue;
             }
+            if flight.damage > 0 {
+                self.call_for_help(vi, flight.from_id);
+            }
             // Iron curtain / temporal warp: no ordinary HP from this detonation.
             if self.status_invulnerable(victim_id) {
                 if let Some(index) = impact_index {
@@ -3146,6 +3151,7 @@ impl Battle {
                 if after > 0 {
                     self.scatter_on_wound(vi, flight.from_id, flight.firer_side);
                 }
+                self.call_for_escort(vi, flight.from_id, before);
                 // Campaign hostility counts health lost, excluding overkill.
                 let wound = if self.campaign {
                     before.saturating_sub(after.max(0))
@@ -3651,7 +3657,8 @@ impl Battle {
                             .script_members
                             .binary_search(&self.units[ti].id)
                             .is_err())));
-        if !idle && !answering && sentry.motion.jet == 0 {
+        let helper = sentry.relief.is_active();
+        if !idle && !answering && !helper && sentry.motion.jet == 0 {
             return;
         }
         let Some(ai) = self.retaliation_source(ti, flight.from_id, flight.firer_side) else {
@@ -3661,6 +3668,10 @@ impl Battle {
             return;
         }
         let attacker_id = flight.from_id;
+        if helper && !self.end_rescue_for(ti, ai) {
+            return;
+        }
+        let answering = answering || (helper && !idle && self.agents[ti].motion.jet == 0);
         if !idle && !answering {
             self.answer_hover_fire(ti, attacker_id);
             return;

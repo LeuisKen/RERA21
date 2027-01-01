@@ -1791,8 +1791,13 @@ impl Battle {
     }
 
     fn health_band_at(&self, ui: usize) -> HealthBand {
+        self.health_band_of(ui, self.units[ui].hp)
+    }
+
+    /// Visible condition of a unit with `hp` left.
+    pub(super) fn health_band_of(&self, ui: usize, hp: i32) -> HealthBand {
         let max = self.unit_max_hp(ui).max(1);
-        let hp = self.units[ui].hp.max(0);
+        let hp = hp.max(0);
         let percent = ((hp as i64) * 100 / i64::from(max)) as u16;
         let g = &self.abilities.globals;
         HealthBand::from_percent(percent, g.condition_yellow_1000, g.condition_red_1000)

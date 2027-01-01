@@ -263,6 +263,7 @@ impl Battle {
         self.agents[i].engineer_target = None;
         self.agents[i].sleeping = false;
         self.agents[i].hunting = true;
+        self.agents[i].relief.replace();
         self.agents[i].retaliate = false;
         self.agents[i].maneuver = Maneuver::None;
         // Leaving a team replaces the mission, but not a journey already
@@ -325,6 +326,7 @@ impl Battle {
             || a.hunting
             || a.worker
             || a.sleeping
+            || a.relief.is_active()
             || self.is_sticky_watch(i)
             || self.person_controlled(i)
             || self.script_members.binary_search(&self.units[i].id).is_ok()
@@ -479,6 +481,13 @@ impl Battle {
     /// Skips targets that fail [`Battle::can_engage_target`] (weapon / captive rules)
     /// or [`Battle::auto_target_visible`] (cloak / disguise), matching auto-acquire.
     pub(super) fn hunt_nearest_foe(&mut self, ui: usize) -> Option<u32> {
+        // A global search measures between object centers in world units.
+        // Using cell rings here collapses entire rows of distinct targets.
+        self.hunt_foe_from(ui, self.object_center_256(ui))
+    }
+
+    /// The same search for a unit that looks after another place.
+    pub(super) fn hunt_foe_from(&mut self, ui: usize, origin: [i32; 3]) -> Option<u32> {
         if !self.has_weapon(ui) {
             return None;
         }
@@ -489,9 +498,6 @@ impl Battle {
             return self.berserk_hunt_target(ui);
         }
         let region = self.search_region(ui);
-        // A global search measures between object centers in world units.
-        // Using cell rings here collapses entire rows of distinct targets.
-        let origin = self.object_center_256(ui);
         let mut best = None;
         for (ti, u) in self.units.iter().enumerate() {
             if u.hp <= 0 || !self.combat_may_target(ui, ti) {

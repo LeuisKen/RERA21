@@ -86,6 +86,7 @@ fn techno(id: &str, power: i32, factory: &str) -> Techno {
         selectable_combatant: true,
         search: Default::default(),
         threat_posed: None,
+        to_protect: false,
         unsellable: false,
         c4_delay: None,
         close_range: false,

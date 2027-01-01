@@ -12,8 +12,8 @@ pub(super) use orders::facility_mark as orders_facility_mark;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rera21_sim::battle::{
-    Battle, CampaignEvent, Holder, KIND_BASE, KIND_INFANTRY, KIND_TANK, SIDE_ALLY, SIDE_ENEMY,
-    SIDE_PLAYER, ScriptTarget, TICKS_PER_SECOND,
+    Battle, CampaignEvent, HelpOrder, Holder, KIND_BASE, KIND_INFANTRY, KIND_TANK, SIDE_ALLY,
+    SIDE_ENEMY, SIDE_PLAYER, ScriptTarget, TICKS_PER_SECOND,
 };
 
 const MAX_SCRIPT_SLOTS: usize = 50;
@@ -22,6 +22,8 @@ const MAX_STEPS_PER_TICK: u32 = 16;
 /// TODO(compat): when house aiTriggerDifficulty is visible here, lobby native uses 1 tick.
 const DEPLOY_RETRY_TICKS: u32 = 15;
 const ATTACK_MISS_WAIT: u32 = 1;
+/// Parameter of line 11 for a watch over the surroundings.
+const MISSION_AREA_GUARD: i32 = 11;
 /// Pause before looking again for a way into, or a shot at, the named building.
 const ENGAGE_RETRY_TICKS: u32 = TICKS_PER_SECOND;
 /// AssignMission refresh interval (native TeamClass ~15 ticks).
@@ -172,8 +174,18 @@ struct TeamScriptRef {
     group: i32,
     priority: i32,
     members_recruitable: bool,
+    /// TeamType `IsBaseDefense`. Its members help buildings under attack.
+    base_defense: bool,
     /// TeamTypes `Full=yes` — reinforcement preload only (not recruit).
     full: bool,
+}
+
+/// What the team of a unit permits when a building calls for help.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum HelpDuty {
+    Barred,
+    Free,
+    Team(HelpOrder),
 }
 
 impl TeamScriptRef {
@@ -852,6 +864,37 @@ impl Teams {
             return None;
         }
         Some(self.recruitment.get(&id).copied().unwrap_or_default())
+    }
+
+    /// Both recruitment flags of the unit have to be set. A team that does not defend the
+    /// base keeps its members. The current line of a base defense team decides how far its
+    /// members can go.
+    pub(super) fn help_duty(&self, id: u32) -> HelpDuty {
+        let state = self.recruitment.get(&id).copied().unwrap_or_default();
+        if !state.scripted || !state.automatic {
+            return HelpDuty::Barred;
+        }
+        let Some(group) = self.unit_group.get(&id).and_then(|g| self.groups.get(g)) else {
+            return HelpDuty::Free;
+        };
+        if !self.teams.get(&group.team).is_some_and(|t| t.base_defense) {
+            return HelpDuty::Barred;
+        }
+        // Members of a team that still gathers keep their own guard mission.
+        if group.assembly != Assembly::Ready {
+            return HelpDuty::Team(HelpOrder::Guard);
+        }
+        HelpDuty::Team(match group.phase {
+            Phase::Assigning {
+                mission: MISSION_AREA_GUARD,
+                ..
+            } => HelpOrder::Guard,
+            Phase::Moving { .. } | Phase::Patrolling { .. } | Phase::Gathering { .. } => {
+                HelpOrder::Detour
+            }
+            // Every other line gives its own mission again at once.
+            _ => HelpOrder::Hold,
+        })
     }
 
     /// Inventory cannot borrow from lower-priority teams and is independent
@@ -3630,6 +3673,7 @@ fn read_team_scripts(
         let priority = field("Priority")
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(7);
+        let base_defense = field("IsBaseDefense").is_some_and(parse_bool_flag);
         let members_recruitable = field("AreTeamMembersRecruitable").is_none_or(parse_bool_flag);
         teams.insert(
             key,
@@ -3647,6 +3691,7 @@ fn read_team_scripts(
                 group,
                 priority,
                 members_recruitable,
+                base_defense,
             },
         );
     }

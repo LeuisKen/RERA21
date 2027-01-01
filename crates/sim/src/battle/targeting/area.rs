@@ -148,7 +148,16 @@ impl Battle {
         post: (i32, i32),
         explored: &'a dyn Fn(u8, i32, i32) -> bool,
     ) -> Search<'a> {
-        let island = self.search_region(i);
+        Search {
+            explored: (!self.computer_controlled(i)).then_some(explored),
+            post,
+            radius: self.watch_radius(i),
+            island: self.search_region(i),
+        }
+    }
+
+    /// How far an area guard looks for enemies, in 1/256 cells.
+    pub(in crate::battle) fn watch_radius(&self, i: usize) -> i32 {
         let a = &self.agents[i];
         let range = if a.guard_range_256 > 0 {
             a.guard_range_256
@@ -161,12 +170,7 @@ impl Battle {
         } else {
             super::kind_stats(self.units[i].kind).range * 256
         };
-        Search {
-            explored: (!self.computer_controlled(i)).then_some(explored),
-            post,
-            radius: range.saturating_mul(2).clamp(0, 16 * 256),
-            island,
-        }
+        range.saturating_mul(2).clamp(0, 16 * 256)
     }
 
     /// Follow a living friendly object on the guard mission clock. The

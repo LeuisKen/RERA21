@@ -1,3 +1,4 @@
+mod base_defense;
 mod charge_crew;
 mod crushing;
 mod depot_billing;
@@ -1745,6 +1746,7 @@ fn verses_missing_default_full_and_explicit_zero_kept() {
         selectable_combatant: true,
         search: Default::default(),
         threat_posed: None,
+        to_protect: false,
         unsellable: false,
         c4_delay: None,
         close_range: false,
@@ -1848,6 +1850,7 @@ fn sample_techno(
         selectable_combatant: true,
         search: Default::default(),
         threat_posed: None,
+        to_protect: false,
         unsellable: false,
         c4_delay: None,
         close_range: false,

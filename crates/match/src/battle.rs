@@ -57,7 +57,7 @@ pub(crate) use opponent::under_strength;
 mod orders;
 use rera21_parallel as parallel;
 mod reinforcement;
-mod response;
+pub(crate) mod response;
 mod score;
 mod settlement;
 pub use score::SkirmishResult;
@@ -5641,6 +5641,10 @@ impl BattleSession {
             mission.count_retiring_infantry(battle, rules);
             // New events emitted by actions belong to the next observe window.
             battle.clear_campaign_events();
+            // Helpers leave before a trigger or a team can give them another task.
+            if let Some(rules) = rules {
+                mission.defend_bases(battle, rules, |id| techno_for(unit_meta, rules, id));
+            }
         }
         let mut changes = effects::Changes::default();
         let (mut pass, mission) = self.mission_pass();
