@@ -203,6 +203,9 @@ pub enum CombatVisualKind {
     CratePickup(PowerupKind),
     /// A producer successfully released a unit.
     UnitCreated,
+    /// The unit that completed a production order. Reinforcements, free copies
+    /// and units that come into view do not count.
+    ProductFinished,
     /// The workers of a lost depot are free. Each crew announces it once.
     WorkersFreed,
     /// Announced when a live unit first observes its earned rank.

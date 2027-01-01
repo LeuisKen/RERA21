@@ -1178,6 +1178,7 @@ impl Art {
             | CombatVisualKind::WallCrushed { .. }
             | CombatVisualKind::VehicleCrushed
             | CombatVisualKind::UnitCreated
+            | CombatVisualKind::ProductFinished
             | CombatVisualKind::ChargeAttached
             | CombatVisualKind::Restored
             | CombatVisualKind::ShipSinking

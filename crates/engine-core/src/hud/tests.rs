@@ -1378,6 +1378,7 @@ fn repair_and_sell_toggle_modes() {
         repair.x, repair.y, &state, &mut input, &mut speed, &land, &mut cam,
     );
     assert_eq!(input.mode, Mode::Repair);
+    assert_eq!(hud.take_button_sound(), Some("genericclick"));
 
     let sell = hud
         .hits
@@ -1394,6 +1395,11 @@ fn repair_and_sell_toggle_modes() {
         sell.x, sell.y, &state, &mut input, &mut speed, &land, &mut cam,
     );
     assert_eq!(input.mode, Mode::Sell);
+    assert_eq!(hud.take_button_sound(), Some("genericclick"));
+    // The keys for the same modes are silent.
+    hud.sidebar_command(crate::commands::Command::ToggleSell, &mut input);
+    assert_eq!(input.mode, Mode::Normal);
+    assert_eq!(hud.take_button_sound(), None);
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -3076,7 +3082,7 @@ fn tab_hotkey_only_navigates_populated_mobile_and_support_tabs() {
     for tab in [TAB_INFANTRY, TAB_VEHICLE, TAB_DEFENSE] {
         hud.tab_hotkey(tab, &state, &mut input);
         assert_eq!(hud.active_tab, tab);
-        assert!(!hud.take_tab_click());
+        assert_eq!(hud.take_button_sound(), None);
         assert_eq!(input.mode, Mode::Normal);
         assert_eq!(input.selected, [5]);
     }
@@ -3122,7 +3128,7 @@ fn a_mission_and_a_click_open_only_tabs_that_have_items() {
         TAB_VEHICLE
     );
 
-    assert!(!hud.take_tab_click());
+    assert_eq!(hud.take_button_sound(), None);
     let tabs: Vec<_> = hud
         .hits
         .iter()
@@ -3149,8 +3155,11 @@ fn a_mission_and_a_click_open_only_tabs_that_have_items() {
     ] {
         hud.click(x, y, &state, &mut input, &mut speed, &land, &mut cam);
         assert_eq!(hud.active_tab, open);
-        assert_eq!(hud.take_tab_click(), (x, y) != empty);
-        assert!(!hud.take_tab_click());
+        assert_eq!(
+            hud.take_button_sound(),
+            ((x, y) != empty).then_some("guitabsound")
+        );
+        assert_eq!(hud.take_button_sound(), None);
     }
     let _ = fs::remove_dir_all(&root);
 }
@@ -3190,8 +3199,8 @@ fn touch_tabs_emit_one_sound_per_enabled_tap() {
             &mut (0, 0),
         );
         assert_eq!(hud.active_tab, if enabled { tab } else { before });
-        assert_eq!(hud.take_tab_click(), enabled);
-        assert!(!hud.take_tab_click());
+        assert_eq!(hud.take_button_sound(), enabled.then_some("guitabsound"));
+        assert_eq!(hud.take_button_sound(), None);
     }
     let _ = fs::remove_dir_all(root);
 }

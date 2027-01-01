@@ -5197,7 +5197,9 @@ impl BattleSession {
             }
             if matches!(
                 event.kind,
-                CombatVisualKind::TurretMotion { turning: true } | CombatVisualKind::UnitCreated
+                CombatVisualKind::TurretMotion { turning: true }
+                    | CombatVisualKind::UnitCreated
+                    | CombatVisualKind::ProductFinished
             ) && !unit_by_sorted_id(battle.units(), event.target)
                 .is_some_and(|u| u.hp > 0 && unit_visible(u, vision, battle))
             {
@@ -5241,6 +5243,7 @@ impl BattleSession {
                     .and_then(|r| r.wall_names.get(&overlay))
                     .cloned(),
                 CombatVisualKind::UnitCreated
+                | CombatVisualKind::ProductFinished
                 | CombatVisualKind::ControlReleased
                 | CombatVisualKind::Crushed
                 | CombatVisualKind::VehicleCrushed

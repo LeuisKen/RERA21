@@ -593,7 +593,6 @@ fn mounted_promotion_bursts_and_transfers_reach_the_silent_mixer() {
         ("HornetDie", 14),
         ("GenAircraftCrash", 15),
         ("KirovDie", 16),
-        ("KirovCrash", 17),
         ("PlaceBuilding", 18),
         ("SlaveMinerDeploy", 19),
         ("SlaveMinerUndeploy", 20),
@@ -605,6 +604,7 @@ fn mounted_promotion_bursts_and_transfers_reach_the_silent_mixer() {
         assert_eq!(starts[0] / span, block, "{name}: {log}");
     }
     assert!(times("KirovVoiceDie").is_empty());
+    assert!(times("KirovCrash").is_empty());
     for (slot, (kind, name)) in pickups.iter().enumerate() {
         let first = 23 + 2 * slot;
         let blocks = times(name)
@@ -629,7 +629,7 @@ fn mounted_promotion_bursts_and_transfers_reach_the_silent_mixer() {
     for (i, block) in pcm.chunks_exact(span * 4).enumerate() {
         assert_eq!(
             block.iter().any(|&b| b != 0),
-            !matches!(i, 2 | 9)
+            !matches!(i, 2 | 9 | 17)
                 && (i < 23
                     || i % 2 == 1
                     || pickups.get((i - 23) / 2).is_some_and(|p| p.0 == Reveal)),
@@ -910,4 +910,184 @@ fn mounted_ra2_skirmish_defeat() {
         assert!(log.contains(name), "missing {name} in {log}");
     }
     assert_eq!(seen, [11, 12].into());
+}
+
+/// A client with silent samples. It writes the name of every sound it starts.
+#[cfg(not(target_arch = "wasm32"))]
+struct Ear {
+    audio: Audio,
+    dir: tempfile::TempDir,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Ear {
+    fn new(rules: &str, sounds: &[&str]) -> Self {
+        use crate::audio::{catalog::Bank, catalog::Bus, catalog::Spec, source::Clip};
+        let mut catalog = Catalog::default();
+        let mut bank = Bank::default();
+        for (id, name) in sounds.iter().enumerate() {
+            catalog.names.insert(name.to_ascii_lowercase(), id);
+            let wide = [("Range".into(), "1000".into())];
+            let spec = Spec::read(name, &wide, &[], Bus::Effects, vec![id]);
+            catalog.specs.push(spec);
+            bank.clips.push(Clip::silent(name));
+        }
+        let mut cues = Cues::default();
+        cues.bind(&catalog, &Ini::parse(rules.as_bytes()).unwrap());
+        let (catalog, settings) = (Arc::new(catalog), Settings::default());
+        let current = Arc::new(AtomicUsize::new(usize::MAX));
+        let mixer = mix::Mixer::new(44100, catalog.clone(), bank, settings, current.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let audio = Audio {
+            settings,
+            current,
+            speaking: Default::default(),
+            emblem: None,
+            cues,
+            catalog,
+            path: None,
+            music_enabled: false,
+            out: output::Output::new(mixer, None, Some(dir.path())),
+        };
+        Self { audio, dir }
+    }
+
+    fn heard(mut self) -> Vec<String> {
+        self.audio.advance(500.);
+        drop(self.audio);
+        let log = fs::read_to_string(self.dir.path().join("events.tsv")).unwrap();
+        log.lines()
+            .map(|line| line.split_whitespace().nth(1).unwrap().to_owned())
+            .collect()
+    }
+}
+
+/// Rules of a battle and of its sounds from the same text.
+#[cfg(not(target_arch = "wasm32"))]
+fn battle_with(rules: &str, extra: serde_json::Value) -> rera21_match::battle::BattleSession {
+    let ini = Ini::parse(rules.as_bytes()).unwrap();
+    let sections: serde_json::Map<_, _> = ini
+        .sections()
+        .map(|(name, entries)| (name.to_owned(), serde_json::json!(entries)))
+        .collect();
+    let mut start = serde_json::json!({
+        "op": "start", "profileId": "yuri", "width": 16, "height": 16, "blocked": [],
+        "faction": 0, "rules": sections
+    });
+    start
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    let mut session = rera21_match::battle::BattleSession::new();
+    let state = session.handle(&serde_json::to_vec(&start).unwrap());
+    assert!(matches!(state, BattleResponse::State { .. }), "{state:?}");
+    session
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_creation_sound_belongs_to_the_factory_and_not_to_the_first_sight() {
+    const RULES: &str = "[BuildingTypes]\n0=YARD\n1=HALL\n[InfantryTypes]\n0=HERO\n\
+        [YARD]\nStrength=1000\nFactory=BuildingType\nOwner=Americans\nFoundation=4x4\n\
+        [HALL]\nStrength=500\nFactory=InfantryType\nOwner=Americans\nFoundation=3x2\n\
+        TechLevel=1\nCreateUnitSound=Gate\n\
+        [HERO]\nStrength=100\nCost=1\nSpeed=4\nSight=5\nOwner=Americans\nTechLevel=1\n\
+        Prerequisite=HALL\nCreateSound=Hello\n";
+    let mut session = battle_with(
+        RULES,
+        serde_json::json!({
+            "types": {"1": "YARD", "2": "HALL", "3": "HERO"},
+            "units": [
+                {"id": 1, "side": 0, "kind": 2, "x": 1, "y": 1, "hp": 1000},
+                {"id": 2, "side": 0, "kind": 2, "x": 7, "y": 5, "hp": 500},
+                {"id": 3, "side": 1, "kind": 0, "x": 14, "y": 14, "hp": 100}
+            ]
+        }),
+    );
+    let land = crate::terrain::test_terrain_with_map(16, 16, [0, 0, 16, 16], vec![]);
+    let mut ear = Ear::new(RULES, &["Hello", "Gate"]);
+    let mut hud = Hud::default();
+    let mut old = session.handle(br#"{"op":"build","typeId":"HERO"}"#);
+    let BattleResponse::State { units, .. } = &mut old else {
+        panic!("{old:?}")
+    };
+    // The enemy soldier comes into view in the first step.
+    units.retain(|u| u.id != 3);
+    let heroes = |state: &BattleResponse| match state {
+        BattleResponse::State { units, .. } => units.iter().filter(|u| u.kind == 0).count(),
+        other => panic!("{other:?}"),
+    };
+    for _ in 0..200 {
+        let state = session.handle(br#"{"op":"step","ticks":1}"#);
+        for (event, ty, loss) in session.drain_combat_effects() {
+            let (ty, loss) = (ty.as_deref(), loss.as_ref());
+            ear.audio.loss(&mut hud, event, ty, loss, &land, (0, 0));
+        }
+        ear.audio
+            .updates(&state, Some(&old), &session, &land, (0, 0));
+        old = state;
+    }
+    assert_eq!(heroes(&old), 2);
+    assert_eq!(ear.heard(), ["Gate", "Hello"]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn only_planes_have_a_sound_for_the_impact() {
+    const RULES: &str = "[AudioVisual]\nImpactWaterSound=Splash\n\
+        [JET]\nLocomotor={4a582746-9839-11d1-b709-00a024ddafd1}\nImpactLandSound=Crash\n\
+        [GLIDER]\nLocomotor={4A582746-9839-11D1-B709-00A024DDAFD1}\n\
+        [BLIMP]\nLocomotor={92612C46-F71F-11d1-AC9F-006008055BB5}\nImpactLandSound=Crash\n";
+    let cells = vec![(2, 2, 0, 0), (5, 5, 0, crate::terrain::TERRAIN_WATER)];
+    let land = crate::terrain::test_terrain_with_map(8, 8, [0, 0, 8, 8], cells);
+    let mut ear = Ear::new(RULES, &["Crash", "Splash"]);
+    let mut hud = Hud::default();
+    for name in ["BLIMP", "GLIDER", "JET"] {
+        for cell in [2, 5] {
+            let event = CombatVisual {
+                tick: 1,
+                target: 1,
+                x: cell,
+                y: cell,
+                deck: 0,
+                side: 1,
+                footprint: (1, 1),
+                kind: CombatVisualKind::CrashImpact,
+            };
+            ear.audio
+                .loss(&mut hud, event, Some(name), None, &land, (0, 0));
+        }
+    }
+    assert_eq!(ear.heard(), ["Splash", "Crash", "Splash"]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn guard_orders_and_build_icons_answer_like_other_commands() {
+    const RULES: &str = "[AudioVisual]\nGuardSound=Bar\nGUIBuildSound=Click\n\
+        [InfantryTypes]\n0=HERO\n[HERO]\nStrength=100\nSpeed=4\nVoiceMove=Moving\n";
+    let mut session = battle_with(
+        RULES,
+        serde_json::json!({
+            "campaign": true,
+            "types": {"1": "HERO"},
+            "units": [{"id": 1, "side": 0, "kind": 0, "x": 2, "y": 2, "hp": 100}]
+        }),
+    );
+    let state = session.handle(br#"{"op":"state"}"#);
+    let ear = Ear::new(RULES, &["Bar", "Click", "Moving"]);
+    let type_id = "HERO".to_owned();
+    for request in [
+        Request::Guard { ids: vec![1] },
+        Request::PauseBuild {
+            type_id: type_id.clone(),
+        },
+        Request::CancelBuild {
+            type_id: Some(type_id),
+        },
+    ] {
+        let receipt = ear.audio.receipt(&request, Some(&state), &session);
+        ear.audio.accepted(receipt, &[]);
+    }
+    assert_eq!(ear.heard(), ["Bar", "Moving", "Click", "Click"]);
 }
