@@ -11,7 +11,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalSize, Size};
+use winit::dpi::PhysicalSize;
+#[cfg(not(target_os = "ios"))]
+use winit::dpi::{LogicalSize, Size};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
@@ -33,7 +35,9 @@ const PAINT_PERIOD: Duration = Duration::from_millis(15);
 const INPUT_SLICE: Duration = Duration::from_millis(5);
 
 /// Run the desktop shell until the window closes, the game quits, or `--frames` completes.
-pub fn run(cfg: Config) -> Result<(), String> {
+pub fn run(cfg: Config, on_window_ready: Option<fn(usize)>) -> Result<(), String> {
+    #[cfg(not(target_os = "ios"))]
+    let _ = on_window_ready;
     let frames_limit = cfg.frames;
     let snapshot = cfg.snapshot.clone();
     let script = match &cfg.script {
@@ -50,7 +54,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
     let capture_frames = plan_capture_frames(&script, frames_limit.is_some(), snapshot.is_some());
 
     let title = title::Title::new(cfg.interactive(), cfg.direct);
-    let game = Game::new(cfg)?;
+    let game = Game::new_boxed(cfg)?;
 
     // Only `--frames` measurement keeps wall samples; capacity is the bound.
     let frame_ms = match frames_limit {
@@ -58,10 +62,12 @@ pub fn run(cfg: Config) -> Result<(), String> {
         _ => Vec::new(),
     };
 
-    let mut app = App {
+    let mut app = Box::new(App {
         title,
         displays: displays::Displays::default(),
         game,
+        #[cfg(target_os = "ios")]
+        on_window_ready,
         canvas: Canvas::new(),
         window: None,
         presenter: None,
@@ -93,7 +99,10 @@ pub fn run(cfg: Config) -> Result<(), String> {
         started: Instant::now(),
         focused: true,
         visibility: Visibility::default(),
+        surface_needs_resize: false,
         dragging: false,
+        #[cfg(target_os = "ios")]
+        touch: TouchState::default(),
         #[cfg(target_os = "macos")]
         mouse: mac_mouse::Mouse::default(),
         cursor_physical: None,
@@ -102,7 +111,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
         modifiers: ModifiersState::empty(),
         fatal: None,
         finished: false,
-    };
+    });
 
     // Creating the native event loop alone can activate the application.
     // Scripted captures need neither a window nor a GPU surface.
@@ -126,7 +135,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
         let event_loop = EventLoop::new().map_err(|e| format!("event loop: {e}"))?;
         event_loop.set_control_flow(ControlFlow::Wait);
         event_loop
-            .run_app(&mut app)
+            .run_app(app.as_mut())
             .map_err(|e| format!("event loop: {e}"))?;
     }
 
@@ -148,7 +157,7 @@ struct Visibility {
 
 impl Visibility {
     fn drawable(&self) -> bool {
-        self.hidden_at.is_none()
+        !self.suspended && self.hidden_at.is_none()
     }
 
     fn host_available(&self) -> bool {
@@ -177,7 +186,9 @@ impl Visibility {
 struct App {
     title: title::Title,
     displays: displays::Displays,
-    game: Game,
+    game: Box<Game>,
+    #[cfg(target_os = "ios")]
+    on_window_ready: Option<fn(usize)>,
     canvas: Canvas,
     window: Option<Arc<Window>>,
     presenter: Option<Presenter>,
@@ -212,7 +223,10 @@ struct App {
     started: Instant,
     focused: bool,
     visibility: Visibility,
+    surface_needs_resize: bool,
     dragging: bool,
+    #[cfg(target_os = "ios")]
+    touch: TouchState,
     #[cfg(target_os = "macos")]
     mouse: mac_mouse::Mouse,
     cursor_physical: Option<(f64, f64)>,
@@ -401,6 +415,10 @@ impl App {
     }
 
     fn clear_presses(&mut self) {
+        #[cfg(target_os = "ios")]
+        {
+            self.touch = TouchState::default();
+        }
         self.game.clear_keys();
         self.modifiers = ModifiersState::empty();
         self.cursor_physical = None;
@@ -416,6 +434,10 @@ impl App {
     }
 
     fn leave_canvas(&mut self) {
+        #[cfg(target_os = "ios")]
+        {
+            self.touch = TouchState::default();
+        }
         self.dragging = false;
         self.pointer_logical = None;
         self.game.leave_canvas();
@@ -458,6 +480,11 @@ impl App {
         if size.width > 0 && size.height > 0 {
             self.prepare_surface(true);
         }
+        if self.visibility.suspended {
+            self.surface_needs_resize = true;
+            return;
+        }
+        self.surface_needs_resize = false;
         if let Some(presenter) = self.presenter.as_mut() {
             presenter.resize(size.width, size.height);
         }
@@ -704,6 +731,8 @@ impl App {
             self.pump(Instant::now());
         }
         let input_done = (self.measuring() && self.offscreen.is_none()).then(Instant::now);
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        self.drain_picked_paths();
         self.prepare_surface(false);
         self.canvas.labels.begin();
         let after_submit = self.game.frame(wall_ms, &mut self.canvas);
@@ -947,6 +976,134 @@ impl App {
         }
     }
 
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    fn drain_picked_paths(&mut self) -> bool {
+        let paths = crate::host_hooks::take_picked_paths();
+        if paths.is_empty() {
+            return false;
+        }
+        for path in paths {
+            self.game.dropped_file(&path);
+        }
+        true
+    }
+
+    #[cfg(target_os = "ios")]
+    fn on_touch(&mut self, touch: winit::event::Touch) {
+        let pos = (touch.location.x, touch.location.y);
+        let (surface_w, surface_h, canvas_size) =
+            (self.surface_w, self.surface_h, self.canvas_size());
+        let to_logical =
+            |x, y| crate::present::logical_for(surface_w, surface_h, x, y, canvas_size);
+        let actions = {
+            let game = &self.game;
+            self.touch.handle(
+                touch.id,
+                touch.phase,
+                pos,
+                Instant::now(),
+                to_logical,
+                |lx, ly| game.touch_zone(lx, ly),
+                |lx, ly| game.touch_has_radar_action(lx, ly),
+            )
+        };
+        self.dispatch_touch_actions(actions, Some(pos));
+    }
+
+    #[cfg(target_os = "ios")]
+    fn dispatch_touch_actions(&mut self, actions: Vec<TouchAction>, pos: Option<(f64, f64)>) {
+        let (shift, ctrl, alt) = (self.shift(), self.ctrl(), self.modifiers.alt_key());
+        for action in actions {
+            match action {
+                TouchAction::Tap { lx, ly } => {
+                    self.dragging = false;
+                    self.cursor_physical = pos;
+                    self.pointer_logical = Some((lx, ly));
+                    self.game.pointer_with_alt("move", lx, ly, shift, ctrl, alt);
+                    self.game.pointer_with_alt("down", lx, ly, shift, ctrl, alt);
+                    self.game.pointer_with_alt("up", lx, ly, shift, ctrl, alt);
+                    self.cursor_physical = None;
+                    self.game.clear_touch_hover();
+                }
+                TouchAction::Start { lx, ly } => {
+                    self.cursor_physical = pos;
+                    self.pointer_logical = Some((lx, ly));
+                    self.dragging = true;
+                    self.game.pointer_with_alt("move", lx, ly, shift, ctrl, alt);
+                    self.game.pointer_with_alt("down", lx, ly, shift, ctrl, alt);
+                }
+                TouchAction::Move { lx, ly } => {
+                    self.cursor_physical = pos;
+                    self.pointer_logical = Some((lx, ly));
+                    self.game.pointer_with_alt("move", lx, ly, shift, ctrl, alt);
+                }
+                TouchAction::End { lx, ly } => {
+                    self.dragging = false;
+                    self.pointer_logical = Some((lx, ly));
+                    self.game.pointer_with_alt("up", lx, ly, shift, ctrl, alt);
+                    self.cursor_physical = None;
+                    self.game.clear_touch_hover();
+                }
+                TouchAction::Hover { lx, ly } => {
+                    self.cursor_physical = pos;
+                    self.pointer_logical = Some((lx, ly));
+                    self.game.pointer_with_alt("move", lx, ly, shift, ctrl, alt);
+                }
+                TouchAction::RightClick { lx, ly } => {
+                    self.dragging = false;
+                    self.pointer_logical = None;
+                    self.game.leave_canvas();
+                    self.cursor_physical = pos;
+                    self.pointer_logical = Some((lx, ly));
+                    self.game.pointer_with_alt("move", lx, ly, shift, ctrl, alt);
+                    self.game
+                        .pointer_with_alt("rightdown", lx, ly, shift, ctrl, alt);
+                    self.game
+                        .pointer_with_alt("rightup", lx, ly, shift, ctrl, alt);
+                    self.cursor_physical = None;
+                    self.game.clear_touch_hover();
+                }
+                TouchAction::Pan { from, to } => {
+                    self.dragging = false;
+                    self.game.leave_canvas();
+                    self.game.touch_pan(from, to);
+                }
+                TouchAction::Zoom { ratio, lx, ly } => {
+                    self.dragging = false;
+                    self.game.touch_zoom(ratio, (lx, ly));
+                }
+                TouchAction::Scroll { lines } => {
+                    self.dragging = false;
+                    self.game.touch_scroll(lines);
+                }
+                TouchAction::RadarPan { lx, ly } => {
+                    self.dragging = false;
+                    let _ = self.game.touch_radar_pan(lx, ly);
+                }
+                TouchAction::AimEnd { lx, ly } => {
+                    self.dragging = false;
+                    if matches!(
+                        self.game.touch_zone(lx, ly),
+                        crate::game::TouchZone::Field | crate::game::TouchZone::FieldAiming
+                    ) {
+                        self.pointer_logical = Some((lx, ly));
+                        self.game.pointer_with_alt("move", lx, ly, shift, ctrl, alt);
+                        self.game.pointer_with_alt("down", lx, ly, shift, ctrl, alt);
+                        self.game.pointer_with_alt("up", lx, ly, shift, ctrl, alt);
+                    } else {
+                        self.game.leave_canvas();
+                    }
+                    self.cursor_physical = None;
+                    self.game.clear_touch_hover();
+                }
+                TouchAction::Cancel => {
+                    self.dragging = false;
+                    self.leave_canvas();
+                }
+            }
+        }
+    }
+
     fn on_key(&mut self, event: KeyEvent) {
         if !self.live_input() {
             return;
@@ -982,6 +1139,14 @@ impl App {
                             target_os = "windows"
                         ))]
                         if let Ok(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+                            self.game.input_text(text.trim());
+                        }
+                        #[cfg(not(any(
+                            target_os = "linux",
+                            target_os = "macos",
+                            target_os = "windows"
+                        )))]
+                        if let Some(text) = crate::host_hooks::read_clipboard() {
                             self.game.input_text(text.trim());
                         }
                     }
@@ -1085,15 +1250,33 @@ impl ApplicationHandler for App {
         self.visibility.suspended = false;
         if self.window.is_some() {
             self.update_visibility();
+            if self.surface_needs_resize && self.surface_w > 0 && self.surface_h > 0 {
+                self.surface_needs_resize = false;
+                if let Some(presenter) = self.presenter.as_mut() {
+                    presenter.resize(self.surface_w, self.surface_h);
+                }
+            }
+            if self.visibility.drawable()
+                && let Some(window) = &self.window
+            {
+                window.request_redraw();
+            }
             return;
         }
 
-        let size = adapted_window_size(event_loop, self.measuring());
+        let measuring = self.measuring();
+        #[cfg(target_os = "ios")]
         let attrs = Window::default_attributes()
             .with_title("rera21")
-            .with_active(!self.measuring())
-            .with_inner_size(size);
-        let measuring = self.measuring();
+            .with_active(!measuring);
+        #[cfg(not(target_os = "ios"))]
+        let attrs = {
+            let size = adapted_window_size(event_loop, measuring);
+            Window::default_attributes()
+                .with_title("rera21")
+                .with_active(!measuring)
+                .with_inner_size(size)
+        };
         let attrs = self
             .displays
             .startup(event_loop, &mut self.game.display, attrs, measuring);
@@ -1105,8 +1288,20 @@ impl ApplicationHandler for App {
             }
         };
 
+        #[cfg(target_os = "ios")]
+        if let Some(hook) = self.on_window_ready {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = window.window_handle()
+                && let RawWindowHandle::UiKit(uikit) = handle.as_raw()
+            {
+                hook(uikit.ui_view.as_ptr() as usize);
+            }
+        }
         #[cfg(target_os = "macos")]
         branding::install(&window, &self.game);
+        #[cfg(target_os = "ios")]
+        let inner = window.outer_size();
+        #[cfg(not(target_os = "ios"))]
         let inner = window.inner_size();
         self.surface_w = inner.width;
         self.surface_h = inner.height;
@@ -1275,6 +1470,11 @@ impl ApplicationHandler for App {
             WindowEvent::DroppedFile(path) if self.live_input() => {
                 self.game.dropped_file(&path);
             }
+            #[cfg(target_os = "ios")]
+            WindowEvent::Touch(touch) if self.live_input() => {
+                self.on_touch(touch);
+            }
+            #[cfg(not(target_os = "ios"))]
             WindowEvent::Touch(touch) if self.live_input() && self.game.asset_page.is_some() => {
                 use winit::event::TouchPhase;
                 let pos = self.logical_point(touch.location.x, touch.location.y);
@@ -1295,7 +1495,9 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } => {
                 self.on_key(event);
             }
-            WindowEvent::RedrawRequested if self.visibility.drawable() => {
+            WindowEvent::RedrawRequested
+                if self.visibility.drawable() && !self.visibility.suspended =>
+            {
                 if let Some(window) = self.window.as_ref() {
                     window.pre_present_notify();
                 }
@@ -1341,6 +1543,25 @@ impl ApplicationHandler for App {
         if self.finished {
             return;
         }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        if self.drain_picked_paths()
+            && self.visibility.drawable()
+            && let Some(window) = self.window.as_ref()
+        {
+            window.request_redraw();
+        }
+        #[cfg(target_os = "ios")]
+        if self.live_input() {
+            let actions = self.touch.poll_long_press(Instant::now());
+            if !actions.is_empty() {
+                self.dispatch_touch_actions(actions, None);
+                if self.visibility.drawable()
+                    && let Some(window) = self.window.as_ref()
+                {
+                    window.request_redraw();
+                }
+            }
+        }
         // macOS can finish a green-button transition *after* the last resize.
         // Check the mode alone here and query the monitor only on a change.
         #[cfg(target_os = "macos")]
@@ -1356,7 +1577,18 @@ impl ApplicationHandler for App {
             return;
         }
 
+        #[cfg(target_os = "ios")]
+        let (draw, mut flow) = self.dispatch(self.visibility.host_available());
+        #[cfg(not(target_os = "ios"))]
         let (draw, flow) = self.dispatch(self.visibility.host_available());
+        #[cfg(target_os = "ios")]
+        if let Some(deadline) = self.touch.long_press_deadline() {
+            flow = match flow {
+                ControlFlow::WaitUntil(existing) => ControlFlow::WaitUntil(existing.min(deadline)),
+                ControlFlow::Wait => ControlFlow::WaitUntil(deadline),
+                ControlFlow::Poll => ControlFlow::Poll,
+            };
+        }
         if draw {
             if !self.visibility.drawable() {
                 // An occluded window may never receive RedrawRequested.
@@ -1422,8 +1654,569 @@ fn paint_deadline(previous: Instant, now: Instant) -> Instant {
     }
 }
 
+#[cfg(any(target_os = "ios", test))]
+const TOUCH_DRAG_PX: i32 = 12;
+#[cfg(any(target_os = "ios", test))]
+const TOUCH_RADAR_DRAG_PX: i32 = 10;
+#[cfg(any(target_os = "ios", test))]
+const TOUCH_SCROLL_STEP_PX: f64 = 28.0;
+#[cfg(any(target_os = "ios", test))]
+const TOUCH_TWO_FINGER_PAN_PX: i32 = 10;
+#[cfg(any(target_os = "ios", test))]
+const TOUCH_PINCH_MIN_DIST: f64 = 20.0;
+#[cfg(any(target_os = "ios", test))]
+const TOUCH_PINCH_DEADZONE: f64 = 0.08;
+#[cfg(any(target_os = "ios", test))]
+const TOUCH_LONG_PRESS: Duration = Duration::from_millis(380);
+
+#[cfg(any(target_os = "ios", test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TouchAction {
+    Tap { lx: i32, ly: i32 },
+    Start { lx: i32, ly: i32 },
+    Move { lx: i32, ly: i32 },
+    End { lx: i32, ly: i32 },
+    Hover { lx: i32, ly: i32 },
+    AimEnd { lx: i32, ly: i32 },
+    RightClick { lx: i32, ly: i32 },
+    Pan { from: (i32, i32), to: (i32, i32) },
+    Zoom { ratio: f64, lx: i32, ly: i32 },
+    Scroll { lines: f32 },
+    RadarPan { lx: i32, ly: i32 },
+    Cancel,
+}
+
+#[cfg(any(target_os = "ios", test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum TouchMode {
+    #[default]
+    Idle,
+    Pending {
+        zone: crate::game::TouchZone,
+        start_logical: (i32, i32),
+        started_at: Instant,
+    },
+    SingleDrag {
+        last_logical: (i32, i32),
+    },
+    Aiming {
+        last_logical: (i32, i32),
+    },
+    SwipeScroll {
+        last_y: f64,
+        accum: f64,
+    },
+    RadarDrag,
+    TwoFinger {
+        zone: crate::game::TouchZone,
+        start_logical: (i32, i32),
+        last_logical: (i32, i32),
+        last_midpoint_y: f64,
+        scroll_accum: f64,
+        start_dist: f64,
+        last_dist: f64,
+        engaged: bool,
+    },
+    Suppressed,
+}
+
+/// Pure touch state machine for iOS:
+/// - Defers single-finger `down` until tap/drag resolves so 2nd-finger
+///   gestures, swipe scrolling, and 380 ms long-press right-click never leak
+///   stray clicks or sidebar `on_press()` builds.
+/// - Supports 1-finger marquee drag, live placement/targeting aim preview,
+///   sidebar & UI vertical swipe scrolling, minimap camera scrubbing, and
+///   long-press right-click.
+/// - Supports 2-finger tap (right-click), 1:1 pan (or UI scroll), and anchored
+///   pinch-to-zoom.
+#[cfg(any(target_os = "ios", test))]
+#[derive(Clone, Copy, Debug, Default)]
+struct TouchState {
+    primary: Option<(u64, (f64, f64))>,
+    secondary: Option<(u64, (f64, f64))>,
+    mode: TouchMode,
+}
+
+#[cfg(any(target_os = "ios", test))]
+impl TouchState {
+    fn midpoint_and_dist(&self) -> Option<((f64, f64), f64)> {
+        let (_, (x1, y1)) = self.primary?;
+        let (_, (x2, y2)) = self.secondary?;
+        let mid = ((x1 + x2) * 0.5, (y1 + y2) * 0.5);
+        let dist = (x2 - x1).hypot(y2 - y1);
+        Some((mid, dist))
+    }
+
+    fn remove_finger(&mut self, id: u64) -> bool {
+        if self.primary.is_some_and(|(p, _)| p == id) {
+            self.primary = self.secondary.take();
+            true
+        } else if self.secondary.is_some_and(|(s, _)| s == id) {
+            self.secondary = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn moved_at_least(a: (i32, i32), b: (i32, i32), threshold: i32) -> bool {
+        let dx = a.0.abs_diff(b.0) as i64;
+        let dy = a.1.abs_diff(b.1) as i64;
+        let t = threshold as i64;
+        dx * dx + dy * dy >= t * t
+    }
+
+    fn long_press_deadline(&self) -> Option<Instant> {
+        match self.mode {
+            TouchMode::Pending {
+                zone, started_at, ..
+            } if !matches!(zone, crate::game::TouchZone::ScrollableUi) => {
+                Some(started_at + TOUCH_LONG_PRESS)
+            }
+            _ => None,
+        }
+    }
+
+    fn poll_long_press(&mut self, now: Instant) -> Vec<TouchAction> {
+        let TouchMode::Pending {
+            zone,
+            start_logical: (lx, ly),
+            started_at,
+        } = self.mode
+        else {
+            return Vec::new();
+        };
+        if matches!(zone, crate::game::TouchZone::ScrollableUi)
+            || now.saturating_duration_since(started_at) < TOUCH_LONG_PRESS
+        {
+            return Vec::new();
+        }
+        if zone == crate::game::TouchZone::Radar {
+            self.mode = TouchMode::RadarDrag;
+            vec![TouchAction::RadarPan { lx, ly }]
+        } else {
+            self.mode = TouchMode::Suppressed;
+            vec![TouchAction::RightClick { lx, ly }]
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle(
+        &mut self,
+        id: u64,
+        phase: winit::event::TouchPhase,
+        pos: (f64, f64),
+        now: Instant,
+        to_logical: impl Fn(f64, f64) -> Option<(i32, i32)>,
+        zone_at: impl Fn(i32, i32) -> crate::game::TouchZone,
+        radar_action: impl Fn(i32, i32) -> bool,
+    ) -> Vec<TouchAction> {
+        use crate::game::TouchZone;
+        use winit::event::TouchPhase;
+        let mut out = Vec::new();
+        match (self.mode, phase) {
+            (TouchMode::Idle, TouchPhase::Started) => {
+                if let Some((lx, ly)) = to_logical(pos.0, pos.1) {
+                    let zone = zone_at(lx, ly);
+                    self.primary = Some((id, pos));
+                    self.secondary = None;
+                    match zone {
+                        TouchZone::FieldAiming => {
+                            self.mode = TouchMode::Aiming {
+                                last_logical: (lx, ly),
+                            };
+                            out.push(TouchAction::Hover { lx, ly });
+                        }
+                        TouchZone::Radar if !radar_action(lx, ly) => {
+                            self.mode = TouchMode::RadarDrag;
+                            out.push(TouchAction::RadarPan { lx, ly });
+                        }
+                        _ => {
+                            self.mode = TouchMode::Pending {
+                                zone,
+                                start_logical: (lx, ly),
+                                started_at: now,
+                            };
+                        }
+                    }
+                }
+            }
+            (
+                TouchMode::Pending { .. }
+                | TouchMode::SingleDrag { .. }
+                | TouchMode::Aiming { .. }
+                | TouchMode::SwipeScroll { .. }
+                | TouchMode::RadarDrag,
+                TouchPhase::Started,
+            ) => {
+                if self.primary.is_some_and(|(p, _)| p != id) {
+                    let prev_mode = self.mode;
+                    if matches!(
+                        prev_mode,
+                        TouchMode::SingleDrag { .. } | TouchMode::Aiming { .. }
+                    ) {
+                        out.push(TouchAction::Cancel);
+                    }
+                    self.secondary = Some((id, pos));
+                    if let Some(((mx, my), dist)) = self.midpoint_and_dist()
+                        && let Some((lx, ly)) = to_logical(mx, my)
+                    {
+                        let effective_zone = match prev_mode {
+                            TouchMode::Pending { zone, .. } => zone,
+                            _ => zone_at(lx, ly),
+                        };
+                        self.mode = TouchMode::TwoFinger {
+                            zone: effective_zone,
+                            start_logical: (lx, ly),
+                            last_logical: (lx, ly),
+                            last_midpoint_y: my,
+                            scroll_accum: 0.0,
+                            start_dist: dist,
+                            last_dist: dist,
+                            engaged: false,
+                        };
+                    } else {
+                        self.mode = TouchMode::Suppressed;
+                        if !matches!(
+                            prev_mode,
+                            TouchMode::SingleDrag { .. } | TouchMode::Aiming { .. }
+                        ) {
+                            out.push(TouchAction::Cancel);
+                        }
+                    }
+                }
+            }
+            (
+                TouchMode::Pending {
+                    zone,
+                    start_logical,
+                    started_at: _,
+                },
+                TouchPhase::Moved,
+            ) => {
+                if let Some((p, ref mut saved)) = self.primary
+                    && p == id
+                {
+                    let prev_y = saved.1;
+                    *saved = pos;
+                    let Some((lx, ly)) = to_logical(pos.0, pos.1) else {
+                        return out;
+                    };
+                    match zone {
+                        TouchZone::Field => {
+                            if Self::moved_at_least(start_logical, (lx, ly), TOUCH_DRAG_PX) {
+                                self.mode = TouchMode::SingleDrag {
+                                    last_logical: (lx, ly),
+                                };
+                                out.push(TouchAction::Start {
+                                    lx: start_logical.0,
+                                    ly: start_logical.1,
+                                });
+                                out.push(TouchAction::Move { lx, ly });
+                            }
+                        }
+                        TouchZone::Sidebar => {
+                            if (ly - start_logical.1).abs() >= TOUCH_DRAG_PX {
+                                let accum = pos.1 - prev_y;
+                                let lines = (accum / TOUCH_SCROLL_STEP_PX).trunc();
+                                let rem = accum - lines * TOUCH_SCROLL_STEP_PX;
+                                self.mode = TouchMode::SwipeScroll {
+                                    last_y: pos.1,
+                                    accum: rem,
+                                };
+                                if lines != 0.0 {
+                                    out.push(TouchAction::Scroll {
+                                        lines: lines as f32,
+                                    });
+                                }
+                            }
+                        }
+                        TouchZone::ScrollableUi => {
+                            let dx = (lx - start_logical.0).abs();
+                            let dy = (ly - start_logical.1).abs();
+                            if Self::moved_at_least(start_logical, (lx, ly), TOUCH_DRAG_PX) {
+                                if dy as f64 > dx as f64 * 1.5 {
+                                    let accum = pos.1 - prev_y;
+                                    let lines = (accum / TOUCH_SCROLL_STEP_PX).trunc();
+                                    let rem = accum - lines * TOUCH_SCROLL_STEP_PX;
+                                    self.mode = TouchMode::SwipeScroll {
+                                        last_y: pos.1,
+                                        accum: rem,
+                                    };
+                                    if lines != 0.0 {
+                                        out.push(TouchAction::Scroll {
+                                            lines: lines as f32,
+                                        });
+                                    }
+                                } else {
+                                    self.mode = TouchMode::SingleDrag {
+                                        last_logical: (lx, ly),
+                                    };
+                                    out.push(TouchAction::Start {
+                                        lx: start_logical.0,
+                                        ly: start_logical.1,
+                                    });
+                                    out.push(TouchAction::Move { lx, ly });
+                                }
+                            }
+                        }
+                        TouchZone::Radar => {
+                            if Self::moved_at_least(start_logical, (lx, ly), TOUCH_RADAR_DRAG_PX) {
+                                self.mode = TouchMode::RadarDrag;
+                                out.push(TouchAction::RadarPan { lx, ly });
+                            }
+                        }
+                        TouchZone::FieldAiming | TouchZone::Other => {}
+                    }
+                }
+            }
+            (TouchMode::Pending { start_logical, .. }, TouchPhase::Ended) => {
+                if self.primary.is_some_and(|(p, _)| p == id) {
+                    self.primary = None;
+                    self.secondary = None;
+                    self.mode = TouchMode::Idle;
+                    out.push(TouchAction::Tap {
+                        lx: start_logical.0,
+                        ly: start_logical.1,
+                    });
+                }
+            }
+            (TouchMode::Pending { .. }, TouchPhase::Cancelled) => {
+                if self.primary.is_some_and(|(p, _)| p == id) {
+                    self.primary = None;
+                    self.secondary = None;
+                    self.mode = TouchMode::Idle;
+                    out.push(TouchAction::Cancel);
+                }
+            }
+            (TouchMode::SingleDrag { .. }, TouchPhase::Moved) => {
+                if let Some((p, ref mut saved)) = self.primary
+                    && p == id
+                {
+                    *saved = pos;
+                    if let Some((lx, ly)) = to_logical(pos.0, pos.1) {
+                        self.mode = TouchMode::SingleDrag {
+                            last_logical: (lx, ly),
+                        };
+                        out.push(TouchAction::Move { lx, ly });
+                    }
+                }
+            }
+            (TouchMode::SingleDrag { .. }, TouchPhase::Ended) => {
+                if self.primary.is_some_and(|(p, _)| p == id) {
+                    self.primary = None;
+                    self.secondary = None;
+                    self.mode = TouchMode::Idle;
+                    match to_logical(pos.0, pos.1) {
+                        Some((lx, ly)) => out.push(TouchAction::End { lx, ly }),
+                        None => out.push(TouchAction::Cancel),
+                    }
+                }
+            }
+            (TouchMode::SingleDrag { .. }, TouchPhase::Cancelled) => {
+                if self.primary.is_some_and(|(p, _)| p == id) {
+                    self.primary = None;
+                    self.secondary = None;
+                    self.mode = TouchMode::Idle;
+                    out.push(TouchAction::Cancel);
+                }
+            }
+            (TouchMode::Aiming { .. }, TouchPhase::Moved) => {
+                if let Some((p, ref mut saved)) = self.primary
+                    && p == id
+                {
+                    *saved = pos;
+                    if let Some((lx, ly)) = to_logical(pos.0, pos.1) {
+                        self.mode = TouchMode::Aiming {
+                            last_logical: (lx, ly),
+                        };
+                        out.push(TouchAction::Hover { lx, ly });
+                    }
+                }
+            }
+            (TouchMode::Aiming { last_logical }, TouchPhase::Ended) => {
+                if self.primary.is_some_and(|(p, _)| p == id) {
+                    self.primary = None;
+                    self.secondary = None;
+                    self.mode = TouchMode::Idle;
+                    let (lx, ly) = to_logical(pos.0, pos.1).unwrap_or(last_logical);
+                    out.push(TouchAction::AimEnd { lx, ly });
+                }
+            }
+            (TouchMode::Aiming { .. }, TouchPhase::Cancelled) => {
+                if self.primary.is_some_and(|(p, _)| p == id) {
+                    self.primary = None;
+                    self.secondary = None;
+                    self.mode = TouchMode::Idle;
+                    out.push(TouchAction::Cancel);
+                }
+            }
+            (TouchMode::SwipeScroll { last_y, accum }, TouchPhase::Moved) => {
+                if let Some((p, ref mut saved)) = self.primary
+                    && p == id
+                {
+                    *saved = pos;
+                    let total = accum + (pos.1 - last_y);
+                    let steps = (total / TOUCH_SCROLL_STEP_PX).trunc();
+                    let rem = total - steps * TOUCH_SCROLL_STEP_PX;
+                    self.mode = TouchMode::SwipeScroll {
+                        last_y: pos.1,
+                        accum: rem,
+                    };
+                    if steps != 0.0 {
+                        out.push(TouchAction::Scroll {
+                            lines: steps as f32,
+                        });
+                    }
+                }
+            }
+            (TouchMode::SwipeScroll { .. }, TouchPhase::Ended | TouchPhase::Cancelled) => {
+                if self.primary.is_some_and(|(p, _)| p == id) {
+                    self.primary = None;
+                    self.secondary = None;
+                    self.mode = TouchMode::Idle;
+                }
+            }
+            (TouchMode::RadarDrag, TouchPhase::Moved) => {
+                if let Some((p, ref mut saved)) = self.primary
+                    && p == id
+                {
+                    *saved = pos;
+                    if let Some((lx, ly)) = to_logical(pos.0, pos.1) {
+                        out.push(TouchAction::RadarPan { lx, ly });
+                    }
+                }
+            }
+            (TouchMode::RadarDrag, TouchPhase::Ended | TouchPhase::Cancelled) => {
+                if self.primary.is_some_and(|(p, _)| p == id) {
+                    self.primary = None;
+                    self.secondary = None;
+                    self.mode = TouchMode::Idle;
+                }
+            }
+            (
+                TouchMode::TwoFinger {
+                    zone,
+                    start_logical,
+                    last_logical,
+                    last_midpoint_y,
+                    scroll_accum,
+                    start_dist,
+                    last_dist,
+                    engaged,
+                },
+                TouchPhase::Moved,
+            ) => {
+                let updated = if let Some((p, ref mut saved)) = self.primary
+                    && p == id
+                {
+                    *saved = pos;
+                    true
+                } else if let Some((s, ref mut saved)) = self.secondary
+                    && s == id
+                {
+                    *saved = pos;
+                    true
+                } else {
+                    false
+                };
+                if updated
+                    && let Some(((mx, my), dist)) = self.midpoint_and_dist()
+                    && let Some((lx, ly)) = to_logical(mx, my)
+                {
+                    let mut next_engaged = engaged;
+                    let mut next_last_logical = last_logical;
+                    let mut next_last_dist = last_dist;
+                    let mut next_scroll_accum = scroll_accum;
+
+                    if !next_engaged {
+                        let pan_triggered =
+                            Self::moved_at_least(start_logical, (lx, ly), TOUCH_TWO_FINGER_PAN_PX);
+                        let pinch_triggered = start_dist >= TOUCH_PINCH_MIN_DIST
+                            && (dist / start_dist - 1.0).abs() >= TOUCH_PINCH_DEADZONE;
+                        if pan_triggered || pinch_triggered {
+                            next_engaged = true;
+                        }
+                    }
+
+                    if next_engaged {
+                        if zone == TouchZone::ScrollableUi {
+                            let total = scroll_accum + (my - last_midpoint_y);
+                            let steps = (total / TOUCH_SCROLL_STEP_PX).trunc();
+                            next_scroll_accum = total - steps * TOUCH_SCROLL_STEP_PX;
+                            if steps != 0.0 {
+                                out.push(TouchAction::Scroll {
+                                    lines: steps as f32,
+                                });
+                            }
+                        } else {
+                            if (lx, ly) != last_logical {
+                                out.push(TouchAction::Pan {
+                                    from: last_logical,
+                                    to: (lx, ly),
+                                });
+                                next_last_logical = (lx, ly);
+                            }
+                            if dist >= TOUCH_PINCH_MIN_DIST && last_dist >= TOUCH_PINCH_MIN_DIST {
+                                let ratio = dist / last_dist;
+                                if (ratio - 1.0).abs() >= 0.005 {
+                                    out.push(TouchAction::Zoom { ratio, lx, ly });
+                                    next_last_dist = dist;
+                                }
+                            } else {
+                                next_last_dist = dist;
+                            }
+                        }
+                    }
+
+                    self.mode = TouchMode::TwoFinger {
+                        zone,
+                        start_logical,
+                        last_logical: next_last_logical,
+                        last_midpoint_y: my,
+                        scroll_accum: next_scroll_accum,
+                        start_dist,
+                        last_dist: next_last_dist,
+                        engaged: next_engaged,
+                    };
+                }
+            }
+            (
+                TouchMode::TwoFinger {
+                    last_logical,
+                    engaged,
+                    ..
+                },
+                TouchPhase::Ended | TouchPhase::Cancelled,
+            ) => {
+                if self.remove_finger(id) {
+                    if !engaged && matches!(phase, TouchPhase::Ended) {
+                        out.push(TouchAction::RightClick {
+                            lx: last_logical.0,
+                            ly: last_logical.1,
+                        });
+                    }
+                    self.mode = if self.primary.is_some() {
+                        TouchMode::Suppressed
+                    } else {
+                        TouchMode::Idle
+                    };
+                }
+            }
+            (TouchMode::Suppressed, TouchPhase::Ended | TouchPhase::Cancelled)
+                if self.remove_finger(id) && self.primary.is_none() =>
+            {
+                self.mode = TouchMode::Idle;
+            }
+            _ => {}
+        }
+        out
+    }
+}
+
 /// Measurement / script: fixed 1280×960 **physical** pixels.
 /// Live client: 1280×960 **logical** points (HiDPI-aware), scaled to fit, ≥800×600 when possible.
+#[cfg(not(target_os = "ios"))]
 fn adapted_window_size(event_loop: &ActiveEventLoop, measuring: bool) -> Size {
     if measuring {
         return Size::Physical(PhysicalSize::new(CONTENT_WIDTH, CONTENT_HEIGHT));
@@ -1444,6 +2237,7 @@ fn adapted_window_size(event_loop: &ActiveEventLoop, measuring: bool) -> Size {
 }
 
 /// Largest ≤1280×960 logical 4:3 box that fits; prefer ≥800×600 when the display allows.
+#[cfg(not(target_os = "ios"))]
 fn live_window_logical(max_w: f64, max_h: f64) -> LogicalSize<f64> {
     const TARGET_W: f64 = CONTENT_WIDTH as f64;
     const TARGET_H: f64 = CONTENT_HEIGHT as f64;

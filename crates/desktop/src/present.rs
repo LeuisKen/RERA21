@@ -148,6 +148,9 @@ pub struct Presenter {
 impl Presenter {
     /// Synchronously initialize a safe `'static` surface for `window`.
     pub fn new(window: Arc<Window>) -> Result<Self, String> {
+        #[cfg(target_os = "ios")]
+        let size = window.outer_size();
+        #[cfg(not(target_os = "ios"))]
         let size = window.inner_size();
         let instance = wgpu::Instance::default();
         let surface = instance
@@ -428,7 +431,9 @@ impl Presenter {
             },
         );
 
-        let frame = self.acquire()?;
+        let Some(frame) = self.acquire()? else {
+            return Ok(());
+        };
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -475,19 +480,22 @@ impl Presenter {
         self.surface.configure(&self.device, &self.config);
     }
 
-    fn acquire(&mut self) -> Result<wgpu::SurfaceTexture, String> {
+    fn acquire(&mut self) -> Result<Option<wgpu::SurfaceTexture>, String> {
         match self.surface.get_current_texture() {
-            Ok(frame) => Ok(frame),
+            Ok(frame) => Ok(Some(frame)),
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                 self.reconfigure();
                 self.surface
                     .get_current_texture()
+                    .map(Some)
                     .map_err(|e| format!("surface after recover: {e}"))
             }
-            Err(wgpu::SurfaceError::Timeout) => self
-                .surface
-                .get_current_texture()
-                .map_err(|e| format!("surface timeout retry: {e}")),
+            Err(wgpu::SurfaceError::Timeout) => match self.surface.get_current_texture() {
+                Ok(frame) => Ok(Some(frame)),
+                #[cfg(target_os = "ios")]
+                Err(wgpu::SurfaceError::Timeout) => Ok(None),
+                Err(e) => Err(format!("surface timeout retry: {e}")),
+            },
             Err(e) => Err(format!("surface: {e}")),
         }
     }

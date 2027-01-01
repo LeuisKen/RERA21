@@ -7,10 +7,7 @@ fn bitmap_cell_uses_cached_ink_inside_the_slot_even_with_native_labels() {
     c.labels.begin();
     let ink = [210, 80, 12, 255];
     let cell = (3, 4, 14, 16);
-    if with_engine_value(|eng| mapped_glyph(&eng.font_ref(), 'A'))
-        .flatten()
-        .is_none()
-    {
+    if !with_engine_value(|eng| eng.has_glyph('A')).unwrap_or(false) {
         assert!(!fill_bitmap_cell(&mut c, 'A', cell, ink));
         return;
     }
@@ -25,6 +22,100 @@ fn bitmap_cell_uses_cached_ink_inside_the_slot_even_with_native_labels() {
         visible |= px[0] > px[1] && px[1] > px[2];
     }
     assert!(visible);
+}
+
+#[test]
+fn platform_font_renders_regular_and_bold_overlay_and_canvas() {
+    struct MockFont;
+
+    impl PlatformFont for MockFont {
+        fn metrics(&self, _bold: bool, ppem: f32) -> FontMetrics {
+            FontMetrics {
+                ascent: ppem * 0.8,
+                descent: ppem * 0.2,
+            }
+        }
+
+        fn has_glyph(&self, _bold: bool, ch: char) -> bool {
+            ch != '\0'
+        }
+
+        fn advance(&self, _bold: bool, ch: char, size: f32) -> Option<f32> {
+            Some(if ch.is_ascii() { size * 0.6 } else { size })
+        }
+
+        fn rasterize(&self, bold: bool, ch: char, ppem: u32) -> Option<RasterGlyph> {
+            if ch == ' ' {
+                return Some(RasterGlyph {
+                    mask: Vec::new(),
+                    left: 0,
+                    top: 0,
+                    width: 0,
+                    height: 0,
+                });
+            }
+            let w = ppem.max(2);
+            let h = ppem.max(2);
+            let cover = if bold { 255u8 } else { 140u8 };
+            Some(RasterGlyph {
+                mask: vec![cover; (w * h) as usize],
+                left: 0,
+                top: (h * 4 / 5) as i32,
+                width: w,
+                height: h,
+            })
+        }
+    }
+
+    let provider: Arc<dyn PlatformFont> = Arc::new(MockFont);
+    let mut regular = FontEngine::from_platform(Arc::clone(&provider), false);
+    let mut bold = regular.bold_face();
+    let mut c_reg = Canvas::new();
+    let mut c_bold = Canvas::new();
+    regular.paint(
+        &mut c_reg,
+        "红A",
+        10,
+        10,
+        200,
+        16,
+        false,
+        [255, 220, 0, 255],
+        None,
+        1.0,
+    );
+    bold.paint(
+        &mut c_bold,
+        "红A",
+        10,
+        10,
+        200,
+        16,
+        false,
+        [255, 220, 0, 255],
+        None,
+        1.0,
+    );
+    assert!(
+        as_pixels(&c_reg.pixels)
+            .iter()
+            .any(|p| p[0] > 100 && p[3] > 0)
+    );
+    assert!(
+        as_pixels(&c_bold.pixels)
+            .iter()
+            .any(|p| p[0] > 200 && p[3] > 0)
+    );
+    assert_ne!(c_reg.pixels, c_bold.pixels);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn hvgl_only_font_is_rejected_by_read_face() {
+    let path = "/System/Library/PrivateFrameworks/FontServices.framework/Resources/Reserved/PingFangUI.ttc";
+    if std::path::Path::new(path).exists() {
+        assert!(read_face(path).is_none());
+    }
 }
 
 #[test]
@@ -161,15 +252,30 @@ fn installed_regular_face_is_selected_by_name() {
     if std::env::var_os("RERA21_FONT").is_some() || system_regular().is_none() {
         return;
     }
-    let actual = with_engine_value(|eng| {
-        eng.font_ref()
+    let (data, _) = system_regular().unwrap();
+    let reg_idx = pick_index(&data).unwrap();
+    let actual = FontRef::from_index(&data, reg_idx)
+        .unwrap()
+        .localized_strings()
+        .find_by_id(swash::StringId::PostScript, None)
+        .unwrap()
+        .to_string();
+    assert_eq!(actual, "PingFangSC-Regular");
+    if let Some(bold_idx) = pick_bold_index(&data) {
+        let bold_name = FontRef::from_index(&data, bold_idx)
+            .unwrap()
             .localized_strings()
             .find_by_id(swash::StringId::PostScript, None)
             .unwrap()
-            .to_string()
-    })
-    .unwrap();
-    assert_eq!(actual, "PingFangSC-Regular");
+            .to_string();
+        assert!(
+            matches!(
+                bold_name.as_str(),
+                "PingFangSC-Semibold" | "PingFangSC-Medium"
+            ),
+            "unexpected bold face: {bold_name}"
+        );
+    }
     println!("selected face {actual}");
 }
 

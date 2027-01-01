@@ -54,7 +54,9 @@ fn edge_at((x, y): Point, width: i32) -> Option<Point> {
 pub(super) struct Scroll {
     pub(super) width: i32,
     rate: usize,
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
     automatic: bool,
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
     distances: [i32; 9],
     direction: Point,
     coast: usize,
@@ -109,6 +111,7 @@ impl Scroll {
 
     /// Distance changes at most once per camera visit, after that visit's
     /// displacement. A blocked edge has no run-up and cannot store a jump.
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
     pub(super) fn step(
         &mut self,
         pos: Point,

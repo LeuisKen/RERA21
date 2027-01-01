@@ -92,7 +92,7 @@ impl Game {
     /// may still be playing out its last moments.
     pub(super) fn closing(&self) -> bool {
         self.settled_skirmish()
-            || self.session.as_ref().and_then(announced).is_some()
+            || self.session.as_deref().and_then(announced).is_some()
             || self.mission_over()
     }
 
@@ -142,7 +142,7 @@ impl Game {
         {
             return Some(*result);
         }
-        self.session.as_ref().and_then(announced)
+        self.session.as_deref().and_then(announced)
     }
 
     pub(super) fn draw_debrief(&mut self, c: &mut Canvas) -> bool {
@@ -216,7 +216,7 @@ impl Game {
         let acts = if won {
             let globals = self
                 .session
-                .as_ref()
+                .as_deref()
                 .map_or(0, BattleSession::mission_globals);
             let (profile, side, map) = (&self.cfg.profile, self.cfg.faction, &self.cfg.map);
             victory(
@@ -255,7 +255,7 @@ impl Game {
                     seconds: self.sync_match_time(),
                     destroyed: self
                         .session
-                        .as_ref()
+                        .as_deref()
                         .map_or(0, BattleSession::mission_kills),
                 };
                 self.audio.screen("score");

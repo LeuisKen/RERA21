@@ -2005,6 +2005,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rera21-ios"
+version = "0.0.4"
+dependencies = [
+ "rera21-desktop",
+]
+
+[[package]]
 name = "rera21-match"
 version = "0.0.4"
 dependencies = [

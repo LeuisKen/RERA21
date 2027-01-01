@@ -26,6 +26,21 @@ impl Locations {
     pub fn system() -> Self {
         let mut loc = Self::for_home(variable(if cfg!(windows) { "USERPROFILE" } else { "HOME" }));
         loc.common.extend(crate::config::default_roots());
+        #[cfg(target_os = "ios")]
+        {
+            for dir in [
+                variable("RERA21_CONFIG_DIR"),
+                variable("HOME").map(|h| h.join("Documents")),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let path = std::fs::canonicalize(&dir).unwrap_or(dir);
+                if !loc.common.iter().any(|p| p == &path) {
+                    loc.common.push(path);
+                }
+            }
+        }
         #[cfg(target_os = "macos")]
         loc.applications(Path::new("/Applications"));
         #[cfg(target_os = "linux")]

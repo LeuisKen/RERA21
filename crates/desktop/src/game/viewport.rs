@@ -396,6 +396,20 @@ impl Game {
             self.reframe(1., self.hover.filter(|&p| self.viewport.field.contains(p)));
         }
     }
+    #[cfg(target_os = "ios")]
+    pub(crate) fn touch_zoom(&mut self, ratio: f64, anchor: (i32, i32)) {
+        if !ratio.is_finite()
+            || ratio <= 0.
+            || !self.battle_surface()
+            || self.hud.paused
+            || self.camera_locked()
+        {
+            return;
+        }
+        let previous = self.viewport.zoom.unwrap_or(1.);
+        let next = (previous * ratio).clamp(f64::from(MIN_ZOOM) / 100., f64::from(MAX_ZOOM) / 100.);
+        self.reframe(next, Some(anchor));
+    }
 }
 
 #[cfg(test)]

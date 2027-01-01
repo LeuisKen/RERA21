@@ -300,6 +300,12 @@ impl Page {
             self.input(text.trim());
             return;
         }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        if let Some(text) = crate::host_hooks::read_clipboard() {
+            self.editing = self.tab != Tab::Mods;
+            self.input(text.trim());
+            return;
+        }
         self.error(self.t(
             "无法读取剪贴板，请直接输入。",
             "Clipboard unavailable. Enter the text directly.",
@@ -354,7 +360,17 @@ impl Page {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
+            if crate::host_hooks::open_file_picker(folder, self.discovery.active()) {
+                return;
+            }
             let _ = folder;
+            #[cfg(target_os = "ios")]
+            if self.local.trim().is_empty()
+                && let Some(dir) = std::env::var_os("RERA21_CONFIG_DIR")
+                && let Some(text) = dir.to_str()
+            {
+                self.local = text.to_owned();
+            }
             self.editing = true;
         }
     }
@@ -655,12 +671,13 @@ impl Page {
         let progress = Arc::new(Progress::default());
         let worker = Arc::clone(&progress);
         let (tx, result) = mpsc::channel();
-        let task = std::thread::Builder::new()
-            .name("game-data".into())
-            .spawn(move || {
-                let prepared = work(&base, &worker).map_err(|e| e.to_string());
-                let _ = tx.send(prepared);
-            });
+        let builder = std::thread::Builder::new().name("game-data".into());
+        #[cfg(target_os = "ios")]
+        let builder = builder.stack_size(8 * 1024 * 1024);
+        let task = builder.spawn(move || {
+            let prepared = work(&base, &worker).map_err(|e| e.to_string());
+            let _ = tx.send(prepared);
+        });
         match task {
             Ok(_) => {
                 self.job = Some(Job {

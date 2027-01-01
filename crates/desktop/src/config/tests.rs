@@ -755,3 +755,19 @@ fn generated_roster_starts_full_and_keeps_edits_when_rerolled() {
     assert!(!valid_rows(&setup.rows, "ra2", 8));
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn ios_unknown_arg_skipper_consumes_flag_value_pairs_only() {
+    let flags = args(&[
+        "-NSDocumentRevisionsDebugMode",
+        "YES",
+        "-psn_0_123",
+        "--direct",
+    ]);
+    let mut i = 0;
+    skip_unknown_ios_arg(&flags, &mut i);
+    assert_eq!(i, 1);
+    i += 1;
+    skip_unknown_ios_arg(&flags, &mut i);
+    assert_eq!(i, 2);
+}

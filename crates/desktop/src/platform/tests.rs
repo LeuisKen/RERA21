@@ -415,6 +415,7 @@ fn window_shortcuts_leave_plain_enter_to_the_active_dialog() {
     ));
 }
 
+#[cfg(not(target_os = "ios"))]
 #[test]
 fn live_window_prefers_canvas_logical_and_floors_at_800x600() {
     let full = live_window_logical(1920.0, 1200.0);
@@ -442,4 +443,428 @@ fn stationary_pointer_changes_logical_position_when_a_pause_panel_opens() {
     assert_eq!(point(960., panel), Some((640, 480)));
     assert!(point(1850., battle).is_some());
     assert_eq!(point(1850., panel), None);
+}
+
+#[test]
+fn suspended_visibility_blocks_drawing() {
+    let visibility = Visibility {
+        suspended: true,
+        ..Visibility::default()
+    };
+    assert!(!visibility.drawable());
+}
+
+#[test]
+fn single_and_two_finger_touch_gestures() {
+    use crate::game::TouchZone;
+    use winit::event::TouchPhase;
+    let map = |x: f64, y: f64| {
+        if x >= 0.0 && y >= 0.0 {
+            Some((x as i32, y as i32))
+        } else {
+            None
+        }
+    };
+    let t0 = Instant::now();
+    let field = |_, _| TouchZone::Field;
+    let sidebar = |_, _| TouchZone::Sidebar;
+    let radar = |_, _| TouchZone::Radar;
+    let aiming = |_, _| TouchZone::FieldAiming;
+    let ui = |_, _| TouchZone::ScrollableUi;
+    let no_radar_action = |_, _| false;
+    let has_radar_action = |_, _| true;
+
+    // 1. Field quick tap with tiny jitter (< 12px) emits Tap at start point (no stray drag).
+    let mut ts = TouchState::default();
+    assert!(
+        ts.handle(
+            1,
+            TouchPhase::Started,
+            (100.0, 200.0),
+            t0,
+            map,
+            field,
+            no_radar_action
+        )
+        .is_empty()
+    );
+    assert!(
+        ts.handle(
+            1,
+            TouchPhase::Moved,
+            (106.0, 204.0),
+            t0,
+            map,
+            field,
+            no_radar_action
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        ts.handle(
+            1,
+            TouchPhase::Ended,
+            (106.0, 204.0),
+            t0,
+            map,
+            field,
+            no_radar_action
+        ),
+        vec![TouchAction::Tap { lx: 100, ly: 200 }]
+    );
+
+    // 2. Field drag >= 12px opens marquee box (Start + Move + End).
+    assert!(
+        ts.handle(
+            1,
+            TouchPhase::Started,
+            (100.0, 200.0),
+            t0,
+            map,
+            field,
+            no_radar_action
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        ts.handle(
+            1,
+            TouchPhase::Moved,
+            (120.0, 200.0),
+            t0,
+            map,
+            field,
+            no_radar_action
+        ),
+        vec![
+            TouchAction::Start { lx: 100, ly: 200 },
+            TouchAction::Move { lx: 120, ly: 200 },
+        ]
+    );
+    assert_eq!(
+        ts.handle(
+            1,
+            TouchPhase::Ended,
+            (130.0, 210.0),
+            t0,
+            map,
+            field,
+            no_radar_action
+        ),
+        vec![TouchAction::End { lx: 130, ly: 210 }]
+    );
+
+    // 3. Field 380ms long-press triggers one-handed RightClick and suppresses lift.
+    assert!(
+        ts.handle(
+            1,
+            TouchPhase::Started,
+            (50.0, 60.0),
+            t0,
+            map,
+            field,
+            no_radar_action
+        )
+        .is_empty()
+    );
+    assert_eq!(ts.long_press_deadline(), Some(t0 + TOUCH_LONG_PRESS));
+    assert!(
+        ts.poll_long_press(t0 + Duration::from_millis(200))
+            .is_empty()
+    );
+    assert_eq!(
+        ts.poll_long_press(t0 + TOUCH_LONG_PRESS),
+        vec![TouchAction::RightClick { lx: 50, ly: 60 }]
+    );
+    assert!(
+        ts.handle(
+            1,
+            TouchPhase::Ended,
+            (50.0, 60.0),
+            t0 + TOUCH_LONG_PRESS,
+            map,
+            field,
+            no_radar_action
+        )
+        .is_empty()
+    );
+
+    // 4. FieldAiming previews live Hover and releases via AimEnd.
+    assert_eq!(
+        ts.handle(
+            1,
+            TouchPhase::Started,
+            (200.0, 200.0),
+            t0,
+            map,
+            aiming,
+            no_radar_action
+        ),
+        vec![TouchAction::Hover { lx: 200, ly: 200 }]
+    );
+    assert_eq!(
+        ts.handle(
+            1,
+            TouchPhase::Moved,
+            (240.0, 210.0),
+            t0,
+            map,
+            aiming,
+            no_radar_action
+        ),
+        vec![TouchAction::Hover { lx: 240, ly: 210 }]
+    );
+    assert_eq!(
+        ts.handle(
+            1,
+            TouchPhase::Ended,
+            (240.0, 210.0),
+            t0,
+            map,
+            aiming,
+            no_radar_action
+        ),
+        vec![TouchAction::AimEnd { lx: 240, ly: 210 }]
+    );
+
+    // 5. Sidebar vertical swipe emits Scroll without triggering build Tap.
+    assert!(
+        ts.handle(
+            1,
+            TouchPhase::Started,
+            (1150.0, 400.0),
+            t0,
+            map,
+            sidebar,
+            no_radar_action
+        )
+        .is_empty()
+    );
+    let scrolled = ts.handle(
+        1,
+        TouchPhase::Moved,
+        (1150.0, 430.0),
+        t0,
+        map,
+        sidebar,
+        no_radar_action,
+    );
+    assert!(matches!(scrolled.as_slice(), [TouchAction::Scroll { lines }] if *lines > 0.0));
+    assert!(
+        ts.handle(
+            1,
+            TouchPhase::Ended,
+            (1150.0, 430.0),
+            t0,
+            map,
+            sidebar,
+            no_radar_action
+        )
+        .is_empty()
+    );
+
+    // 6. ScrollableUi horizontal drag keeps slider drag (Start + Move + End).
+    assert!(
+        ts.handle(
+            1,
+            TouchPhase::Started,
+            (300.0, 300.0),
+            t0,
+            map,
+            ui,
+            no_radar_action
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        ts.handle(
+            1,
+            TouchPhase::Moved,
+            (340.0, 302.0),
+            t0,
+            map,
+            ui,
+            no_radar_action
+        ),
+        vec![
+            TouchAction::Start { lx: 300, ly: 300 },
+            TouchAction::Move { lx: 340, ly: 302 },
+        ]
+    );
+    assert_eq!(
+        ts.handle(
+            1,
+            TouchPhase::Ended,
+            (340.0, 302.0),
+            t0,
+            map,
+            ui,
+            no_radar_action
+        ),
+        vec![TouchAction::End { lx: 340, ly: 302 }]
+    );
+
+    // 7. Radar without action scrubs immediately; with action waits for tap vs drag/hold.
+    assert_eq!(
+        ts.handle(
+            1,
+            TouchPhase::Started,
+            (1120.0, 120.0),
+            t0,
+            map,
+            radar,
+            no_radar_action
+        ),
+        vec![TouchAction::RadarPan { lx: 1120, ly: 120 }]
+    );
+    assert!(
+        ts.handle(
+            1,
+            TouchPhase::Ended,
+            (1120.0, 120.0),
+            t0,
+            map,
+            radar,
+            no_radar_action
+        )
+        .is_empty()
+    );
+    assert!(
+        ts.handle(
+            1,
+            TouchPhase::Started,
+            (1120.0, 120.0),
+            t0,
+            map,
+            radar,
+            has_radar_action
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        ts.handle(
+            1,
+            TouchPhase::Ended,
+            (1120.0, 120.0),
+            t0,
+            map,
+            radar,
+            has_radar_action
+        ),
+        vec![TouchAction::Tap { lx: 1120, ly: 120 }]
+    );
+
+    // 8. Two-finger tap -> RightClick; two-finger drag + pinch -> Pan + Zoom.
+    assert!(
+        ts.handle(
+            1,
+            TouchPhase::Started,
+            (100.0, 100.0),
+            t0,
+            map,
+            field,
+            no_radar_action
+        )
+        .is_empty()
+    );
+    assert!(
+        ts.handle(
+            2,
+            TouchPhase::Started,
+            (200.0, 100.0),
+            t0,
+            map,
+            field,
+            no_radar_action
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        ts.handle(
+            2,
+            TouchPhase::Ended,
+            (200.0, 100.0),
+            t0,
+            map,
+            field,
+            no_radar_action
+        ),
+        vec![TouchAction::RightClick { lx: 150, ly: 100 }]
+    );
+    assert!(
+        ts.handle(
+            1,
+            TouchPhase::Ended,
+            (100.0, 100.0),
+            t0,
+            map,
+            field,
+            no_radar_action
+        )
+        .is_empty()
+    );
+
+    assert!(
+        ts.handle(
+            1,
+            TouchPhase::Started,
+            (100.0, 100.0),
+            t0,
+            map,
+            field,
+            no_radar_action
+        )
+        .is_empty()
+    );
+    assert!(
+        ts.handle(
+            2,
+            TouchPhase::Started,
+            (200.0, 100.0),
+            t0,
+            map,
+            field,
+            no_radar_action
+        )
+        .is_empty()
+    );
+    let moved = ts.handle(
+        2,
+        TouchPhase::Moved,
+        (240.0, 120.0),
+        t0,
+        map,
+        field,
+        no_radar_action,
+    );
+    assert!(moved.iter().any(|a| matches!(a, TouchAction::Pan { .. })));
+    assert!(
+        moved
+            .iter()
+            .any(|a| matches!(a, TouchAction::Zoom { ratio, .. } if *ratio > 1.0))
+    );
+    assert!(
+        ts.handle(
+            2,
+            TouchPhase::Ended,
+            (240.0, 120.0),
+            t0,
+            map,
+            field,
+            no_radar_action
+        )
+        .is_empty()
+    );
+    assert!(
+        ts.handle(
+            1,
+            TouchPhase::Ended,
+            (100.0, 100.0),
+            t0,
+            map,
+            field,
+            no_radar_action
+        )
+        .is_empty()
+    );
 }
