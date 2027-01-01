@@ -105,7 +105,10 @@ fn advance(games: &mut [Box<Game>], profile: &str, steps: u32) {
     let count = games.len();
     let start = games[0].tick();
     for tick in start + 1..=start + steps {
-        for _ in 0..500 {
+        // A yield may immediately resume this thread without scheduling the
+        // socket workers. Bound the wait by time, not by polling speed.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
             for g in games.iter_mut() {
                 if g.tick() < tick {
                     g.run_steps(1)
@@ -116,7 +119,15 @@ fn advance(games: &mut [Box<Game>], profile: &str, steps: u32) {
             if games.iter().all(|g| g.tick() == tick) {
                 break;
             }
-            std::thread::yield_now();
+            assert!(
+                Instant::now() < deadline,
+                "{profile} peers stalled before {tick}: {:?}",
+                games
+                    .iter()
+                    .map(|g| (g.lan.local(), g.tick(), &g.message))
+                    .collect::<Vec<_>>()
+            );
+            std::thread::sleep(Duration::from_millis(1));
         }
         let stamp = games[0].session.as_ref().unwrap().sync_stamp().unwrap();
         for g in games.iter() {
