@@ -158,6 +158,12 @@ pub(crate) enum Button {
     Event,
 }
 
+impl Sidebar {
+    pub(super) fn reset_skin(&mut self) {
+        self.skin = skin::Skin::default();
+    }
+}
+
 impl Hud {
     pub(crate) fn set_touch_panel(&mut self, panel: Option<Panel>) {
         if let Some(p) = panel {
@@ -187,6 +193,28 @@ impl Hud {
     pub(crate) fn transmitting(&self) -> bool {
         self.transmission.busy()
     }
+    pub(super) fn draw_touch_pages(&mut self, c: &mut Canvas, g: &Geometry, enabled: [bool; 2]) {
+        let campaign = matches!(self.briefing_page(), super::PanelPage::Briefing);
+        if let (Some(sidebar), Some(style)) = (&mut self.touch, self.touch_style.get()) {
+            let art = super::theme::Artwork {
+                style,
+                assets: self.assets.as_ref(),
+                cover: self.radar_cover.frame,
+                campaign,
+            };
+            sidebar.skin.pages(c, g, &art, enabled);
+        }
+    }
+
+    pub(super) fn control_ink(&self) -> [u8; 4] {
+        if self.touch.is_some()
+            && let Some(style) = self.touch_style.get()
+        {
+            return style.theme.accent;
+        }
+        super::sidebar_ink(self.side)
+    }
+
     pub(super) fn draw_touch_base(
         &mut self,
         c: &mut Canvas,
@@ -202,19 +230,24 @@ impl Hud {
         }
         panel.folded &= !self.transmitting();
         let g = Geometry::new(panel);
-        let (side, zh) = self.touch_theme();
-        let enabled = std::array::from_fn(|i| self.tabs.has_items(i as u8));
-        let active = std::array::from_fn(|i| match i {
-            0 => matches!(input.mode, Mode::Repair),
-            1 => matches!(input.mode, Mode::Sell),
-            _ => matches!(
-                self.tabs.frame(i as u8 - 2, self.active_tab, tick),
-                1 | 3 | 4
-            ),
+        let style = self
+            .touch_style
+            .get_or_init(|| Box::new(super::TouchStyle::load(self)));
+        let (theme, zh) = (style.theme, style.zh);
+        let art = super::theme::Artwork {
+            style,
+            assets: self.assets.as_ref(),
+            cover: self.radar_cover.frame,
+            campaign: matches!(self.briefing_page(), super::PanelPage::Briefing),
+        };
+        let frames = std::array::from_fn(|i| match i {
+            0 => usize::from(matches!(input.mode, Mode::Repair)),
+            1 => usize::from(matches!(input.mode, Mode::Sell)),
+            _ => self.tabs.frame(i as u8 - 2, self.active_tab, tick),
         });
         let state = self.touch.as_mut()?;
         state.layout = Some(g);
-        state.skin.draw(c, &g, side, zh, active, enabled);
+        state.skin.draw(c, &g, &art, frames);
         let h = g.header;
         if state.last_amount != Some(credits) {
             use std::fmt::Write;
@@ -232,7 +265,7 @@ impl Hud {
                 w,
                 size as u32,
                 true,
-                [255, 226, 157, 255],
+                theme.ink,
             )
         };
         match readout {
@@ -253,8 +286,8 @@ impl Hud {
                 (0, false, _) => ["Base", ""],
                 _ => ["Alert", ""],
             };
-            let ink = [255, 225, 164, 255];
-            c.rect(r.x, r.y, r.w, r.h, [9, 14, 21, 255]);
+            let ink = theme.ink;
+            c.rect(r.x, r.y, r.w, r.h, theme.base);
             c.outline(r.x, r.y, r.w, r.h, ink);
             for (j, s) in lines.into_iter().enumerate().filter(|(_, s)| !s.is_empty()) {
                 let line_h = if vertical { r.h / 2 } else { r.h };

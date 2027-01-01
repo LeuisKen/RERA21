@@ -13,6 +13,9 @@ mod radar;
 mod radar_events;
 mod saved;
 mod tabs;
+mod theme;
+use theme::TouchStyle;
+pub(crate) use theme::TouchTheme;
 pub(crate) mod touch;
 mod transmission;
 pub(crate) use saved::SavedSidebar;
@@ -181,6 +184,7 @@ impl Default for Viewport {
 #[derive(Default)]
 pub struct Hud {
     touch: Option<Box<touch::Sidebar>>,
+    touch_style: std::cell::OnceCell<Box<TouchStyle>>,
     viewport: Viewport,
     pub paused: bool,
     pub menu: bool,
@@ -408,11 +412,11 @@ impl ShpArt {
 struct HudAssets {
     game_font: Option<counter::GameFont>,
     cameo_pal: Option<Palette>,
-    missing_cameo: std::cell::OnceCell<Option<Image>>,
+    missing_cameo: std::cell::OnceCell<Option<CameoImage>>,
     unavailable: Option<Image>,
     sheets: HashMap<String, ShpArt>,
     // Each variant is loaded at first use, including negative lookups.
-    cameos: [HashMap<String, Option<Image>>; 2],
+    cameos: CameoCache,
     cameo_size: Option<(i32, i32)>,
     art_ini: Ini,
     rules_ini: Ini,
@@ -428,13 +432,27 @@ struct HudAssets {
 }
 
 impl Hud {
-    pub(crate) fn touch_theme(&self) -> (u8, bool) {
-        (
-            self.side,
-            self.tab_title(TAB_STRUCTURES)
-                .chars()
-                .any(|ch| ('一'..='鿿').contains(&ch)),
-        )
+    // A resource stack can change while the faction stays the same.
+    fn invalidate_touch_style(&mut self) {
+        self.touch_style.take();
+        if let Some(sidebar) = self.touch.as_mut() {
+            sidebar.reset_skin();
+        }
+    }
+
+    pub(crate) fn touch_theme(&self) -> (TouchTheme, bool) {
+        let style = self
+            .touch_style
+            .get_or_init(|| Box::new(TouchStyle::load(self)));
+        (style.theme, style.zh)
+    }
+
+    fn radar_sheet(&self) -> &'static str {
+        if self.side == 2 && self.sheet("radary.shp").is_some() {
+            "radary.shp"
+        } else {
+            "radar.shp"
+        }
     }
 
     pub(crate) fn set_viewport(&mut self, width: i32, field: (i32, i32)) {
@@ -470,6 +488,7 @@ impl Hud {
             self.radar_cover = RadarCover::default();
             self.power_meter = PowerMeter::default();
             self.side = side;
+            self.invalidate_touch_style();
             if let Some(numbers) = self.assets.as_mut().and_then(|a| a.game_font.as_mut()) {
                 numbers.tint(sidebar_ink(side));
             }
@@ -578,11 +597,7 @@ impl Hud {
         let credits_h = self.art_h("credits.shp", CREDITS_FALLBACK_H);
         let top_h = self.art_h("top.shp", 32);
         let now = self.ui_now();
-        let radar_name = if self.side == 2 && self.sheet("radary.shp").is_some() {
-            "radary.shp"
-        } else {
-            "radar.shp"
-        };
+        let radar_name = self.radar_sheet();
         let radar_h = self.art_h(radar_name, 110);
         let side1_h = self.art_h("side1.shp", 48);
         let side2_h = self.art_h("side2.shp", 50).max(1);
@@ -675,7 +690,7 @@ impl Hud {
                 cam,
                 field: self.viewport.field,
                 rules,
-                trim: sidebar_ink(self.side),
+                trim: self.control_ink(),
             };
             let (seats, palette, local) =
                 (&self.seat_colors, &self.seat_palette, self.campaign_ink);
@@ -905,7 +920,7 @@ impl Hud {
             .filter(|h| input.drag.is_none() && !h.catch_all && !h.title.is_empty())
             .map(|h| {
                 if matches!(h.kind, HitKind::Build { .. } | HitKind::Support { .. }) {
-                    c.outline(h.x, h.y, h.w, h.h, sidebar_ink(self.side));
+                    c.outline(h.x, h.y, h.w, h.h, self.control_ink());
                 }
                 (h.x, h.y, h.w, h.h)
             });
@@ -1507,10 +1522,8 @@ impl Hud {
                 } else {
                     "敵方"
                 };
-                let country = crate::menu::COUNTRY_NAMES
-                    .get(usize::from(seat.country))
-                    .copied()
-                    .unwrap_or("???");
+                let country =
+                    crate::menu::country_name(&a.rules_ini, &a.csf, usize::from(seat.country));
                 write!(self.tip, "\n{}  #{:03}  {}", relation, seat.number, country).unwrap();
                 if seat.team != 0 {
                     write!(self.tip, "  第 {} 隊", seat.team).unwrap();
@@ -1674,6 +1687,7 @@ impl Hud {
     }
 
     pub(crate) fn load_assets(&mut self, lib: &Library, rules_ini: Ini) {
+        self.invalidate_touch_style();
         self.notices.clear();
         self.transmission = transmission::Queue::default();
         self.mission_revision = None;
@@ -1874,6 +1888,11 @@ impl Hud {
     }
 
     fn cameo_cell_size(&self) -> (i32, i32) {
+        // The touch grid shares a fixed cell with the mask, clock and hit box.
+        // An individual card's source dimensions must not reflow the next frame.
+        if self.touch.is_some() {
+            return (CAMEO_FALLBACK_W, CAMEO_FALLBACK_H);
+        }
         self.assets
             .as_ref()
             .and_then(|assets| assets.cameo_size)
@@ -2353,20 +2372,24 @@ impl Hud {
         // The two controls immediately follow the slots in both the painted
         // and input-only layouts. Use this tab's actual strip, including support.
         let last = cameo::cameo_page_max_offset(total, slots, CAMEO_COLUMNS);
+        let pages = [self.page_offset < last, self.page_offset > 0];
+        if let (Some(g), Some((c, _))) = (mobile, paint.as_mut()) {
+            self.draw_touch_pages(c, &g, pages);
+        }
         let mut x = self.viewport.sidebar_x + PAGE_BUTTON_X;
         let y = grid.scroll_y;
         for (i, (name, kind, enabled, key, fallback)) in [
             (
                 "r-dn.shp",
                 HitKind::PageDown,
-                self.page_offset < last,
+                pages[0],
                 "tip:scrolldown",
                 "Down Scroll Arrow",
             ),
             (
                 "r-up.shp",
                 HitKind::PageUp,
-                self.page_offset > 0,
+                pages[1],
                 "tip:scrollup",
                 "Up Scroll Arrow",
             ),
@@ -2434,21 +2457,30 @@ impl Hud {
     }
 
     /// Blit cached `gclock2.shp` progress frame (0.5 α baked at load). No solid rect fallback.
-    fn blit_cameo_clock(&self, c: &mut Canvas, x: i32, y: i32, remaining: u32, total: u32) {
+    fn blit_cameo_clock(&mut self, c: &mut Canvas, x: i32, y: i32, remaining: u32, total: u32) {
         if total == 0 {
             return;
         }
-        let Some(art) = self.sheet("gclock2.shp") else {
+        let Some(assets) = self.assets.as_mut() else {
             return;
         };
-        if art.frames.is_empty() {
+        let Some(art) = assets.sheets.get("gclock2.shp") else {
             return;
-        }
+        };
         let frame = cameo_clock_frame(remaining, total, art.frames.len());
         if frame == 0 {
             return;
         }
         if let Some(img) = art.frames.get(frame) {
+            let img = if self.touch.is_some() && !is_cell_sized(img) {
+                assets
+                    .cameos
+                    .touch_clocks
+                    .entry(frame)
+                    .or_insert_with(|| fit_cameo(img))
+            } else {
+                img
+            };
             c.blit(img, x, y);
         }
     }
@@ -2468,7 +2500,7 @@ impl Hud {
         let key = type_id.trim();
         if let Some(assets) = self.assets.as_mut().filter(|_| !key.is_empty()) {
             for variant in (0..=usize::from(alternate)).rev() {
-                let cache = &mut assets.cameos[variant];
+                let cache = &mut assets.cameos.variants[variant];
                 let image = if let Some(slot) = cache.get(key) {
                     slot
                 } else {
@@ -2484,23 +2516,25 @@ impl Hud {
                             .or_else(|| guess_cameo_shp(key))
                     };
                     let decoded = name
-                        .and_then(|file| load_shp_art(lib, &file, assets.cameo_pal.as_ref()))
-                        .and_then(|sheet| sheet.frames.into_iter().next());
+                        .and_then(|file| CameoImage::load(lib, &file, assets.cameo_pal.as_ref()));
                     cache.entry(key.to_owned()).or_insert(decoded)
                 };
                 if let Some(img) = image {
-                    assets
-                        .cameo_size
-                        .get_or_insert((img.w as i32, img.h as i32));
+                    let img = img.for_layout(self.touch.is_some());
+                    if self.touch.is_none() {
+                        assets
+                            .cameo_size
+                            .get_or_insert((img.w as i32, img.h as i32));
+                    }
                     c.blit(img, x, y);
                     return;
                 }
             }
-            if let Some(img) = assets.missing_cameo.get_or_init(|| {
-                load_shp_art(lib, "xxicon.shp", assets.cameo_pal.as_ref())
-                    .and_then(|sheet| sheet.frames.into_iter().next())
-            }) {
-                c.blit(img, x, y);
+            if let Some(img) = assets
+                .missing_cameo
+                .get_or_init(|| CameoImage::load(lib, "xxicon.shp", assets.cameo_pal.as_ref()))
+            {
+                c.blit(img.for_layout(self.touch.is_some()), x, y);
                 return;
             }
         }
@@ -2621,6 +2655,65 @@ fn sidebar_ink(side: u8) -> [u8; 4] {
     } else {
         [255, 255, 0, 255]
     }
+}
+
+#[derive(Default)]
+struct CameoCache {
+    variants: [HashMap<String, Option<CameoImage>>; 2],
+    touch_clocks: HashMap<usize, Image>,
+}
+
+struct CameoImage {
+    original: Image,
+    touch: std::cell::OnceCell<Box<Image>>,
+}
+
+impl CameoImage {
+    fn load(lib: &Library, file: &str, pal: Option<&Palette>) -> Option<Self> {
+        let sheet = load_shp_art(lib, file, pal)?;
+        Some(Self {
+            original: sheet.frames.into_iter().next()?,
+            touch: Default::default(),
+        })
+    }
+
+    fn for_layout(&self, mobile: bool) -> &Image {
+        if !mobile || is_cell_sized(&self.original) {
+            return &self.original;
+        }
+        self.touch
+            .get_or_init(|| Box::new(fit_cameo(&self.original)))
+    }
+}
+
+fn is_cell_sized(img: &Image) -> bool {
+    img.w == CAMEO_FALLBACK_W as usize && img.h == CAMEO_FALLBACK_H as usize
+}
+
+/// Keep the complete sprite centred at its original aspect ratio. Sample from
+/// pixel centres to preserve the source palette and any transparent margins.
+fn fit_cameo(img: &Image) -> Image {
+    let (w, h) = (CAMEO_FALLBACK_W as usize, CAMEO_FALLBACK_H as usize);
+    let mut out = Image::new(w, h, Vec::new());
+    if img.w == 0 || img.h == 0 {
+        return out;
+    }
+    let (dw, dh) = if img.w * h >= img.h * w {
+        (w, ((img.h * w + img.w / 2) / img.w).max(1))
+    } else {
+        (((img.w * h + img.h / 2) / img.h).max(1), h)
+    };
+    let (left, top) = ((w - dw) / 2, (h - dh) / 2);
+    for y in 0..dh {
+        let sy = (2 * y + 1) * img.h / (2 * dh);
+        for x in 0..dw {
+            let sx = (2 * x + 1) * img.w / (2 * dw);
+            let src = 4 * (sy * img.w + sx);
+            let dst = 4 * ((top + y) * w + left + x);
+            out.pixels[dst..dst + 4].copy_from_slice(&img.pixels[src..src + 4]);
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy)]

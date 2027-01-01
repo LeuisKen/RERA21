@@ -1027,6 +1027,68 @@ fn the_small_map_does_not_deploy_the_selected_unit() {
 }
 
 #[test]
+fn configured_mobile_base_uses_the_same_deploy_order_for_clicks_and_hotkeys() {
+    let body = serde_json::json!({
+        "op": "start",
+        "profileId": "ra2",
+        "width": 16,
+        "height": 12,
+        "blocked": [],
+        "rules": {
+            "General": [["BaseUnit", "AMCV,FIELDTRUCK"]],
+            "VehicleTypes": [["0", "FIELDTRUCK"]],
+            "BuildingTypes": [["0", "FIELDYARD"]],
+            "FIELDTRUCK": [["Strength", "1000"], ["Speed", "4"], ["DeploysInto", "FIELDYARD"]],
+            "FIELDYARD": [["Strength", "1000"], ["ConstructionYard", "yes"], ["UndeploysInto", "FIELDTRUCK"]]
+        },
+        "types": { "1": "FIELDTRUCK", "2": "FIELDTRUCK" },
+        "units": [
+            {"id": 1, "side": 0, "kind": 1, "x": 6, "y": 6, "hp": 1000},
+            {"id": 2, "side": 1, "kind": 1, "x": 13, "y": 9, "hp": 1000}
+        ]
+    });
+    let mut session = BattleSession::new();
+    let state = session.handle(&serde_json::to_vec(&body).unwrap());
+    let BattleResponse::State { units, .. } = &state else {
+        panic!("expected state, got {state:?}")
+    };
+    let mut input = Input::default();
+    let poses = [pose(1, 300, 300), pose(2, 500, 500)];
+    let click = |input: &mut Input| {
+        input.down(300, 300);
+        input.release_with(300, 300, false, false, &state, &poses, None, Some(&session))
+    };
+    assert!(click(&mut input).is_none());
+    assert_eq!(input.selected, [1]);
+    let world = WorldView {
+        units,
+        poses: &poses,
+        cargo: None,
+        deployed: None,
+        catalog: &[],
+        session: Some(&session),
+    };
+    assert!(matches!(
+        input.click_select(&units[0], false, &world),
+        Some(Request::Deploy { id: 1 })
+    ));
+    assert!(matches!(
+        input.target_action(&units[0], &session, None),
+        TargetAction::Command(Request::Deploy { id: 1 })
+    ));
+    assert!(matches!(click(&mut input), Some(Request::Deploy { id: 1 })));
+    assert!(matches!(
+        input.command(Command::DeployObject, &state),
+        Some(Request::Deploy { id: 1 })
+    ));
+    assert!(
+        input
+            .unit_order_on_map(Some(1), Some((6, 6)), &state, &session)
+            .is_none()
+    );
+}
+
+#[test]
 fn engineer_capture_and_mcv_double_select_deploy() {
     let mut input = Input::default();
     let units = vec![
@@ -1493,7 +1555,15 @@ fn selection_priority_is_per_type_for_even_odd_and_appended_groups() {
     input.order_additions(&units, 2);
     assert_eq!(input.selected, [5, 4, 2, 3, 1]);
     input.selected = vec![1, 2];
-    let _ = input.click_select(&units[2], true, None, None);
+    let world = WorldView {
+        units: &units,
+        poses: &[],
+        cargo: None,
+        deployed: None,
+        catalog: &[],
+        session: None,
+    };
+    let _ = input.click_select(&units[2], true, &world);
     assert_eq!(input.selected, [3, 1, 2]);
 }
 

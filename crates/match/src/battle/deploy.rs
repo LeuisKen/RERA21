@@ -1,6 +1,7 @@
 //! MCV deploy / undeploy for the V2 JSON battle surface.
-//! Rule-driven: known MCVs expand via `DeploysInto` into yards / war factories;
-//! packing follows the building's `UndeploysInto` (no bidirectional pair required).
+//! Rule-driven: standard MCVs expand via `DeploysInto` into yards / war factories,
+//! and any `General.BaseUnit` vehicle expands into a `ConstructionYard=yes` building.
+//! Packing follows the building's `UndeploysInto` (no bidirectional pair required).
 //! Relies on `Battle::morph_unit` for atomic occupancy; configures after success.
 
 use std::collections::{HashMap, HashSet};
@@ -15,7 +16,8 @@ const KIND_BUILDING: u8 = 2;
 /// Skirmish AI MCV parking search when the current cell cannot expand.
 const AI_DEPLOY_RADIUS: i32 = 12;
 
-/// Known mobile construction vehicles that may expand via `DeploysInto`.
+/// Standard MCVs, valid even when a map replaces `BaseUnit`. Modded bases are
+/// recognised from rules in [`base_pair`], never by adding ids here.
 const ALLOWED_MCVS: &[&str] = &["AMCV", "SMCV", "PCV"];
 
 /// Construction yards (4×4) and war factories (5×3) that custom maps may target.
@@ -63,6 +65,20 @@ impl super::BattleSession {
         };
         let (w, h) = factory::techno_foundation(plan.target);
         battle.can_unfold(SIDE_PLAYER, id, w, h)
+    }
+
+    /// Whether a living vehicle on the map is a base that can expand under the
+    /// loaded rules. This is identity only: ownership and a clear site belong to
+    /// [`Self::can_deploy_mcv`]. Yards and resource crews return false.
+    pub fn is_mobile_base(&self, id: u32) -> bool {
+        let (Some(battle), Some(rules)) = (&self.battle, &self.rules) else {
+            return false;
+        };
+        super::unit_by_sorted_id(battle.units(), id)
+            .is_some_and(|u| u.hp > 0 && u.kind == KIND_VEHICLE)
+            && super::techno_for(&self.unit_meta, rules, id).is_some_and(|from| {
+                !crew_master(from, rules) && resolve_pair(from, rules).is_some_and(|p| p.deploying)
+            })
     }
 }
 
@@ -482,35 +498,39 @@ fn resolve_pair<'a>(from: &'a Techno, rules: &'a Rules) -> Option<DeployPlan<'a>
             && peer.enslaves.eq_ignore_ascii_case(&master.enslaves))
         .then_some(DeployPlan { target, deploying });
     }
-    // Expand: known MCV → `DeploysInto` target (no reverse-link required).
-    if !from.deploys_into.is_empty() {
-        if !is_allowed_mcv(&from.id) || from.kind != KIND_VEHICLE {
-            return None;
+    // The live form picks the link. A stray opposite key must not hide it.
+    match from.kind {
+        // Expand: no reverse link required.
+        KIND_VEHICLE => {
+            let target = rules.get(&from.deploys_into)?;
+            base_pair(from, target, rules).then_some(DeployPlan {
+                target,
+                deploying: true,
+            })
         }
-        let target = rules.get(&from.deploys_into)?;
-        if target.kind != KIND_BUILDING || !is_allowed_structure(&target.id) {
-            return None;
+        // Pack: the yard names its own vehicle, which may differ from the deployer.
+        KIND_BUILDING => {
+            let target = rules.get(&from.undeploys_into)?;
+            base_pair(target, from, rules).then_some(DeployPlan {
+                target,
+                deploying: false,
+            })
         }
-        return Some(DeployPlan {
-            target,
-            deploying: true,
-        });
+        _ => None,
     }
-    // Pack: structure → its `UndeploysInto` (empty forbidden; may differ from deployer).
-    if !from.undeploys_into.is_empty() {
-        if !is_allowed_structure(&from.id) || from.kind != KIND_BUILDING {
-            return None;
-        }
-        let target = rules.get(&from.undeploys_into)?;
-        if target.kind != KIND_VEHICLE || !is_allowed_mcv(&target.id) {
-            return None;
-        }
-        return Some(DeployPlan {
-            target,
-            deploying: false,
-        });
+}
+
+/// Whether `mobile` and `structure` are two forms of one base. Standard ids
+/// stay valid without `BaseUnit` or `ConstructionYard`. Any other pair needs
+/// both: a configured base vehicle and a real construction yard.
+fn base_pair(mobile: &Techno, structure: &Techno, rules: &Rules) -> bool {
+    if mobile.kind != KIND_VEHICLE || structure.kind != KIND_BUILDING {
+        return false;
     }
-    None
+    (is_allowed_mcv(&mobile.id) && is_allowed_structure(&structure.id))
+        || (structure.construction_yard
+            && is_base_unit(rules, &mobile.id)
+            && !rules.aircraft_type(mobile.index))
 }
 
 fn crew_master(t: &Techno, rules: &Rules) -> bool {

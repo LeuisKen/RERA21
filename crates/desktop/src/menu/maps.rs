@@ -146,10 +146,14 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    /// Build skirmish + campaign lists from MIX / loose assets; seed from `cfg`.
+    #[cfg(test)]
     pub fn new(lib: &Library, cfg: &Config) -> Self {
+        Self::with_csf(lib, cfg, load_csf(lib, &cfg.profile))
+    }
+
+    /// Build skirmish + campaign lists from MIX / loose assets; seed from `cfg`.
+    pub(super) fn with_csf(lib: &Library, cfg: &Config, mut csf: HashMap<String, String>) -> Self {
         let profile = cfg.profile.as_str();
-        let mut csf = load_csf(lib, profile);
         let mut dialogs = MapDialogs::new();
         let (campaigns, incomplete_campaign) = collect_campaign(lib, profile, &csf);
         let mut skirmish = collect_skirmish(lib, profile, &csf, &mut dialogs);

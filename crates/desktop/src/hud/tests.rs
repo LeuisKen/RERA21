@@ -2178,6 +2178,102 @@ fn slot_mask_clips_offset_and_preserves_transparent_indices() {
 }
 
 #[test]
+fn touch_cameos_fit_once_and_leave_native_images_unchanged() {
+    for (w, h, left, top, width, height) in [
+        (60, 48, 0, 0, 60, 48),
+        (120, 48, 0, 12, 60, 24),
+        (4, 8, 18, 0, 24, 48),
+        (1, 500, 29, 0, 1, 48),
+    ] {
+        let card = CameoImage {
+            original: Image::new(w, h, vec![255; w * h * 4]),
+            touch: Default::default(),
+        };
+        let mobile = card.for_layout(true);
+        assert!(std::ptr::eq(mobile, card.for_layout(true)));
+        assert!(std::ptr::eq(card.for_layout(false), &card.original));
+        assert_eq!(card.touch.get().is_none(), (w, h) == (60, 48));
+        assert_eq!((mobile.w, mobile.h), (60, 48));
+        for (i, pixel) in as_pixels(&mobile.pixels).iter().enumerate() {
+            let inside =
+                (left..left + width).contains(&(i % 60)) && (top..top + height).contains(&(i / 60));
+            assert_eq!(pixel[3], if inside { 255 } else { 0 });
+        }
+    }
+}
+
+#[test]
+fn touch_mixed_cards_and_clock_keep_hits_inside_the_grid_across_folds() {
+    let (root, _) = test_lib();
+    for (name, w, h) in [
+        ("wideicon", 200, 48),
+        ("tallicon", 16, 180),
+        ("xxicon", 210, 84),
+    ] {
+        let pixels = vec![1; w as usize * h as usize];
+        write_bytes(
+            &root.join(format!("{name}.shp")),
+            &raw_shp(w, h, &[&pixels]),
+        );
+    }
+    let frame = vec![1; 400 * 48];
+    write_bytes(
+        &root.join("gclock2.shp"),
+        &raw_shp(400, 48, &[&frame, &frame]),
+    );
+    let lib = Library::open(std::slice::from_ref(&root), "ra2").unwrap();
+    let land = empty_land(&lib);
+    let mut hud = Hud::default();
+    let mut c = Canvas::new();
+    let input = Input::default();
+    let empty = state_with(5000, 0, vec![]);
+    let state = state_with_queue(
+        vec![
+            structures_card("WIDE"),
+            structures_card("TALL"),
+            structures_card("ABSENT"),
+        ],
+        head_current("WIDE", 5, 10, false),
+        true,
+        vec!["WIDE".into(), "WIDE".into()],
+    );
+    for folded in [false, true, false] {
+        let panel = touch::Panel::new(CANVAS_W, false, folded);
+        let field = CANVAS_W - panel.reserve();
+        hud.set_viewport(field, (field, CANVAS_H));
+        hud.set_touch_panel(Some(panel));
+        hud.draw(&mut c, &lib, &empty, &input, 4, &land, (0, 0));
+        let g = hud.touch.as_ref().unwrap().layout.unwrap();
+        let nav_pixel = |c: &Canvas| sample_rgba(c, g.nav[0].x + 4, g.nav[0].y + 22);
+        let clear_nav = nav_pixel(&c);
+        hud.draw(&mut c, &lib, &state, &input, 4, &land, (0, 0));
+        assert_eq!(nav_pixel(&c), clear_nav);
+        for name in ["WIDE", "TALL", "ABSENT"] {
+            let hit = find_build_hit(&hud, name);
+            assert_eq!((hit.w, hit.h), (120, 96));
+            assert!(hit.x + hit.w <= g.nav[0].x);
+            assert!(hit.y + hit.h <= g.pages[0].y);
+            let corner = hud.hit_at(hit.x + hit.w - 1, hit.y + hit.h - 1).unwrap();
+            assert_eq!(corner.type_id, name);
+        }
+        let assets = hud.assets.as_ref().unwrap();
+        assert_eq!(assets.cameos.touch_clocks.len(), 1);
+        assert!(is_cell_sized(&assets.cameos.touch_clocks[&1]));
+        let missing = assets.missing_cameo.get().unwrap().as_ref().unwrap();
+        assert!(is_cell_sized(missing.touch.get().unwrap()));
+        assert!(matches!(
+            find_build_hit(&hud, "WIDE").kind,
+            HitKind::Build {
+                paused: true,
+                quantity: 2,
+                ..
+            }
+        ));
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn cameo_clock_frame_integer_progress_edges() {
     // n=8 → span=7; progress 0 → frame 1; mid; near-complete; ready callers skip draw.
     assert_eq!(cameo_clock_frame(10, 10, 8), 1);
@@ -4276,4 +4372,151 @@ fn widened_sidebar_repositions_existing_hits_before_the_next_draw() {
     assert_eq!(hud.hit_at(x + dx, y).unwrap().kind, HitKind::Options);
     hud.set_viewport(BATTLE_W, (BATTLE_W, crate::game::BAR_Y0));
     assert_eq!(hud.hit_at(x, y).unwrap().kind, HitKind::Options);
+}
+
+#[test]
+fn touch_material_tracks_active_radar_palette_without_changing_the_profile() {
+    let (root, _) = test_lib();
+    let mut pal = solid_pal();
+    pal[6..9].copy_from_slice(&[0, 52, 16]);
+    write_bytes(&root.join("radaryuri.pal"), &pal);
+    write_bytes(&root.join("radary.shp"), &raw_shp(8, 8, &[&[2; 64]]));
+    let lib = Library::open(std::slice::from_ref(&root), "ra2").unwrap();
+    let mut hud = Hud::default();
+    hud.load_assets(&lib, Ini::default());
+    assert!(hud.touch_style.get().is_none());
+    let common = hud.touch_theme().0;
+    assert_eq!(hud.touch_theme().0, common);
+    hud.set_side(2);
+    let custom = hud.touch_theme().0;
+    assert!(custom.base[1] > custom.base[0]);
+    assert_ne!(custom.base, common.base);
+    assert_ne!(custom.metal, common.metal);
+    hud.set_side(1);
+    assert_eq!(common, hud.touch_theme().0);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn touch_keys_repaint_on_same_palette_reload_and_keep_authored_flash_frames() {
+    let (root, lib) = test_lib();
+    let mut hud = Hud::default();
+    let mut c = Canvas::new();
+    hud.load_assets(&lib, Ini::default());
+    hud.set_touch_panel(Some(touch::Panel::new(c.w as i32, false, false)));
+    let mut paint = |hud: &mut Hud| {
+        let g = hud
+            .draw_touch_base(&mut c, &Input::default(), 100, SidebarReadout::Funds, 0)
+            .unwrap();
+        let r = g.tools[0];
+        let y = r.y + r.h / 4 + 3;
+        let x = r.x + r.w / 2;
+        as_pixels(&c.pixels)[y as usize * c.w + x as usize]
+    };
+    let warm = paint(&mut hud);
+    assert_eq!(warm, paint(&mut hud));
+    let theme = hud.touch_theme();
+    // Same colour histogram and opaque bounds, different center pixel.
+    let mut mask = [1; 64];
+    for y in 2..6 {
+        mask[y * 8 + 2..y * 8 + 6].fill(0);
+    }
+    write_bytes(&root.join("repair.shp"), &raw_shp(8, 8, &[&mask, &[1; 64]]));
+    let lib = Library::open(std::slice::from_ref(&root), "ra2").unwrap();
+    hud.load_assets(&lib, Ini::default());
+    assert_eq!(hud.touch_theme(), theme);
+    assert_ne!(warm, paint(&mut hud));
+    let mut blink = [0; 64];
+    blink[10] = 1;
+    write_bytes(
+        &root.join("tab00.shp"),
+        &raw_shp(8, 8, &[&[1; 64], &mask, &[0; 64], &blink, &mask]),
+    );
+    let lib = Library::open(std::slice::from_ref(&root), "ra2").unwrap();
+    hud.load_assets(&lib, Ini::default());
+    hud.touch_theme();
+    let art = theme::Artwork {
+        style: hud.touch_style.get().unwrap(),
+        assets: hud.assets.as_ref(),
+        cover: 0,
+        campaign: false,
+    };
+    assert_eq!(art.button(5, 3).unwrap().1, (2, 1, 1, 1));
+    assert!(std::ptr::eq(
+        art.button(5, 4).unwrap().0,
+        &hud.sheet("tab00.shp").unwrap().frames[4]
+    ));
+    assert!(art.button(1, 0).is_none());
+    assert!(art.button(99, 0).is_none());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn touch_paging_follows_catalog_limits_and_restores_the_previous_plate() {
+    let (root, lib) = test_lib();
+    let land = empty_land(&lib);
+    let mut hud = Hud::default();
+    let panel = touch::Panel::new(CANVAS_W, false, false);
+    let field = CANVAS_W - panel.reserve();
+    hud.set_viewport(field, (field, CANVAS_H));
+    hud.set_touch_panel(Some(panel));
+    let mut c = Canvas::new();
+    let input = Input::default();
+    let catalog = (0..30)
+        .map(|i| structures_card(&format!("ITEM{i}")))
+        .collect();
+    let state = state_with(1000, 0, catalog);
+    let mut paint = |hud: &mut Hud| {
+        hud.draw(&mut c, &lib, &state, &input, 4, &land, (0, 0));
+        let pages = hud.touch.as_ref().unwrap().layout.unwrap().pages;
+        pages.map(|r| {
+            let x = r.x + r.w / 2;
+            let y = r.y + r.h / 4;
+            let hit = hud.hit_at(x, y).unwrap();
+            (matches!(hit.kind, HitKind::Consume), sample_rgba(&c, x, y))
+        })
+    };
+    let first = paint(&mut hud);
+    assert!(!first[0].0 && first[1].0);
+    hud.page_offset = 28;
+    let last = paint(&mut hud);
+    assert!(last[0].0 && !last[1].0);
+    assert_ne!(first[0].1, last[0].1);
+    assert_ne!(first[1].1, last[1].1);
+    hud.page_offset = 0;
+    assert_eq!(first, paint(&mut hud));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn touch_labels_keep_short_custom_names_and_drop_keyboard_help() {
+    let (root, lib) = test_lib();
+    let mut hud = Hud::default();
+    hud.load_assets(&lib, Ini::default());
+    let csf = &mut hud.assets.as_mut().unwrap().csf;
+    for (key, value) in [
+        ("tip:diplomacybutton", "外交按鈕"),
+        ("tip:briefingbutton", "Mission Button"),
+        ("txt_sell_mode", "回收模式"),
+        ("tip:tab1", "指挥部"),
+        ("tip:tab2", "Defences (D)"),
+        ("tip:tab3", "A\nB"),
+    ] {
+        csf.insert(key.into(), value.into());
+    }
+    let style = TouchStyle::load(&hud);
+    let mut art = theme::Artwork {
+        style: &style,
+        assets: hud.assets.as_ref(),
+        cover: 0,
+        campaign: false,
+    };
+    assert_eq!(art.caption(0), Some("外交"));
+    art.campaign = true;
+    assert_eq!(art.caption(0), Some("Mission"));
+    assert_eq!(art.caption(4), Some("回收"));
+    assert_eq!(art.caption(5), Some("指挥部"));
+    assert_eq!(art.caption(6), None);
+    assert_eq!(art.caption(7), None);
+    let _ = fs::remove_dir_all(root);
 }

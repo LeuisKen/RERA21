@@ -4,11 +4,12 @@
 //! All art and CSF strings are resolved once in [`LoadingScreen::new`]; missing
 //! art soft-fails. Integrator declares `mod loading` in the parent menu module.
 
+use super::{load_csf, setup::SeatDisplay};
 use crate::canvas::{Canvas, Image, as_pixels_mut};
 use crate::config::{Config, Seat, Setup, country_count_for_profile};
 use crate::library::Library;
 use rera21_assets::ini::Ini;
-use rera21_assets::pal::{Palette, parse_csf};
+use rera21_assets::pal::Palette;
 use rera21_assets::shp::Shp;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -78,19 +79,6 @@ pub(crate) const COUNTRY_KEYS: [&str; 10] = [
     "Arabs",
     "Alliance",
     "YuriCountry",
-];
-
-const COUNTRY_LABELS: [&str; 10] = [
-    "美國",
-    "法國",
-    "德國",
-    "英國",
-    "蘇俄",
-    "古巴",
-    "利比亞",
-    "伊拉克",
-    "韓國",
-    "尤里",
 ];
 
 /// Stock special-unit / briefing CSF keys keyed by country index 0..9.
@@ -174,7 +162,7 @@ impl LoadingScreen {
             map_label,
             preview,
             players,
-            &menu.panel.palette,
+            &menu.panel.seats,
         )
     }
 
@@ -193,7 +181,7 @@ impl LoadingScreen {
             Self::build_campaign(lib, cfg, &csf, label, preview)
         } else {
             let rules = super::setup::profile_rules(lib).unwrap_or_default();
-            let palette = crate::art::SeatPalette::resolve(&rules);
+            let display = SeatDisplay::new(&rules, &csf);
             Self::build_skirmish(
                 lib,
                 cfg,
@@ -203,7 +191,7 @@ impl LoadingScreen {
                 seats
                     .clamp(2, rera21_profiles::seats::SOLO_MAX_SEATS)
                     .min(cfg.setup.rows.len()),
-                &palette,
+                &display,
             )
         }
     }
@@ -231,7 +219,7 @@ impl LoadingScreen {
         map_label: String,
         preview: Option<Image>,
         players: usize,
-        palette: &crate::art::SeatPalette,
+        display: &SeatDisplay,
     ) -> Self {
         let countries = skirmish_countries(cfg);
         let local_country = countries[0];
@@ -242,14 +230,10 @@ impl LoadingScreen {
         let (special_key, brief_key) = STOCK_LOAD_TEXT[local_country as usize];
         let special_unit = lookup_csf(csf, special_key).unwrap_or_default();
         let briefing = lookup_csf(csf, brief_key).unwrap_or_default();
-        let country_heading = lookup_csf(
-            csf,
-            &format!("Name:{}", COUNTRY_KEYS[local_country as usize]),
-        )
-        .unwrap_or_else(|| COUNTRY_LABELS[local_country as usize].to_string());
+        let country_heading = display.country(local_country as usize).to_owned();
         let loading_text = lookup_csf(csf, "GUI:LoadingEx").unwrap_or_else(|| "加载中...".into());
 
-        let seats = collect_seats(cfg, csf, players, palette, lib.local_player_name());
+        let seats = collect_seats(cfg, csf, players, &display.palette, lib.local_player_name());
         Self {
             campaign: false,
             logic: logic_canvas(),
@@ -617,36 +601,6 @@ impl MissionInfo {
             ),
         }
     }
-}
-
-fn load_csf(lib: &Library, profile: &str) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    let files: &[&str] = if profile == "ra2" {
-        &["ra2.csf"]
-    } else {
-        &["ra2md.csf", "ra2.csf"]
-    };
-    for name in files {
-        if !lib.has(name) {
-            continue;
-        }
-        let Ok(bytes) = lib.read(name) else {
-            continue;
-        };
-        let Ok(map) = parse_csf(&bytes) else {
-            continue;
-        };
-        for (k, v) in map {
-            if v.is_empty() {
-                continue;
-            }
-            out.entry(k.to_ascii_lowercase()).or_insert(v);
-        }
-        if !out.is_empty() {
-            break;
-        }
-    }
-    out
 }
 
 fn lookup_csf(csf: &HashMap<String, String>, key: &str) -> Option<String> {

@@ -1,50 +1,26 @@
-//! Pixel work for the metal and buttons is done only on a change of skin or size.
+//! Cache the stick and key faces by skin and size. Panels follow the active layout.
 use super::{FLOAT, Rect, TEAM_FIRST, TEAM_LAST};
 use crate::canvas::{Canvas, Image};
+use crate::hud::TouchTheme;
 mod glyph;
 
 pub(super) type Color = [u8; 4];
-const DARK: Color = [7, 9, 13, 255];
-const LIGHT: Color = [250, 250, 243, 255];
-const GOLD: Color = [255, 193, 75, 255];
-
-#[derive(Clone, Copy)]
-pub(super) struct Palette {
-    pub base: Color,
-    pub rim: Color,
-    pub edge: Color,
-    pub ink: Color,
-}
-
-impl Palette {
-    fn new(side: u8) -> Self {
-        match side {
-            1 => Self {
-                base: [49, 29, 23, 255],
-                rim: [182, 145, 83, 255],
-                edge: [242, 75, 45, 255],
-                ink: [255, 224, 163, 255],
-            },
-            2 => Self {
-                base: [34, 22, 44, 255],
-                rim: [140, 116, 158, 255],
-                edge: [220, 115, 255, 255],
-                ink: [244, 213, 255, 255],
-            },
-            _ => Self {
-                base: [22, 34, 47, 255],
-                rim: [123, 147, 169, 255],
-                edge: [84, 205, 253, 255],
-                ink: [188, 234, 255, 255],
-            },
-        }
-    }
-}
-
 pub(super) fn mix(a: Color, b: Color, t: f32) -> Color {
     let t = t.clamp(0., 1.);
     let f = |i: usize| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t) as u8;
     [f(0), f(1), f(2), 255]
+}
+
+fn shadow(theme: TouchTheme) -> Color {
+    mix([0, 0, 0, 255], theme.base, 0.2)
+}
+
+fn bevel_depth(theme: TouchTheme) -> f32 {
+    0.10 + 0.03 * f32::from(theme.bevel.clamp(1, 4))
+}
+
+fn face_limit(theme: TouchTheme) -> f32 {
+    1.0 - bevel_depth(theme) - 0.04
 }
 
 fn image(w: i32, h: i32, f: impl Fn(i32, i32) -> Color) -> Image {
@@ -57,12 +33,7 @@ fn image(w: i32, h: i32, f: impl Fn(i32, i32) -> Color) -> Image {
     Image::new(w as usize, h as usize, pixels)
 }
 
-fn grain(x: i32, y: i32) -> f32 {
-    let p = (y * 173 + x * 37) ^ ((x * 83 + y * 51) >> 2);
-    ((p & 63) as f32 - 31.) * 0.0013
-}
-
-fn disc(d: i32, f: impl Fn(f32, f32, f32, f32, f32) -> Color) -> Image {
+fn disc(d: i32, theme: TouchTheme, f: impl Fn(f32, f32, f32, f32, f32) -> Color) -> Image {
     let r = d as f32 * 0.5;
     image(d, d, |i, j| {
         let x = (i as f32 + 0.5) / r - 1.;
@@ -72,42 +43,54 @@ fn disc(d: i32, f: impl Fn(f32, f32, f32, f32, f32) -> Color) -> Image {
             return [0; 4];
         }
         let beam = (-0.58 * x - 0.81 * y) / t.max(0.0001);
-        let mut color = f(x, y, t, beam, grain(i, j));
+        let mut color = f(x, y, t, beam, theme.texture(i, j));
         color[3] = ((1. - t) * r * 255.).min(f32::from(color[3])) as u8;
         color
     })
 }
 
 // An oxidized radial rim with two fine highlights separated by a cut groove.
-fn bevel(p: Palette, t: f32, b: f32, g: f32) -> Color {
-    let polish = mix(p.rim, LIGHT, (b - 0.55) * 0.95);
-    let cut = mix(DARK, polish, 0.57 + b * 0.37 + g);
+fn bevel(theme: TouchTheme, t: f32, b: f32, g: f32) -> Color {
+    let dark = shadow(theme);
+    let depth = bevel_depth(theme);
+    let outer = 1.0 - depth * 0.16;
+    let shine = 1.0 - depth * 0.35;
+    let cut = 1.0 - depth * 0.82;
+    let groove = 1.0 - depth;
+    let polish = mix(theme.metal, theme.highlight, (b - 0.55) * 0.95);
+    let brushed = mix(dark, polish, 0.57 + b * 0.37 + g);
     match t {
-        v if v > 0.972 => DARK,
-        v if v > 0.94 => mix(p.rim, LIGHT, b * 0.55),
-        v if v > 0.86 => cut,
-        v if v > 0.83 => mix(DARK, p.rim, 0.45 - b * 0.6),
-        _ => DARK,
+        v if v > outer => dark,
+        v if v > shine => mix(theme.metal, theme.highlight, b * 0.55),
+        v if v > cut => brushed,
+        v if v > groove => mix(dark, theme.metal, 0.45 - b * 0.6),
+        _ => dark,
     }
 }
 
-fn cap(d: i32, p: Palette, pressed: bool) -> Image {
-    disc(d, |x, y, t, b, g| {
-        if t > 0.79 {
-            if pressed && (0.85..0.97).contains(&t) {
-                return mix(GOLD, LIGHT, b * 0.7);
+fn cap(d: i32, theme: TouchTheme, pressed: bool) -> Image {
+    let face = face_limit(theme);
+    let ring = face + (1.0 - face) * 0.18;
+    disc(d, theme, move |x, y, t, b, g| {
+        if t > face {
+            if pressed && (ring..0.97).contains(&t) {
+                return mix(theme.accent, theme.highlight, b * 0.7);
             }
-            if (0.835..0.95).contains(&t) && x.abs().min(y.abs()) < 0.064 {
-                return mix(DARK, p.base, 0.6);
+            if ((face + 0.045)..(face + 0.16)).contains(&t) && x.abs().min(y.abs()) < 0.064 {
+                return mix(shadow(theme), theme.base, 0.6);
             }
-            return bevel(p, t, b, g);
+            return bevel(theme, t, b, g);
         }
-        let lit = if pressed { GOLD } else { p.edge };
-        if t > 0.754 {
-            return mix(p.base, lit, 0.45 + b * 0.43 + g);
+        let lit = if pressed {
+            mix(theme.accent, theme.highlight, 0.5)
+        } else {
+            theme.accent
+        };
+        if t > face - 0.036 {
+            return mix(theme.base, lit, 0.45 + b * 0.43 + g);
         }
         let shine = (1. - ((x + 0.23).powi(2) + (y + 0.58).powi(2)) * 2.0).max(0.);
-        let base = mix(DARK, p.base, 0.91 - 0.4 * y - 0.75 * t * t);
+        let base = mix(shadow(theme), theme.base, 0.91 - 0.4 * y - 0.75 * t * t);
         let face = mix(
             base,
             lit,
@@ -117,56 +100,66 @@ fn cap(d: i32, p: Palette, pressed: bool) -> Image {
                 0.05 * (1. - t)
             },
         );
-        mix(face, LIGHT, shine * shine * 0.25 + g)
+        mix(face, theme.highlight, shine * shine * 0.25 + g)
     })
 }
 
-fn wheel(p: Palette) -> Image {
-    disc(208, |x, y, t, b, g| {
+fn wheel(theme: TouchTheme) -> Image {
+    let face = face_limit(theme);
+    disc(208, theme, move |x, y, t, b, g| {
         let (u, v) = (x.abs().max(y.abs()), x.abs().min(y.abs()));
-        if t > 0.967 {
-            return bevel(p, t, b, g);
+        if t > 1.0 - bevel_depth(theme) * 0.16 {
+            return bevel(theme, t, b, g);
         }
-        if t > 0.672 {
+        if t > face - 0.118 {
             if v < 0.156 && u > 0.70 || u < 0.75 && v < 0.102 {
                 if u > 0.755 && v < (0.927 - u) * 0.73 {
-                    return mix([219, 205, 170, 255], LIGHT, 0.54 - v * 5.);
+                    return mix(
+                        mix(theme.metal, theme.highlight, 0.55),
+                        theme.highlight,
+                        0.54 - v * 5.,
+                    );
                 }
                 if v < 0.135 {
-                    return mix(DARK, p.rim, 0.09 + b * 0.09);
+                    return mix(shadow(theme), theme.metal, 0.09 + b * 0.09);
                 }
-                return mix(p.rim, LIGHT, b * 0.42);
+                return mix(theme.metal, theme.highlight, b * 0.42);
             }
-            if u - v < 0.036 && (0.728..0.925).contains(&t) {
-                return mix(DARK, p.base, 0.35 + b * 0.10);
+            if u - v < 0.036 && (face - 0.062..face + 0.135).contains(&t) {
+                return mix(shadow(theme), theme.base, 0.35 + b * 0.10);
             }
             let axis = ((u - v).abs() - 0.104).abs();
-            if axis < 0.016 && (0.73..0.89).contains(&t) {
-                return mix(p.rim, LIGHT, 0.36 + b * 0.40);
+            if axis < 0.016 && (face - 0.06..face + 0.10).contains(&t) {
+                return mix(theme.metal, theme.highlight, 0.36 + b * 0.40);
             }
-            if t < 0.722 {
-                return mix(DARK, p.rim, 0.32 - b * 0.54);
+            if t < face - 0.068 {
+                return mix(shadow(theme), theme.metal, 0.32 - b * 0.54);
             }
             // A recessed annular groove interrupts the broad highlight.
-            let ridge = if (0.887..0.909).contains(&t) {
+            let ridge = if (face + 0.097..face + 0.119).contains(&t) {
                 -0.23
-            } else if (0.874..0.887).contains(&t) {
+            } else if (face + 0.084..face + 0.097).contains(&t) {
                 0.12
             } else {
                 0.
             };
             let brushed = g * 1.35 + (t * 265.).sin() * 0.035 + ridge;
-            return bevel(p, 0.858 + (t - 0.722) * 0.46, b * 0.85, brushed);
+            return bevel(
+                theme,
+                0.858 + (t - (face - 0.068)) * 0.46,
+                b * 0.85,
+                brushed,
+            );
         }
-        if t > 0.648 {
-            return DARK;
+        if t > face - 0.142 {
+            return shadow(theme);
         }
-        if t > 0.618 {
-            return mix(DARK, p.edge, 0.42 + b * 0.33);
+        if t > face - 0.172 {
+            return mix(shadow(theme), theme.accent, 0.42 + b * 0.33);
         }
         let mut pit = mix(
-            DARK,
-            p.base,
+            shadow(theme),
+            theme.base,
             0.15 + g + (t * 4. - 1.).max(0.) * (0.55 - b * 0.3),
         );
         pit[3] = 226;
@@ -174,50 +167,57 @@ fn wheel(p: Palette) -> Image {
     })
 }
 
-fn knob(p: Palette) -> Image {
-    disc(94, |x, y, t, b, g| {
-        if t > 0.79 {
-            return bevel(p, t, b, g);
+fn knob(theme: TouchTheme) -> Image {
+    let face = face_limit(theme);
+    disc(94, theme, move |x, y, t, b, g| {
+        if t > face {
+            return bevel(theme, t, b, g);
         }
-        if t > 0.72 {
-            return mix(DARK, p.edge, 0.46 + 0.4 * b);
+        if t > face - 0.07 {
+            return mix(shadow(theme), theme.accent, 0.46 + 0.4 * b);
         }
         let (u, v) = (x.abs().max(y.abs()), x.abs().min(y.abs()));
         if u > 0.265 && v < (0.50 - u) * 0.67 {
-            return [255, 236, 188, 255];
+            return mix(theme.metal, theme.highlight, 0.72);
         }
-        let highlight = (1. - (x + 0.29).powi(2) * 2.6 - (y + 0.46).powi(2) * 3.5).max(0.);
+        let shine = (1. - (x + 0.29).powi(2) * 2.6 - (y + 0.46).powi(2) * 3.5).max(0.);
         mix(
-            mix(p.base, p.rim, 0.28 - y * 0.52 - t * 0.14),
-            LIGHT,
-            highlight * highlight * 0.41 + g,
+            mix(theme.base, theme.metal, 0.28 - y * 0.52 - t * 0.14),
+            theme.highlight,
+            shine * shine * 0.41 + g,
         )
     })
 }
 
-fn strip(p: Palette) -> Image {
+fn strip(theme: TouchTheme) -> Image {
+    let dark = shadow(theme);
     image(256, 108, |x, y| {
         let dist = y.min(107 - y);
         let stripe = ((x / 8 + y * 37) ^ (y * 73)).rem_euclid(37) as f32 / 1100.;
-        let base = mix(p.base, DARK, 0.42 - (y - 48).abs() as f32 * 0.005 + stripe);
+        let base = mix(
+            theme.base,
+            dark,
+            0.42 - (y - 48).abs() as f32 * 0.005 + stripe,
+        );
         match dist {
-            0 | 6 | 10 => DARK,
-            1 | 2 => mix(p.rim, LIGHT, 0.32 + stripe),
-            3..=5 => mix(p.base, p.rim, 1. - dist as f32 * 0.141),
-            7 => mix(p.rim, p.edge, 0.30),
-            8 | 9 | 11 | 13 => mix(p.rim, p.base, 0.78),
-            _ => mix(base, p.rim, stripe + grain(x, y) * 0.42),
+            0 | 6 | 10 => dark,
+            1 | 2 => mix(theme.metal, theme.highlight, 0.32 + stripe),
+            3..=5 => mix(theme.base, theme.metal, 1. - dist as f32 * 0.141),
+            7 => mix(theme.metal, theme.accent, 0.30),
+            8 | 9 | 11 | 13 => mix(theme.metal, theme.base, 0.78),
+            _ => mix(base, theme.metal, stripe + theme.texture(x, y) * 0.42),
         }
     })
 }
 
 // Dark horizontal vanes behind a slotted steel guard. Repeating only
 // the recessed texture keeps the safe area independent of the dock height.
-fn grille(p: Palette) -> Image {
+fn grille(theme: TouchTheme) -> Image {
+    let dark = shadow(theme);
     image(256, 24, |x, y| {
         let row = y % 8;
         let col = x % 64;
-        let bias = grain(x, y);
+        let bias = theme.texture(x, y);
         let light = match col {
             0 | 1 => 0.04,
             2 => 0.36,
@@ -232,14 +232,13 @@ fn grille(p: Palette) -> Image {
                 _ => 0.08,
             },
         };
-        mix(DARK, p.rim, light + bias)
+        mix(dark, theme.metal, light + bias)
     })
 }
 
 pub(super) struct Art {
-    pub side: u8,
+    pub theme: TouchTheme,
     pub diameter: i32,
-    pub p: Palette,
     bar: Image,
     grille: Image,
     bolt: Image,
@@ -250,8 +249,7 @@ pub(super) struct Art {
 }
 
 impl Art {
-    pub(super) fn new(side: u8, diameter: i32) -> Self {
-        let p = Palette::new(side);
+    pub(super) fn new(theme: TouchTheme, diameter: i32) -> Self {
         let marks = std::array::from_fn(|i| {
             let id = if i == 14 {
                 FLOAT
@@ -260,24 +258,24 @@ impl Art {
             } else {
                 i as u8 + TEAM_LAST - TEAM_FIRST
             };
-            glyph::make(id, diameter * 46 / 96, p)
+            glyph::make(id, diameter * 46 / 96, theme)
         });
+        let dark = shadow(theme);
         Self {
-            p,
-            side,
+            theme,
             diameter,
-            bar: strip(p),
-            grille: grille(p),
-            bolt: disc(20, |x, y, t, b, g| {
+            bar: strip(theme),
+            grille: grille(theme),
+            bolt: disc(20, theme, move |x, y, t, b, g| {
                 if t > 0.81 || t < 0.64 && (x + y).abs() < 0.19 {
-                    DARK
+                    dark
                 } else {
-                    mix(p.rim, LIGHT, b * 0.86 + g)
+                    mix(theme.metal, theme.highlight, b * 0.86 + g)
                 }
             }),
-            wheel: wheel(p),
-            knob: knob(p),
-            cap: [cap(diameter, p, false), cap(diameter, p, true)],
+            wheel: wheel(theme),
+            knob: knob(theme),
+            cap: [cap(diameter, theme, false), cap(diameter, theme, true)],
             marks,
         }
     }
@@ -288,6 +286,7 @@ impl Art {
         let bottom = rect.y + rect.h;
         let vent = safe_bottom.clamp(0, rect.h);
         let footer = bottom - vent;
+        let dark = shadow(self.theme);
         if vent > 0 {
             c.labels.cover(0, footer, c.w as i32, vent, c.w as i32);
         }
@@ -316,11 +315,17 @@ impl Art {
         }
         if footer - rect.y >= 108 {
             let cy = rect.y + 54;
-            c.rect(0, cy - 50, 22, 100, DARK);
-            c.outline(1, cy - 48, 20, 96, self.p.rim);
+            c.rect(0, cy - 50, 22, 100, dark);
+            c.outline(1, cy - 48, 20, 96, self.theme.metal);
             for i in -3..=3 {
-                c.rect(5, cy + i * 10 - 4, 8, 8, self.p.edge);
-                c.rect(14, cy + i * 10 - 4, 3, 8, mix(self.p.edge, LIGHT, 0.55));
+                c.rect(5, cy + i * 10 - 4, 8, 8, self.theme.accent);
+                c.rect(
+                    14,
+                    cy + i * 10 - 4,
+                    3,
+                    8,
+                    mix(self.theme.accent, self.theme.highlight, 0.55),
+                );
             }
         }
     }
@@ -346,37 +351,42 @@ impl Art {
     pub(super) fn console(&self, c: &mut Canvas, r: Rect) {
         let Rect { x, y, w, h } = r;
         r.cover(c);
-        let p = self.p;
+        let theme = self.theme;
+        let dark = shadow(theme);
+        let frame = 12 + i32::from(theme.bevel.clamp(1, 4)) * 2;
         c.rect(x + 5, y + 7, w, h, [0, 0, 0, 120]);
-        c.rect(x, y, w, h, DARK);
-        for d in 0..20 {
-            let chrome = match d {
-                0 | 1 | 15 | 18 => DARK,
-                2 | 3 | 11 => mix(p.rim, LIGHT, 0.63),
-                4..=10 => mix(p.rim, p.base, (d - 4) as f32 * 0.105),
-                _ => mix(p.base, p.rim, 0.3),
+        c.rect(x, y, w, h, dark);
+        for d in 0..frame {
+            let chrome = if d <= 1 || d == frame - 5 || d == frame - 2 {
+                dark
+            } else if d <= 3 || d == frame - 9 {
+                mix(theme.metal, theme.highlight, 0.63)
+            } else if (4..=10).contains(&d) {
+                mix(theme.metal, theme.base, (d - 4) as f32 * 0.105)
+            } else {
+                mix(theme.base, theme.metal, 0.3)
             };
             c.outline(x + d, y + d, w - 2 * d, h - 2 * d, chrome);
         }
-        for i in 20..h - 20 {
+        for i in frame..h - frame {
             let t = if i % 4 == 0 { 0.60 } else { 0.50 };
             let color = if i < 106 {
-                mix(p.base, p.rim, (106 - i) as f32 * 0.0026)
+                mix(theme.base, theme.metal, (106 - i) as f32 * 0.0026)
             } else {
-                mix(p.base, DARK, t)
+                mix(theme.base, dark, t)
             };
-            c.rect(x + 20, y + i, w - 40, 1, color);
+            c.rect(x + frame, y + i, w - 2 * frame, 1, color);
         }
-        c.rect(x + 20, y + 106, w - 40, 3, DARK);
-        c.rect(x + 20, y + 110, w - 40, 2, p.rim);
-        c.rect(x + 45, y + 489, w - 90, 2, DARK);
-        c.rect(x + 45, y + 491, w - 90, 2, mix(p.rim, DARK, 0.62));
+        c.rect(x + frame, y + 106, w - 2 * frame, 3, dark);
+        c.rect(x + frame, y + 110, w - 2 * frame, 2, theme.metal);
+        c.rect(x + 45, y + 489, w - 90, 2, dark);
+        c.rect(x + 45, y + 491, w - 90, 2, mix(theme.metal, dark, 0.62));
         for dx in [false, true] {
             let across = |u| if dx { x + w - u } else { x + u };
             for dy in [false, true] {
                 for i in 0..47 {
                     let len = 48 - (i - 19).max(0);
-                    let steel = mix(p.rim, DARK, i as f32 * 0.012);
+                    let steel = mix(theme.metal, dark, i as f32 * 0.012);
                     c.rect(
                         across(if dx { len } else { 2 }),
                         if dy { y + h - 3 - i } else { y + 2 + i },
@@ -393,10 +403,10 @@ impl Art {
             }
             // Recessed grip on each side of the title.
             let tx = across(if dx { 164 } else { 60 });
-            c.rect(tx, y + 46, 104, 36, DARK);
-            c.outline(tx - 2, y + 44, 108, 40, mix(p.rim, DARK, 0.35));
+            c.rect(tx, y + 46, 104, 36, dark);
+            c.outline(tx - 2, y + 44, 108, 40, mix(theme.metal, dark, 0.35));
             for k in 0..7 {
-                let glow = if k >= 4 { p.edge } else { p.rim };
+                let glow = if k >= 4 { theme.accent } else { theme.metal };
                 let start = if dx { 6 - k } else { k };
                 for v in 0..26 {
                     c.rect(
@@ -404,7 +414,7 @@ impl Art {
                         y + 51 + v,
                         7,
                         1,
-                        mix(glow, p.base, v as f32 * 0.021),
+                        mix(glow, theme.base, v as f32 * 0.021),
                     );
                 }
             }
@@ -414,9 +424,18 @@ impl Art {
     pub(super) fn panel(&self, c: &mut Canvas, r: Rect, lit: bool) {
         r.cover(c);
         let Rect { x, y, w, h } = r;
-        let p = self.p;
-        let color = if lit { GOLD } else { p.rim };
-        let line = if lit { GOLD } else { p.edge };
+        let theme = self.theme;
+        let dark = shadow(theme);
+        let color = if lit {
+            mix(theme.accent, theme.highlight, 0.5)
+        } else {
+            theme.metal
+        };
+        let line = if lit {
+            mix(theme.accent, theme.highlight, 0.5)
+        } else {
+            theme.accent
+        };
         for v in 0..h {
             let d = v.min(h - 1 - v);
             let dx = (14 - d).max(0);
@@ -424,38 +443,40 @@ impl Art {
             let darken = if lit { 0.30 } else { 0.17 };
             let f = v as f32 / h as f32;
             let face = mix(
-                p.base,
+                theme.base,
                 line,
                 darken * (1. - f).powi(3) + if f > 0.5 { 0.0 } else { 0.042 },
             );
             let shade = match d {
-                0 | 1 | 6..=8 => DARK,
-                2 | 3 => mix(color, LIGHT, if f < 0.5 { 0.56 } else { 0.05 }),
-                4 | 5 => mix(color, DARK, 0.5),
-                9..=10 => mix(DARK, line, if f < 0.5 { 0.75 } else { 0.36 }),
+                0 | 1 | 6..=8 => dark,
+                2 | 3 => mix(color, theme.highlight, if f < 0.5 { 0.56 } else { 0.05 }),
+                4 | 5 => mix(color, dark, 0.5),
+                9..=10 => mix(dark, line, if f < 0.5 { 0.75 } else { 0.36 }),
                 _ => face,
             };
             c.rect(x + dx, y + v, width, 1, shade);
             if d > 2 {
-                c.rect(x + dx, y + v, 6, 1, DARK);
+                c.rect(x + dx, y + v, 6, 1, dark);
                 c.rect(x + dx + 1, y + v, 3, 1, color);
-                c.rect(x + w - dx - 6, y + v, 6, 1, DARK);
-                c.rect(x + w - dx - 4, y + v, 3, 1, mix(color, DARK, 0.35));
+                c.rect(x + w - dx - 6, y + v, 6, 1, dark);
+                c.rect(x + w - dx - 4, y + v, 3, 1, mix(color, dark, 0.35));
             }
         }
     }
+
     pub(super) fn selector(&self, c: &mut Canvas, rect: Rect, forward: bool) {
         let x = rect.x + rect.w - 244;
         let y = rect.y + 15;
         let h = rect.h - 30;
-        c.rect(x, y, 218, h, DARK);
-        c.outline(x, y, 218, h, mix(self.p.rim, DARK, 0.6));
-        c.rect(x + 2, y + h - 2, 214, 2, self.p.rim);
+        let dark = shadow(self.theme);
+        c.rect(x, y, 218, h, dark);
+        c.outline(x, y, 218, h, mix(self.theme.metal, dark, 0.6));
+        c.rect(x + 2, y + h - 2, 214, 2, self.theme.metal);
         let cy = rect.center().1;
         for delta in -10i32..=10 {
-            c.rect(x + 198 - delta.abs(), cy + delta, 5, 1, self.p.ink);
+            c.rect(x + 198 - delta.abs(), cy + delta, 5, 1, self.theme.ink);
             if !forward {
-                c.rect(x + 15 + delta.abs(), cy + delta, 5, 1, self.p.ink);
+                c.rect(x + 15 + delta.abs(), cy + delta, 5, 1, self.theme.ink);
             }
         }
     }

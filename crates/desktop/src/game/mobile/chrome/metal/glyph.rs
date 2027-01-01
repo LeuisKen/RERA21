@@ -3,7 +3,7 @@ use super::super::{
     CANCEL, COMBAT, DEPLOY, EVENT, FLOAT, FORCE, GUARD, HOME, MOVE_ATTACK, PLAN, SAME, SETTINGS,
     SIDEBAR, STOP, TEAM_FIRST,
 };
-use super::{Color, GOLD, Palette, image};
+use super::{Color, TouchTheme, image, mix};
 use crate::canvas::Image;
 
 type Point = (f32, f32);
@@ -135,10 +135,10 @@ impl Pen {
     }
 }
 
-pub(super) fn make(id: u8, d: i32, p: Palette) -> Image {
+pub(super) fn make(id: u8, d: i32, p: TouchTheme) -> Image {
     let ink: Color = match id {
-        FORCE | STOP | EVENT => GOLD,
-        CANCEL => [255, 194, 144, 255],
+        FORCE | STOP | EVENT => mix(p.accent, p.highlight, 0.48),
+        CANCEL => mix(p.accent, p.ink, 0.72),
         _ => p.ink,
     };
     let width = d as f32 / 2.;

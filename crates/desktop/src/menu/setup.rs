@@ -18,6 +18,7 @@ use rera21_assets::pal::{Palette, Pcx};
 use rera21_assets::shp::Shp;
 use rera21_match::rules::{MpDialog, Sections};
 use rera21_profiles::seats::{CLASSIC_COLORS, COMPACT_ROWS, SOLO_MAX_SEATS, team_limit};
+use std::collections::HashMap;
 
 const PANEL_RIGHT: i32 = 632;
 const HEADER_Y: i32 = 35;
@@ -176,6 +177,25 @@ fn dialog_rules(base: Option<&[(String, String)]>, overlay: &[(String, String)])
     mp
 }
 
+/// Resolve localized labels once for the lobby and its loading screen.
+pub(super) struct SeatDisplay {
+    pub(super) palette: crate::art::SeatPalette,
+    countries: [String; super::loading::COUNTRY_KEYS.len()],
+}
+
+impl SeatDisplay {
+    pub(super) fn new(rules: &Ini, csf: &HashMap<String, String>) -> Self {
+        Self {
+            palette: crate::art::SeatPalette::resolve(rules),
+            countries: std::array::from_fn(|i| super::country_name(rules, csf, i).to_owned()),
+        }
+    }
+
+    pub(super) fn country(&self, index: usize) -> &str {
+        self.countries.get(index).map_or("???", String::as_str)
+    }
+}
+
 /// Interactive skirmish seat / option panel (left 632 px).
 pub struct Panel {
     pub(super) local_name: String,
@@ -191,14 +211,19 @@ pub struct Panel {
     pub(super) drag: Option<SliderKind>,
     pub(super) name: Option<Name>,
     base_dialog: Option<Vec<(String, String)>>,
-    pub(super) palette: crate::art::SeatPalette,
+    pub(super) seats: SeatDisplay,
     dialog: MpDialog,
     roster: roster::Roster,
 }
 
 impl Panel {
-    /// Decode local PCX/SHP chrome used by the skirmish form.
+    #[cfg(test)]
     pub fn new(lib: &Library) -> Self {
+        Self::with_csf(lib, &super::load_csf(lib, lib.profile().name()))
+    }
+
+    /// Decode local PCX/SHP chrome used by the skirmish form.
+    pub(super) fn with_csf(lib: &Library, csf: &HashMap<String, String>) -> Self {
         let mut flags: [Option<Image>; 11] = Default::default();
         for (i, name) in FLAG_FILES.iter().enumerate() {
             flags[i] = load_pcx(lib, name);
@@ -212,7 +237,7 @@ impl Panel {
         Self {
             local_name: lib.local_player_name().to_owned(),
             roster: Default::default(),
-            palette: crate::art::SeatPalette::resolve(&rules),
+            seats: SeatDisplay::new(&rules, csf),
             dialog: dialog_rules(base_dialog.as_deref(), &[]),
             base_dialog,
             flags,
@@ -335,14 +360,7 @@ impl Panel {
                         ROW_H - 2,
                     );
                 }
-            }
-
-            let country = if active {
-                COUNTRY_NAMES[country_display_index(cfg.profile.as_str(), seat.country)]
-            } else {
-                ""
-            };
-            if active {
+                let country = self.seats.country(flag_idx);
                 fill_if_hot(c, COL_COUNTRY, y, hover, self.open_is(row, Field::Country));
                 super::font::label(
                     c,
@@ -730,7 +748,7 @@ impl Panel {
                     }
                     super::font::label(
                         c,
-                        COUNTRY_NAMES[show],
+                        self.seats.country(show),
                         x0 + 26,
                         iy + 2,
                         w - 30,

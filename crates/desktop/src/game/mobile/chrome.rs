@@ -8,11 +8,14 @@ use super::{
     CANCEL, CLOSE, COMBAT, DEPLOY, DOCK, EDIT, EDIT_OFFSET, EVENT, FLOAT, FORCE, GUARD, HOME,
     MOVE_ATTACK, PLAN, Prefs, SAME, SETTINGS, SIDEBAR, STICK, STOP, TEAM_FIRST, TEAM_LAST,
 };
-use crate::{canvas::Canvas, menu::font::label};
+use crate::{canvas::Canvas, hud::TouchTheme, menu::font::label};
 use metal::{Art, Color};
 use rera21_client::touch::Touch;
 
-const GOLD: Color = [255, 226, 159, 255];
+fn caption_ink(theme: TouchTheme, down: bool) -> Color {
+    if down { theme.highlight } else { theme.ink }
+}
+
 fn caption(id: u8, zh: bool) -> &'static str {
     const ZH: [&str; 29] = [
         "移攻",
@@ -110,13 +113,13 @@ impl Chrome {
         prefs: &Prefs,
         touch: &Touch,
         active: Option<u8>,
-        side: u8,
+        theme: TouchTheme,
         zh: bool,
     ) {
         let r = layout.bottom;
         let art = match &self.art {
-            Some(a) if a.side == side && a.diameter == layout.key_size => a,
-            _ => self.art.insert(Art::new(side, layout.key_size)),
+            Some(a) if a.theme == theme && a.diameter == layout.key_size => a,
+            _ => self.art.insert(Art::new(theme, layout.key_size)),
         };
         art.rail(c, r, layout.safe_bottom);
         if let Some(panel) = layout.panel {
@@ -158,7 +161,7 @@ impl Chrome {
                     caption(id, zh)
                 },
                 size,
-                if down { [255, 251, 215, 255] } else { GOLD },
+                caption_ink(theme, down),
             );
         }
         if let Some((_, text)) = [
@@ -193,7 +196,7 @@ impl Chrome {
             let center = (r.w / 2, 76);
             let msg = Rect::centered(center, if zh { 420 } else { 660 }, 78);
             art.panel(c, msg, false);
-            title(c, msg, text, 30, GOLD);
+            title(c, msg, text, 30, caption_ink(theme, false));
         }
     }
 }
@@ -220,7 +223,7 @@ fn draw_settings(
             s("触控设置", "Touch controls")
         },
         42,
-        GOLD,
+        caption_ink(art.theme, false),
     );
 
     if l.editing {
@@ -232,7 +235,7 @@ fn draw_settings(
                 "Tap to add or remove buttons in order",
             ),
             30,
-            art.p.ink,
+            art.theme.ink,
         );
     }
     for &Key { id, rect } in &l.keys[..l.count] {
@@ -246,7 +249,7 @@ fn draw_settings(
                 Rect::centered((x, y + 19), 92, 24),
                 caption(key, zh),
                 if zh { 24 } else { 20 },
-                GOLD,
+                caption_ink(art.theme, selected || touch.held(id)),
             );
             continue;
         }
@@ -276,14 +279,14 @@ fn draw_settings(
                 rect.w - 280,
                 32,
                 false,
-                GOLD,
+                caption_ink(art.theme, lit),
             );
             title(
                 c,
                 Rect::centered((rect.x + rect.w - 135, rect.center().1), 154, 48),
                 v,
                 32,
-                art.p.ink,
+                art.theme.ink,
             );
         } else {
             let text = if id == EDIT {
@@ -291,7 +294,7 @@ fn draw_settings(
             } else {
                 caption(id, zh)
             };
-            title(c, rect, text, 30, GOLD);
+            title(c, rect, text, 30, caption_ink(art.theme, lit));
         }
     }
 }

@@ -136,6 +136,55 @@ fn logic_canvas() -> Canvas {
 }
 
 #[test]
+fn country_names_follow_localized_rules_without_reordering_seats() {
+    let rules = Ini::parse(
+        b"[Countries]\n0=Confederation\n1=Americans\n\
+          [Confederation]\nUIName=OLD\nUIName=Name:Custom\n\
+          [French]\nUIName=Missing\n[Germans]\nUIName=Empty\n",
+    )
+    .unwrap();
+    let csf = HashMap::from([
+        ("name:custom".into(), "Custom name".into()),
+        ("name:confederation".into(), "Stock key".into()),
+        ("name:french".into(), "French label".into()),
+        ("name:yuricountry".into(), "Yuri label".into()),
+        ("empty".into(), "  ".into()),
+    ]);
+    let seats = SeatDisplay::new(&rules, &csf);
+    assert_eq!(seats.country(5), "Custom name");
+    assert_eq!(seats.country(0), COUNTRY_NAMES[0]);
+    assert_eq!(seats.country(1), "French label");
+    assert_eq!(seats.country(2), COUNTRY_NAMES[2]);
+    assert_eq!(seats.country(country_display_index("ra2", 9)), "???");
+    assert_eq!(
+        seats.country(country_display_index("yuri", 9)),
+        "Yuri label"
+    );
+    assert_eq!(
+        seats.country(country_display_index("yuri", RANDOM_COUNTRY)),
+        "???"
+    );
+    let fallback = SeatDisplay::new(&Ini::default(), &csf);
+    assert_eq!(fallback.country(5), "Stock key");
+}
+
+#[test]
+fn form_uses_the_active_profiles_rules_for_country_labels() {
+    let root = temp_root("country-ui-name");
+    write_bytes(&root.join("rules.ini"), b"[French]\nUIName=Name:Other\n");
+    write_bytes(&root.join("rulesmd.ini"), b"[French]\nUIName=Name:Active\n");
+    let lib = open_lib(&root);
+    let csf = HashMap::from([
+        ("name:active".into(), "Active label".into()),
+        ("name:other".into(), "Other label".into()),
+    ]);
+    let panel = Panel::with_csf(&lib, &csf);
+    assert_eq!(panel.seats.country(1), "Active label");
+    assert_eq!(panel.seats.country(10), "???");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn loose_map_title_is_displayed_without_changing_the_load_path() {
     let root = temp_root("loose-map");
     let mut cfg = base_cfg(&root);

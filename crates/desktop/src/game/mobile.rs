@@ -583,11 +583,11 @@ impl Game {
         let Some(m) = self.mobile.as_mut() else {
             return;
         };
-        let (side, zh) = self.hud.touch_theme();
+        let (theme, zh) = self.hud.touch_theme();
         if m.panel.reserve() == 0 && !m.overlay.settings {
             let (x, y, w, h) = m.panel.handle();
-            let ink = [166, 190, 205, 255];
-            c.rect(x, y, w, h, [12, 18, 25, 255]);
+            let ink = theme.ink;
+            c.rect(x, y, w, h, theme.base);
             c.outline(x, y, w, h, ink);
             for dy in -14i32..=14 {
                 c.rect(x + w / 2 - 6 + dy.abs(), y + h / 2 + dy, 4, 2, ink);
@@ -595,7 +595,7 @@ impl Game {
         }
         let active = m.overlay.armed.or(self.plan.active.then_some(PLAN));
         m.chrome
-            .draw(c, &m.layout, &m.prefs, &m.touch, active, side, zh);
+            .draw(c, &m.layout, &m.prefs, &m.touch, active, theme, zh);
     }
 }
 

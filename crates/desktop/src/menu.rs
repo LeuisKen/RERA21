@@ -168,10 +168,34 @@ pub struct Menu {
     cues: ShellCues,
 }
 
+/// Seat indices bind to the same rules section as the starting units, even
+/// when a rules file lists its countries in a different order.
+pub(crate) fn country_name<'a>(
+    rules: &rera21_assets::ini::Ini,
+    csf: &'a std::collections::HashMap<String, String>,
+    index: usize,
+) -> &'a str {
+    let Some(&section) = loading::COUNTRY_KEYS.get(index) else {
+        return "???";
+    };
+    let label = |key: &str| {
+        csf.get(&key.trim().to_ascii_lowercase())
+            .map(|text| text.trim())
+            .filter(|text| !text.is_empty())
+    };
+    rules
+        .get(section, "UIName")
+        .and_then(label)
+        .or_else(|| label(&format!("Name:{section}")))
+        .unwrap_or(COUNTRY_NAMES[index])
+}
+
 impl Menu {
     /// Build skin, movie, setup panel, gallery, and map catalog from `lib` / `cfg`.
     pub fn new(lib: &Library, cfg: &Config) -> Self {
-        let maps = Catalog::new(lib, cfg);
+        let csf = load_csf(lib, &cfg.profile);
+        let panel = Panel::with_csf(lib, &csf);
+        let maps = Catalog::with_csf(lib, cfg, csf);
         Self {
             quit: false,
             page: "main",
@@ -180,7 +204,7 @@ impl Menu {
             movie: Movie::new(lib),
             briefing: None,
             briefing_pending: false,
-            panel: Panel::new(lib),
+            panel,
             campaigns: campaign_page::Page::new(lib, &cfg.profile, &maps),
             maps,
             saves: Slots::default(),
