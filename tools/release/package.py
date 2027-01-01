@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -114,7 +115,7 @@ def mac_icon(work):
         for scale in (1, 2):
             name = f"icon_{size}x{size}" + ("@2x" if scale == 2 else "") + ".png"
             dim = str(size * scale)
-            command("sips", "-z", dim, dim, ROOT / "crates/client-core/branding/Icon.png",
+            command("sips", "-z", dim, dim, ROOT / "crates/engine-core/branding/Icon.png",
                     "--out", icons / name, stdout=subprocess.DEVNULL)
     command("iconutil", "-c", "icns", icons)
     return work / "AppIcon.icns"
@@ -155,11 +156,27 @@ def stage(work, folder, binary, label):
             command("codesign", "--force", "--sign", "-", contents.parent)
 
 
+def create_dmg(folder, package):
+    """Retry only a busy disk image, never signing or launcher checks."""
+    env = dict(os.environ, LC_ALL="C")
+    for delay in (1, 2, 4, None):
+        result = subprocess.run(
+            ["hdiutil", "create", "-volname", "RERA21", "-srcfolder", folder,
+             "-format", "UDZO", "-ov", package],
+            env=env, stderr=subprocess.PIPE, text=True, errors="replace")
+        sys.stderr.write(result.stderr)
+        if result.returncode == 0:
+            return
+        if delay is None or "hdiutil: create failed - Resource busy" not in result.stderr.splitlines():
+            result.check_returncode()
+        print(f"Retrying DMG creation in {delay}s", file=sys.stderr, flush=True)
+        time.sleep(delay)
+
+
 def archive(folder, dest, extracted):
     if SYSTEM == "macos":
         package = Path(str(dest) + ".dmg")
-        command("hdiutil", "create", "-volname", "RERA21", "-srcfolder", folder,
-                "-format", "UDZO", "-ov", package)
+        create_dmg(folder, package)
         mount = extracted.parent / "mounted"
         mount.mkdir()
         command("hdiutil", "attach", "-readonly", "-nobrowse", "-noautoopen",

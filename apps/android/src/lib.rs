@@ -64,7 +64,24 @@ pub extern "system" fn Java_com_rera21_android_MainActivity_nativeAttach(
         return false.into();
     };
     *slot = Some(Arc::new(Host { vm, activity }));
+    rera21_engine_core::set_android_resumed(false);
     true.into()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rera21_android_MainActivity_nativeResumed(
+    env: JNIEnv,
+    activity: JObject,
+    resumed: jboolean,
+) {
+    if let Ok(slot) = HOST.lock()
+        && let Some(host) = slot.as_ref()
+        && env
+            .is_same_object(host.activity.as_obj(), activity)
+            .unwrap_or(false)
+    {
+        rera21_engine_core::set_android_resumed(resumed != 0);
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -78,6 +95,7 @@ pub extern "system" fn Java_com_rera21_android_MainActivity_nativeDetach(
             .is_same_object(host.activity.as_obj(), activity)
             .unwrap_or(false)
     {
+        rera21_engine_core::set_android_resumed(false);
         *slot = None;
     }
 }
@@ -91,7 +109,7 @@ pub extern "system" fn Java_com_rera21_android_MainActivity_nativeInsets(
     right: jint,
     bottom: jint,
 ) {
-    rera21_client_core::set_touch_insets([left, top, right, bottom]);
+    rera21_engine_core::set_touch_insets([left, top, right, bottom]);
 }
 
 #[unsafe(no_mangle)]
@@ -101,15 +119,15 @@ pub extern "system" fn Java_com_rera21_android_MainActivity_nativePicked(
     path: JString,
 ) {
     if let Ok(value) = env.get_string(&path) {
-        rera21_client_core::push_picked_path(PathBuf::from(String::from(value)));
+        rera21_engine_core::push_picked_path(PathBuf::from(String::from(value)));
     }
 }
 
 #[unsafe(no_mangle)]
 pub fn android_main(app: AndroidApp) {
-    rera21_client_core::set_file_picker(pick);
-    rera21_client_core::set_clipboard_reader(paste);
-    if let Err(err) = rera21_client_core::run_android(app) {
+    rera21_engine_core::set_file_picker(pick);
+    rera21_engine_core::set_clipboard_reader(paste);
+    if let Err(err) = rera21_engine_core::run_android(app) {
         eprintln!("Android client stopped: {err}");
     }
 }

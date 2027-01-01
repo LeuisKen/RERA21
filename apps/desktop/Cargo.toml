@@ -10,4 +10,4 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-rera21-client-core = { path = "../../crates/client-core" }
+rera21-engine-core = { path = "../../crates/engine-core" }

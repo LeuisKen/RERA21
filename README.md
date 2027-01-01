@@ -33,7 +33,7 @@ The native client and [web movie player](sdk/web/README.md#bink-movies) use [bik
 
 **Why does a tank look airborne on a slope?** Try this black-box test. Keep the map, camera, heading and move order fixed. Give the implementer only the steps, screenshots and expected behavior. After each change, replay the order and compare when the tracks meet the slope and when the barrel levels out.
 
-In the earlier build, the tank’s center rose while the hull stayed level. Now the [hull, turret and barrel share the terrain tilt](crates/client-core/src/art/incline.rs). Across 34 slope samples, mean absolute RGB error in a 50 × 50 pixel crop around the tank fell from **33.74 to 23.28**. That measures local appearance. Checking motion also requires consecutive frames.
+In the earlier build, the tank’s center rose while the hull stayed level. Now the [hull, turret and barrel share the terrain tilt](crates/engine-core/src/art/incline.rs). Across 34 slope samples, mean absolute RGB error in a 50 × 50 pixel crop around the tank fell from **33.74 to 23.28**. That measures local appearance. Checking motion also requires consecutive frames.
 
 This clean-room exercise uses only inputs and visible results.
 
@@ -41,8 +41,8 @@ This clean-room exercise uses only inputs and visible results.
 <summary>Compare three more cases · vehicle rocking, bridge repair and wall occlusion</summary>
 
 - **Vehicle rocking.** Align both runs at the first movement. Watch the Battle Fortress lift its front tracks on contact, then check when they settle in the following frames.
-- **Bridge repair.** A tank could drive across a visible gap. The [bridge deck and railings](crates/client-core/src/decor/bridges.rs) now reappear when the engineer restores the crossing.
-- **Wall occlusion.** Build a T-junction in front of the barracks. In a 22 × 12 pixel crop around the post cap, 210 pixels changed in the reference, 41 before the fix and 204 after it. We counted pixels where any RGB channel changed by more than 20 after placement. Move the wall behind the building to check the [reverse depth order](crates/client-core/src/canvas/depth.rs).
+- **Bridge repair.** A tank could drive across a visible gap. The [bridge deck and railings](crates/engine-core/src/decor/bridges.rs) now reappear when the engineer restores the crossing.
+- **Wall occlusion.** Build a T-junction in front of the barracks. In a 22 × 12 pixel crop around the post cap, 210 pixels changed in the reference, 41 before the fix and 204 after it. We counted pixels where any RGB channel changed by more than 20 after placement. Move the wall behind the building to check the [reverse depth order](crates/engine-core/src/canvas/depth.rs).
 
 </details>
 
@@ -99,7 +99,7 @@ Campaign captions use `subtitle.txt` for RA2 and `subtitlemd.txt` for Yuri. Keep
 
 The client remembers the verified local source for offline play. It never saves the download URL. Open **遊戲資源** on the main menu or run with `--manage-assets` to switch sources, verify files or remove an import. Unlinking a folder leaves the original files in place. Imports are stored under `~/.config/rera21/game-data/packs` or `$RERA21_CONFIG_DIR/game-data/packs`.
 
-Add `--direct` to start a skirmish without the lobby. You can also set `RERA21_ASSETS` instead of passing `--assets`. Keep the rest of your game installation available for maps, art and audio. See the [game profiles](crates/profiles/src/classic.rs) and [asset loader](crates/client-core/src/library.rs).
+Add `--direct` to start a skirmish without the lobby. You can also set `RERA21_ASSETS` instead of passing `--assets`. Keep the rest of your game installation available for maps, art and audio. See the [game profiles](crates/profiles/src/classic.rs) and [asset loader](crates/engine-core/src/library.rs).
 
 The skirmish lobby remembers the confirmed map, mode, player and computer slots, speed, credits, unit count and game options across launches. Each game profile and mod has its own settings. Cancelling map selection keeps the previous map. Random choices stay random.
 
@@ -204,7 +204,7 @@ The first command scans Rust source without building. It returns a nonzero statu
 
 ~~~sh
 ./tools/check-desktop.sh --source-only
-cargo clippy --locked --offline --release --no-deps --all-targets -j1 -p rera21-sim -p rera21-match -p rera21-desktop -p rera21-client-core -p rera21-client -- -D warnings
+cargo clippy --locked --offline --release --no-deps --all-targets -j1 -p rera21-sim -p rera21-match -p rera21-desktop -p rera21-engine-core -p rera21-client -- -D warnings
 ~~~
 
 ### What does the first phase cover?

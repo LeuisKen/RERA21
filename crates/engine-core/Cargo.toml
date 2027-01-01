@@ -1,0 +1,66 @@
+[package]
+name = "rera21-engine-core"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "rera21_engine_core"
+
+[dependencies]
+rera21-client = { path = "../client" }
+web-time = "1.1"
+rera21-assets = { path = "../assets" }
+rera21-media = { path = "../media" }
+rera21-match = { path = "../match" }
+rera21-profiles = { path = "../profiles" }
+png = "0.18"
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+base64 = "0.22"
+crc32fast = "1.5"
+sha2 = "0.10"
+swash = "=0.2.10"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "=0.2.130"
+chrono = { version = "=0.4.45", default-features = false, features = ["clock","wasmbind"] }
+tempfile = { version = "3.27", default-features = false }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rera21-assets = { path = "../assets", features = ["install"] }
+winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
+wgpu = { version = "25.0.2", default-features = false, features = ["dx12", "metal", "vulkan", "wgsl"] }
+pollster = "0.4"
+cpal = { version = "0.17.3", default-features = false }
+chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
+ring = "0.17"
+zip = { version = "6.0", default-features = false, features = ["deflate-flate2"] }
+tempfile = "3.27"
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
+sys-locale = "0.3"
+
+[target.'cfg(target_os = "android")'.dependencies]
+ndk = { version = "0.9", features = ["audio", "api-level-28"] }
+winit = { version = "=0.30.13", default-features = false, features = ["android-native-activity"] }
+wgpu = { version = "25.0.2", default-features = false, features = ["gles"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+winit = { version = "=0.30.13", default-features = false, features = ["x11"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
+rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
+arboard = { version = "3.6", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSButton", "NSColor", "NSControl", "NSImage", "NSImageView", "NSResponder", "NSView", "NSWindow", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSGeometry", "objc2-core-foundation"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+rera21-match = { path = "../match", features = ["skirmish-probe"] }

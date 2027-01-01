@@ -1,6 +1,6 @@
 //! Native windowed and offscreen client entry point.
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-use rera21_client_core::{BUILD_LABEL, run_desktop};
+use rera21_engine_core::{BUILD_LABEL, run_desktop};
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 fn main() {

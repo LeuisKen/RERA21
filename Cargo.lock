@@ -2008,7 +2008,7 @@ name = "rera21-android"
 version = "0.0.4"
 dependencies = [
  "jni 0.21.1",
- "rera21-client-core",
+ "rera21-engine-core",
  "winit",
 ]
 
@@ -2038,7 +2038,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "rera21-client-core"
+name = "rera21-desktop"
+version = "0.0.4"
+dependencies = [
+ "rera21-engine-core",
+]
+
+[[package]]
+name = "rera21-engine-core"
 version = "0.0.4"
 dependencies = [
  "arboard",
@@ -2046,6 +2053,7 @@ dependencies = [
  "chrono",
  "cpal",
  "crc32fast",
+ "ndk",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
@@ -2073,17 +2081,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "rera21-desktop"
-version = "0.0.4"
-dependencies = [
- "rera21-client-core",
-]
-
-[[package]]
 name = "rera21-ios"
 version = "0.0.4"
 dependencies = [
- "rera21-client-core",
+ "rera21-engine-core",
 ]
 
 [[package]]

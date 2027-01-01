@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import manifest
 import package
@@ -17,13 +17,48 @@ def git(*args):
     return subprocess.check_output(["git", *args], text=True).strip()
 
 
+class DiskImageTest(unittest.TestCase):
+    busy = subprocess.CompletedProcess(["hdiutil", "create"], 1,
+                                       stderr="hdiutil: create failed - Resource busy\n")
+
+    @patch("package.time.sleep")
+    @patch("package.subprocess.run")
+    def test_busy_image_recovers(self, run, sleep):
+        run.side_effect = [self.busy, subprocess.CompletedProcess(["hdiutil"], 0, stderr="")]
+        package.create_dmg(Path("stage"), Path("game.dmg"))
+        sleep.assert_called_once_with(1)
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_args_list[0], run.call_args_list[1])
+        self.assertEqual(run.call_args.kwargs["env"]["LC_ALL"], "C")
+
+    @patch("package.time.sleep")
+    @patch("package.subprocess.run")
+    def test_persistent_busy_image_fails(self, run, sleep):
+        run.return_value = self.busy
+        with self.assertRaises(subprocess.CalledProcessError):
+            package.create_dmg(Path("stage"), Path("game.dmg"))
+        self.assertEqual(run.call_count, 4)
+        self.assertEqual(sleep.call_args_list, [call(1), call(2), call(4)])
+
+    @patch("package.time.sleep")
+    @patch("package.subprocess.run")
+    def test_other_errors_fail_immediately(self, run, sleep):
+        run.return_value = subprocess.CompletedProcess(
+            ["hdiutil", "create"], 1, stderr="hdiutil: create failed - No space left on device\n")
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            package.create_dmg(Path("stage"), Path("game.dmg"))
+        self.assertEqual(error.exception.stderr, run.return_value.stderr)
+        run.assert_called_once()
+        sleep.assert_not_called()
+
+
 class ReleaseTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.addCleanup(os.chdir, Path.cwd())
         os.chdir(tmp.name)
-        self.core = Path("crates/client-core")
+        self.core = Path("crates/engine-core")
         self.core.mkdir(parents=True)
         self.notes = Path("tools/release/NOTES.md")
         self.notes.parent.mkdir(parents=True)
