@@ -402,7 +402,7 @@ impl Game {
             || ratio <= 0.
             || !self.battle_surface()
             || self.hud.paused
-            || self.camera_locked()
+            || self.mission_locked()
         {
             return;
         }
