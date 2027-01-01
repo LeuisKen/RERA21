@@ -1805,6 +1805,7 @@ impl Battle {
         agent.ingress_visit = 0;
         agent.scan.ordered();
         agent.scan.visit = self.tick;
+        agent.sighting = Default::default();
         // Preserve id / hp / kind / spec / mobility inside limbo.
         unit.hp = unit.hp.max(1);
         let host = self.index_of(carrier_id);

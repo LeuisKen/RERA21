@@ -855,6 +855,7 @@ struct Agent {
     ground_handoff: bool,
     /// What an automatic target search reads from the type of this object.
     search: SearchTraits,
+    sighting: targeting::Sighting,
     estimate: crate::combat::health::EstimatedHealth,
     air_membership: air_traffic::Membership,
     /// Attack-move / guard / scatter route state (see [`maneuvers`]).
@@ -996,6 +997,7 @@ fn idle_agent() -> Agent {
         cheered: None,
         ground_handoff: false,
         search: SearchTraits::default(),
+        sighting: Default::default(),
         estimate: crate::combat::health::EstimatedHealth::default(),
         air_membership: Default::default(),
         maneuver: maneuvers::Maneuver::None,

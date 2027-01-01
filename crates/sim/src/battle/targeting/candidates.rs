@@ -1,7 +1,7 @@
 //! Which objects an automatic search may pick. Orders name their target and
 //! never ask here.
 
-use super::super::{Battle, KIND_BASE};
+use super::super::{Battle, KIND_BASE, SIDE_PLAYER};
 
 /// A search skips a target whose armor lets less than 2 percent of the
 /// warhead's damage through. Orders and return fire still engage it.
@@ -27,6 +27,19 @@ pub struct SearchTraits {
     /// `Sight` in cells. A person's unit answers an attacker beyond it only
     /// within weapon range. Without a value it answers from any distance.
     pub sight: Option<u16>,
+    /// An entry of `AircraftTypes`. A search also finds it in the shroud.
+    pub aircraft: bool,
+}
+
+/// What the player of a mission knows about an object on the map.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(in crate::battle) enum Sighting {
+    /// It has entered the map since the last look at the shroud.
+    #[default]
+    New,
+    Hidden,
+    /// Seen once. It stays known after it has gone back into the shroud.
+    Seen,
 }
 
 impl Battle {
@@ -43,6 +56,35 @@ impl Battle {
                 .script_members
                 .binary_search(&self.units[i].id)
                 .is_err()
+    }
+
+    /// Look at every object that the player of a mission has not seen yet.
+    /// Explored ground under one cell of the object is enough.
+    pub(in crate::battle) fn discover_objects(&mut self, explored: &dyn Fn(u8, i32, i32) -> bool) {
+        for i in 0..self.units.len() {
+            let unit = self.units[i];
+            if self.agents[i].sighting == Sighting::Seen || unit.hp <= 0 || unit.in_parasite_limbo()
+            {
+                continue;
+            }
+            let (x, y) = self.sight_cell(i).unwrap_or((unit.x, unit.y));
+            let (w, h) = self.footprint(unit.id).map_or((1, 1), |f| (f.w, f.h));
+            let seen = (y..y + h).any(|y| (x..x + w).any(|x| explored(SIDE_PLAYER, x, y)));
+            self.agents[i].sighting = if seen {
+                Sighting::Seen
+            } else {
+                Sighting::Hidden
+            };
+        }
+    }
+
+    /// In a mission, a search for the player skips what the player has never
+    /// seen. Computer houses have no such rule, and a skirmish game hides nothing.
+    fn hidden_from_search(&self, attacker: usize, target: usize) -> bool {
+        let agent = &self.agents[target];
+        agent.sighting == Sighting::Hidden
+            && !agent.search.aircraft
+            && self.person_controlled(attacker)
     }
 
     /// Mind control makes a civilian matter to every search. So does a
@@ -85,6 +127,7 @@ impl Battle {
             }
         }
         self.searchable(target)
+            && !self.hidden_from_search(attacker, target)
             && (!self.agents[target].search.harmless
                 || !self.commanded_by_person(attacker)
                 || self.occupied(target)

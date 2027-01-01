@@ -17,6 +17,7 @@ mod estimate;
 mod passive;
 mod reach;
 pub use candidates::SearchTraits;
+pub(super) use candidates::Sighting;
 pub use estimate::VhpScan;
 pub(super) use passive::{GroundGuard, PassiveScan};
 pub use reach::ElevationModel;
