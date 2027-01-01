@@ -167,13 +167,21 @@ pub(crate) enum BattleAlert {
 /// The sidebar uses logical canvas pixels. The radar frame represents
 /// world pixels and can change independently when the player zooms.
 struct Viewport {
+    field_left: i32,
     sidebar_x: i32,
     field: (i32, i32),
+}
+
+impl Viewport {
+    fn notice_width(&self) -> i32 {
+        self.sidebar_x - self.field_left
+    }
 }
 
 impl Default for Viewport {
     fn default() -> Self {
         Self {
+            field_left: 0,
             sidebar_x: BATTLE_W,
             field: (BATTLE_W, crate::game::BAR_Y0),
         }
@@ -464,14 +472,19 @@ impl Hud {
         }
     }
 
-    pub(crate) fn set_viewport(&mut self, width: i32, field: (i32, i32)) {
+    pub(crate) fn set_viewport(&mut self, left: i32, width: i32, field: (i32, i32)) {
+        let old_width = self.viewport.notice_width();
         self.viewport.field = field;
-        let width = width.max(1);
+        self.viewport.field_left = left;
+        let width = width.max(left + 1);
         let dx = width - self.viewport.sidebar_x;
+        self.viewport.sidebar_x = width;
+        if self.viewport.notice_width() < old_width {
+            self.rewrap_notices();
+        }
         if dx == 0 {
             return;
         }
-        self.viewport.sidebar_x = width;
         // Mouse events can arrive before the next draw. Move the retained
         // control rectangles and the origins used for tab changes together.
         for hit in &mut self.hits {
@@ -1019,10 +1032,15 @@ impl Hud {
     }
 
     pub(crate) fn scroll_sidebar(&mut self, up: bool) {
+        let columns = self
+            .touch
+            .as_ref()
+            .and_then(|s| s.layout)
+            .map_or(CAMEO_COLUMNS, |g| g.columns);
         if up {
-            self.page_offset = self.page_offset.saturating_sub(CAMEO_COLUMNS);
+            self.page_offset = self.page_offset.saturating_sub(columns);
         } else {
-            self.page_offset = self.page_offset.saturating_add(CAMEO_COLUMNS);
+            self.page_offset = self.page_offset.saturating_add(columns);
         }
     }
 
@@ -2282,19 +2300,21 @@ impl Hud {
             )
         };
         let total = support_items.len() + items.len();
-        self.page_offset = clamp_cameo_page_offset(self.page_offset, total, slots, CAMEO_COLUMNS);
+        let mobile = self.touch.as_ref().and_then(|s| s.layout);
+        let columns = mobile.map_or(CAMEO_COLUMNS, |g| g.columns);
+        // Reflow from the row containing the previous first item when zoom changes.
+        self.page_offset = clamp_cameo_page_offset(self.page_offset, total, slots, columns);
         self.catalog_grid = Some(CatalogGrid {
             tab,
             page: self.page_offset,
             ..grid
         });
-        let mobile = self.touch.as_ref().and_then(|s| s.layout);
-        // Keep a stable pair of extra hit slots for a partial row. Their
+        // Keep a stable row of extra hit slots for a partial row. Their
         // contents can change on a tab switch before the next draw.
         let clip = mobile.map(|g| g.pages[0].y);
         let has_tail = slots > 0
-            && clip.is_some_and(|end| origin_y + height * ((slots / CAMEO_COLUMNS) as i32) < end);
-        let visible_slots = slots + usize::from(has_tail) * CAMEO_COLUMNS;
+            && clip.is_some_and(|end| origin_y + height * ((slots / columns) as i32) < end);
+        let visible_slots = slots + usize::from(has_tail) * columns;
         let (dx, dy) = if mobile.is_some() {
             (width, height)
         } else {
@@ -2304,8 +2324,8 @@ impl Hud {
             )
         };
         for slot in 0..visible_slots {
-            let col = (slot % CAMEO_COLUMNS) as i32;
-            let row = (slot / CAMEO_COLUMNS) as i32;
+            let col = (slot % columns) as i32;
+            let row = (slot / columns) as i32;
             let x = origin_x + dx * col;
             let y = origin_y + dy * row;
             let cell = CameoSlot {
@@ -2416,7 +2436,7 @@ impl Hud {
 
         // The two controls immediately follow the slots in both the painted
         // and input-only layouts. Use this tab's actual strip, including support.
-        let last = cameo::cameo_page_max_offset(total, slots, CAMEO_COLUMNS);
+        let last = cameo::cameo_page_max_offset(total, slots, columns);
         let pages = [self.page_offset < last, self.page_offset > 0];
         if let (Some(g), Some((c, _))) = (mobile, paint.as_mut()) {
             self.draw_touch_pages(c, &g, pages);

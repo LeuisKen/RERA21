@@ -142,13 +142,12 @@ impl Track {
         }
     }
 
-    pub(super) fn overlay(&self, canvas: &mut Canvas) {
-        let Some(i) = self.next.checked_sub(1) else {
-            return;
-        };
+    /// Return the occupied vertical band including glyph overhang and shadow.
+    pub(super) fn overlay(&self, canvas: &mut Canvas) -> Option<(i32, i32)> {
+        let i = self.next.checked_sub(1)?;
         let cue = &self.cues[i];
         if self.cue_time() >= cue.start + u64::from(cue.duration) {
-            return;
+            return None;
         }
         let w = canvas.w as i32;
         let h = canvas.h as i32;
@@ -172,12 +171,41 @@ impl Track {
             [0, 0, 0, 255],
         );
         font::label(canvas, &cue.text, x, y, width, size, false, cue.color);
+        Some((y - 1, y + size as i32 + scale + 4))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn movie_skip_hint_respects_touch_insets_and_high_subtitles() {
+        let mut track = Track {
+            cues: vec![parse_line(r#"<Position=0:Right, Text="Caption">"#).unwrap()],
+            fps_num: 30,
+            fps_den: 1,
+            ..Track::default()
+        };
+        track.picture(|_, _| {});
+        let mut c = Canvas::new();
+        c.resize(640, 280);
+        c.clear([255; 4]);
+        let band = track.overlay(&mut c).unwrap();
+        let before = c.pixels.clone();
+        let safe = [20, 8, 72, 24];
+        super::super::draw_skip_hint(&mut c, "Click or tap to skip", safe, Some(band));
+        assert_ne!(before, c.pixels);
+        for (i, (&old, &new)) in before.iter().zip(&c.pixels).enumerate() {
+            if old != new {
+                let x = (i / 4 % c.w) as i32;
+                let y = (i / 4 / c.w) as i32;
+                assert!((safe[0]..c.w as i32 - safe[2]).contains(&x));
+                assert!((safe[1]..c.h as i32 - safe[3]).contains(&y));
+                assert!(y >= band.1);
+            }
+        }
+    }
 
     #[test]
     fn fractional_frame_period_keeps_cue_time() {

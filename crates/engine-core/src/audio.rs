@@ -586,7 +586,7 @@ fn mounted_clip_sends_pcm_and_stops_with_video() {
     let mut peak = 0;
     for i in 0..300 {
         assert!(begin.elapsed() < Duration::from_secs(12));
-        let playing = clip.draw(&mut canvas, i * 50);
+        let playing = clip.draw(&mut canvas, i * 50, false);
         for cmd in rx.try_iter() {
             if let Command::MovieData(id, samples) = cmd {
                 assert_eq!(key, id);

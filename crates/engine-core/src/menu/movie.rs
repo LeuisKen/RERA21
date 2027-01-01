@@ -4,6 +4,7 @@
 mod playback;
 mod subtitles;
 
+use super::font;
 use playback::Playback;
 
 use crate::audio::MoviePort;
@@ -253,13 +254,18 @@ impl Clip {
 
     /// Draw the current frame centered. Returns `true` while playing, `false` when
     /// finished or failed. Drop (or a false return that stops) reclaims the decoder.
-    pub fn draw(&mut self, c: &mut Canvas, now_ms: u128) -> bool {
+    pub fn draw(&mut self, c: &mut Canvas, now_ms: u128, zh: bool) -> bool {
         if !self.advance(now_ms, |_, _| {}) {
             return false;
         }
         if let Some(img) = &self.current {
             blit_fit_center(c, img);
-            self.subtitles.overlay(c);
+            let subtitle = self.subtitles.overlay(c);
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            let safe = crate::host_hooks::touch_insets();
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            let safe = [0; 4];
+            draw_skip_hint(c, skip_hint(zh), safe, subtitle);
         }
         true
     }
@@ -399,6 +405,65 @@ impl Session {
     }
 }
 
+/// Match the touch HUD's structures tab, even before the HUD has been built.
+/// Partial string tables can still supply the campaign or back button.
+pub(crate) fn chinese_ui<'a>(caption: impl Fn(&'static str) -> &'a str) -> bool {
+    ["tip:tab1", "gui:campaignmenu", "gui:back"]
+        .into_iter()
+        .map(caption)
+        .find(|s| !s.trim().is_empty())
+        .is_none_or(|s| s.chars().any(|ch| ('一'..='鿿').contains(&ch)))
+}
+
+fn skip_hint(zh: bool) -> &'static str {
+    if zh {
+        "点击屏幕以跳过"
+    } else if cfg!(any(target_os = "ios", target_os = "android")) {
+        "Tap the screen to skip"
+    } else {
+        "Click or tap to skip"
+    }
+}
+
+/// The upper right normally sits in the letterbox. A high-positioned subtitle
+/// on a short canvas takes priority over the hint.
+fn draw_skip_hint(
+    c: &mut Canvas,
+    text: &str,
+    [left, top, right, bottom]: [i32; 4],
+    subtitle: Option<(i32, i32)>,
+) {
+    let (w, h) = (c.w as i32, c.h as i32);
+    let scale = (w / 640).min(h / 480).max(1);
+    let size = 16 * scale;
+    let pad = 4 * scale;
+    let margin = 2 * pad;
+    let width = font::line_width(text, size as u32);
+    let x = w - right - margin - width - 2 * pad;
+    let mut y = top + margin;
+    let height = size + 2 * pad;
+    if let Some((start, end)) = subtitle
+        && y < end
+        && y + height > start
+    {
+        y = end + margin;
+    }
+    if width <= 0 || x < left + margin || y + height > h - bottom - margin {
+        return;
+    }
+    c.rect(x, y, width + 2 * pad, height, [0, 0, 0, 160]);
+    font::label(
+        c,
+        text,
+        x + pad,
+        y + pad,
+        width,
+        size as u32,
+        false,
+        [255; 4],
+    );
+}
+
 fn clip_asset_name(name: &str) -> Result<&str, String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
@@ -515,7 +580,29 @@ fn load_shp_fallback(lib: &Library) -> Option<Image> {
 #[cfg(test)]
 mod tests {
     use super::{FrameCadence, Image, TryRecvError, mpsc};
-    use super::{clip_asset_name, fit_center};
+    use super::{chinese_ui, clip_asset_name, fit_center, skip_hint};
+
+    #[test]
+    fn movie_skip_hint_follows_the_active_ui_table() {
+        let zh = chinese_ui(|key| if key == "tip:tab1" { "建築" } else { "Back" });
+        assert!(zh);
+        assert_eq!(skip_hint(zh), "点击屏幕以跳过");
+        let en = chinese_ui(|key| {
+            if key == "tip:tab1" {
+                "Structures"
+            } else {
+                "返回"
+            }
+        });
+        assert!(!en);
+        assert!(skip_hint(en).ends_with(" to skip"));
+        assert!(!chinese_ui(|key| if key == "gui:back" {
+            "Back"
+        } else {
+            " "
+        }));
+        assert!(chinese_ui(|_| ""));
+    }
 
     fn frame(id: u8) -> Image {
         Image::new(1, 1, vec![id, 0, 0, 255])

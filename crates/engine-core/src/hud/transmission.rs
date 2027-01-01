@@ -70,7 +70,7 @@ impl Hud {
             Self::push_text(
                 &mut self.notices,
                 self.assets.as_ref(),
-                self.viewport.sidebar_x,
+                self.viewport.notice_width(),
                 line,
                 color,
                 now + Duration::from_millis(u64::from(duration) * 16),

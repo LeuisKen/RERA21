@@ -3253,9 +3253,9 @@ impl Game {
             crate::menu::font::label_wrap(
                 c,
                 msg,
+                self.viewport.field.left + 16,
                 16,
-                16,
-                self.viewport.field.width - 32,
+                self.viewport.field.width - self.viewport.field.left - 32,
                 BATTLE_H - 48,
                 14,
                 [255, 160, 96, 255],

@@ -27,6 +27,8 @@ pub enum Zone {
     RadarAction,
     /// A vertically scrollable control such as a production column.
     Scroll,
+    /// The production grid scrolls with one finger and resizes with two.
+    Production,
     /// A menu with vertical scrolling and horizontal drag controls.
     Ui,
     /// Center and motion radius, in the same space as the contact.
@@ -41,6 +43,10 @@ pub enum Zone {
 impl Zone {
     fn world(self) -> bool {
         matches!(self, Self::Field | Self::Aim)
+    }
+
+    fn scrollable(self) -> bool {
+        matches!(self, Self::Scroll | Self::Production)
     }
 
     fn radar(self) -> bool {
@@ -61,6 +67,10 @@ pub enum Action {
     AimEnd(Point),
     Pan(Point, Point),
     Zoom(Point, f64),
+    /// One step per pinch. Spreading enlarges the cards, pinching shrinks them.
+    ResizeCards {
+        enlarge: bool,
+    },
     Scroll(f32),
     Radar(Point),
     /// Shortcut ID and whether the player held it for a long press.
@@ -133,7 +143,9 @@ impl Touch {
     /// A change of sidebar content invalidates its hit targets, but a
     /// simultaneous field gesture or camera stick remains independent.
     pub fn cancel_sidebar(&mut self) {
-        if matches!(&self.gesture, Gesture::Single(s) if s.zone.radar() || s.zone == Zone::Scroll) {
+        if matches!(&self.gesture, Gesture::Single(s) if s.zone.radar() || s.zone.scrollable())
+            || matches!(&self.gesture, Gesture::Pair(p) if p.production())
+        {
             self.gesture = Gesture::Idle;
         }
     }
@@ -318,7 +330,7 @@ impl Touch {
                     && self.key.is_none()
                     && matches!(&self.gesture, Gesture::Single(s)
                         if matches!(s.mode, Mode::Aim) ||
-                           (s.zone == Zone::Scroll && matches!(s.mode, Mode::Pending)))
+                           (s.zone.scrollable() && matches!(s.mode, Mode::Pending)))
                 {
                     self.gesture = Gesture::Idle;
                     emit(Action::Abort);
@@ -340,7 +352,7 @@ impl Touch {
                     // Latch a chord on contact, so releasing the modifier
                     // before the target finger cannot change the order.
                     let modifier = if let Some(key) = &mut self.key {
-                        let accepts = zone.world() || (key.code == CANCEL && zone == Zone::Scroll);
+                        let accepts = zone.world() || (key.code == CANCEL && zone.scrollable());
                         if !matches!(key.hit, Zone::Modifier(_)) || !key.inside || !accepts {
                             return;
                         }
@@ -350,6 +362,14 @@ impl Touch {
                         None
                     };
                     self.gesture = Gesture::Single(Single::new(id, pos, now, zone, modifier, emit));
+                }
+                Gesture::Single(s)
+                    if s.zone == Zone::Production
+                        && zone == Zone::Production
+                        && s.modifier.is_none()
+                        && !matches!(s.mode, Mode::Consumed) =>
+                {
+                    self.gesture = Gesture::Pair(Pair::new(s, id, pos, false));
                 }
                 Gesture::Single(s) if s.zone.world() && zone.world() => {
                     let pending = matches!(s.mode, Mode::Pending | Mode::Aim)
@@ -427,8 +447,8 @@ impl Single {
                 self.mode = Mode::Radar;
                 emit(Action::Radar(self.pos));
             }
-            Zone::Scroll if self.modifier == Some(CANCEL) => {}
-            Zone::Scroll | Zone::Ui => {
+            Zone::Scroll | Zone::Production if self.modifier == Some(CANCEL) => {}
+            Zone::Scroll | Zone::Production | Zone::Ui => {
                 self.mode = Mode::Consumed;
                 emit(Action::Right(self.start));
             }
@@ -449,7 +469,9 @@ impl Single {
             }
             self.mode = match self.zone {
                 Zone::RadarAction => Mode::Radar,
-                Zone::Scroll | Zone::Ui if dy >= dx => Mode::Scroll(self.start.1),
+                Zone::Scroll | Zone::Production | Zone::Ui if dy >= dx => {
+                    Mode::Scroll(self.start.1)
+                }
                 Zone::Field if self.modifier == Some(CANCEL) => Mode::Consumed,
                 Zone::Ui | Zone::Field => {
                     emit(Action::DragStart(self.start));
@@ -476,7 +498,7 @@ impl Single {
     fn end(&mut self, hit: Zone, now: u64, emit: &mut impl FnMut(Action)) {
         match self.mode {
             Mode::Pending if self.zone == hit => {
-                if hit == Zone::Scroll && self.modifier == Some(CANCEL) {
+                if hit.scrollable() && self.modifier == Some(CANCEL) {
                     emit(Action::Right(self.start));
                     return;
                 }

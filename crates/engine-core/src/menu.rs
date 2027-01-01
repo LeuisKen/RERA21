@@ -28,8 +28,8 @@ use crate::library::Library;
 use crate::settings::Skirmish;
 use gallery::Gallery;
 use maps::Catalog;
-pub(crate) use movie::Clip as MovieClip;
 use movie::Movie;
+pub(crate) use movie::{Clip as MovieClip, chinese_ui as movie_chinese_ui};
 use setup::Panel;
 use skin::{BTN_ROWS, RailNav, Skin};
 use web_time::Instant;
@@ -135,6 +135,7 @@ pub struct Menu {
     notice: &'static str,
     skin: Skin,
     movie: Movie,
+    movie_zh: bool,
     briefing: Option<movie::Clip>,
     briefing_pending: bool,
     panel: Panel,
@@ -194,6 +195,7 @@ impl Menu {
     /// Build skin, movie, setup panel, gallery, and map catalog from `lib` / `cfg`.
     pub fn new(lib: &Library, cfg: &Config) -> Self {
         let csf = load_csf(lib, &cfg.profile);
+        let movie_zh = movie::chinese_ui(|key| csf.get(key).map_or("", String::as_str));
         let panel = Panel::with_csf(lib, &csf);
         let maps = Catalog::with_csf(lib, cfg, csf);
         Self {
@@ -202,6 +204,7 @@ impl Menu {
             notice: "",
             skin: Skin::new(lib),
             movie: Movie::new(lib),
+            movie_zh,
             briefing: None,
             briefing_pending: false,
             panel,
@@ -382,7 +385,7 @@ impl Menu {
         let now = self.ui_now_ms();
         if let Some(clip) = self.briefing.as_mut() {
             c.clear([0, 0, 0, 255]);
-            if !clip.draw(c, now) {
+            if !clip.draw(c, now, self.movie_zh) {
                 self.briefing = None;
                 self.nav.load_ready = true;
             }
@@ -393,7 +396,7 @@ impl Menu {
             for px in as_pixels_mut(&mut c.pixels) {
                 px.copy_from_slice(&[0, 0, 0, 255]);
             }
-            let _ = self.gallery.draw(c, self.ui_now_ms());
+            let _ = self.gallery.draw(c, self.ui_now_ms(), self.movie_zh);
             return;
         }
 

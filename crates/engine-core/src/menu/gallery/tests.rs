@@ -240,7 +240,7 @@ fn credits_resolve_csf_labels_from_profile() {
         pixels: vec![0; 200 * 100 * 4],
     };
     // Mid-scroll so both rows can enter the viewport.
-    assert!(g.draw(&mut c, 3_000));
+    assert!(g.draw(&mut c, 3_000, false));
     g.abort();
     let _ = fs::remove_dir_all(&root);
 }
@@ -262,10 +262,10 @@ fn credits_visible_rows_only_survives_tall_roll() {
         pixels: vec![0; 160 * 80 * 4],
     };
     // Early: only bottom-entering rows; must not finish.
-    assert!(g.draw(&mut c, 500));
+    assert!(g.draw(&mut c, 500, false));
     assert!(g.playing());
     // Far future → natural end.
-    assert!(!g.draw(&mut c, 200_000));
+    assert!(!g.draw(&mut c, 200_000, false));
     assert!(!g.playing());
     let _ = fs::remove_dir_all(&root);
 }
@@ -299,11 +299,11 @@ fn credits_scroll_pause_abort_and_reopen() {
         h: 100,
         pixels: vec![0; 200 * 100 * 4],
     };
-    assert!(g.draw(&mut c, 0));
+    assert!(g.draw(&mut c, 0, false));
     g.toggle_pause(100);
     assert!(g.paused());
     // While paused, more time does not finish the roll.
-    assert!(g.draw(&mut c, 50_000));
+    assert!(g.draw(&mut c, 50_000, false));
     g.toggle_pause(50_000);
     assert!(!g.paused());
 
@@ -314,7 +314,7 @@ fn credits_scroll_pause_abort_and_reopen() {
     assert!(g.playing());
     // Far enough in the future → natural end, session cleared.
     let end_ms = 120_000u128;
-    assert!(!g.draw(&mut c, end_ms));
+    assert!(!g.draw(&mut c, end_ms, false));
     assert!(!g.playing());
     // Can open again after natural end.
     assert!(g.play(&lib, Slot::Credits, 0));

@@ -375,7 +375,7 @@ impl Game {
         let field = self.viewport.field;
         self.input.field = field;
         self.mouse_scroll.width = field.width + SIDE;
-        self.hud.set_viewport(field.width, field.raster);
+        self.hud.set_viewport(field.left, field.width, field.raster);
         self.audio.set_listener(field.raster);
         if let Some(bar) = self.bar.as_mut() {
             bar.set_width(field.width);

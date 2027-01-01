@@ -558,3 +558,70 @@ fn stick_handle_takes_immediate_exclusive_capture_until_lift_or_cancel() {
         r.expect(&[Tap(A, None)]);
     }
 }
+
+#[test]
+fn production_pinch_steps_once_and_captures_both_fingers_even_outside() {
+    let grid = Zone::Production;
+    for (end_x, enlarge) in [(560, true), (440, false)] {
+        let mut r = Replay::default();
+        r.event(1, Start, A, grid, 0);
+        r.event(2, Start, B, grid, 10);
+        r.event(2, Move, (end_x, B.1), Field, 20);
+        r.frame(30);
+        r.expect(&[ResizeCards { enlarge }]);
+        r.event(1, Move, (10, A.1), Field, 40);
+        r.frame(600);
+        r.event(2, End, B, grid, 610);
+        r.event(1, End, A, grid, 620);
+        r.expect(&[]);
+        r.event(3, Start, A, grid, 650);
+        r.event(3, End, A, grid, 680);
+        r.expect(&[Tap(A, None)]);
+    }
+}
+
+#[test]
+fn production_pair_ignores_two_finger_scroll_taps_and_cancelled_pinches() {
+    let grid = Zone::Production;
+    let mut r = Replay::default();
+    for y in [260, 160] {
+        r.event(1, Start, A, grid, 0);
+        r.event(2, Start, B, grid, 5);
+        r.event(1, Move, (A.0, y), grid, 10);
+        r.event(2, Move, (B.0, y), grid, 10);
+        r.frame(30);
+        r.event(1, End, (A.0, y), grid, 40);
+        r.event(2, End, (B.0, y), grid, 41);
+        r.expect(&[]);
+    }
+    r.event(1, Start, A, grid, 0);
+    r.event(2, Start, B, grid, 5);
+    r.event(2, Move, A, grid, 10);
+    r.event(1, Cancel, A, grid, 11);
+    r.event(2, End, A, grid, 12);
+    r.expect(&[Abort]);
+    r.event(1, Start, A, grid, 15);
+    r.event(2, Start, B, grid, 16);
+    r.event(2, Move, A, grid, 17);
+    r.input.cancel_sidebar();
+    r.frame(60);
+    r.event(2, End, A, grid, 80);
+    r.event(1, End, A, grid, 90);
+    r.expect(&[]);
+}
+
+#[test]
+fn production_card_retains_scroll_long_press_and_cancel() {
+    let grid = Zone::Production;
+    let mut r = Replay::default();
+    r.event(1, Start, A, grid, 1);
+    r.event(1, End, (A.0, A.1 - 60), grid, 2);
+    r.event(2, Start, B, grid, 3);
+    r.frame(550);
+    r.event(2, End, B, grid, 560);
+    r.event(3, Start, A, Modifier(CANCEL), 580);
+    r.event(4, Start, B, grid, 590);
+    r.event(4, End, B, grid, 600);
+    r.event(3, End, A, Modifier(CANCEL), 610);
+    r.expect(&[Action::Scroll(-1.), Right(B), Right(B)]);
+}

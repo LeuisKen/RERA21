@@ -147,14 +147,44 @@ fn navigation_always_leaves_room_for_pages_and_a_full_row() {
         [0, 240, 0, 240],
     ] {
         for folded in [true, false] {
-            let g = geom(folded, safe);
-            let (slots, first) = g.cards(g.power(8));
-            assert!(slots >= CAMEO_COLUMNS);
-            assert!(first.h >= CAMEO_FALLBACK_H);
-            assert!(first.y + first.h * rows(slots) as i32 <= g.pages[0].y);
-            for button in g.nav {
-                assert!(button.y >= g.grid.y && button.y + button.h <= g.pages[0].y);
-                assert!(!overlaps(button, g.pages[1]));
+            for columns in 1..=3 {
+                let g = Geometry::new(panel(folded, safe).with_columns(columns));
+                let (slots, first) = g.cards(g.power(8));
+                assert!(slots >= g.columns);
+                assert!(first.h >= CAMEO_FALLBACK_H);
+                assert!(first.y + first.h * (slots / g.columns) as i32 <= g.pages[0].y);
+                for button in g.nav {
+                    assert!(button.y >= g.grid.y && button.y + button.h <= g.pages[0].y);
+                    assert!(!overlaps(button, g.pages[1]));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn production_zoom_scales_only_the_cards_and_fits_complete_rows() {
+    for folded in [false, true] {
+        let base = panel(folded, SAFE);
+        let original = Geometry::new(base);
+        assert_eq!(original, Geometry::new(base.with_columns(2)));
+        for columns in 1..=3 {
+            let g = Geometry::new(base.with_columns(columns));
+            assert_eq!(g.columns, usize::from(columns));
+            assert_eq!(g.body, original.body);
+            assert_eq!(g.radar, original.radar);
+            assert_eq!(g.grid, original.grid);
+            assert_eq!(g.pages, original.pages);
+            assert_eq!(g.nav, original.nav);
+            for power_width in [6, 8, 12, 24] {
+                let power = g.power(power_width);
+                let (slots, first) = g.cards(power);
+                let left = power.x + 2 * power.w;
+                let count = i32::from(columns);
+                assert!((left..left + count).contains(&first.x));
+                assert_eq!(first.x + first.w * count, g.nav[0].x);
+                assert_eq!(first.h, (first.w * 48 + 30) / 60);
+                assert_eq!(slots, (g.grid.h / first.h) as usize * g.columns);
             }
         }
     }
