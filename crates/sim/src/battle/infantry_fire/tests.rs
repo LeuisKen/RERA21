@@ -662,3 +662,25 @@ fn blocked_reply_cell_releases_the_pending_route() {
     assert_eq!(b.agents[0].order, route);
     assert_eq!(b.agents[0].firing_goal, None);
 }
+
+#[test]
+fn waypoint_reply_resumes_when_the_target_enters_the_minimum_range() {
+    use crate::battle::{MoveSource, Order};
+    let mut b = sentry_at(6);
+    b.assign_side(0, SIDE_ENEMY);
+    b.assign_side(1, SIDE_PLAYER);
+    b.agents[0].ballistics[0].minimum_256 = 2 * 256;
+    let route = Order::Move { x: 0, y: 1 };
+    b.agents[0].order = route;
+    b.agents[0].outside_source = MoveSource::Script;
+    assert!(b.script_answer_fire(SIDE_ENEMY, 1, 2, SIDE_PLAYER, false));
+    b.agents[0].scan.visit = b.tick;
+    b.visit_foot_attack_mission(0);
+    assert!(b.agents[0].firing_goal.is_some());
+    b.units[1].x = 2;
+    assert!(b.below_weapon_minimum(0, 1, 1));
+    b.update_waypoint_reply(0, 0, 1);
+    assert_eq!(b.agents[0].order, route);
+    assert_eq!(b.agents[0].firing_goal, None);
+    assert!(b.shots().is_empty());
+}

@@ -680,11 +680,13 @@ impl Battle {
         };
         let ti = self.index_of(target)?;
         let (unit, foe) = (&self.units[ui], &self.units[ti]);
+        let distance = chebyshev(unit.x, unit.y, foe.x, foe.y);
         (foe.has_combat_position()
             && self.hostile_contact(ui, ti)
             && self.tracked_target_visible(ui, ti)
             && self.can_engage_target(ui, ti)
-            && !self.in_attack_range(ui, ti, chebyshev(unit.x, unit.y, foe.x, foe.y)))
+            && !self.in_attack_range(ui, ti, distance)
+            && !self.below_weapon_minimum(ui, ti, distance))
         .then_some(ti)
     }
 
