@@ -157,7 +157,6 @@ enum Roster {
 fn stagger_loading(h: &mut Harness, games: &mut [Box<Game>]) {
     use crate::game::startup::{PCT_DECOR, PCT_MOUNT, PCT_SCENARIO};
 
-    wait(games, |gs| gs.iter().all(|g| g.lan.active()));
     let deadline = Instant::now() + Duration::from_secs(60);
     for (index, target) in [
         (0, PCT_DECOR),
@@ -314,10 +313,12 @@ fn scenario(profile: &str, roster: Roster) {
     h.capture(&mut games[0], "room");
     h.capture(&mut games[count - 1], "guest");
     h.rail(&mut games[0], 1);
+    // The start message can reach a guest after the host's first loading frame.
+    // Only interpret a return to the lobby as a disconnect after all peers started.
+    wait(&mut games, |gs| gs.iter().all(|g| g.lan.active()));
     if roster == Roster::OpeningHostLoss {
         // Finish the guest first, then process Go and host loss without
         // presenting another frame on the guest in between.
-        wait(&mut games, |gs| gs.iter().all(|g| g.lan.active()));
         let deadline = Instant::now() + Duration::from_secs(60);
         for i in [1, 0] {
             while !games[i].lan.local_loaded() {
