@@ -13,6 +13,7 @@ const HARMLESS: SearchTraits = SearchTraits {
     insignificant: false,
     harmless: true,
     sight: None,
+    aircraft: false,
 };
 
 fn gun(verses: i32) -> UnitSpec {

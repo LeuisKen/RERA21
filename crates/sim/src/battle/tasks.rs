@@ -74,6 +74,7 @@ impl Battle {
         // Auto-target uses prior-tick sensor stamps (movers have not stepped yet).
         self.prepare_targeting_index();
         if self.campaign {
+            self.discover_objects(explored);
             self.tick_hunters(explored);
         }
         self.update_maneuvers(explored);

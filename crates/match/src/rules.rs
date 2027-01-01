@@ -1827,6 +1827,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
             Some(v) if v.eq_ignore_ascii_case("normal") => rera21_sim::battle::VhpScan::Normal,
             _ => rera21_sim::battle::VhpScan::None,
         },
+        aircraft: from_aircraft,
         barred: is_explicit_no(lookup.value(section, "LegalTarget"))
             || (kind == 2
                 && (wall || marquee.is_none() || is_explicit_yes(lookup.value(section, "Immune")))),
